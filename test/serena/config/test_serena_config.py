@@ -361,7 +361,7 @@ class TestEffectiveLanguageBackend:
 
         # Add a second project that also uses LSP
         lsp_project2 = Project(
-            project_root=str(get_repos_dir("python") / "test_repo"),
+            project_root=str(get_repos_dir("python") / "test_repo" / "test_repo"),
             project_config=ProjectConfig(
                 project_name="lsp_proj2",
                 language_servers=[LanguageServerId.PYTHON],
@@ -386,7 +386,7 @@ class TestEffectiveLanguageBackend:
 
         # Add a second project with no backend override
         proj2 = Project(
-            project_root=str(get_repos_dir("python") / "test_repo"),
+            project_root=str(get_repos_dir("python") / "test_repo" / "test_repo"),
             project_config=ProjectConfig(
                 project_name="proj2",
                 language_servers=[LanguageServerId.PYTHON],
@@ -1278,20 +1278,22 @@ class TestSerenaConfigLoadSave:
                 del removing_config.projects[i]
                 break
 
-        real_from_config_file = SerenaConfig.from_config_file.__func__
+        from serena.config import serena_config as serena_config_module
+
+        real_load_yaml = serena_config_module.load_yaml
         first_read_started = threading.Event()
         first_call_may_write = threading.Event()
         call_count = {"n": 0}
 
-        def paused_from_config_file(cls: type[SerenaConfig], *args: Any, **kwargs: Any) -> SerenaConfig:
+        def paused_load_yaml(*args: Any, **kwargs: Any) -> Any:
             call_count["n"] += 1
-            result = real_from_config_file(cls, *args, **kwargs)
+            result = real_load_yaml(*args, **kwargs)
             if call_count["n"] == 1:
                 first_read_started.set()
                 assert first_call_may_write.wait(timeout=5), "test never released the paused first call"
             return result
 
-        monkeypatch.setattr(SerenaConfig, "from_config_file", classmethod(paused_from_config_file))
+        monkeypatch.setattr(serena_config_module, "load_yaml", paused_load_yaml)
 
         adder_thread = threading.Thread(target=adding_config._persist_projects)
         adder_thread.start()

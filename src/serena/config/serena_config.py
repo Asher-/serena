@@ -5,12 +5,14 @@ The Serena Model Context Protocol (MCP) Server
 
 import dataclasses
 import hashlib
+import itertools
 import os
+import queue
 import re
 import shutil
 import stat
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Optional, Self, TypeVar
 from uuid import uuid4
 
 import yaml
-from filelock import FileLock
 from ruamel.yaml.comments import CommentedMap
 from sensai.util import logging
 from sensai.util.logging import LogTime
@@ -223,6 +224,79 @@ Uses $projectDir and $projectFolderName as placeholders.
 """
 
 
+@dataclass
+class _SerialJob:
+    """
+    A change submitted to the serial worker, together with the outcome it ended with.
+    """
+
+    action: Callable[[], Any]
+    done: threading.Event = field(default_factory=threading.Event)
+    result: Any = None
+    error: BaseException | None = None
+
+
+class _SerialWorker:
+    """
+    The single thread of this process that applies every change to Serena's configuration files and project registries,
+    one at a time in the order of submission, so that no change falls between the read and the write of another.
+    The files themselves are replaced atomically, so that another process reads either the old text or the new one.
+    """
+
+    _current: "_SerialWorker"
+
+    def __init__(self) -> None:
+        self._jobs: queue.SimpleQueue[_SerialJob] = queue.SimpleQueue()
+        self._starts = itertools.count()
+        self._thread = threading.Thread(target=self._work, name="serena-config-worker", daemon=True)
+
+    @classmethod
+    def run(cls, action: Callable[[], T]) -> T:
+        """
+        Applies the given change on the worker thread, waiting for it to end; a change submitted by the worker thread
+        itself is applied directly.
+
+        :param action: the change
+        :return: the change's result
+        """
+        return cls._current._submit(action)
+
+    @classmethod
+    def _renew(cls) -> None:
+        cls._current = _SerialWorker()
+
+    def _submit(self, action: Callable[[], T]) -> T:
+        if threading.current_thread() is self._thread:
+            return action()
+
+        # the thread is started by the first submission
+        if next(self._starts) == 0:
+            self._thread.start()
+
+        job = _SerialJob(action)
+        self._jobs.put(job)
+        job.done.wait()
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+    def _work(self) -> None:
+        while True:
+            job = self._jobs.get()
+            try:
+                job.result = job.action()
+            except BaseException as e:
+                job.error = e
+            finally:
+                job.done.set()
+
+
+_SerialWorker._renew()
+if hasattr(os, "register_at_fork"):
+    # a forked child holds no worker thread, so it starts one of its own
+    os.register_at_fork(after_in_child=_SerialWorker._renew)
+
+
 class ProjectConfigAutoGenerationMode(Enum):
     NONE = "none"
     """
@@ -274,7 +348,6 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     maps the object id of a ProjectConfig instance to an event which is set when the asynchronous auto-generation of 
     the configuration is complete (if applicable).
     """
-    _save_lock = threading.Lock()
 
     def _tostring_includes(self) -> list[str]:
         return ["project_name"]
@@ -390,8 +463,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             project_yml_path = serena_config.get_project_yml_location(str(project_root))
             if save_to_disk:
                 log.info("Saving project configuration to %s", project_yml_path)
-                with cls._save_lock:
-                    save_yaml(project_yml_path, config_with_comments)
+                _SerialWorker.run(lambda: save_yaml(project_yml_path, config_with_comments))
                 project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
                 shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
 
@@ -679,7 +751,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         config_path = project_yml_path
         log.info("Saving updated project configuration to %s", config_path)
 
-        with self._save_lock:
+        def write() -> None:
             # get the current configuration as a dictionary
             cur_dict = self._to_yaml_dict()
 
@@ -709,6 +781,8 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
                             local_config_with_comments[key] = cur_dict[key]
                     save_yaml(project_local_yml_path, local_config_with_comments)
 
+        _SerialWorker.run(write)
+
 
 def _project_yml_state(project_yml_path: str) -> tuple:
     """
@@ -726,27 +800,71 @@ def _project_yml_state(project_yml_path: str) -> tuple:
     return tuple(states)
 
 
-class _CopyableLock:
+class _ProjectInstanceSlot:
     """
-    A lock guarding the in-process state of an object that may be copied or pickled; a copy receives a fresh,
-    unheld lock of the same kind.
+    The place of the project instance built from one configuration of a registered project.
+    The instance is built once, by the caller of :meth:`get` that claims the build; every other caller waits for it.
     """
 
-    def __init__(self, reentrant: bool = False) -> None:
+    def __init__(
+        self, project_config: "ProjectConfig", replaced: Optional["Project"] = None, instance: Optional["Project"] = None
+    ) -> None:
         """
-        :param reentrant: whether the thread holding the lock may acquire it again
+        :param project_config: the configuration the instance is built from
+        :param replaced: the instance that the instance built here replaces
+        :param instance: the instance already built from the configuration, if any
         """
-        self._reentrant = reentrant
-        self._lock = threading.RLock() if reentrant else threading.Lock()
+        self.project_config = project_config
+        self.replaced = replaced
+        self._instance = instance
+        self._error: BaseException | None = None
+        self._claimed = instance is not None
+        self._settled = threading.Event()
+        if instance is not None:
+            self._settled.set()
 
-    def __enter__(self) -> bool:
-        return self._lock.__enter__()
+    @property
+    def instance(self) -> Optional["Project"]:
+        """
+        the instance built here, None while none has been built
+        """
+        return self._instance if self._settled.is_set() else None
 
-    def __exit__(self, *exc_info: Any) -> None:
-        self._lock.__exit__(*exc_info)
+    @property
+    def is_building(self) -> bool:
+        return self._claimed and not self._settled.is_set()
 
-    def __reduce__(self) -> tuple:
-        return _CopyableLock, (self._reentrant,)
+    def get(self, build: Callable[["ProjectConfig", Optional["Project"]], "Project"]) -> "Project":
+        """
+        :param build: the factory of the instance from the configuration and the instance it replaces
+        :return: the instance, built by this call if no other call claimed the build
+        """
+        if not self._settled.is_set() and _SerialWorker.run(self._claim):
+            try:
+                self._instance = build(self.project_config, self.replaced)
+            except BaseException as e:
+                self._error = e
+                raise
+            finally:
+                self._settled.set()
+        self._settled.wait()
+        if self._error is not None:
+            raise self._error
+        assert self._instance is not None
+        return self._instance
+
+    def await_settled(self) -> None:
+        """
+        Waits for a build that has been claimed to end.
+        """
+        if self._claimed:
+            self._settled.wait()
+
+    def _claim(self) -> bool:
+        if self._claimed:
+            return False
+        self._claimed = True
+        return True
 
 
 class RegisteredProject(ToStringMixin):
@@ -764,19 +882,24 @@ class RegisteredProject(ToStringMixin):
         :param project_instance: an existing project instance (if already loaded)
         """
         self.project_root = Path(project_root).resolve()
-        self.project_config = project_config
-        self._project_instance = project_instance
-        # the instance a change to the project configuration dropped (see reload_if_changed), handed to the instance
-        # get_project_instance builds in its place
-        self._replaced_project_instance: Optional["Project"] = None
+        # the configuration in effect together with the instance built from it, replaced as a whole by the serial worker
+        self._slot = _ProjectInstanceSlot(project_config, instance=project_instance)
         # the state of project.yml and project.local.yml when this project was registered from an instance, whose
         # configuration may have been given in memory; None once project.yml has changed since (see reload_if_changed)
         self._registered_project_yml_state: tuple | None = None
-        # guards loading, memoizing and dropping the project instance
-        self._instance_lock = _CopyableLock()
+        # the registries holding this project, which index it by name
+        self._registries: list["ProjectRegistry"] = []
 
     def _tostring_exclude_private(self) -> bool:
         return True
+
+    @property
+    def project_config(self) -> "ProjectConfig":
+        return self._slot.project_config
+
+    @property
+    def _project_instance(self) -> Optional["Project"]:
+        return self._slot.instance
 
     @property
     def project_name(self) -> str:
@@ -836,21 +959,25 @@ class RegisteredProject(ToStringMixin):
         Concurrent callers receive the same instance.
         An instance loaded after :meth:`reload_if_changed` dropped one is handed the dropped instance as the one it replaces.
         """
-        with self._instance_lock:
-            if self._project_instance is None:
-                from ..project import Project
+        from ..project import Project
 
-                serena_config.place_data_folder_outside_project(self.project_root)
+        def build(project_config: ProjectConfig, replaced: Optional["Project"]) -> "Project":
+            serena_config.place_data_folder_outside_project(self.project_root)
+            with LogTime(f"Loading project instance for {self}", logger=log):
+                return Project(
+                    project_root=str(self.project_root),
+                    project_config=project_config,
+                    serena_config=serena_config,
+                    replaced_project=replaced,
+                )
 
-                with LogTime(f"Loading project instance for {self}", logger=log):
-                    self._project_instance = Project(
-                        project_root=str(self.project_root),
-                        project_config=self.project_config,
-                        serena_config=serena_config,
-                        replaced_project=self._replaced_project_instance,
-                    )
-                self._replaced_project_instance = None
-            return self._project_instance
+        slot = self._slot
+        try:
+            return slot.get(build)
+        except BaseException:
+            # a failed build leaves the configuration in effect for the next call to build from
+            _SerialWorker.run(lambda: self._replace_slot(slot, _ProjectInstanceSlot(slot.project_config, replaced=slot.replaced)))
+            raise
 
     def reload_if_changed(self, serena_config: "SerenaConfig") -> bool:
         """
@@ -864,34 +991,37 @@ class RegisteredProject(ToStringMixin):
             False if the configuration was unchanged or could not be loaded (e.g., the project.yml file no
             longer exists or is malformed). In the latter case the cached configuration is preserved.
         """
-        with self._instance_lock:
-            registered_state = self._registered_project_yml_state
-            if registered_state is not None:
-                if registered_state == _project_yml_state(serena_config.get_project_yml_location(self.project_root)):
-                    # project.yml is unchanged since this project was registered from an instance, whose configuration stays
-                    # in effect until project.yml changes
-                    return False
-                self._registered_project_yml_state = None
-            try:
-                new_config = ProjectConfig.load(self.project_root, serena_config=serena_config)
-            except Exception as e:
-                log.warning(
-                    "Could not reload project configuration for %s from disk: %s. Keeping cached configuration.",
-                    self.project_root,
-                    e,
-                )
+        slot = self._slot
+        registered_state = self._registered_project_yml_state
+        if registered_state is not None:
+            if registered_state == _project_yml_state(serena_config.get_project_yml_location(self.project_root)):
+                # project.yml is unchanged since this project was registered from an instance, whose configuration stays
+                # in effect until project.yml changes
                 return False
-            if new_config == self.project_config:
-                return False
-            log.info(
-                "Detected on-disk change to project configuration for %s; dropping cached project instance.",
+            self._registered_project_yml_state = None
+        try:
+            new_config = ProjectConfig.load(self.project_root, serena_config=serena_config)
+        except Exception as e:
+            log.warning(
+                "Could not reload project configuration for %s from disk: %s. Keeping cached configuration.",
                 self.project_root,
+                e,
             )
-            self.project_config = new_config
-            if self._project_instance is not None:
-                self._replaced_project_instance = self._project_instance
-            self._project_instance = None
-            return True
+            return False
+        if new_config == slot.project_config:
+            return False
+
+        # the configuration in effect is replaced once a build from it has ended, its instance becoming the replaced one
+        slot.await_settled()
+        replaced = slot.instance if slot.instance is not None else slot.replaced
+        if not _SerialWorker.run(lambda: self._replace_slot(slot, _ProjectInstanceSlot(new_config, replaced=replaced))):
+            # another change came first: compare with the configuration it put in effect
+            return self.reload_if_changed(serena_config)
+        log.info(
+            "Detected on-disk change to project configuration for %s; dropping cached project instance.",
+            self.project_root,
+        )
+        return True
 
     def reinstate_replaced_instance(self, refused_instance: "Project") -> None:
         """
@@ -902,12 +1032,139 @@ class RegisteredProject(ToStringMixin):
         :param refused_instance: the memoized instance built from the refused configuration; if it is not the memoized
             instance or replaces no instance, nothing is reinstated
         """
-        with self._instance_lock:
-            replaced_instance = refused_instance.replaced_project
-            if self._project_instance is not refused_instance or replaced_instance is None:
-                return
-            self._project_instance = replaced_instance
-            self.project_config = replaced_instance.project_config
+        slot = self._slot
+        replaced_instance = refused_instance.replaced_project
+        if slot.instance is not refused_instance or replaced_instance is None:
+            return
+        reinstated = _ProjectInstanceSlot(replaced_instance.project_config, instance=replaced_instance)
+        if not _SerialWorker.run(lambda: self._replace_slot(slot, reinstated)):
+            self.reinstate_replaced_instance(refused_instance)
+
+    def _replace_slot(self, expected: _ProjectInstanceSlot, replacement: _ProjectInstanceSlot) -> bool:
+        """
+        Puts the given slot in effect in place of the expected one; applied by the serial worker.
+
+        :return: whether the expected slot was in effect, with no build from it under way, and was replaced
+        """
+        if self._slot is not expected or expected.is_building:
+            return False
+        self._slot = replacement
+        previous_name = expected.project_config.project_name
+        if replacement.project_config.project_name != previous_name:
+            for registry in self._registries:
+                registry._reindex_name(self, previous_name)
+        return True
+
+
+class ProjectRegistry(Sequence[RegisteredProject]):
+    """
+    The projects registered in a Serena configuration, in the order of their registration, indexed by resolved root
+    and by name. A lookup reads an index directly; every change is applied by the serial worker.
+    """
+
+    def __init__(self, projects: Iterable[RegisteredProject] = ()) -> None:
+        """
+        :param projects: the projects to register initially
+        """
+        self._by_root: dict[str, RegisteredProject] = {}
+        self._by_name: dict[str, dict[str, RegisteredProject]] = {}
+        for project in projects:
+            self._register(project)
+
+    def register(self, project: RegisteredProject) -> RegisteredProject:
+        """
+        :param project: the project to register
+        :return: the project registered at the project's root: the given one, unless another was registered there before
+        """
+        return _SerialWorker.run(lambda: self._register(project))
+
+    def unregister(self, project: RegisteredProject) -> bool:
+        """
+        :param project: the project to unregister
+        :return: whether the project was registered
+        """
+        return _SerialWorker.run(lambda: self._unregister(project))
+
+    def find_by_root(self, root: str | Path) -> RegisteredProject | None:
+        """
+        :param root: a path to a project root
+        :return: the project registered at the root after resolution, None if there is none
+        """
+        return self._by_root.get(str(Path(root).resolve()))
+
+    def find_by_name(self, name: str) -> list[RegisteredProject]:
+        """
+        :param name: a project name
+        :return: the registered projects of the name
+        """
+        return list(self._by_name.get(name, {}).values())
+
+    def roots(self) -> set[str]:
+        """
+        :return: the resolved roots of the registered projects
+        """
+        return set(self._by_root)
+
+    def append(self, project: RegisteredProject) -> None:
+        self.register(project)
+
+    def remove(self, project: RegisteredProject) -> None:
+        if not self.unregister(project):
+            raise ValueError(f"{project} is not registered")
+
+    def __delitem__(self, index: int) -> None:
+        self.remove(self[index])
+
+    def __getitem__(self, index: int) -> RegisteredProject:  # type: ignore[override]
+        return list(self._by_root.values())[index]
+
+    def __iter__(self) -> Iterator[RegisteredProject]:
+        return iter(list(self._by_root.values()))
+
+    def __len__(self) -> int:
+        return len(self._by_root)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Sequence):
+            return NotImplemented
+        return list(self) == list(other)
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return repr(list(self))
+
+    def _register(self, project: RegisteredProject) -> RegisteredProject:
+        root = str(project.project_root)
+        registered = self._by_root.get(root)
+        if registered is not None:
+            return registered
+        self._by_root[root] = project
+        self._by_name.setdefault(project.project_name, {})[root] = project
+        project._registries.append(self)
+        return project
+
+    def _unregister(self, project: RegisteredProject) -> bool:
+        root = str(project.project_root)
+        if self._by_root.get(root) is not project:
+            return False
+        del self._by_root[root]
+        self._unindex_name(project, project.project_name)
+        project._registries.remove(self)
+        return True
+
+    def _unindex_name(self, project: RegisteredProject, name: str) -> None:
+        namesakes = self._by_name.get(name, {})
+        namesakes.pop(str(project.project_root), None)
+        if not namesakes:
+            self._by_name.pop(name, None)
+
+    def _reindex_name(self, project: RegisteredProject, previous_name: str) -> None:
+        """
+        Indexes the given project under its current name in place of the given previous one; applied by the serial worker.
+        """
+        self._unindex_name(project, previous_name)
+        self._by_name.setdefault(project.project_name, {})[str(project.project_root)] = project
 
 
 @dataclass(kw_only=True)
@@ -920,7 +1177,10 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     # *** fields that are mapped directly to/from the configuration file (DO NOT RENAME) ***
 
-    projects: list[RegisteredProject] = field(default_factory=list)
+    projects: ProjectRegistry = field(default_factory=ProjectRegistry)
+    """
+    the registered projects; a sequence of projects assigned here is registered in a new registry
+    """
     auth_secret: str = field(default_factory=lambda: str(uuid4()), repr=False)
     """
     shared secret for authenticating communication between Serena components and services.
@@ -1021,10 +1281,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     the path to the configuration file to which updates of the configuration shall be saved;
     if None, the configuration is not saved to disk
     """
-    _projects_at_load: set[str] = field(default_factory=set, repr=False)
-    """Project roots present when this configuration instance was last persisted."""
-    _projects_lock: _CopyableLock = field(default_factory=lambda: _CopyableLock(reentrant=True), repr=False, compare=False)
-    """Lock over every check-then-act on :attr:`projects` within this process."""
 
     # *** static members ***
 
@@ -1032,6 +1288,11 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     CONFIG_FIELDS_WITH_TYPE_CONVERSION = {"projects", "language_backend", "agent_interface", "line_ending"}
 
     # *** methods ***
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "projects" and not isinstance(value, ProjectRegistry):
+            value = ProjectRegistry(value)
+        super().__setattr__(name, value)
+
     @classmethod
     def get_config_file_creation_date(cls) -> datetime | None:
         """
@@ -1180,7 +1441,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             )
             instance.projects.append(project)
 
-        instance._projects_at_load = {str(project.project_root) for project in instance.projects}
 
         # determine language backend
         language_backend = get_dataclass_default(SerenaConfig, "language_backend")
@@ -1309,33 +1569,28 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             but have an existing project configuration file. Project configuration files are never auto-generated.
         :return: the registered project, or None if not found
         """
-        with self._projects_lock:
-            # look for project by name
-            project_candidates = []
-            for project in self.projects:
-                if project.project_config.project_name == project_root_or_name:
-                    project_candidates.append(project)
-            if len(project_candidates) == 1:
-                return project_candidates[0]
-            elif len(project_candidates) > 1:
-                raise ValueError(
-                    f"Multiple projects found with name '{project_root_or_name}'. Please reference it by location instead. "
-                    f"Locations: {[p.project_root for p in project_candidates]}"
-                )
-            # no project found by name; check if it's a path
-            if os.path.isdir(project_root_or_name):
-                for project in self.projects:
-                    if project.matches_root_path(project_root_or_name):
-                        return project
-            # no registered project found; optionally auto-register if a project configuration already exists
-            if autoregister:
-                config_path = self.get_project_yml_location(project_root_or_name)
-                if os.path.isfile(config_path):
-                    registered_project = RegisteredProject.from_project_root(project_root_or_name, serena_config=self)
-                    self.add_registered_project(registered_project)
-                    return registered_project
-            # nothing found
-            return None
+        # look for project by name
+        project_candidates = self.projects.find_by_name(project_root_or_name)
+        if len(project_candidates) == 1:
+            return project_candidates[0]
+        elif len(project_candidates) > 1:
+            raise ValueError(
+                f"Multiple projects found with name '{project_root_or_name}'. Please reference it by location instead. "
+                f"Locations: {[p.project_root for p in project_candidates]}"
+            )
+        # no project found by name; check if it's a path
+        if os.path.isdir(project_root_or_name):
+            project = self.projects.find_by_root(project_root_or_name)
+            if project is not None:
+                return project
+        # no registered project found; optionally auto-register if a project configuration already exists
+        if autoregister:
+            config_path = self.get_project_yml_location(project_root_or_name)
+            if os.path.isfile(config_path):
+                registered_project = RegisteredProject.from_project_root(project_root_or_name, serena_config=self)
+                return self.add_registered_project(registered_project)
+        # nothing found
+        return None
 
     def get_project(self, project_root_or_name: str) -> Optional["Project"]:
         registered_project = self.get_registered_project(project_root_or_name)
@@ -1344,13 +1599,18 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         else:
             return registered_project.get_project_instance(serena_config=self)
 
-    def add_registered_project(self, registered_project: RegisteredProject) -> None:
+    def add_registered_project(self, registered_project: RegisteredProject) -> RegisteredProject:
         """
-        Adds a registered project, persisting the updated project list
+        Adds a registered project, persisting the updated project list.
+
+        :param registered_project: the project to add
+        :return: the project registered at the project's root: the given one, unless another was registered there before,
+            in which case nothing is added
         """
-        with self._projects_lock:
-            self.projects.append(registered_project)
+        registered = self.projects.register(registered_project)
+        if registered is registered_project:
             self._persist_projects()
+        return registered
 
     def remove_registered_project(self, registered_project: RegisteredProject) -> None:
         """
@@ -1364,9 +1624,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
-        with self._projects_lock:
-            self.projects.remove(registered_project)
-            self._persist_projects()
+        self.projects.remove(registered_project)
+        self._persist_projects()
 
     def add_project_from_path(self, project_root: Path | str, asynchronous_autogen: bool = False) -> "Project":
         """
@@ -1386,38 +1645,40 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         if not project_root.is_dir():
             raise FileNotFoundError(f"Error: Path is not a directory: {project_root}")
 
-        with self._projects_lock:
-            for already_registered_project in self.projects:
-                if str(already_registered_project.project_root) == str(project_root):
-                    raise FileExistsError(
-                        f"Project with path {project_root} was already added with name '{already_registered_project.project_name}'."
-                    )
-
-            self.place_data_folder_outside_project(project_root)
-
-            autogen = ProjectConfigAutoGenerationMode.ASYNCHRONOUS if asynchronous_autogen else ProjectConfigAutoGenerationMode.SYNCHRONOUS
-            project_config = ProjectConfig.load(project_root, serena_config=self, autogen=autogen)
-
-            new_project = Project(
-                project_root=str(project_root),
-                project_config=project_config,
-                is_newly_created=True,
-                serena_config=self,
+        def refuse(already_registered_project: RegisteredProject) -> FileExistsError:
+            return FileExistsError(
+                f"Project with path {project_root} was already added with name '{already_registered_project.project_name}'."
             )
-            self.add_registered_project(RegisteredProject.from_project_instance(new_project))
 
-            return new_project
+        already_registered_project = self.projects.find_by_root(project_root)
+        if already_registered_project is not None:
+            raise refuse(already_registered_project)
+
+        self.place_data_folder_outside_project(project_root)
+
+        autogen = ProjectConfigAutoGenerationMode.ASYNCHRONOUS if asynchronous_autogen else ProjectConfigAutoGenerationMode.SYNCHRONOUS
+        project_config = ProjectConfig.load(project_root, serena_config=self, autogen=autogen)
+
+        new_project = Project(
+            project_root=str(project_root),
+            project_config=project_config,
+            is_newly_created=True,
+            serena_config=self,
+        )
+        new_registered_project = RegisteredProject.from_project_instance(new_project)
+        registered_project = self.add_registered_project(new_registered_project)
+        if registered_project is not new_registered_project:
+            raise refuse(registered_project)
+
+        return new_project
 
     def remove_project(self, project_name: str) -> None:
-        with self._projects_lock:
-            # find the index of the project with the desired name and remove it
-            for i, project in enumerate(list(self.projects)):
-                if project.project_name == project_name:
-                    del self.projects[i]
-                    break
-            else:
-                raise ValueError(f"Project '{project_name}' not found in Serena configuration; valid project names: {self.project_names}")
-            self._persist_projects()
+        # remove the first project registered with the desired name
+        candidates = self.projects.find_by_name(project_name)
+        if not candidates:
+            raise ValueError(f"Project '{project_name}' not found in Serena configuration; valid project names: {self.project_names}")
+        self.projects.remove(candidates[0])
+        self._persist_projects()
 
     def is_dashboard_opened_on_launch(self) -> bool:
         """
@@ -1429,12 +1690,15 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def save_web_dashboard_open_on_launch(self, value: bool) -> None:
         """Save the dashboard launch preference without persisting transient configuration overrides."""
-        # persist against the latest disk configuration under the shared file lock
+        # persist against the latest disk configuration
         if self.config_file_path is not None:
-            with FileLock(self.config_file_path + ".lock", is_singleton=True):
+
+            def persist() -> None:
                 persisted = SerenaConfig.from_config_file()
                 persisted.web_dashboard_open_on_launch = value
                 persisted._save()
+
+            _SerialWorker.run(persist)
 
         # update the running configuration only after persistence succeeds
         self.web_dashboard_open_on_launch = value
@@ -1442,49 +1706,22 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     def _persist_projects(self) -> None:
         """Persist this instance's project-list changes without undoing concurrent edits.
 
-        The disk copy is reloaded because multiple agent processes may update the global
-        configuration concurrently. The instance baseline lets us distinguish this instance's
-        removals and additions from changes made by another process: unchanged baseline projects
-        follow the current disk copy, while removed baseline projects are filtered out and newly
-        added instance projects are appended.
-
-        The reload-merge-write sequence is itself not atomic, so it is wrapped in a cross-process
-        file lock: without it, two agent processes racing through this method can each read the
-        disk copy before the other writes, and the later write silently discards whichever
-        process's change was not yet on disk when the other one read.
+        Only the project list of the file is changed, from the roots of this instance's registry:
+        the file's other settings stay as they are on disk, and the roots that another process
+        registered or removed since this instance last wrote the file stay registered or removed.
+        No project configuration is read.
         """
         if self.config_file_path is None:
             return
 
-        with FileLock(self.config_file_path + ".lock", is_singleton=True):
-            # a file another process left listing no projects keeps this instance's registrations rather than refusing the
-            # reload (bug://serena/config/file/write/atomicity)
-            if os.path.exists(self.config_file_path):
-                on_file = load_yaml(self.config_file_path)
-                if "projects" not in on_file:
-                    on_file["projects"] = []
-                    save_yaml(self.config_file_path, on_file)
-            persisted = SerenaConfig.from_config_file()
-            current_projects_by_path = {str(project.project_root): project for project in self.projects}
-            current_paths = set(current_projects_by_path)
-            removed_paths = self._projects_at_load - current_paths
-            added_paths = current_paths - self._projects_at_load
+        config_file_path = self.config_file_path
 
-            combined_projects = []
-            handled_project_paths = set()
-            for project in persisted.projects:
-                project_path = str(project.project_root)
-                if project_path not in removed_paths:
-                    combined_projects.append(project)
-                    handled_project_paths.add(project_path)
-            for project_path in added_paths:
-                if project_path not in handled_project_paths:
-                    combined_projects.append(current_projects_by_path[project_path])
-                    handled_project_paths.add(project_path)
+        def persist() -> None:
+            # the file's other settings are kept as they are on disk, a missing file starting from the template
+            source = config_file_path if os.path.exists(config_file_path) else SERENA_CONFIG_TEMPLATE_FILE
+            self._write_with_project_roots(config_file_path, load_yaml(source))
 
-            persisted.projects = combined_projects
-            persisted._save()
-            self._projects_at_load = current_paths
+        _SerialWorker.run(persist)
 
     def _save(self) -> None:
         """
@@ -1523,14 +1760,25 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         transfer_yaml_comments(template_yaml, commented_yaml, YamlCommentNormalisation.LEADING, force_update_all=True)
 
         # the project roots the file holds now, with this instance's own registrations and removals applied, read and
-        # replaced under one lock so that no other process's save falls between the two
-        with FileLock(self.config_file_path + ".lock", is_singleton=True):
-            on_file = self._project_roots_of(load_yaml(self.config_file_path)) if os.path.exists(self.config_file_path) else set()
-            own = {str(project.project_root) for project in self.projects}
-            roots = (on_file | (own - self._project_roots_on_file)) - (self._project_roots_on_file - own)
-            commented_yaml["projects"] = sorted(roots)
-            save_yaml(self.config_file_path, commented_yaml)
-            self._project_roots_on_file = own
+        # replaced by the serial worker so that no other save of this process falls between the two
+        config_file_path = self.config_file_path
+        _SerialWorker.run(lambda: self._write_with_project_roots(config_file_path, commented_yaml))
+
+    def _write_with_project_roots(self, config_file_path: str, commented_yaml: CommentedMap) -> None:
+        """
+        Writes the given configuration to the configuration file, listing the project roots the file holds now with this
+        instance's own registrations and removals applied; applied by the serial worker, so that no other save of this
+        process falls between the read of the file and its replacement.
+
+        :param config_file_path: the configuration file
+        :param commented_yaml: the configuration to write, whose project list is replaced
+        """
+        on_file = self._project_roots_of(load_yaml(config_file_path)) if os.path.exists(config_file_path) else set()
+        own = self.projects.roots()
+        roots = (on_file | (own - self._project_roots_on_file)) - (self._project_roots_on_file - own)
+        commented_yaml["projects"] = sorted(roots)
+        save_yaml(config_file_path, commented_yaml)
+        self._project_roots_on_file = own
 
     @staticmethod
     def _project_roots_of(loaded_yaml: CommentedMap) -> set[str]:
