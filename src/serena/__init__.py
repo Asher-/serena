@@ -2,14 +2,17 @@
 
 __version__ = "2.1.1.dev0"
 
+import functools
 import logging
 
 log = logging.getLogger(__name__)
 
 
+@functools.cache
 def serena_version() -> str:
     """
-    :return: the version of the package, including git status if available.
+    :return: the version of the package, including git status if available. It is determined once per process, since the
+        git status takes several subprocesses to read and the code a process runs does not change.
     """
     from serena.util.git import get_git_status
 

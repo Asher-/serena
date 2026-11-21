@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
@@ -784,82 +785,128 @@ class Project(ToStringMixin):
 
         # the creation, serialised with every other creation and release so two activations cannot race through the
         # create path and leak managers
-        def create() -> LanguageServerManager:
-            # idempotent get-or-create: a non-None manager satisfies the same contract as
-            # :meth:`get_language_server_manager_or_raise` (the read path), so return early
-            if self.language_server_manager is not None and not force_recreate:
-                return self.language_server_manager
+        created: Future[LanguageServerManager] = Future()
+        self.post_language_server_manager_work(lambda: self.begin_language_server_manager_creation(created, force_recreate))
+        return created.result()
 
-            try:
-                # ensure that the project configuration, particularly the list of languages is complete,
-                # despite asynchronous first-time project configuration generation (which may not have completed yet)
-                self.project_config.await_asynchronous_completion()
+    def begin_language_server_manager_creation(self, created: "Future[LanguageServerManager]", force_recreate: bool = False) -> None:
+        """
+        Begins the get-or-create of :meth:`create_language_server_manager` without waiting for it; must run as work on
+        the project's language server manager (see :meth:`post_language_server_manager_work`). The new manager is built,
+        and its servers started, on a thread of its own; the work submitted after this piece is held back until the new
+        manager is in place and the one it replaces has stopped, so the project's owner thread waits on neither.
 
-                # determine timeout to use for LS calls
-                tool_timeout = self.serena_config.tool_timeout
-                if tool_timeout is None or tool_timeout < 0:
-                    ls_timeout = None
-                else:
-                    if tool_timeout < 10:
-                        raise ValueError(f"Tool timeout must be at least 10 seconds, but is {tool_timeout} seconds")
-                    ls_timeout = tool_timeout - 5  # the LS timeout is for a single call, it should be smaller than the tool timeout
+        :param created: set to the manager, or to the failure to build it, once the creation has ended
+        :param force_recreate: when True, replace any existing manager with a freshly built one
+        """
+        # idempotent get-or-create: a non-None manager satisfies the same contract as
+        # :meth:`get_language_server_manager_or_raise` (the read path), so return early
+        if self.language_server_manager is not None and not force_recreate:
+            created.set_result(self.language_server_manager)
+            return
+        self._language_server_manager_init_error = None
 
-                # build the new manager BEFORE touching the existing one so concurrent readers
-                # continue to observe the previous (healthy) manager throughout the construction
-                # window; this is what eliminates the cross-session "could not be constructed"
-                # race that motivated this method's redesign
-                log.info(f"Creating language server manager for {self.project_root}")
-                self._language_server_manager_init_error = None
-                is_trusted = self.is_trusted()
-                ls_specific_settings = dict(self.serena_config.ls_specific_settings)
-                if self.project_config.ls_specific_settings:
-                    if is_trusted:
-                        ls_specific_settings = merge_ls_specific_settings(
-                            self.serena_config.ls_specific_settings, self.project_config.ls_specific_settings
-                        )
-                    else:
-                        log.warning(
-                            f"Project path {self.project_root} is not trusted, ignoring LS-specific settings from project configuration. "
-                            "To trust the project, modify the trusted path patterns in the global configuration."
-                        )
-                factory = LanguageServerFactory(
-                    project_root=self.project_root,
-                    project_config=self.project_config,
-                    project_data_path=self._serena_data_folder,
-                    encoding=self.project_config.encoding,
-                    ignored_patterns=self._ignored_patterns,
-                    ls_timeout=ls_timeout,
-                    ls_specific_settings=ls_specific_settings,
-                    trace_lsp_communication=self.serena_config.trace_lsp_communication,
-                    is_project_trusted=is_trusted,
+        def built(new_manager: LanguageServerManager | None, error: BaseException | None) -> None:
+            if new_manager is None:
+                self._fail_language_server_manager_creation(created, error)
+                return
+
+            # atomic swap then post-swap teardown of the previous manager (if any), so the
+            # ``self.language_server_manager`` slot transitions directly from old to new
+            # without ever being ``None``
+            previous_manager = self.language_server_manager
+            self.language_server_manager = new_manager
+            self._language_servers_stopped.clear()
+            self._lsm_ready_event.set()
+            if previous_manager is None:
+                created.set_result(new_manager)
+                return
+            log.info("Stopping previous language server manager (post-swap) ...")
+            self._language_server_manager_work.hold_while(
+                f"StopLanguageServerManager[{self.project_name}]",
+                previous_manager.stop_all,
+                lambda result, stop_error: self._end_language_server_manager_creation(created, new_manager, stop_error),
+            )
+
+        self._language_server_manager_work.hold_while(
+            f"CreateLanguageServerManager[{self.project_name}]", self._build_language_server_manager, built
+        )
+
+    def _build_language_server_manager(self) -> LanguageServerManager:
+        """
+        :return: a new language server manager for the project, its servers started; the project does not hold it yet
+        """
+        # ensure that the project configuration, particularly the list of languages is complete,
+        # despite asynchronous first-time project configuration generation (which may not have completed yet)
+        self.project_config.await_asynchronous_completion()
+
+        # determine timeout to use for LS calls
+        tool_timeout = self.serena_config.tool_timeout
+        if tool_timeout is None or tool_timeout < 0:
+            ls_timeout = None
+        else:
+            if tool_timeout < 10:
+                raise ValueError(f"Tool timeout must be at least 10 seconds, but is {tool_timeout} seconds")
+            ls_timeout = tool_timeout - 5  # the LS timeout is for a single call, it should be smaller than the tool timeout
+
+        # build the new manager BEFORE touching the existing one so concurrent readers
+        # continue to observe the previous (healthy) manager throughout the construction
+        # window; this is what eliminates the cross-session "could not be constructed"
+        # race that motivated this method's redesign
+        log.info(f"Creating language server manager for {self.project_root}")
+        is_trusted = self.is_trusted()
+        ls_specific_settings = dict(self.serena_config.ls_specific_settings)
+        if self.project_config.ls_specific_settings:
+            if is_trusted:
+                ls_specific_settings = merge_ls_specific_settings(
+                    self.serena_config.ls_specific_settings, self.project_config.ls_specific_settings
                 )
-                new_manager = LanguageServerManager.from_languages(self.project_config.language_servers, factory, self)
+            else:
+                log.warning(
+                    f"Project path {self.project_root} is not trusted, ignoring LS-specific settings from project configuration. "
+                    "To trust the project, modify the trusted path patterns in the global configuration."
+                )
+        factory = LanguageServerFactory(
+            project_root=self.project_root,
+            project_config=self.project_config,
+            project_data_path=self._serena_data_folder,
+            encoding=self.project_config.encoding,
+            ignored_patterns=self._ignored_patterns,
+            ls_timeout=ls_timeout,
+            ls_specific_settings=ls_specific_settings,
+            trace_lsp_communication=self.serena_config.trace_lsp_communication,
+            is_project_trusted=is_trusted,
+        )
+        return LanguageServerManager.from_languages(self.project_config.language_servers, factory, self)
 
-                # atomic swap then post-swap teardown of the previous manager (if any), so the
-                # ``self.language_server_manager`` slot transitions directly from old to new
-                # without ever being ``None``
-                previous_manager = self.language_server_manager
-                self.language_server_manager = new_manager
-                self._language_servers_stopped.clear()
-                if previous_manager is not None:
-                    log.info("Stopping previous language server manager (post-swap) ...")
-                    try:
-                        previous_manager.stop_all()
-                    except Exception as stop_exc:
-                        log.warning(f"Error stopping previous language server manager: {stop_exc}", exc_info=stop_exc)
+    def _fail_language_server_manager_creation(self, created: "Future[LanguageServerManager]", error: BaseException | None) -> None:
+        """
+        Records the failure to build a language server manager and wakes the read-path waiters, which re-check the
+        manager slot; runs on the project's owner thread.
 
-                return new_manager
-            except Exception as e:
-                self._language_server_manager_init_error = e
-                raise
-            finally:
-                # wake any read-path waiters whether construction succeeded or failed; the
-                # event is idempotent so re-entry under ``force_recreate=True`` is safe (the
-                # atomic swap above guarantees readers always observe a non-None manager
-                # during the recreate window)
-                self._lsm_ready_event.set()
+        :param created: set to the failure
+        :param error: the failure
+        """
+        assert error is not None
+        if isinstance(error, Exception):
+            self._language_server_manager_init_error = error
+        self._lsm_ready_event.set()
+        created.set_exception(error)
 
-        return self.serialize_language_server_manager_work(create)
+    @staticmethod
+    def _end_language_server_manager_creation(
+        created: "Future[LanguageServerManager]", new_manager: LanguageServerManager, stop_error: BaseException | None
+    ) -> None:
+        """
+        Ends a creation that replaced a previous manager, once the previous manager's servers have stopped.
+
+        :param created: set to the new manager
+        :param new_manager: the new manager, in place
+        :param stop_error: what the stop of the previous manager raised, or None; it is logged, not raised
+        """
+        if stop_error is not None:
+            log.warning(f"Error stopping previous language server manager: {stop_error}", exc_info=stop_error)
+        created.set_result(new_manager)
 
     def serialize_language_server_manager_work(self, work: Callable[[], T]) -> T:
         """
@@ -871,6 +918,31 @@ class Project(ToStringMixin):
         :raises BaseException: whatever the work raised
         """
         return self._language_server_manager_work.run(work)
+
+    def post_language_server_manager_work(self, work: Callable[[], None]) -> None:
+        """
+        Queues work on the creation and release of this project's language server manager to run on the project's owner
+        thread after every piece submitted before it, and returns without waiting for it; an exception it raises is
+        logged.
+
+        :param work: the work to run
+        """
+        self._language_server_manager_work.post(work)
+
+    def hold_language_server_manager_work_while(
+        self, name: str, phase: Callable[[], T], then: Callable[[T | None, BaseException | None], None]
+    ) -> None:
+        """
+        Runs a phase of the work on this project's language server manager now running, such as the stop of its servers,
+        on a thread of its own, and holds back the work submitted after it until the phase has ended (see
+        :meth:`SerialExecutor.hold_while`); must be called by such work.
+
+        :param name: the name of the phase's thread
+        :param phase: the phase
+        :param then: run on the project's owner thread once the phase has ended, with what it returned and None, or with
+            None and what it raised
+        """
+        self._language_server_manager_work.hold_while(name, phase, then)
 
     def detach_language_server_manager(self) -> LanguageServerManager | None:
         """

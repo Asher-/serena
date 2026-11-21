@@ -28,16 +28,14 @@ raised.
 
 import json
 import os
-import queue
 import re
-import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
-from dataclasses import dataclass
-from typing import Any, ClassVar, Final
+from typing import Any, Final
 
 from sensai.util import logging
+
+from serena.config.serena_config import await_config_file_changes, post_config_file_change
 
 log = logging.getLogger(__name__)
 
@@ -68,31 +66,10 @@ class ExplicitProjectRootStore:
     this store exists to prevent.
 
     Every write is a read-modify-write of the whole file. The writes of all stores in the process are therefore
-    applied one after another by a single writer thread, so no write loses another's record.
+    applied one after another by the process's single configuration worker (see
+    :func:`~serena.config.serena_config.post_config_file_change`), so no write loses another's record. A write returns
+    once it is handed over; a read first waits for the writes handed over before it (see :meth:`flush`).
     """
-
-    @dataclass(frozen=True)
-    class _Write:
-        """
-        A read-modify-write of a store's file, applied by the writer thread.
-        """
-
-        store: "ExplicitProjectRootStore"
-        revise: Callable[[dict[str, dict[str, Any]]], bool]
-        """
-        changes the entries read from the file in place and returns whether the changed entries are to be written
-        """
-        done: "Future[None]"
-
-    _WRITER_THREAD_KEY: ClassVar[str] = "writer"
-    _writes: ClassVar["queue.SimpleQueue[ExplicitProjectRootStore._Write]"] = queue.SimpleQueue()
-    _writer_threads: ClassVar[dict[str, threading.Thread]] = {}
-    """
-    the writer thread, under :attr:`_WRITER_THREAD_KEY`, once one was started in this process
-    """
-
-    # a forked child inherits the record of the parent's writer thread but not the thread itself
-    os.register_at_fork(after_in_child=_writer_threads.clear)
 
     def __init__(self, path: str, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
         """
@@ -113,6 +90,7 @@ class ExplicitProjectRootStore:
         """
         if not isinstance(session_key, str):
             return None
+        self.flush()
         entries = self._read()
         entry = entries.get(self._record_key(session_key), entries.get(session_key))
         return entry["root"] if entry is not None else None
@@ -152,38 +130,28 @@ class ExplicitProjectRootStore:
 
         self._apply(revise)
 
+    @staticmethod
+    def flush() -> None:
+        """
+        Waits until every write handed over before this call has been applied, so that a read that follows sees them.
+        """
+        await_config_file_changes()
+
     def _apply(self, revise: Callable[[dict[str, dict[str, Any]]], bool]) -> None:
         """
-        Applies a read-modify-write to the file on the writer thread and waits until it is applied.
+        Hands a read-modify-write of the file over to the configuration worker, which applies it after every change
+        handed over before it, and returns without waiting for it.
 
         :param revise: changes the entries read from the file in place and returns whether the changed entries are
             to be written
         """
-        # start the writer thread unless one was started already
-        writer = threading.Thread(target=self._serve_writes, name="ExplicitProjectRootStoreWriter", daemon=True)
-        if self._writer_threads.setdefault(self._WRITER_THREAD_KEY, writer) is writer:
-            writer.start()
 
-        # hand over the write and wait for it
-        write = self._Write(store=self, revise=revise, done=Future())
-        self._writes.put(write)
-        write.done.result()
+        def read_modify_write() -> None:
+            entries = self._read()
+            if revise(entries):
+                self._write(entries)
 
-    @classmethod
-    def _serve_writes(cls) -> None:
-        """
-        Applies the queued writes one after another, for the life of the process.
-        """
-        while True:
-            write = cls._writes.get()
-            try:
-                entries = write.store._read()
-                if write.revise(entries):
-                    write.store._write(entries)
-            except BaseException as e:
-                write.done.set_exception(e)
-            else:
-                write.done.set_result(None)
+        post_config_file_change(read_modify_write)
 
     @staticmethod
     def _record_key(session_key: str) -> str:

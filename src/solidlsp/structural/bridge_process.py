@@ -117,17 +117,39 @@ class _Serial:
 
     def __init__(self) -> None:
         self._exchanges: queue.SimpleQueue[_Exchange | None] = queue.SimpleQueue()
-        threading.Thread(target=self._serve, name="structural-bridge", daemon=True).start()
+        self._thread = threading.Thread(target=self._serve, name="structural-bridge", daemon=True)
+        self._thread.start()
 
     def run(self, work: Callable[[], Any]) -> Any:
         """
+        Does the work after every piece submitted before it, and waits for it. Work submitted from the bridge's own
+        thread is done at once, within the piece that submits it.
+
         :param work: the work.
         :return: what the work returned.
         :raises BaseException: what the work raised.
         """
+        if threading.current_thread() is self._thread:
+            return work()
         exchange = _Exchange(work)
         self._exchanges.put(exchange)
         return exchange.outcome()
+
+    def post(self, work: Callable[[], Any]) -> None:
+        """
+        Submits the work to be done after every piece submitted before it, without waiting for it; an exception it raises
+        is logged.
+
+        :param work: the work.
+        """
+
+        def logged() -> None:
+            try:
+                work()
+            except Exception as error:
+                log.error(f"Error in work posted to a structural bridge: {error}", exc_info=error)
+
+        self._exchanges.put(_Exchange(logged))
 
     def retire(self) -> None:
         """Ends the thread once it has done the work submitted before."""
@@ -173,13 +195,20 @@ class StructuralBridge:
         else:
             self._serial.run(self._close)
 
+    def close_soon(self) -> None:
+        """
+        Submits the stop of the bridge and the end of its thread without waiting for them, for a caller such as a
+        garbage-collection finalizer, which may run on any thread and must not wait on another.
+        """
+        if sys.is_finalizing():
+            self._close()
+            return
+        self._serial.post(self._close)
+        self._serial.retire()
+
     def __del__(self) -> None:
         try:
-            self.close()
-        except Exception:
-            pass
-        try:
-            self._serial.retire()
+            self.close_soon()
         except Exception:
             pass
 

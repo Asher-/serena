@@ -6,6 +6,7 @@ import os.path
 import queue
 import threading
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from pathlib import Path
@@ -31,34 +32,122 @@ T = TypeVar("T")
 class SerialExecutor:
     """
     A single owner thread that runs submitted work one piece at a time, in submission order. Work submitted from the
-    owner thread itself runs at once, so a piece of work may submit further work without waiting on itself. The owner
-    thread ends once the executor has been garbage-collected.
+    owner thread itself runs at once, so a piece of work may submit further work without waiting on itself. A piece of
+    work whose end lies on another thread holds back the work submitted after it until that thread resumes the executor
+    (see :meth:`hold`), so the owner thread never waits on it. The owner thread ends once the executor has been
+    garbage-collected.
     """
+
+    class _Resumption:
+        """
+        The end of a hold (see :meth:`SerialExecutor.hold`), with the work that ends it.
+        """
+
+        def __init__(self, continuation: Callable[[], None]) -> None:
+            """
+            :param continuation: the work that ends the hold; it runs before any of the work held back
+            """
+            self.continuation = continuation
+
+    class _Holding:
+        """
+        Whether the owner thread holds back the work submitted to it, and the work it holds back; touched by the owner
+        thread alone.
+        """
+
+        def __init__(self) -> None:
+            self.held = False
+            self.backlog: deque[Callable[[], None]] = deque()
 
     def __init__(self, name: str) -> None:
         """
         :param name: the name of the owner thread
         """
-        self._queue: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
-        self._thread = threading.Thread(target=self._serve, args=(self._queue,), name=name, daemon=True)
+        self._queue: queue.SimpleQueue[Callable[[], None] | SerialExecutor._Resumption | None] = queue.SimpleQueue()
+        self._holding = SerialExecutor._Holding()
+        self._thread = threading.Thread(target=self._serve, args=(self._queue, self._holding), name=name, daemon=True)
         self._thread.start()
         weakref.finalize(self, self._queue.put, None)
 
     @staticmethod
-    def _serve(work_queue: "queue.SimpleQueue[Callable[[], None] | None]") -> None:
+    def _serve(
+        work_queue: "queue.SimpleQueue[Callable[[], None] | SerialExecutor._Resumption | None]", holding: "SerialExecutor._Holding"
+    ) -> None:
         """
-        Runs the pieces of work taken from the queue until it yields None.
+        Runs the pieces of work taken from the queue until it yields None; while a hold is in effect, the pieces taken are
+        set aside, and run in order once the hold ends.
 
         :param work_queue: the queue the work is submitted to
+        :param holding: the state of the holds
         """
         while True:
             item = work_queue.get()
             if item is None:
                 return
-            item()
+            if isinstance(item, SerialExecutor._Resumption):
+                holding.held = False
+                item.continuation()
+                while not holding.held and holding.backlog:
+                    holding.backlog.popleft()()
+            elif holding.held:
+                holding.backlog.append(item)
+            else:
+                item()
 
             # drop the finished piece, so that it holds nothing alive while the next is awaited
             del item
+
+    def hold_while(self, name: str, phase: Callable[[], T], then: Callable[[T | None, BaseException | None], None]) -> None:
+        """
+        Runs a phase of the piece of work now running on a thread of its own, and holds back the work submitted after
+        that piece until the phase has ended; the owner thread waits on nothing meanwhile. Must be called by work running
+        on the owner thread.
+
+        :param name: the name of the phase's thread
+        :param phase: the phase, which may take long, such as the start or the stop of a language server
+        :param then: run on the owner thread once the phase has ended, with what the phase returned and None, or with None
+            and what it raised, before any of the work held back; it may run another phase this way. An exception it
+            raises is logged.
+        """
+        resume = self._hold()
+
+        def run_phase() -> None:
+            try:
+                result = phase()
+            except BaseException as e:
+                resume(lambda error=e: then(None, error))  # type: ignore[misc]
+            else:
+                resume(lambda: then(result, None))
+
+        threading.Thread(target=run_phase, name=name, daemon=True).start()
+
+    def _hold(self) -> Callable[[Callable[[], None]], None]:
+        """
+        Holds back the work submitted after the piece now running, for a piece whose end is done by another thread. Must
+        be called by work running on the owner thread. The owner thread waits on nothing meanwhile; it sets aside the work
+        it takes until the returned resumption is called.
+
+        :return: the resumption, to be called once, from any thread, with the work that ends the hold; that work runs on
+            the owner thread before any of the work held back, and may hold again. An exception it raises is logged.
+        """
+        if threading.current_thread() is not self._thread:
+            raise RuntimeError(f"Only work running on {self._thread.name} may hold it")
+        self._holding.held = True
+        work_queue = self._queue
+        name = self._thread.name
+
+        def resume(continuation: Callable[[], None]) -> None:
+            context = contextvars.copy_context()
+
+            def logged() -> None:
+                try:
+                    context.run(continuation)
+                except Exception as e:
+                    log.error(f"Error in work resuming {name}: {e}", exc_info=e)
+
+            work_queue.put(SerialExecutor._Resumption(logged))
+
+        return resume
 
     def run(self, work: Callable[[], T]) -> T:
         """
@@ -83,6 +172,23 @@ class SerialExecutor:
 
         self._queue.put(item)
         return future.result()
+
+    def post(self, work: Callable[[], None]) -> None:
+        """
+        Queues the work to run on the owner thread, after every piece submitted before it, in the context variables of the
+        caller, and returns without waiting for it. An exception the work raises is logged on the owner thread.
+
+        :param work: the work to run
+        """
+        context = contextvars.copy_context()
+
+        def item() -> None:
+            try:
+                context.run(work)
+            except Exception as e:
+                log.error(f"Error in work posted to {self._thread.name}: {e}", exc_info=e)
+
+        self._queue.put(item)
 
 
 class LanguageUnavailableError(Exception):
@@ -286,19 +392,119 @@ class LanguageServerManager:
     def _ensure_functional_ls(self, ls: SolidLanguageServer) -> SolidLanguageServer:
         if ls.is_running():
             return ls
-        return self._slot_changes.run(lambda: self._replace_unless_replaced(ls))
+        return self._await_slot_change(lambda done: self._begin_replacement_unless_replaced(ls, done))
 
-    def _replace_unless_replaced(self, ls: SolidLanguageServer) -> SolidLanguageServer:
+    def _await_slot_change(self, begin: "Callable[[Future[T]], None]") -> T:
         """
+        Submits a slot change and waits for its outcome. Slot changes are begun on the owner thread of slot changes one
+        at a time; the start or stop of a server a change needs runs on a thread of its own, and the next change begins
+        once the change has ended (see :meth:`SerialExecutor.hold_while`).
+
+        :param begin: begins the change on the owner thread of slot changes, and sets the outcome it is given once the
+            change has ended
+        :return: the outcome of the change
+        :raises BaseException: what the change raised
+        """
+        done: Future[T] = Future()
+
+        def begin_guarded() -> None:
+            try:
+                begin(done)
+            except BaseException as e:
+                if not done.done():
+                    done.set_exception(e)
+
+        self._slot_changes.post(begin_guarded)
+        return done.result()
+
+    def _begin_replacement_unless_replaced(self, ls: SolidLanguageServer, done: "Future[SolidLanguageServer]") -> None:
+        """
+        Begins the replacement of a server found not running, unless a slot change before this one has put a running
+        server in its place; to be run as a slot change.
+
         :param ls: a server found not running
-        :return: the running server a slot change made before this one put in the place of ``ls``, if any; else the
-            server newly started in its place
+        :param done: set to the running server put in the place of ``ls`` before, if any; else to the server newly
+            started in its place
         """
         current = self._language_servers.get(ls.ls_id)
         if current is not None and current is not ls and current.is_running():
-            return current
+            done.set_result(current)
+            return
         log.warning(f"Language server for language {ls.ls_id} is not running; restarting ...")
-        return self._restart(ls.ls_id)
+        self._begin_restart(ls.ls_id, done)
+
+    def _begin_restart(self, ls_id: LanguageServerIdLike, done: "Future[SolidLanguageServer]") -> None:
+        """
+        Begins the restart of the server of a language; to be run as a slot change. The new server is started on a
+        thread of its own and put in the slot once started, if the slot still holds the server the start began from; the
+        server that is not kept is stopped on a thread of its own before the outcome is set.
+
+        :param ls_id: the language server identifier
+        :param done: set to the newly started server, or to the failure to start it
+        """
+        if ls_id not in self._language_servers and ls_id not in self._unavailable_languages:
+            raise ValueError(f"No language server for language {ls_id.get_key()} is known to this manager; cannot restart")
+        replaced = self._language_servers.get(ls_id)
+
+        def started(ls: SolidLanguageServer | None, error: BaseException | None) -> None:
+            if ls is None:
+                self._unavailable_languages[ls_id] = error  # type: ignore[assignment]
+                failure = LanguageUnavailableError(
+                    f"Failed to (re)start language server for {ls_id.get_key()}: {error}",
+                    language=ls_id,
+                    cause=error,
+                    unavailable_languages=dict(self._unavailable_languages),
+                )
+                failure.__cause__ = error
+                done.set_exception(failure)
+                return
+            try:
+                self._install(ls_id, replaced, ls, done)
+            except BaseException as e:
+                done.set_exception(e)
+
+        self._slot_changes.hold_while(f"StartLS:{ls_id.get_key()}", lambda: self._create_and_start_language_server(ls_id), started)
+
+    def _install(
+        self,
+        ls_id: LanguageServerIdLike,
+        expected: SolidLanguageServer | None,
+        started: SolidLanguageServer,
+        done: "Future[SolidLanguageServer]",
+    ) -> None:
+        """
+        Puts a newly started server in the slot of its language if the slot still holds the server its start began
+        from, and stops on a thread of its own the server not kept: the one it replaces, or else the new one; to be run on
+        the owner thread of slot changes.
+
+        :param ls_id: the language
+        :param expected: the server the slot held when the start began, or None if it held none
+        :param started: the newly started server
+        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep
+            any
+        """
+        if self._language_servers.get(ls_id) is expected:
+            self._language_servers[ls_id] = started
+            # successful startup clears any prior unavailability for the language
+            self._unavailable_languages.pop(ls_id, None)
+            not_kept, kept = expected, started
+        else:
+            not_kept, kept = started, self._language_servers.get(ls_id)
+        if not_kept is None:
+            done.set_result(started)
+            return
+
+        def stopped(result: None, error: BaseException | None) -> None:
+            if error is not None:
+                done.set_exception(error)
+            elif kept is None:
+                done.set_exception(
+                    LanguageUnavailableError(f"The language server for {ls_id.get_key()} was removed while starting", language=ls_id)
+                )
+            else:
+                done.set_result(kept)
+
+        self._slot_changes.hold_while(f"StopLS:{ls_id.get_key()}", not_kept.stop, stopped)
 
     def _get_suitable_language_server(self, relative_path: str) -> SolidLanguageServer | None:
         """:param relative_path: relative path to a file"""
@@ -376,36 +582,7 @@ class LanguageServerManager:
             as unavailable with the new failure cause
         :raises ValueError: if the language was never requested for this manager
         """
-        return self._slot_changes.run(lambda: self._restart(ls_id))
-
-    def _restart(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
-        """
-        Implements :meth:`restart_language_server`; to be run as a slot change.
-
-        :param ls_id: the language server identifier
-        :return: the newly created language server
-        """
-        if ls_id not in self._language_servers and ls_id not in self._unavailable_languages:
-            raise ValueError(f"No language server for language {ls_id.get_key()} is known to this manager; cannot restart")
-        replaced = self._language_servers.get(ls_id)
-        try:
-            ls = self._create_and_start_language_server(ls_id)
-        except BaseException as e:
-            self._unavailable_languages[ls_id] = e
-            raise LanguageUnavailableError(
-                f"Failed to (re)start language server for {ls_id.get_key()}: {e}",
-                language=ls_id,
-                cause=e,
-                unavailable_languages=dict(self._unavailable_languages),
-            ) from e
-        self._language_servers[ls_id] = ls
-        # successful startup clears any prior unavailability for the language
-        self._unavailable_languages.pop(ls_id, None)
-
-        # stop the replaced server now that its replacement holds the slot
-        if replaced is not None:
-            replaced.stop()
-        return ls
+        return self._await_slot_change(lambda done: self._begin_restart(ls_id, done))
 
     def add_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
         """
@@ -415,20 +592,29 @@ class LanguageServerManager:
         :return: the newly created language server
         :raises ValueError: if the manager already holds a server for the language
         """
-        return self._slot_changes.run(lambda: self._add(ls_id))
+        return self._await_slot_change(lambda done: self._begin_addition(ls_id, done))
 
-    def _add(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
+    def _begin_addition(self, ls_id: LanguageServerIdLike, done: "Future[SolidLanguageServer]") -> None:
         """
-        Implements :meth:`add_language_server`; to be run as a slot change.
+        Begins the addition of a server for a language; to be run as a slot change. The server is started on a thread of
+        its own and put in the slot once started, if the slot is still empty.
 
         :param ls_id: the language server to add
-        :return: the newly created language server
+        :param done: set to the newly started server, or to the failure to start it
         """
         if ls_id in self._language_servers:
             raise ValueError(f"Language server {ls_id.get_key()} already present")
-        ls = self._create_and_start_language_server(ls_id)
-        self._language_servers[ls_id] = ls
-        return ls
+
+        def started(ls: SolidLanguageServer | None, error: BaseException | None) -> None:
+            if ls is None:
+                done.set_exception(error)  # type: ignore[arg-type]
+                return
+            try:
+                self._install(ls_id, None, ls, done)
+            except BaseException as e:
+                done.set_exception(e)
+
+        self._slot_changes.hold_while(f"StartLS:{ls_id.get_key()}", lambda: self._create_and_start_language_server(ls_id), started)
 
     def remove_language_server(self, ls_id: LanguageServerIdLike, save_cache: bool = False) -> None:
         """
@@ -436,19 +622,28 @@ class LanguageServerManager:
 
         :param ls_id: the language
         """
-        self._slot_changes.run(lambda: self._remove(ls_id, save_cache))
+        self._await_slot_change(lambda done: self._begin_removal(ls_id, save_cache, done))
 
-    def _remove(self, ls_id: LanguageServerIdLike, save_cache: bool) -> None:
+    def _begin_removal(self, ls_id: LanguageServerIdLike, save_cache: bool, done: "Future[None]") -> None:
         """
-        Implements :meth:`remove_language_server`; to be run as a slot change.
+        Begins the removal of the server of a language; to be run as a slot change. The server leaves the slot at once and
+        is stopped on a thread of its own.
 
         :param ls_id: the language
         :param save_cache: whether to save the cache of the server before stopping it
+        :param done: set once the server has stopped, or to the failure to stop it
         """
         if ls_id not in self._language_servers:
             raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot remove")
         ls = self._language_servers.pop(ls_id)
-        self._stop_language_server(ls, save_cache=save_cache)
+
+        def stopped(result: None, error: BaseException | None) -> None:
+            if error is not None:
+                done.set_exception(error)
+            else:
+                done.set_result(None)
+
+        self._slot_changes.hold_while(f"StopLS:{ls_id.get_key()}", lambda: self._stop_language_server(ls, save_cache=save_cache), stopped)
 
     def get_active_language_server_ids(self) -> list[LanguageServerIdLike]:
         """
@@ -559,9 +754,23 @@ class LanguageServerFileChangeNotifier:
         self._baseline_exchanges = SerialExecutor("FileChangeBaselineExchanges")
 
         if initial_poll:
-            # Establish the baseline for the first poll; no notifications are sent on the first call.
+            # the baseline of the first poll, set directly, since no other thread can reach the notifier yet
             with LogTime("Initialising file change notifier (polling for baseline)"):
-                self.poll_and_notify()
+                self._freshness_last_seen_mtimes = self._current_mtimes()
+
+    def _current_mtimes(self) -> dict[str, float]:
+        """
+        :return: the modification times of the source files the project tracks (see :meth:`Project.gather_source_files`),
+            by relative path; a file that cannot be stat'ed is left out
+        """
+        current: dict[str, float] = {}
+        for source_file in self._project.gather_source_files():
+            try:
+                stat = source_file.dir_entry.stat()
+                current[source_file.rel_path] = stat.st_mtime
+            except OSError:
+                continue
+        return current
 
     def _exchange_baseline(self, current: dict[str, float]) -> list[tuple[str, FileChangeType]]:
         """
@@ -606,13 +815,7 @@ class LanguageServerFileChangeNotifier:
         :return: the number of change events sent (0 if nothing changed, if no language server is
             running yet, or on the first call, which only establishes the baseline).
         """
-        current: dict[str, float] = {}
-        for source_file in self._project.gather_source_files():
-            try:
-                stat = source_file.dir_entry.stat()
-                current[source_file.rel_path] = stat.st_mtime
-            except OSError:
-                continue
+        current = self._current_mtimes()
 
         # only the comparison with the baseline is serialised; the filesystem walk above and the LSP notifications
         # below stay outside it so concurrent callers do not serialize on I/O

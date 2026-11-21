@@ -258,9 +258,10 @@ class TestActivationMessageWaitsForLsInit:
             ),
             serena_config=config,
         )
-        # patch the project's LS manager factory before activation so the backgrounded
-        # init task runs our scripted body instead of spawning real language servers
-        project.create_language_server_manager = types.MethodType(  # type: ignore[method-assign]
+        # patch the build of the project's LS manager before activation so the backgrounded
+        # init runs our scripted body instead of spawning real language servers; the creation
+        # puts the built manager in place and sets the readiness event itself
+        project._build_language_server_manager = types.MethodType(  # type: ignore[method-assign]
             create_manager, project
         )
         config.projects = [RegisteredProject.from_project_instance(project)]
@@ -282,11 +283,6 @@ class TestActivationMessageWaitsForLsInit:
                 LanguageServerId.SCALA: RuntimeError("metals crashed"),
             }
             fake_manager.stop_all.return_value = None
-            project.language_server_manager = fake_manager
-            # mirror the new contract: create_language_server_manager sets the readiness
-            # event in its finally — the monkey-patched replacement must do the same so
-            # the activation message wait in get_project_activation_message unblocks
-            project._lsm_ready_event.set()
             return fake_manager
 
         # _activate_project is called directly rather than going through
@@ -317,11 +313,6 @@ class TestActivationMessageWaitsForLsInit:
             fake_manager.get_active_language_server_ids.return_value = []
             fake_manager.get_unavailable_languages.return_value = {}
             fake_manager.stop_all.return_value = None
-            project.language_server_manager = fake_manager
-            # mirror the new contract: create_language_server_manager sets the readiness
-            # event in its finally — the monkey-patched replacement must do the same so
-            # read-path waiters in Project.get_language_server_manager_or_raise unblock
-            project._lsm_ready_event.set()
             return fake_manager
 
         # _activate_project is called directly for the same reason as the companion

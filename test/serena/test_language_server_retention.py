@@ -2,8 +2,9 @@
 
 a project's language-server manager must be stopped once no session holds the project, and never while any session
 holds it, so that the language servers a daemon runs are those of the projects its live sessions hold. An activation
-decides before it returns; an eviction stops the project off the evicting thread, so those tests wait on a gate, whose
-timeout only bounds how long a broken implementation can hang a test.
+and an eviction stop the project off the calling thread, so those tests wait on a gate, whose timeout only bounds how
+long a broken implementation can hang a test, and a test that a project is not stopped first waits until the agent has
+decided on every release asked of it.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -52,7 +53,9 @@ def _held_project(agent: SerenaAgent, root: Path) -> _HeldProject:
         language server
     """
     root.mkdir()
-    project_config = ProjectConfig(project_name=root.name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance())
+    project_config = ProjectConfig(
+        project_name=root.name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
+    )
     project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
     manager = MagicMock(spec=LanguageServerManager)
     manager.stopped = threading.Event()
@@ -81,10 +84,22 @@ def _activate(agent: SerenaAgent, session_key: str, held: _HeldProject) -> None:
     contextvars.copy_context().run(run)
 
 
+def _await_release_decisions(agent: SerenaAgent, *projects: _HeldProject) -> None:
+    """
+    Waits until the agent has decided on every release of a project asked of it before this call, and until each given
+    project has done every stop those decisions queued for it.
+    """
+    agent._session_state.run(lambda: None)
+    for held in projects:
+        held.project.serialize_language_server_manager_work(lambda: None)
+
+
 class TestActivationStopsAProjectNoSessionHolds:
     """verifies that a session leaving a project stops its language servers only if no other session holds it."""
 
-    def test_project_left_by_its_only_session_is_stopped(self, agent: SerenaAgent, project_a: _HeldProject, project_b: _HeldProject) -> None:
+    def test_project_left_by_its_only_session_is_stopped(
+        self, agent: SerenaAgent, project_a: _HeldProject, project_b: _HeldProject
+    ) -> None:
         _activate(agent, "session-1", project_a)
         _activate(agent, "session-2", project_b)
 
@@ -92,6 +107,7 @@ class TestActivationStopsAProjectNoSessionHolds:
         _activate(agent, "session-1", project_b)
 
         # A's manager was stopped; B, held by both sessions, was not
+        assert project_a.manager.stopped.wait(timeout=_GATE_TIMEOUT), "A's manager was never stopped"
         project_a.manager.stop_all.assert_called_once()
         project_b.manager.stop_all.assert_not_called()
 
@@ -103,10 +119,12 @@ class TestActivationStopsAProjectNoSessionHolds:
 
         # session 1 moves to B while session 2 still holds A: A's manager is not stopped
         _activate(agent, "session-1", project_b)
+        _await_release_decisions(agent, project_a)
         project_a.manager.stop_all.assert_not_called()
 
         # session 2, now the only session holding A, moves to B: A's manager is stopped
         _activate(agent, "session-2", project_b)
+        assert project_a.manager.stopped.wait(timeout=_GATE_TIMEOUT), "A's manager was never stopped"
         project_a.manager.stop_all.assert_called_once()
 
 
@@ -141,53 +159,27 @@ class TestReleaseOfAProject:
     def test_releasing_no_project_stops_nothing(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
         _activate(agent, "session-1", project_a)
 
-        agent._release_project_if_unheld(None)
+        agent._post_release_decision(None)
 
+        _await_release_decisions(agent, project_a)
         project_a.manager.stop_all.assert_not_called()
         assert project_a.project.language_server_manager is project_a.manager
 
     def test_releasing_a_project_a_session_holds_leaves_it_running(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
         _activate(agent, "session-1", project_a)
 
-        agent._release_project_if_unheld(project_a.project)
+        agent._post_release_decision(project_a.project)
 
+        _await_release_decisions(agent, project_a)
         project_a.manager.stop_all.assert_not_called()
         assert project_a.project.language_server_manager is project_a.manager
 
-    def test_releasing_a_project_no_session_holds_stops_and_detaches_its_manager(
-        self, agent: SerenaAgent, project_a: _HeldProject
-    ) -> None:
-        agent._release_project_if_unheld(project_a.project)
+    def test_releasing_a_project_no_session_holds_stops_and_detaches_its_manager(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
+        agent._post_release_decision(project_a.project)
 
+        _await_release_decisions(agent, project_a)
         project_a.manager.stop_all.assert_called_once()
         assert project_a.project.language_server_manager is None
-
-
-class TestBackgroundReleaseOfAProject:
-    """verifies that a background release runs the release on a thread of its own, and starts no thread for no project."""
-
-    def test_a_project_is_released_on_a_thread_of_its_own(
-        self, agent: SerenaAgent, project_a: _HeldProject, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        releasing_threads: list[str] = []
-        released = threading.Event()
-
-        def record_release(project: Project) -> None:
-            releasing_threads.append(threading.current_thread().name)
-            released.set()
-
-        monkeypatch.setattr(agent, "_release_project_if_unheld", record_release)
-
-        agent._release_project_if_unheld_in_background(project_a.project)
-
-        assert released.wait(timeout=_GATE_TIMEOUT), "the project was never released"
-        assert releasing_threads == [f"ReleaseProject[{project_a.project.project_name}]"]
-
-    def test_no_project_starts_no_thread(self, agent: SerenaAgent) -> None:
-        with patch.object(threading, "Thread") as thread_cls:
-            agent._release_project_if_unheld_in_background(None)
-
-        thread_cls.assert_not_called()
 
 
 class _CountingLanguageServerFactory(LanguageServerFactory):
@@ -217,12 +209,15 @@ def test_a_project_left_by_its_only_session_has_every_server_of_its_real_manager
     dead, failing = factory.created
     dead.is_running.return_value = False
     failing.save_cache.side_effect = OSError(24, "Too many open files")
+    failing_stopped = threading.Event()
+    failing.stop.side_effect = lambda *args, **kwargs: failing_stopped.set()
     project_a.project.language_server_manager = manager
     _activate(agent, "session-1", project_a)
 
     # session 1, the only session holding A, moves to B
     _activate(agent, "session-1", project_b)
 
+    assert failing_stopped.wait(timeout=_GATE_TIMEOUT), "the server whose cache save fails was never stopped"
     assert factory.created == [dead, failing]
     dead.stop.assert_called_once()
     failing.stop.assert_called_once()

@@ -954,6 +954,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         # platform / GC-edge cases may delay it slightly
         del mock_session
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
         for _ in range(50):
             if int_key not in agent._active_projects_by_session:
                 break
@@ -1016,6 +1017,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
 
         time.sleep(0.5)
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
         # entries are still present with the same identity
         assert agent._active_projects_by_session[pipe_session_id] is pipe_proj
@@ -1093,6 +1095,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
                     # eviction; the pipe is the only lifetime gate
                     await asyncio.sleep(0.2)
                     gc.collect()
+                    agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
                     survived_teardown = (
                         agent._active_projects_by_session.get(session_id) is pipe_proj

@@ -337,6 +337,9 @@ class LanguageServerInterface(ABC):
         log.info("Received shutdown response from server")
         log.info("Sending exit notification to server")
         self.notify.exit()
+
+        # the exit notification written before the shutdown counts as sent, so the server is not closed on before it
+        self._owner.run(lambda: None)
         log.info("Sent exit notification to server")
 
     def _send_shutdown_in_thread(self) -> bool:
@@ -400,10 +403,11 @@ class LanguageServerInterface(ABC):
 
     def send_notification(self, method: str, params: dict | None = None) -> None:
         """
-        Send notification pertaining to the given method to the server with the given parameters, and wait until it is
-        written
+        Send notification pertaining to the given method to the server with the given parameters. The notification is
+        written by the owner thread after every message submitted before it, and before every message submitted after
+        it; the caller does not wait for the write, so that no owner thread of another component waits on this one.
         """
-        self._owner.run(lambda: self._deliver_notification(method, params))
+        self._owner.post(lambda: self._deliver_notification(method, params))
 
     def _deliver_notification(self, method: str, params: dict | None) -> None:
         """
@@ -858,7 +862,7 @@ class StdioLanguageServer(LanguageServerInterface):
         result = super().send_request(method, params)
 
         if method == "initialize" and self._state is not None:
-            self._owner.run(lambda: self._keep_initialize_result(result))
+            self._owner.post(lambda: self._keep_initialize_result(result))
 
         return result
 

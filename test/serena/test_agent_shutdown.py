@@ -5,6 +5,7 @@ The agent's shutdown frees its resources and signals its process to end, even wh
 import errno
 import os
 import signal
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -48,18 +49,34 @@ def test_shutdown_signals_the_process_to_end_even_when_teardown_raises(
     assert signals == [(os.getpid(), signal.SIGTERM)]
 
 
+@pytest.fixture
+def first_signal(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[int, int]], threading.Event]:
+    """The signals the process sends, recorded rather than delivered, and an event set once the first is sent."""
+    sent: list[tuple[int, int]] = []
+    sent_once = threading.Event()
+
+    def record(process_id: int, signal_number: int) -> None:
+        sent.append((process_id, signal_number))
+        sent_once.set()
+
+    monkeypatch.setattr(os, "kill", record)
+    return sent, sent_once
+
+
 def test_an_agent_ends_its_process_on_descriptor_exhaustion_until_it_has_shut_down(
-    agent: SerenaAgent, signals: list[tuple[int, int]]
+    agent: SerenaAgent, first_signal: tuple[list[tuple[int, int]], threading.Event]
 ) -> None:
     """
-    Descriptor exhaustion reported while the agent is live ends its process through the agent's shutdown; once the agent
-    has shut down, a further exhaustion ends nothing through it.
+    Descriptor exhaustion reported while the agent is live ends its process through the agent's shutdown, which runs
+    off the reporting thread; once the agent has shut down, a further exhaustion ends nothing through it.
     """
     from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 
+    signals, sent_once = first_signal
     DescriptorExhaustion.report(OSError(errno.EMFILE, "Too many open files"), "a site")
     DescriptorExhaustion.report(OSError(errno.EMFILE, "Too many open files"), "a site")
 
+    assert sent_once.wait(timeout=10.0), "the process was never signalled to end"
     assert signals == [(os.getpid(), signal.SIGTERM)]
 
 

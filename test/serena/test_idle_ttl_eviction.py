@@ -171,6 +171,7 @@ class TestTier2SurvivesTransportGC:
         session_id_int = id(fake_session)
         del fake_session
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
         # the tier-2 slot is intact (the named CC owner is still alive).
         assert cc_session_id in agent._active_projects_by_session, (
@@ -210,6 +211,7 @@ class TestTier3GCEvictionStillWorks:
         # unreachable, which evicts the per-session entries.
         del mcp_session
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
         assert session_key not in agent._active_projects_by_session, (
             "tier-3 weakref.finalize must still evict on mcp_ctx.session GC; "

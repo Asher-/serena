@@ -575,8 +575,10 @@ class RustStructuralLanguage(StructuralLanguage):
             self._bridge = None
 
     def __del__(self) -> None:
+        # the bridge stopped without waiting: a finalizer may run on any thread, and must not wait on another
         try:
-            self.close()
+            if self._bridge is not None:
+                self._bridge.close_soon()
         except Exception:
             pass
 

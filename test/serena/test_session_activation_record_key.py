@@ -156,8 +156,9 @@ def _write_records(path: str, roots_by_key: dict[str, Path]) -> None:
 def _recorded_keys(path: str) -> set[str]:
     """
     :param path: the path of the store's file
-    :return: the keys the file holds
+    :return: the keys the file holds once every write handed over before the call has been applied
     """
+    ExplicitProjectRootStore.flush()
     with open(path, encoding="utf-8") as f:
         return set(json.load(f))
 

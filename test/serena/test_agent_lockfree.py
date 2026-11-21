@@ -27,6 +27,8 @@ from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerId
 
 _SESSION_COUNT = 12
+_PROJECT_COUNT = 4
+"""the number of projects the sessions of a test share, each built on disk"""
 _GATE_TIMEOUT = 5.0
 """the seconds a test waits on a gate or a thread before failing; a bound on a hang, never the ordering under test"""
 
@@ -42,9 +44,26 @@ def agent() -> Iterator[SerenaAgent]:
     a.on_shutdown(timeout=0.1)
 
 
+def _await_posted_work(agent: SerenaAgent) -> None:
+    """Waits until the agent's owner thread has run every piece of work posted to it before this call."""
+    agent._session_state.run(lambda: None)
+
+
 def _bind_all(agent: SerenaAgent, projects_by_session: dict[str, Project]) -> None:
     """Binds each session's slot to its project at once, as the sessions' activations do before they start any server."""
     agent._session_state.run(lambda: [agent._set_session_slot(key, project) for key, project in projects_by_session.items()])
+
+
+def _bare_project(name: str) -> Project:
+    """
+    :param name: the project's name
+    :return: a project double, built without touching the disk, for a project a test binds but never releases
+    """
+    project = MagicMock(spec=Project)
+    project.project_name = name
+    project.project_root = f"/nonexistent/{name}"
+    project.language_server_manager = None
+    return project
 
 
 def _project(agent: SerenaAgent, root: Path) -> Project:
@@ -109,36 +128,39 @@ def _run_concurrently(actions: list[Callable[[], None]]) -> None:
 
 class TestConcurrentSessionsHoldTheirProjects:
     def test_each_of_many_sessions_activating_at_once_holds_its_own_project(self, agent: SerenaAgent, work_dir: Path) -> None:
-        projects = [_project(agent, work_dir / f"project_{index}") for index in range(_SESSION_COUNT)]
+        projects = [_project(agent, work_dir / f"project_{index}") for index in range(_PROJECT_COUNT)]
 
-        _run_concurrently([lambda index=index: _activate(agent, f"session-{index}", projects[index]) for index in range(_SESSION_COUNT)])
+        # many sessions, several on each project, activate at once
+        _run_concurrently(
+            [lambda index=index: _activate(agent, f"session-{index}", projects[index % _PROJECT_COUNT]) for index in range(_SESSION_COUNT)]
+        )
 
-        for index, project in enumerate(projects):
-            assert _in_session(f"session-{index}", agent.get_active_project) is project
-            assert project.language_server_manager is not None
+        for index in range(_SESSION_COUNT):
+            assert _in_session(f"session-{index}", agent.get_active_project) is projects[index % _PROJECT_COUNT]
+        assert all(project.language_server_manager is not None for project in projects)
 
     def test_a_shared_project_is_stopped_once_when_its_last_session_leaves_and_never_before(
         self, agent: SerenaAgent, work_dir: Path
     ) -> None:
         shared = _project(agent, work_dir / "shared")
         shared_manager = shared.language_server_manager
-        own_projects = [_project(agent, work_dir / f"own_{index}") for index in range(_SESSION_COUNT)]
+        other = _project(agent, work_dir / "other")
+        other_manager = other.language_server_manager
         _run_concurrently([lambda index=index: _activate(agent, f"session-{index}", shared) for index in range(_SESSION_COUNT)])
 
         # every session but the last leaves the shared project at once: it is still held
-        _run_concurrently(
-            [lambda index=index: _activate(agent, f"session-{index}", own_projects[index]) for index in range(_SESSION_COUNT - 1)]
-        )
+        _run_concurrently([lambda index=index: _activate(agent, f"session-{index}", other) for index in range(_SESSION_COUNT - 1)])
         assert isinstance(shared_manager, MagicMock)
+        _await_posted_work(agent)
+        shared.serialize_language_server_manager_work(lambda: None)
         shared_manager.stop_all.assert_not_called()
 
-        # the last session leaves it: it is stopped, once
-        _activate(agent, f"session-{_SESSION_COUNT - 1}", own_projects[-1])
+        # the last session leaves it: it is stopped, once, and the project the sessions moved to is not
+        _activate(agent, f"session-{_SESSION_COUNT - 1}", other)
+        assert shared_manager.stopped.wait(_GATE_TIMEOUT)
         shared_manager.stop_all.assert_called_once()
-        for own_project in own_projects:
-            own_manager = own_project.language_server_manager
-            assert isinstance(own_manager, MagicMock)
-            own_manager.stop_all.assert_not_called()
+        assert isinstance(other_manager, MagicMock)
+        other_manager.stop_all.assert_not_called()
 
     def test_a_project_a_tool_call_holds_is_not_stopped_when_its_session_leaves_it(self, agent: SerenaAgent, work_dir: Path) -> None:
         held = _project(agent, work_dir / "held")
@@ -150,25 +172,50 @@ class TestConcurrentSessionsHoldTheirProjects:
 
         # the session moves away while its calls run on the held project, and the calls end at once
         _activate(agent, "session-calling", other)
+        _await_posted_work(agent)
         held_manager.stop_all.assert_not_called()
         _run_concurrently([lambda call_hold=call_hold: agent._unpin_project_for_call(call_hold) for call_hold in call_holds])
 
+        assert held_manager.stopped.wait(_GATE_TIMEOUT)
         held_manager.stop_all.assert_called_once()
+
+    def test_a_call_that_takes_a_project_up_keeps_it_running_through_a_release_decided_right_after(
+        self, agent: SerenaAgent, work_dir: Path
+    ) -> None:
+        held = _project(agent, work_dir / "held")
+        held_manager = held.language_server_manager
+        assert isinstance(held_manager, MagicMock)
+        other = _project(agent, work_dir / "other")
+        _activate(agent, "session-calling", held)
+
+        # a call takes the project up, and its session leaves the project at once, which decides on its release
+        call_hold = agent._pin_session_project_for_call("session-calling")
+        _activate(agent, "session-calling", other)
+        _await_posted_work(agent)
+        held_manager.stop_all.assert_not_called()
+
+        agent._unpin_project_for_call(call_hold)
+        assert held_manager.stopped.wait(_GATE_TIMEOUT)
+        held_manager.stop_all.assert_called_once()
+
+    def test_a_session_that_activates_a_project_gets_it_as_its_active_project_at_once(self, agent: SerenaAgent, work_dir: Path) -> None:
+        projects = [_project(agent, work_dir / f"project_{index}") for index in range(3)]
+
+        def activate_and_read_back() -> list[Project | None]:
+            read_back: list[Project | None] = []
+            for project in projects:
+                agent._activate_project(project, update_active_modes=False, update_active_tools=False)
+                read_back.append(agent.get_active_project())
+            return read_back
+
+        assert _in_session("session-reading", activate_and_read_back) == projects
 
 
 class TestReleaseDecisionAtScale:
     _MANY_SESSIONS = 200
 
-    @staticmethod
-    def _bare_project(name: str) -> Project:
-        project = MagicMock(spec=Project)
-        project.project_name = name
-        project.project_root = f"/nonexistent/{name}"
-        project.language_server_manager = None
-        return project
-
     def _bind_many_sessions_to_other_projects(self, agent: SerenaAgent) -> None:
-        _bind_all(agent, {f"session-{index}": self._bare_project(f"other_{index}") for index in range(self._MANY_SESSIONS)})
+        _bind_all(agent, {f"session-{index}": _bare_project(f"other_{index}") for index in range(self._MANY_SESSIONS)})
 
     def test_among_hundreds_of_sessions_a_project_is_stopped_once_by_the_last_call_holding_it(
         self, agent: SerenaAgent, work_dir: Path
@@ -183,9 +230,11 @@ class TestReleaseDecisionAtScale:
 
         for call_hold in call_holds[:-1]:
             agent._unpin_project_for_call(call_hold)
+        _await_posted_work(agent)
         held_manager.stop_all.assert_not_called()
 
         agent._unpin_project_for_call(call_holds[-1])
+        assert held_manager.stopped.wait(_GATE_TIMEOUT)
         held_manager.stop_all.assert_called_once()
 
     def test_among_hundreds_of_sessions_a_replacement_moves_exactly_the_holders_of_the_replaced_instance(
@@ -205,6 +254,7 @@ class TestReleaseDecisionAtScale:
             assert _in_session(f"session-replaced-{index}", agent.get_active_project) is replacement
         for index, other in enumerate(others):
             assert _in_session(f"session-{index}", agent.get_active_project) is other
+        assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
         replaced_manager.stop_all.assert_called_once()
 
 
@@ -232,7 +282,8 @@ class TestConcurrentFinalizerRegistration:
         manager.stop_all.assert_called_once()
 
     def test_each_of_many_sessions_registered_at_once_is_evicted_alone(self, agent: SerenaAgent, work_dir: Path) -> None:
-        projects = [_project(agent, work_dir / f"project_{index}") for index in range(_SESSION_COUNT)]
+        # the first session's project, which its eviction stops, and a project of its own for every other session
+        projects = [_project(agent, work_dir / "project_0"), *(_bare_project(f"project_{index}") for index in range(1, _SESSION_COUNT))]
         first_manager = projects[0].language_server_manager
         assert isinstance(first_manager, MagicMock)
         sessions = [_Session() for _ in range(_SESSION_COUNT)]
@@ -285,6 +336,10 @@ class TestConcurrentTaskExecutors:
         def issue(session_key: str) -> None:
             task = _in_session(session_key, lambda: agent.issue_task(lambda: None, name=f"task-of-{session_key}"))
             task.result(timeout=_GATE_TIMEOUT)  # type: ignore[attr-defined]
+
+            # a task left unrecorded, which the session's executor takes up only once it has recorded the task before it
+            settled = _in_session(session_key, lambda: agent.issue_task(lambda: None, logged=False))
+            settled.result(timeout=_GATE_TIMEOUT)  # type: ignore[attr-defined]
 
         _run_concurrently([lambda index=index: issue(f"session-{index}") for index in range(_SESSION_COUNT)])
         issue("session-last")

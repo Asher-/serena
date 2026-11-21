@@ -21,6 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -456,7 +457,7 @@ def test_an_activation_within_a_session_call_does_not_queue_language_server_star
     would wait for the very call that waits for it, and the call would be answered with a timeout.
     """
     project = _project(tmp_path, agent)
-    monkeypatch.setattr(project, "create_language_server_manager", project._lsm_ready_event.set)
+    monkeypatch.setattr(project, "_build_language_server_manager", lambda: MagicMock(spec=LanguageServerManager))
     activating = _activated(_ActivatingProbeTool(agent, project), monkeypatch)
 
     agent.serena_config.tool_timeout = 10.0
@@ -475,18 +476,15 @@ def test_an_activation_outside_any_session_queues_language_server_startup_on_the
     """
     project = _project(tmp_path, agent)
     started_on: list[str] = []
-    serialize = project.serialize_language_server_manager_work
+    wait_for_replaced_project = project.wait_for_replaced_project
 
-    def create_language_server_manager() -> None:
-        project._lsm_ready_event.set()
-
-    def serialize_language_server_manager_work(work):
+    def record_start() -> None:
         # the start is issued from the thread of the task that runs it; its work then runs on the project's own thread
         started_on.append(threading.current_thread().name)
-        return serialize(work)
+        wait_for_replaced_project()
 
-    monkeypatch.setattr(project, "create_language_server_manager", create_language_server_manager)
-    monkeypatch.setattr(project, "serialize_language_server_manager_work", serialize_language_server_manager_work)
+    monkeypatch.setattr(project, "_build_language_server_manager", lambda: MagicMock(spec=LanguageServerManager))
+    monkeypatch.setattr(project, "wait_for_replaced_project", record_start)
 
     agent._activate_project(project, update_active_modes=False, update_active_tools=False, record_explicit=False)
     project._lsm_ready_event.wait()

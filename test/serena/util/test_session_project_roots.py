@@ -71,6 +71,7 @@ class TestConftestIsolationGuardIsInEffect:
         key = "conftest-isolation-guard-probe"
         try:
             store.set(key, "/tmp/isolation-guard-probe-root")
+            ExplicitProjectRootStore.flush()
             assert path.is_file(), "the redirected store path was not written through"
             assert ExplicitProjectRootStore(str(path)).get(key) == "/tmp/isolation-guard-probe-root"
         finally:
@@ -110,6 +111,7 @@ class TestRoundTrip:
     def test_the_parent_directory_is_created_on_first_write(self, tmp_path: Path) -> None:
         path = tmp_path / "does" / "not" / "exist" / "roots.json"
         ExplicitProjectRootStore(str(path)).set("cc-session-a", "/tmp/project-a")
+        ExplicitProjectRootStore.flush()
         assert path.is_file()
 
 
@@ -189,6 +191,7 @@ class TestPruning:
             encoding="utf-8",
         )
         ExplicitProjectRootStore(str(path), max_age_seconds=10).set("cc-session-c", "/tmp/project-c")
+        ExplicitProjectRootStore.flush()
         assert set(json.loads(path.read_text(encoding="utf-8"))) == {"cc-session-fresh", "cc-session-c"}
 
 

@@ -65,6 +65,7 @@ class TestSessionFinalizerEviction:
         # gc.collect() backstops free-threaded / cycle-affected interpreters.
         del session
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
         assert session_key not in agent._active_projects_by_session
         assert session_key not in agent._session_finalizers
@@ -80,6 +81,7 @@ class TestSessionFinalizerEviction:
 
         del session
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
         assert session_key not in agent._cursor_managers_by_session
         assert session_key not in agent._session_finalizers
@@ -97,6 +99,7 @@ class TestSessionFinalizerEviction:
 
         del session
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
         assert agent._active_projects_by_session == {}
         assert agent._cursor_managers_by_session == {}
@@ -127,6 +130,7 @@ class TestSessionFinalizerEviction:
 
         del session_a
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
 
         assert key_a not in agent._active_projects_by_session
         assert key_a not in agent._session_finalizers
@@ -147,6 +151,7 @@ class TestSessionFinalizerEviction:
 
         del first
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
         assert first_key not in agent._active_projects_by_session
 
         # simulate a fresh session arriving — even if its id() collides, no stale state shows up.
@@ -173,6 +178,7 @@ class TestSessionFinalizerEviction:
         # After shutdown, GC of the session must not raise or repopulate state
         del session
         gc.collect()
+        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
         assert agent._active_projects_by_session == {}
         assert agent._cursor_managers_by_session == {}
 

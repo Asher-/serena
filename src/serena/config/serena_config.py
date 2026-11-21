@@ -234,6 +234,10 @@ class _SerialJob:
     done: threading.Event = field(default_factory=threading.Event)
     result: Any = None
     error: BaseException | None = None
+    awaited: bool = True
+    """
+    whether the submitter waits for the outcome; the failure of a change no submitter waits for is logged
+    """
 
 
 class _SerialWorker:
@@ -262,6 +266,16 @@ class _SerialWorker:
         return cls._current._submit(action)
 
     @classmethod
+    def post(cls, action: Callable[[], Any]) -> None:
+        """
+        Queues the given change for the worker thread, after every change submitted before it, without waiting for it;
+        a failure of the change is logged on the worker thread.
+
+        :param action: the change
+        """
+        cls._current._enqueue(_SerialJob(action, awaited=False))
+
+    @classmethod
     def _renew(cls) -> None:
         cls._current = _SerialWorker()
 
@@ -269,16 +283,18 @@ class _SerialWorker:
         if threading.current_thread() is self._thread:
             return action()
 
-        # the thread is started by the first submission
-        if next(self._starts) == 0:
-            self._thread.start()
-
         job = _SerialJob(action)
-        self._jobs.put(job)
+        self._enqueue(job)
         job.done.wait()
         if job.error is not None:
             raise job.error
         return job.result
+
+    def _enqueue(self, job: _SerialJob) -> None:
+        # the thread is started by the first submission
+        if next(self._starts) == 0:
+            self._thread.start()
+        self._jobs.put(job)
 
     def _work(self) -> None:
         while True:
@@ -287,8 +303,30 @@ class _SerialWorker:
                 job.result = job.action()
             except BaseException as e:
                 job.error = e
+                if not job.awaited:
+                    log.error(f"Error in a change posted to the configuration worker: {e}", exc_info=e)
             finally:
                 job.done.set()
+
+            # drop the finished job, so that it holds nothing alive while the next is awaited
+            del job
+
+
+def post_config_file_change(change: Callable[[], Any]) -> None:
+    """
+    Queues a change to one of Serena's files for the process's single configuration worker, which applies it after every
+    change submitted before it, and returns without waiting for it. A failure of the change is logged.
+
+    :param change: the change
+    """
+    _SerialWorker.post(change)
+
+
+def await_config_file_changes() -> None:
+    """
+    Waits until the process's single configuration worker has applied every change submitted to it before this call.
+    """
+    _SerialWorker.run(lambda: None)
 
 
 _SerialWorker._renew()
