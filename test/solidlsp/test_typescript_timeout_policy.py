@@ -23,8 +23,8 @@ def _bare_ts_server(cls: type[TypeScriptLanguageServer], custom_settings: dict |
     """
     server = object.__new__(cls)
     server.server_ready = threading.Event()
-    server._progress_lock = threading.Lock()
     server._active_progress_tokens = set()
+    server._progress_generation = 0
     server._indexing_complete = threading.Event()
     server._indexing_complete.set()  # mirrors __init__: initially no active work
     server._crash_message = None  # mirrors __init__: no crash observed yet
@@ -130,8 +130,7 @@ class TestWaitForIndexingStartOrCompletion:
         server._active_progress_tokens.add("indexing-1")
 
         def finish_indexing() -> None:
-            with server._progress_lock:
-                server._active_progress_tokens.clear()
+            server._active_progress_tokens.clear()
             server._indexing_complete.set()
 
         timer = threading.Timer(0.05, finish_indexing)
@@ -305,9 +304,8 @@ class TestWaitForCrossFileReferencesUsesConfiguredGrace:
 
         def _drain_shortly() -> None:
             time.sleep(0.2)
-            with server._progress_lock:
-                server._active_progress_tokens.discard("tsserver/project-b-load")
-                server._indexing_complete.set()
+            server._active_progress_tokens.discard("tsserver/project-b-load")
+            server._indexing_complete.set()
 
         threading.Thread(target=_drain_shortly, daemon=True).start()
 

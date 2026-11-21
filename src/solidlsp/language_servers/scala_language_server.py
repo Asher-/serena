@@ -120,6 +120,8 @@ class MetalsProgressTracker:
         # the outstanding tokens' titles and whether any work was reported; changed only by the server's message dispatch thread
         self._active: dict[str, str] = {}
         self._seen_work = False
+        # the number of progress notifications handled; changed only by the server's message dispatch thread
+        self._generation = 0
         self._idle = threading.Event()
         self._idle.set()
 
@@ -140,6 +142,7 @@ class MetalsProgressTracker:
         :param params: the request's `WorkDoneProgressCreateParams`
         :return: the empty result the request expects
         """
+        self._generation += 1
         self._active.setdefault(str(params.get("token", "")), "")
         self._seen_work = True
         self._idle.clear()
@@ -156,15 +159,33 @@ class MetalsProgressTracker:
         kind = value.get("kind")
         if kind == "begin":
             title = str(value.get("title", ""))
+            self._generation += 1
             self._active[token] = title
             self._seen_work = True
             self._idle.clear()
             log.info(f"Metals progress [{token}] started: {title}")
         elif kind == "end":
+            self._generation += 1
             title = self._active.pop(token, "")
             if not self._active:
                 self._idle.set()
             log.info(f"Metals progress [{token}] ended: {title}")
+
+    def _settle_idle(self) -> None:
+        """
+        Marks the tracker idle exactly if no token is outstanding, from a thread other than the message dispatch thread.
+        The mark is re-applied until it was applied with no progress notification handled in between, so that a token
+        handled concurrently is neither missed nor leaves the tracker marked busy after it ended.
+        """
+        while True:
+            generation = self._generation
+            idle = not self._active
+            if idle:
+                self._idle.set()
+            else:
+                self._idle.clear()
+            if self._generation == generation and (not self._active) == idle:
+                return
 
     def wait_until_idle(self, timeout: float, start_grace: float, quiet_period: float) -> IndexingOutcome:
         """
@@ -186,12 +207,11 @@ class MetalsProgressTracker:
                 break
             time.sleep(0.05)
 
-        # withdraw an expectation no work answered, restoring it should a token have arrived meanwhile
+        # withdraw an expectation no work answered
         if not self._active and not self._seen_work:
-            self._idle.set()
-            if self._active:
-                self._idle.clear()
-            return IndexingOutcome.NO_WORK
+            self._settle_idle()
+            if not self._seen_work:
+                return IndexingOutcome.NO_WORK
 
         deadline = time.monotonic() + timeout
         while True:

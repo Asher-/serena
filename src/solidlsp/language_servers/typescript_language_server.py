@@ -169,6 +169,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         # tracking project indexing progress
         # the progress tokens still running; changed only by the server's message dispatch thread
         self._active_progress_tokens: set[str] = set()
+        # the number of progress notifications handled; changed only by the server's message dispatch thread
+        self._progress_generation = 0
         self._indexing_complete = threading.Event()
         self._indexing_complete.set()  # Initially set (no active work)
         # set from window/logMessage when tsserver reports its own abnormal exit;
@@ -222,16 +224,52 @@ class TypeScriptLanguageServer(SolidLanguageServer):
                 return True
             time.sleep(0.05)
 
-        # treat absent progress as ready, withdrawing the readiness again should a token have begun meanwhile
+        # treat absent progress as ready
         if not self._active_progress_tokens:
-            self._indexing_complete.set()
-            if self._active_progress_tokens:
-                self._indexing_complete.clear()
-            self._raise_if_crashed()
-            return True
+            self._settle_indexing_complete()
+            if self._indexing_complete.is_set():
+                self._raise_if_crashed()
+                return True
 
         # wait for active progress to drain
         return self.wait_for_indexing(timeout=timeout)
+
+    def _settle_indexing_complete(self) -> None:
+        """
+        Marks indexing complete exactly if no progress token is running, from a thread other than the message dispatch
+        thread. The mark is re-applied until it was applied with no progress notification handled in between, so that a
+        token handled concurrently is neither missed nor leaves indexing marked incomplete after it ended.
+        """
+        while True:
+            generation = self._progress_generation
+            idle = not self._active_progress_tokens
+            if idle:
+                self._indexing_complete.set()
+            else:
+                self._indexing_complete.clear()
+            if self._progress_generation == generation and (not self._active_progress_tokens) == idle:
+                return
+
+    def _on_progress_begin(self, token: str) -> None:
+        """
+        Records a progress token's beginning; runs on the message dispatch thread.
+
+        :param token: the progress token
+        """
+        self._progress_generation += 1
+        self._active_progress_tokens.add(token)
+        self._indexing_complete.clear()
+
+    def _on_progress_end(self, token: str) -> None:
+        """
+        Records a progress token's end; runs on the message dispatch thread.
+
+        :param token: the progress token
+        """
+        self._progress_generation += 1
+        self._active_progress_tokens.discard(token)
+        if not self._active_progress_tokens:
+            self._indexing_complete.set()
 
     def expect_indexing(self) -> None:
         """Signal that new files are about to be opened and async indexing should be awaited.
@@ -518,8 +556,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             """
             token = str(params.get("token", ""))
             log.debug(f"TypeScript LSP workDoneProgress/create: token={token!r}")
-            self._active_progress_tokens.add(token)
-            self._indexing_complete.clear()
+            self._on_progress_begin(token)
             return {}
 
         def progress_handler(params: dict) -> None:
@@ -535,8 +572,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             if kind == "begin":
                 title = value.get("title", "")
                 log.info(f"TypeScript LSP progress [{token}]: started - {title}")
-                self._active_progress_tokens.add(token)
-                self._indexing_complete.clear()
+                self._on_progress_begin(token)
             elif kind == "report":
                 pct = value.get("percentage")
                 msg = value.get("message", "")
@@ -545,9 +581,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             elif kind == "end":
                 msg = value.get("message", "")
                 log.info(f"TypeScript LSP progress [{token}]: ended - {msg}")
-                self._active_progress_tokens.discard(token)
-                if not self._active_progress_tokens:
-                    self._indexing_complete.set()
+                self._on_progress_end(token)
 
         self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
