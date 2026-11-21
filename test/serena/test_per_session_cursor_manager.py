@@ -80,7 +80,7 @@ def _bind_session(agent: SerenaAgent, session_key: int, project: Project) -> Ite
     :param project: project to register as that session's active project.
     """
     token = _SESSION_KEY_VAR.set(session_key)
-    agent._active_projects_by_session[session_key] = project
+    agent._session_state.run(lambda: agent._set_session_slot(session_key, project))
     try:
         yield
     finally:
@@ -94,7 +94,7 @@ class TestPerSessionCursorManagerRouting:
         """When ``_SESSION_KEY_VAR`` is unset, ``get_cursor_manager`` reads/writes the legacy slot."""
         # arrange a non-session caller (CLI/dashboard) with a project on the legacy slot
         project = _project_stub("/tmp/proj_legacy")
-        agent._legacy_active_project = project
+        agent._session_state.run(lambda: agent._set_legacy_slot(project))
 
         # act
         mgr = agent.get_cursor_manager()
@@ -152,8 +152,8 @@ class TestPerSessionCursorManagerRouting:
         # therefore touch only session A's slot.
         token = _SESSION_KEY_VAR.set(10)
         try:
-            agent._active_projects_by_session[10] = project_a2
-            agent._cursor_managers_by_session.pop(10, None)  # what _activate_project does in this path
+            agent._session_state.run(lambda: agent._set_session_slot(10, project_a2))
+            agent._session_state.run(lambda: agent._set_session_cursor_manager(10, None))  # what _activate_project does in this path
         finally:
             _SESSION_KEY_VAR.reset(token)
 
@@ -176,7 +176,7 @@ class TestPerSessionCursorManagerRouting:
             mgr_initial = agent.get_cursor_manager()
             # simulate a project switch that left the slot populated (e.g. via a code path that did
             # not go through _activate_project's invalidation — defence in depth)
-            agent._active_projects_by_session[42] = project_switched
+            agent._session_state.run(lambda: agent._set_session_slot(42, project_switched))
             mgr_after = agent.get_cursor_manager()
 
         assert mgr_after is not mgr_initial
@@ -208,7 +208,7 @@ class TestPerSessionCursorManagerShutdown:
             agent.get_cursor_manager()
         with _bind_session(agent, session_key=2, project=project_b):
             agent.get_cursor_manager()
-        agent._legacy_active_project = project_legacy
+        agent._session_state.run(lambda: agent._set_legacy_slot(project_legacy))
         agent.get_cursor_manager()
 
         assert len(agent._cursor_managers_by_session) == 2
@@ -216,8 +216,8 @@ class TestPerSessionCursorManagerShutdown:
 
         # exercise just the cursor-manager teardown half of on_shutdown so this test does not depend
         # on language servers, dashboard, etc.
-        agent._cursor_managers_by_session.clear()
-        agent._legacy_cursor_manager = None
+        agent._session_state.run(lambda: [agent._set_session_cursor_manager(key, None) for key in [1, 2]])
+        agent._session_state.run(lambda: agent._set_legacy_cursor_manager(None))
 
         assert agent._cursor_managers_by_session == {}
         assert agent._legacy_cursor_manager is None

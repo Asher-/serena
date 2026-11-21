@@ -55,7 +55,7 @@ class TestSessionFinalizerEviction:
         project = _project_stub("p1")
 
         agent._register_session_finalizer(session, session_key)
-        agent._active_projects_by_session[session_key] = project
+        agent._session_state.run(lambda: agent._set_session_slot(session_key, project))
 
         # invariants while the session is alive
         assert agent._active_projects_by_session[session_key] is project
@@ -76,7 +76,7 @@ class TestSessionFinalizerEviction:
         cursor_mgr = MagicMock(name="cursor_manager")
 
         agent._register_session_finalizer(session, session_key)
-        agent._cursor_managers_by_session[session_key] = cursor_mgr
+        agent._session_state.run(lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
 
         del session
         gc.collect()
@@ -92,8 +92,8 @@ class TestSessionFinalizerEviction:
         cursor_mgr = MagicMock(name="cursor_manager")
 
         agent._register_session_finalizer(session, session_key)
-        agent._active_projects_by_session[session_key] = project
-        agent._cursor_managers_by_session[session_key] = cursor_mgr
+        agent._session_state.run(lambda: agent._set_session_slot(session_key, project))
+        agent._session_state.run(lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
 
         del session
         gc.collect()
@@ -122,8 +122,8 @@ class TestSessionFinalizerEviction:
 
         agent._register_session_finalizer(session_a, key_a)
         agent._register_session_finalizer(session_b, key_b)
-        agent._active_projects_by_session[key_a] = project_a
-        agent._active_projects_by_session[key_b] = project_b
+        agent._session_state.run(lambda: agent._set_session_slot(key_a, project_a))
+        agent._session_state.run(lambda: agent._set_session_slot(key_b, project_b))
 
         del session_a
         gc.collect()
@@ -143,7 +143,7 @@ class TestSessionFinalizerEviction:
         first = _FakeSession()
         first_key = id(first)
         agent._register_session_finalizer(first, first_key)
-        agent._active_projects_by_session[first_key] = _project_stub("first")
+        agent._session_state.run(lambda: agent._set_session_slot(first_key, _project_stub("first")))
 
         del first
         gc.collect()

@@ -156,7 +156,7 @@ class TestTier2SurvivesTransportGC:
 
         # simulate the tier-2 tool dispatch having stamped the per-session
         # active project slot
-        agent._active_projects_by_session[cc_session_id] = project
+        agent._session_state.run(lambda: agent._set_session_slot(cc_session_id, project))
 
         # tier 2 must NOT have registered an mcp_ctx finalizer.
         assert cc_session_id not in agent._session_finalizers, (
@@ -199,7 +199,7 @@ class TestTier3GCEvictionStillWorks:
         # build a tier-3-style key path: id(mcp_session) as the session_key
         mcp_session = _FakeSession()
         session_key = id(mcp_session)
-        agent._active_projects_by_session[session_key] = MagicMock()
+        agent._session_state.run(lambda: agent._set_session_slot(session_key, MagicMock()))
         agent._register_session_finalizer(mcp_session, session_key)
         assert session_key in agent._session_finalizers, (
             "tier-3 must continue to register a weakref.finalize"

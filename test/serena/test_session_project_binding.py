@@ -148,7 +148,7 @@ class TestCallRunsAgainstProjectHeldWhenItStarts:
         root_x.mkdir()
         root_a.mkdir()
         project_x, project_a = _project_at(root_x, "project-X"), _project_at(root_a, "project-A")
-        agent._active_projects_by_session[session] = project_x
+        agent._session_state.run(lambda: agent._set_session_slot(session, project_x))
         gate = _Gate.closed()
         activation = _active(_GatedActivationTool(agent, project_a, gate), monkeypatch)
         write = _active(_RelativeWriteTool(agent), monkeypatch)

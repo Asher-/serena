@@ -143,7 +143,7 @@ class TestPerSessionActiveProject:
         regression.
         """
         project = _project_stub("guard")
-        agent._active_projects_by_session[42] = project
+        agent._session_state.run(lambda: agent._set_session_slot(42, project))
 
         observed: list[Project | None] = []
 
@@ -217,7 +217,7 @@ class TestPerSessionActiveProject:
         confusion the design forbids.
         """
         sibling_project = _project_stub("sibling-client-project")
-        agent._legacy_active_project = sibling_project
+        agent._session_state.run(lambda: agent._set_legacy_slot(sibling_project))
 
         ctx = contextvars.copy_context()
 
@@ -263,7 +263,7 @@ class TestPerSessionActiveProject:
         project_b = _project_stub("client-b-project")
         # set the legacy slot to a recognisable third value; if it ever leaks through, the test fails
         sibling = _project_stub("legacy-sibling-leak")
-        agent._legacy_active_project = sibling
+        agent._session_state.run(lambda: agent._set_legacy_slot(sibling))
 
         observations_a: list[Project | None] = []
         observations_b: list[Project | None] = []
@@ -308,8 +308,8 @@ class TestShutdownAcrossSessions:
         project_b = _project_stub("b")
         project_legacy = _project_stub("legacy")
 
-        agent._active_projects_by_session = {1: project_a, 2: project_b}
-        agent._legacy_active_project = project_legacy
+        agent._session_state.run(lambda: [agent._set_session_slot(key, project) for key, project in {1: project_a, 2: project_b}.items()])
+        agent._session_state.run(lambda: agent._set_legacy_slot(project_legacy))
 
         agent.on_shutdown(timeout=0.1)
 
@@ -324,8 +324,8 @@ class TestShutdownAcrossSessions:
         shared = _project_stub("shared")
         unique = _project_stub("unique")
 
-        agent._active_projects_by_session = {1: shared, 2: shared, 3: unique}
-        agent._legacy_active_project = shared  # same project_root as the per-session entries
+        agent._session_state.run(lambda: [agent._set_session_slot(key, project) for key, project in {1: shared, 2: shared, 3: unique}.items()])
+        agent._session_state.run(lambda: agent._set_legacy_slot(shared))  # same project_root as the per-session entries
 
         agent.on_shutdown(timeout=0.1)
 

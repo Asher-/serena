@@ -311,7 +311,7 @@ def _project(root: Path, agent: SerenaAgent) -> Project:
 def _bind_project(agent: SerenaAgent, session_id: str, root: Path) -> Project:
     """Binds a project over the root as the active project of the session, as an activation by that session does."""
     project = _project(root, agent)
-    agent._active_projects_by_session[session_id] = project
+    agent._session_state.run(lambda: agent._set_session_slot(session_id, project))
     return project
 
 
