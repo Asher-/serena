@@ -1773,15 +1773,19 @@ class SerenaAgent:
         :param session_key: the key of the calling session
         :return: the call's hold, on the project the session holds, or on none if it holds none
         """
-        held_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
-        call_hold = _CallHold(held_project)
 
-        # the call in flight, published before the check for a stop under way, which publishes the stop before its check
-        # for calls in flight (see _LanguageServerIdleStop._stop), so that one of the two sees the other
-        self._projects_held_by_calls[id(call_hold)] = call_hold
+        # the session's project read, the call published as in flight, and the hold counted in one change on the owner
+        # thread, so that no release decision falls between the read and the count; the call is published before the
+        # check for a stop under way, which publishes the stop before its check for calls in flight (see
+        # _LanguageServerIdleStop._stop), so that one of the two sees the other
+        def pin() -> _CallHold:
+            held_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
+            pinned = _CallHold(held_project)
+            self._projects_held_by_calls[id(pinned)] = pinned
+            self._hold(held_project)
+            return pinned
 
-        # the count of the hold, which every later release decision on the owner thread sees
-        self._session_state.post(lambda: self._hold(held_project))
+        call_hold = self._session_state.run(pin)
 
         if call_hold.project is not None:
             self._language_server_idle_stop.wait_for_stop(call_hold.project)

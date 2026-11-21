@@ -76,13 +76,14 @@ class SerenaAgnoAgentProvider:
         elected = cls._creations.setdefault(SerenaAgnoAgentProvider, created)
         if elected is not created:
             elected.wait()
-            if cls._agent is None:
-                raise RuntimeError("The creation of the Serena agent failed")
-            return cls._agent
+            return cls.get_agent(model)
 
-        # create the agent
+        # create the agent; a creation that fails withdraws the election, so that a later caller creates anew
         try:
             cls._agent = cls._create_agent(model)
+        except BaseException:
+            del cls._creations[SerenaAgnoAgentProvider]
+            raise
         finally:
             created.set()
         return cls._agent

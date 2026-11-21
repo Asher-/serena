@@ -1133,12 +1133,17 @@ class LanguageServerRegistry:
         elected = cls._constructions.setdefault(LanguageServerRegistry, constructed)
         if elected is not constructed:
             elected.wait()
-            return cls._instance
+            return cls.get_instance()
 
-        # construct the singleton, which registration entry points already reach during discovery
+        # construct the singleton, which registration entry points already reach during discovery; a construction that
+        # fails withdraws the election, so that a later caller constructs anew
         try:
             cls._instance = cls(True)
             cls._discover_language_server_registrations_from_entry_points()
+        except BaseException:
+            if cls._instance is None:
+                del cls._constructions[LanguageServerRegistry]
+            raise
         finally:
             constructed.set()
         return cls._instance
