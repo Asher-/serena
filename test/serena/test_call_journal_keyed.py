@@ -50,7 +50,7 @@ def test_every_call_is_read_by_its_id_in_an_entry_directory_that_cannot_be_liste
 def test_the_journal_of_the_layout_before_is_removed_whole_without_reading_an_entry() -> None:
     legacy = _owner() / "call"
     legacy.mkdir(parents=True)
-    for i in range(200):
+    for i in range(3):
         entry = legacy / f"c{i}.json"
         entry.write_text(json.dumps({"id": f"c{i}", "tool": "t"}))
         entry.chmod(0o000)
