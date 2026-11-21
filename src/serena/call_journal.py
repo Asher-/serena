@@ -9,12 +9,10 @@ on any other port (:func:`daemon_owner`).
 
 import json
 import os
-import queue
 import shutil
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable
-from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,6 +26,7 @@ from mcp.types import CallToolRequestParams, CallToolResult, TextContent
 
 from solidlsp.util import supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.serial_executor import SerialExecutor
 
 CALL_ID_HEADER = "X-Brain-Call-Id"
 """The header in which the hop before a server names a call."""
@@ -231,16 +230,6 @@ class _Tenancy:
             return _Instance(0, "")
 
 
-@dataclass(frozen=True)
-class _Operation:
-    """A change to the journal, run on the owner thread of the call it changes, and the future its outcome is delivered to."""
-
-    run: Callable[[], Any]
-    """the change, returning its outcome."""
-    outcome: Future
-    """the future the change's outcome, or its failure, is delivered to."""
-
-
 class _Owner:
     """
     The owner of the calls of a journal keyed to it: a thread that runs the changes to those calls one after another, in
@@ -256,37 +245,14 @@ class _Owner:
         self.released: dict[str, int] = {}
         """the calls of this owner the instance still answers after it closed the journal, each with its signal's write end."""
 
-        self._operations: queue.SimpleQueue[_Operation] = queue.SimpleQueue()
-        threading.Thread(target=self._own, name=name, daemon=True).start()
-
-    def _own(self) -> None:
-        """
-        Runs the changes to this owner's calls, one after another, for as long as the process runs.
-        """
-        while True:
-            operation = self._operations.get()
-            if not operation.outcome.set_running_or_notify_cancel():
-                continue
-            try:
-                operation.outcome.set_result(operation.run())
-            except BaseException as e:
-                operation.outcome.set_exception(e)
-
-    def post(self, run: Callable[[], Any]) -> Future:
-        """
-        :param run: a change to this owner's calls.
-        :return: the future its outcome is delivered to once the owner thread has run it.
-        """
-        outcome: Future = Future()
-        self._operations.put(_Operation(run, outcome))
-        return outcome
+        self._executor = SerialExecutor(name)
 
     def submit(self, run: Callable[[], Any]) -> Any:
         """
         :param run: a change to this owner's calls.
         :return: its outcome, once the owner thread has run it.
         """
-        return self.post(run).result()
+        return self._executor.run(run)
 
 
 class CallJournal:
@@ -333,9 +299,8 @@ class CallJournal:
         answers is answered as before, and a ``resume`` of it in the next instance waits for that answer.
         """
         # the signals of the calls still answered, each owner giving them to its own calls
-        releases = [owner.post(lambda owner=owner: self._release(owner)) for owner in self._owners]
-        for release in releases:
-            release.result()
+        for owner in self._owners:
+            owner.submit(lambda owner=owner: self._release(owner))
 
         self._tenancy.release()
 
