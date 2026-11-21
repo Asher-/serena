@@ -5,6 +5,7 @@ is gone, the notifications a client sends a server it started or adopted, and a 
 end on its terminate signal, or that is closed before it ever started.
 """
 
+import inspect
 import json
 import logging
 import os
@@ -83,6 +84,12 @@ def _in_frame(thread: threading.Thread, function: str, line: int | None = None) 
     return False
 
 
+def _watch_wait_line() -> int:
+    """:return: the line of a watcher's wait between its looks at the process it holds."""
+    lines, first = inspect.getsourcelines(Holdings._watch)
+    return next(first + index for index, text in enumerate(lines) if "time.sleep(" in text)
+
+
 def _await(condition: Any, what: str) -> None:
     deadline = time.monotonic() + 60
     while not condition():
@@ -141,7 +148,7 @@ def test_a_held_process_whose_record_is_discarded_is_taken_by_no_first_use_and_i
     monkeypatch.setattr(supervise, "WATCH_SECONDS", 2.0)
     holdings.hold(states, state)
     watcher = _watcher(state)
-    _await(lambda: _in_frame(watcher, "_watch", 254), "the watcher did not wait on the process")
+    _await(lambda: _in_frame(watcher, "_watch", _watch_wait_line()), "the watcher did not wait on the process")
 
     # the record discarded while the watcher waits, and the first use finding nothing to take
     process.release()
@@ -159,7 +166,7 @@ def test_a_held_process_that_ended_before_its_watcher_looked_again_is_taken_by_n
     holdings = Holdings()
     monkeypatch.setattr(supervise, "WATCH_SECONDS", 60.0)
     holdings.hold(states, state)
-    _await(lambda: _in_frame(_watcher(state), "_watch", 254), "the watcher did not wait on the process")
+    _await(lambda: _in_frame(_watcher(state), "_watch", _watch_wait_line()), "the watcher did not wait on the process")
 
     process.kill()
     process.wait()

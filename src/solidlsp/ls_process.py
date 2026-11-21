@@ -147,6 +147,11 @@ class Request(ToStringMixin):
         self._status = "pending"
         self._result_queue: Queue[Request.Result] = Queue()
 
+    @property
+    def method(self) -> str:
+        """The method the request calls."""
+        return self._method
+
     def _tostring_includes(self) -> list[str]:
         return ["_request_id", "_status", "_method"]
 
@@ -797,8 +802,8 @@ class StdioLanguageServer(LanguageServerInterface):
                     continue
                 body = self._read_bytes_from_process(self._process, self._process.stdout, num_bytes)
 
-                self._handle_body(body)
                 self._mark_consumed(consumed + num_bytes)
+                self._handle_body(body)
         except LanguageServerTerminatedException as e:
             exception = e
         except (BrokenPipeError, ConnectionResetError) as e:
@@ -813,7 +818,9 @@ class StdioLanguageServer(LanguageServerInterface):
             if exception is None:
                 exception = LanguageServerTerminatedException("Language server stdout read process terminated unexpectedly", self.ls_id)
             log.error(str(exception))
-            self._cancel_pending_requests(exception)
+
+            # after every response read before the end, which the owner thread delivers
+            self._owner.post(lambda: self._cancel_pending_requests(exception))
 
     def _read_ls_process_stderr(self) -> None:
         """
@@ -859,12 +866,24 @@ class StdioLanguageServer(LanguageServerInterface):
         if method == "initialize" and params is not None:
             params = {**params, "processId": None}
 
-        result = super().send_request(method, params)
+        return super().send_request(method, params)
 
-        if method == "initialize" and self._state is not None:
-            self._owner.post(lambda: self._keep_initialize_result(result))
+    def _response_handler(self, response: StringDict) -> None:
+        """
+        Delivers a response to its caller on the owner thread, after the save of the offset past it, so that a caller has
+        its answer only once a next instance would read on from beyond it. A server's answer to initialize is saved in
+        its state before it is delivered.
 
-        return result
+        :param response: the response.
+        """
+
+        def deliver() -> None:
+            request = self._pending_requests.get(response["id"])
+            if request is not None and request.method == "initialize" and "result" in response and "error" not in response:
+                self._keep_initialize_result(response["result"])
+            super(StdioLanguageServer, self)._response_handler(response)
+
+        self._owner.post(deliver)
 
     def _keep_initialize_result(self, result: PayloadLike) -> None:
         if self._state is not None:
