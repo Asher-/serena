@@ -233,7 +233,7 @@ class _Tenancy:
 
 @dataclass(frozen=True)
 class _Operation:
-    """A change to the journal, run on the journal's owner thread, and the future its outcome is delivered to."""
+    """A change to the journal, run on the owner thread of the call it changes, and the future its outcome is delivered to."""
 
     run: Callable[[], Any]
     """the change, returning its outcome."""
@@ -241,12 +241,64 @@ class _Operation:
     """the future the change's outcome, or its failure, is delivered to."""
 
 
+class _Owner:
+    """
+    The owner of the calls of a journal keyed to it: a thread that runs the changes to those calls one after another, in
+    the order they are asked for, and the state of those calls, changed on that thread alone.
+    """
+
+    def __init__(self, name: str) -> None:
+        """
+        :param name: the name of the owner thread.
+        """
+        self.open: dict[str, threading.Event] = {}
+        """the calls of this owner the instance answers, each with the event set when it is answered."""
+        self.released: dict[str, int] = {}
+        """the calls of this owner the instance still answers after it closed the journal, each with its signal's write end."""
+
+        self._operations: queue.SimpleQueue[_Operation] = queue.SimpleQueue()
+        threading.Thread(target=self._own, name=name, daemon=True).start()
+
+    def _own(self) -> None:
+        """
+        Runs the changes to this owner's calls, one after another, for as long as the process runs.
+        """
+        while True:
+            operation = self._operations.get()
+            if not operation.outcome.set_running_or_notify_cancel():
+                continue
+            try:
+                operation.outcome.set_result(operation.run())
+            except BaseException as e:
+                operation.outcome.set_exception(e)
+
+    def post(self, run: Callable[[], Any]) -> Future:
+        """
+        :param run: a change to this owner's calls.
+        :return: the future its outcome is delivered to once the owner thread has run it.
+        """
+        outcome: Future = Future()
+        self._operations.put(_Operation(run, outcome))
+        return outcome
+
+    def submit(self, run: Callable[[], Any]) -> Any:
+        """
+        :param run: a change to this owner's calls.
+        :return: its outcome, once the owner thread has run it.
+        """
+        return self.post(run).result()
+
+
 class CallJournal:
     """
     The calls this instance and the ones before it received, opened under the tenancy that admits one live instance. Every
-    change to the journal runs on the journal's owner thread, one after another in the order they are asked for; a call's
-    entry is read by its id on any thread, since each entry is replaced whole.
+    change to a call runs on the owner its call id is keyed to, after the changes to that owner's calls asked for before
+    it, so that a change waits on no call of another owner; a call's entry is read by its id on any thread, since each
+    entry is replaced whole.
     """
+
+    _OWNERS = 8
+    """the number of owners the calls are keyed to."""
 
     def __init__(self) -> None:
         """
@@ -272,43 +324,27 @@ class CallJournal:
             shutil.rmtree(removing)
         self._directory.mkdir(exist_ok=True)
 
-        # the calls this instance answers, each with the event set when it is answered, and the calls it still answers
-        # after it closed the journal, each with its signal's write end; both changed on the owner thread alone
-        self._open: dict[str, threading.Event] = {}
-        self._released: dict[str, int] = {}
-
-        # the owner thread
-        self._operations: queue.SimpleQueue[_Operation] = queue.SimpleQueue()
-        threading.Thread(target=self._own, name="call-journal", daemon=True).start()
+        # the owners of the calls
+        self._owners = tuple(_Owner(f"call-journal-{i}") for i in range(self._OWNERS))
 
     def close(self) -> None:
         """
         Ends this instance's tenancy, after which another instance may open the journal. A call this instance still
         answers is answered as before, and a ``resume`` of it in the next instance waits for that answer.
         """
-        self._submit(self._release)
+        # the signals of the calls still answered, each owner giving them to its own calls
+        releases = [owner.post(lambda owner=owner: self._release(owner)) for owner in self._owners]
+        for release in releases:
+            release.result()
 
-    def _own(self) -> None:
-        """
-        Runs the journal's changes, one after another, for as long as the process runs.
-        """
-        while True:
-            operation = self._operations.get()
-            if not operation.outcome.set_running_or_notify_cancel():
-                continue
-            try:
-                operation.outcome.set_result(operation.run())
-            except BaseException as e:
-                operation.outcome.set_exception(e)
+        self._tenancy.release()
 
-    def _submit(self, run: Callable[[], Any]) -> Any:
+    def _owner(self, call_id: str) -> _Owner:
         """
-        :param run: a change to the journal.
-        :return: its outcome, once the owner thread has run it.
+        :param call_id: a call.
+        :return: the owner the call is keyed to.
         """
-        outcome: Future = Future()
-        self._operations.put(_Operation(run, outcome))
-        return outcome.result()
+        return self._owners[hash(call_id) % len(self._owners)]
 
     def _path(self, call_id: str) -> Path:
         if call_id != Path(call_id).name or not call_id:
@@ -344,22 +380,24 @@ class CallJournal:
             path = self._path(call_id)
             instance = {"pid": self._self.pid, "start": self._self.start}
             entry = {"id": call_id, "tool": tool, "arguments": arguments, "received": datetime.now(UTC).isoformat(), "instance": instance}
-            return self._submit(lambda: self._record(path, entry))
+            owner = self._owner(call_id)
+            return owner.submit(lambda: self._record(owner, path, entry))
 
-    def _record(self, path: Path, entry: dict[str, Any]) -> bool:
+    def _record(self, owner: _Owner, path: Path, entry: dict[str, Any]) -> bool:
         """
+        :param owner: the owner of the call.
         :param path: the call's entry.
         :param entry: the entry of the call received.
         :return: whether the call was recorded: the journal held no entry of its id.
         """
         call_id = entry["id"]
-        if call_id in self._open or path.exists():
+        if call_id in owner.open or path.exists():
             return False
-        self._open[call_id] = threading.Event()
+        owner.open[call_id] = threading.Event()
         try:
             self._write(entry)
         except BaseException:
-            del self._open[call_id]
+            del owner.open[call_id]
             raise
         return True
 
@@ -370,7 +408,8 @@ class CallJournal:
 
         :param call_id: the call.
         """
-        self._submit(lambda: self._open.setdefault(call_id, threading.Event()))
+        owner = self._owner(call_id)
+        owner.submit(lambda: owner.open.setdefault(call_id, threading.Event()))
 
     def finish(self, call_id: str, result: CallResult) -> None:
         """
@@ -381,10 +420,12 @@ class CallJournal:
         :param result: its answer.
         """
         with DescriptorExhaustion.watched("the call journal's record of a call's answer"):
-            self._submit(lambda: self._answer(call_id, result))
+            owner = self._owner(call_id)
+            owner.submit(lambda: self._answer(owner, call_id, result))
 
-    def _answer(self, call_id: str, result: CallResult) -> None:
+    def _answer(self, owner: _Owner, call_id: str, result: CallResult) -> None:
         """
+        :param owner: the owner of the call.
         :param call_id: the call.
         :param result: its answer, recorded unless the call holds one.
         """
@@ -396,29 +437,30 @@ class CallJournal:
             self._write(entry)
 
         # the resumes waiting in this instance, and those waiting in the instance after it
-        event = self._open.pop(call_id, None)
+        event = owner.open.pop(call_id, None)
         if event is not None:
             event.set()
-        writer = self._released.pop(call_id, None)
+        writer = owner.released.pop(call_id, None)
         if writer is not None:
             os.close(writer)
             self._signal(call_id).unlink(missing_ok=True)
 
-    def _release(self) -> None:
+    def _release(self, owner: _Owner) -> None:
         """
-        Ends the tenancy, after giving each call this instance still answers a signal that a ``resume`` of it in the next
-        instance waits on.
+        Gives each call of an owner this instance still answers a signal that a ``resume`` of it in the next instance
+        waits on.
+
+        :param owner: the owner of the calls.
         """
-        for call_id in self._open:
+        for call_id in owner.open:
             signal = self._signal(call_id)
             signal.unlink(missing_ok=True)
             os.mkfifo(signal)
             reader = os.open(signal, os.O_RDONLY | os.O_NONBLOCK)
             try:
-                self._released[call_id] = os.open(signal, os.O_WRONLY | os.O_NONBLOCK)
+                owner.released[call_id] = os.open(signal, os.O_WRONLY | os.O_NONBLOCK)
             finally:
                 os.close(reader)
-        self._tenancy.release()
 
     def resume(self, call_id: str) -> CallResult:
         """
@@ -430,9 +472,10 @@ class CallJournal:
         """
         with DescriptorExhaustion.watched("the call journal's record of a resumed call"):
             path = self._path(call_id)
+            owner = self._owner(call_id)
             while True:
                 # the call's work, waited for where it runs: in this instance, or in one that closed the journal
-                event = self._open.get(call_id)
+                event = owner.open.get(call_id)
                 if event is not None:
                     event.wait()
                 else:
@@ -445,7 +488,7 @@ class CallJournal:
                     raise NoCallError(call_id) from e
                 if entry.get("result"):
                     return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
-                lost = self._submit(lambda: self._lose(call_id))
+                lost = owner.submit(lambda: self._lose(owner, call_id))
                 if lost is not None:
                     return lost
 
@@ -466,14 +509,15 @@ class CallJournal:
         finally:
             os.close(reader)
 
-    def _lose(self, call_id: str) -> CallResult | None:
+    def _lose(self, owner: _Owner, call_id: str) -> CallResult | None:
         """
+        :param owner: the owner of the call.
         :param call_id: a call no live instance answers.
         :return: the call's answer: the one journaled, or else a failure naming the restart, journaled as its answer; None
             when this instance claimed the call meanwhile, so that its ``finish`` answers it.
         :raises NoCallError: when the journal holds no such call.
         """
-        if call_id in self._open:
+        if call_id in owner.open:
             return None
         try:
             entry = json.loads(self._path(call_id).read_text())
@@ -497,7 +541,7 @@ class CallJournal:
         :raises NoCallError: when the journal holds no such call.
         :raises UnansweredError: when the call has no answer yet; its entry is left as it is.
         """
-        self._submit(lambda: self._remove(call_id))
+        self._owner(call_id).submit(lambda: self._remove(call_id))
 
     def _remove(self, call_id: str) -> None:
         """
