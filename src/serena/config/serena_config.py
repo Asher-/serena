@@ -276,6 +276,13 @@ class _SerialWorker:
         cls._current._enqueue(_SerialJob(action, awaited=False))
 
     @classmethod
+    def is_worker_thread(cls) -> bool:
+        """
+        :return: whether the calling thread is the worker thread
+        """
+        return threading.current_thread() is cls._current._thread
+
+    @classmethod
     def _renew(cls) -> None:
         cls._current = _SerialWorker()
 
@@ -1094,6 +1101,43 @@ class RegisteredProject(ToStringMixin):
         return True
 
 
+class _RegistrationClaim:
+    """
+    The claim of one caller to register the project of a root, on which every other caller registering that root
+    at the same time waits for the outcome.
+    """
+
+    def __init__(self) -> None:
+        self._settled = threading.Event()
+        self._project: RegisteredProject | None = None
+        self._error: BaseException | None = None
+
+    def resolve(self, project: RegisteredProject) -> None:
+        """
+        :param project: the project registered at the root
+        """
+        self._project = project
+        self._settled.set()
+
+    def fail(self, error: BaseException) -> None:
+        """
+        :param error: the error the registration failed with
+        """
+        self._error = error
+        self._settled.set()
+
+    def await_project(self) -> RegisteredProject:
+        """
+        :return: the project registered at the root, once the claimant has registered it
+        :raises BaseException: the error the claimant's registration failed with
+        """
+        self._settled.wait()
+        if self._error is not None:
+            raise self._error
+        assert self._project is not None
+        return self._project
+
+
 class ProjectRegistry(Sequence[RegisteredProject]):
     """
     The projects registered in a Serena configuration, in the order of their registration, indexed by the identity
@@ -1109,8 +1153,49 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         # the key under which each resolved root was registered
         self._root_keys: dict[str, tuple[int, int] | str] = {}
         self._by_name: dict[str, dict[str, RegisteredProject]] = {}
+        # the registrations under way, by the key of their root
+        self._claims: dict[tuple[int, int] | str, _RegistrationClaim] = {}
         for project in projects:
             self._register(project)
+
+    def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
+        """
+        Returns the project registered at the directory the given path names, registering one there first if there is none.
+        Of the callers that find none at the same time, exactly one registers it, and every other one waits for it and
+        receives the same project; if that registration fails, they receive its error, and a later call registers anew.
+        The worker thread must not call this, as the registration it might wait for is applied by the worker thread.
+
+        :param root: the resolved project root
+        :param register: the registration of the project, which registers it in this registry and returns the project
+            registered at the root
+        :return: the project registered at the root
+        """
+        if _SerialWorker.is_worker_thread():
+            raise RuntimeError("the configuration worker cannot wait for a registration it would itself apply")
+
+        key = self._root_key(root)
+        registered = self._by_root.get(key)
+        if registered is not None:
+            return registered
+
+        # the first caller to claim the root registers the project; every other caller awaits the claimant's outcome
+        claim = _RegistrationClaim()
+        claimed = self._claims.setdefault(key, claim)
+        if claimed is not claim:
+            return claimed.await_project()
+        try:
+            # a registration may have ended between the lookup and the claim
+            registered = self._by_root.get(key)
+            if registered is None:
+                registered = register()
+        except BaseException as e:
+            claim.fail(e)
+            raise
+        else:
+            claim.resolve(registered)
+            return registered
+        finally:
+            del self._claims[key]
 
     def register(self, project: RegisteredProject) -> RegisteredProject:
         """
@@ -1695,13 +1780,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :param asynchronous_autogen: whether to use asynchronous auto-generation for the project configuration
         :return: the project that was added
         """
-        from ..project import Project
-
-        project_root = Path(project_root).resolve()
-        if not project_root.exists():
-            raise FileNotFoundError(f"Error: Path does not exist: {project_root}")
-        if not project_root.is_dir():
-            raise FileNotFoundError(f"Error: Path is not a directory: {project_root}")
+        project_root = self._existing_directory(project_root)
 
         def refuse(already_registered_project: RegisteredProject) -> FileExistsError:
             return FileExistsError(
@@ -1712,23 +1791,63 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         if already_registered_project is not None:
             raise refuse(already_registered_project)
 
-        self.place_data_folder_outside_project(project_root)
-
-        autogen = ProjectConfigAutoGenerationMode.ASYNCHRONOUS if asynchronous_autogen else ProjectConfigAutoGenerationMode.SYNCHRONOUS
-        project_config = ProjectConfig.load(project_root, serena_config=self, autogen=autogen)
-
-        new_project = Project(
-            project_root=str(project_root),
-            project_config=project_config,
-            is_newly_created=True,
-            serena_config=self,
-        )
+        new_project = self._create_project(project_root, asynchronous_autogen)
         new_registered_project = RegisteredProject.from_project_instance(new_project)
         registered_project = self.add_registered_project(new_registered_project)
         if registered_project is not new_registered_project:
             raise refuse(registered_project)
 
         return new_project
+
+    def get_or_register_project_from_path(self, project_root: Path | str, asynchronous_autogen: bool = False) -> RegisteredProject:
+        """
+        Returns the project registered at the given path, adding one there first as :meth:`add_project_from_path` does if
+        there is none. Callers registering the same new path at the same time all receive the one project added.
+
+        :param project_root: the path to the project
+        :param asynchronous_autogen: whether to use asynchronous auto-generation for the project configuration
+        :return: the project registered at the path
+        """
+        project_root = self._existing_directory(project_root)
+        return self.projects.get_or_register(
+            project_root,
+            lambda: self.add_registered_project(
+                RegisteredProject.from_project_instance(self._create_project(project_root, asynchronous_autogen))
+            ),
+        )
+
+    @staticmethod
+    def _existing_directory(path: Path | str) -> Path:
+        """
+        :param path: a path that must name an existing directory
+        :return: the resolved path
+        """
+        resolved = Path(path).resolve()
+        if not resolved.exists():
+            raise FileNotFoundError(f"Error: Path does not exist: {resolved}")
+        if not resolved.is_dir():
+            raise FileNotFoundError(f"Error: Path is not a directory: {resolved}")
+        return resolved
+
+    def _create_project(self, project_root: Path, asynchronous_autogen: bool) -> "Project":
+        """
+        :param project_root: the resolved root of the project
+        :param asynchronous_autogen: whether to use asynchronous auto-generation for the project configuration
+        :return: a newly created project at the root, whose configuration is auto-generated if it does not exist
+        """
+        from ..project import Project
+
+        self.place_data_folder_outside_project(project_root)
+
+        autogen = ProjectConfigAutoGenerationMode.ASYNCHRONOUS if asynchronous_autogen else ProjectConfigAutoGenerationMode.SYNCHRONOUS
+        project_config = ProjectConfig.load(project_root, serena_config=self, autogen=autogen)
+
+        return Project(
+            project_root=str(project_root),
+            project_config=project_config,
+            is_newly_created=True,
+            serena_config=self,
+        )
 
     def remove_project(self, project_name: str) -> None:
         # remove the first project registered with the desired name

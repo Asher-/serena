@@ -1,8 +1,11 @@
 """
 The project registry of Serena's configuration: a lookup costs the same however many projects are registered,
-and saves made at the same time each reach the configuration file.
+saves made at the same time each reach the configuration file, and registrations of one new root made at the same
+time register it once.
 """
 
+import contextvars
+import logging
 import os
 import statistics
 import threading
@@ -12,13 +15,53 @@ from pathlib import Path
 
 import pytest
 
+from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig, SerenaPaths
+from serena.ls_manager import LanguageServerManager
+from serena.project import Project
 from serena.util.yaml import load_yaml
+from test.serena.test_project_instance_reload import _ManagerFactory, _Sessions
 
 _LOOKUPS = 100
 _SMALL_REGISTRY = 1
 _LARGE_REGISTRY = 250
 _SAVING_THREADS = 5
+_REGISTERING_THREADS = 8
+
+
+def _new_project_root(directory: Path) -> Path:
+    """
+    :return: the resolved root of a new directory holding a Python module and no project configuration
+    """
+    directory.mkdir()
+    (directory / "module.py").write_text("x = 1\n")
+    return directory.resolve()
+
+
+def _run_at_once(calls: list[Callable[[], object]]) -> tuple[list[object], list[BaseException]]:
+    """
+    Runs the given calls on threads of their own, released together.
+
+    :return: the results of the calls that returned and the errors of those that raised
+    """
+    results: list[object] = []
+    errors: list[BaseException] = []
+    all_ready = threading.Barrier(len(calls), timeout=30)
+
+    def run(call: Callable[[], object]) -> None:
+        all_ready.wait()
+        try:
+            results.append(call())
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(call,)) for call in calls]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    return results, errors
 
 
 def _registered_config(directory: Path, count: int) -> tuple[SerenaConfig, Path]:
@@ -102,3 +145,47 @@ def test_saves_made_at_the_same_time_each_reach_the_configuration_file(work_dir:
     assert errors == []
     on_file = {str(Path(root).resolve()) for root in load_yaml(str(home / SerenaConfig.CONFIG_FILE))["projects"]}
     assert on_file == {str(root.resolve()) for root in roots}
+
+
+def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = work_dir / "home"
+    home.mkdir()
+    monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(home))
+    config = SerenaConfig.from_config_file()
+    root = _new_project_root(work_dir / "fresh")
+
+    registered, errors = _run_at_once([lambda: config.get_or_register_project_from_path(root)] * _REGISTERING_THREADS)
+
+    assert errors == []
+    assert len(registered) == _REGISTERING_THREADS
+    assert all(project is registered[0] for project in registered)
+    assert [str(project.project_root) for project in config.projects] == [str(root)]
+    listed = [str(Path(listed_root).resolve()) for listed_root in load_yaml(str(home / SerenaConfig.CONFIG_FILE))["projects"]]
+    assert listed == [str(root)]
+
+
+def test_activations_of_one_new_path_made_at_the_same_time_both_succeed_with_one_project(
+    work_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(_ManagerFactory().build))
+    agent = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    agent.record_tool_usage = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    root = _new_project_root(work_dir / "fresh")
+    sessions = _Sessions(agent)
+
+    def activate(session: str) -> Callable[[], Project | None]:
+        def activate_and_report() -> Project | None:
+            _PIPE_SESSION_ID_VAR.set(None)
+            sessions.activate(session, root)
+            return sessions.held(session)
+
+        return lambda: contextvars.copy_context().run(activate_and_report)
+
+    try:
+        held, errors = _run_at_once([activate("cc-session-1"), activate("cc-session-2")])
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+    assert errors == []
+    assert len(held) == 2 and held[0] is not None and held[0] is held[1]
+    assert [str(project.project_root) for project in agent.serena_config.projects] == [str(root)]

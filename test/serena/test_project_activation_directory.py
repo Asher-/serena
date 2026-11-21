@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from serena.agent import SerenaAgent
-from serena.config.serena_config import SerenaConfig, SerenaPaths
+from serena.config.serena_config import RegisteredProject, SerenaConfig, SerenaPaths
 from serena.tools.config_tools import ActivateProjectTool
 from serena.tools.cursor_tools import CursorGrepTool, CursorOverviewTool, CursorStartTool
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
@@ -217,8 +217,9 @@ def test_loading_a_registered_directory_whose_data_folder_is_gone_writes_nothing
 
     # the next instance of the project is loaded from its registration
     registered = next(project for project in agent.serena_config.projects if Path(project.project_root).resolve() == plain.resolve())
-    registered._project_instance = None
-    registered.get_project_instance(agent.serena_config)
+    RegisteredProject(project_root=registered.project_root, project_config=registered.project_config).get_project_instance(
+        agent.serena_config
+    )
 
     assert home_folder.is_dir()
     assert _files_under(plain) == files_before
