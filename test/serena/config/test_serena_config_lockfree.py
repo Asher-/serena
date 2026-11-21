@@ -3,6 +3,7 @@ The project registry of Serena's configuration: a lookup costs the same however 
 and saves made at the same time each reach the configuration file.
 """
 
+import os
 import statistics
 import threading
 import time
@@ -57,6 +58,18 @@ def test_a_lookup_takes_no_longer_with_many_registered_projects_than_with_one(wo
     large = _median_seconds(lambda: large_config.get_registered_project(large_key))
 
     assert large < 3 * small + 20e-6, f"a lookup among {_LARGE_REGISTRY} projects took {large:.2e}s, among one {small:.2e}s"
+
+
+def test_a_lookup_by_a_case_variant_of_the_root_finds_the_project_exactly_when_the_filesystem_names_the_same_directory(
+    work_dir: Path,
+) -> None:
+    config, root = _registered_config(work_dir / "CaseProbe", _SMALL_REGISTRY)
+    variant = root.parent / root.name.swapcase()
+    names_same_directory = os.path.exists(variant) and os.path.samefile(root, variant)
+
+    found = config.get_registered_project(str(variant))
+
+    assert (found is not None and found.project_root == root.resolve()) == names_same_directory
 
 
 def test_saves_made_at_the_same_time_each_reach_the_configuration_file(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

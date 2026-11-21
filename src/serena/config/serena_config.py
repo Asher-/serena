@@ -1058,15 +1058,18 @@ class RegisteredProject(ToStringMixin):
 
 class ProjectRegistry(Sequence[RegisteredProject]):
     """
-    The projects registered in a Serena configuration, in the order of their registration, indexed by resolved root
-    and by name. A lookup reads an index directly; every change is applied by the serial worker.
+    The projects registered in a Serena configuration, in the order of their registration, indexed by the identity
+    of their root directory taken at registration and by name. A lookup reads an index directly; every change is applied
+    by the serial worker.
     """
 
     def __init__(self, projects: Iterable[RegisteredProject] = ()) -> None:
         """
         :param projects: the projects to register initially
         """
-        self._by_root: dict[str, RegisteredProject] = {}
+        self._by_root: dict[tuple[int, int] | str, RegisteredProject] = {}
+        # the key under which each resolved root was registered
+        self._root_keys: dict[str, tuple[int, int] | str] = {}
         self._by_name: dict[str, dict[str, RegisteredProject]] = {}
         for project in projects:
             self._register(project)
@@ -1088,9 +1091,9 @@ class ProjectRegistry(Sequence[RegisteredProject]):
     def find_by_root(self, root: str | Path) -> RegisteredProject | None:
         """
         :param root: a path to a project root
-        :return: the project registered at the root after resolution, None if there is none
+        :return: the project registered at the directory the path names, None if there is none
         """
-        return self._by_root.get(str(Path(root).resolve()))
+        return self._by_root.get(self._root_key(Path(root).resolve()))
 
     def find_by_name(self, name: str) -> list[RegisteredProject]:
         """
@@ -1103,7 +1106,7 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         """
         :return: the resolved roots of the registered projects
         """
-        return set(self._by_root)
+        return set(self._root_keys)
 
     def append(self, project: RegisteredProject) -> None:
         self.register(project)
@@ -1134,21 +1137,38 @@ class ProjectRegistry(Sequence[RegisteredProject]):
     def __repr__(self) -> str:
         return repr(list(self))
 
+    @staticmethod
+    def _root_key(resolved_root: Path) -> tuple[int, int] | str:
+        """
+        :param resolved_root: a resolved path
+        :return: the identity of the directory the path names, which :func:`os.path.samefile` compares (device and inode),
+            or, for a path that names nothing on disk, the path itself
+        """
+        try:
+            stat_result = os.stat(resolved_root)
+        except OSError:
+            return str(resolved_root)
+        return stat_result.st_dev, stat_result.st_ino
+
     def _register(self, project: RegisteredProject) -> RegisteredProject:
         root = str(project.project_root)
-        registered = self._by_root.get(root)
+        key = self._root_key(project.project_root)
+        registered = self._by_root.get(key)
         if registered is not None:
             return registered
-        self._by_root[root] = project
+        self._by_root[key] = project
+        self._root_keys[root] = key
         self._by_name.setdefault(project.project_name, {})[root] = project
         project._registries.append(self)
         return project
 
     def _unregister(self, project: RegisteredProject) -> bool:
         root = str(project.project_root)
-        if self._by_root.get(root) is not project:
+        key = self._root_keys.get(root)
+        if key is None or self._by_root.get(key) is not project:
             return False
-        del self._by_root[root]
+        del self._by_root[key]
+        del self._root_keys[root]
         self._unindex_name(project, project.project_name)
         project._registries.remove(self)
         return True
