@@ -5,6 +5,7 @@ The Serena Model Context Protocol (MCP) Server
 
 import dataclasses
 import hashlib
+import itertools
 import os
 import re
 import shutil
@@ -811,6 +812,10 @@ class _ProjectInstanceSlot:
         self.replaced = replaced
         self._instance = instance
         self._error: BaseException | None = None
+        self._claims = itertools.count(1 if instance is not None else 0)
+        """
+        the claims of the build, numbered in the order they are made; the claim numbered 0 claims it
+        """
         self._claimed = instance is not None
         self._settled = threading.Event()
         if instance is not None:
@@ -832,7 +837,7 @@ class _ProjectInstanceSlot:
         :param build: the factory of the instance from the configuration and the instance it replaces
         :return: the instance, built by this call if no other call claimed the build
         """
-        if not self._settled.is_set() and _SerialWorker.run(self._claim):
+        if not self._settled.is_set() and self._claim():
             try:
                 self._instance = build(self.project_config, self.replaced)
             except BaseException as e:
@@ -854,7 +859,11 @@ class _ProjectInstanceSlot:
             self._settled.wait()
 
     def _claim(self) -> bool:
-        if self._claimed:
+        """
+        :return: whether this call claims the build; of concurrent calls exactly one does, elected by the single
+            atomic step of numbering its claim
+        """
+        if next(self._claims) != 0:
             return False
         self._claimed = True
         return True

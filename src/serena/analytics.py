@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections import defaultdict
-from copy import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -132,8 +130,11 @@ class ToolUsageStats:
     def __init__(self, token_count_estimator: RegisteredTokenCountEstimator = RegisteredTokenCountEstimator.TIKTOKEN_GPT4O):
         self._token_count_estimator = token_count_estimator.load_estimator()
         self._token_estimator_name = token_count_estimator.value
-        # the statistics, accessed only by the owner thread, which executes the submitted operations
-        self._tool_stats: dict[str, ToolUsageStats.Entry] = defaultdict(ToolUsageStats.Entry)
+        self._tool_stats: dict[str, ToolUsageStats.Entry] = {}
+        """
+        the statistics of each tool; changed only by :attr:`_owner`, each change replacing one immutable entry, so that a
+        read takes them as they stand without waiting on it
+        """
         self._owner = SerialExecutor("tool-usage-stats")
 
     @property
@@ -143,36 +144,47 @@ class ToolUsageStats:
         """
         return self._token_estimator_name
 
-    @dataclass(kw_only=True)
+    @dataclass(kw_only=True, frozen=True)
     class Entry:
         num_times_called: int = 0
         input_tokens: int = 0
         output_tokens: int = 0
 
-        def update_on_call(self, input_tokens: int, output_tokens: int) -> None:
+        def after_call(self, input_tokens: int, output_tokens: int) -> "ToolUsageStats.Entry":
             """
-            Update the entry with the number of tokens used for a single call.
+            :return: the entry updated with the number of tokens used for a single call
             """
-            self.num_times_called += 1
-            self.input_tokens += input_tokens
-            self.output_tokens += output_tokens
+            return replace(
+                self,
+                num_times_called=self.num_times_called + 1,
+                input_tokens=self.input_tokens + input_tokens,
+                output_tokens=self.output_tokens + output_tokens,
+            )
 
     def _estimate_token_count(self, text: str) -> int:
         return self._token_count_estimator.estimate_token_count(text)
 
     def get_stats(self, tool_name: str) -> ToolUsageStats.Entry:
         """
-        Get (a copy of) the current usage statistics for a specific tool.
+        Get the current usage statistics for a specific tool, which reflect every recording that has returned.
         """
-        return self._owner.run(lambda: copy(self._tool_stats[tool_name]))
+        return self._tool_stats.get(tool_name, ToolUsageStats.Entry())
 
     def record_tool_usage(self, tool_name: str, input_str: str, output_str: str) -> None:
+        """
+        Records a call of a tool, returning once the statistics reflect it.
+        """
         input_tokens = self._estimate_token_count(input_str)
         output_tokens = self._estimate_token_count(output_str)
-        self._owner.post(lambda: self._tool_stats[tool_name].update_on_call(input_tokens, output_tokens))
+
+        def record() -> None:
+            self._tool_stats[tool_name] = self._tool_stats.get(tool_name, ToolUsageStats.Entry()).after_call(input_tokens, output_tokens)
+
+        self._owner.run(record)
 
     def get_tool_stats_dict(self) -> dict[str, dict[str, int]]:
-        return self._owner.run(lambda: {name: asdict(entry) for name, entry in self._tool_stats.items()})
+        # the entries as they stand, taken in one step, so that no recording changes the mapping while it is read
+        return {name: asdict(entry) for name, entry in dict(self._tool_stats).items()}
 
     def clear(self) -> None:
         self._owner.run(self._tool_stats.clear)
