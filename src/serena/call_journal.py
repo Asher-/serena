@@ -1,17 +1,20 @@
 """
 Serena's journal of the calls it serves: one file per call under ``<root>/<owner>/call``, keyed by the call id the hop
 before serena sends in X-Brain-Call-Id, so that the instance after a restart answers ``brain/resume`` for a call an ended
-instance received. The journal holds an exclusive lock on ``<root>/<owner>/instance.lock`` until it is closed or its
-process ends, and refuses to open while another live instance holds that lock. The owner is ``serena`` for the daemon on
-:data:`DEFAULT_PORT` and for a serena listening on no port, and ``serena-<port>`` for a serena listening on any other port
-(:func:`daemon_owner`).
+instance received. The journal is held by the one instance ``<root>/<owner>/instance.json`` names until it is closed or
+its process ends, and refuses to open while another live instance holds it (:class:`_Tenancy`). The owner is ``serena``
+for the daemon on :data:`DEFAULT_PORT` and for a serena listening on no port, and ``serena-<port>`` for a serena listening
+on any other port (:func:`daemon_owner`).
 """
 
-import fcntl
 import json
+import os
+import queue
 import shutil
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -50,9 +53,6 @@ The call id of the journaled ``tools/call`` whose work is running, set by :class
 runs. It is :data:`solidlsp.util.supervise.CALL_ID` itself.
 """
 
-_POLL_SECONDS = 0.05
-"""How long a ``resume`` of a call another live instance received waits before it reads the call's entry again."""
-
 Receive = Callable[[], Awaitable[dict[str, Any]]]
 """An ASGI application's receive channel."""
 
@@ -82,7 +82,7 @@ class UnansweredError(Exception):
 
 
 class JournalHeldError(Exception):
-    """Another live instance holds the journal's lock."""
+    """Another live instance holds the journal."""
 
 
 @dataclass(frozen=True)
@@ -132,25 +132,134 @@ class _Instance:
             return False
 
 
+class _Tenancy:
+    """
+    An instance's tenancy of a journal. ``<owner>/instance.json`` names the one instance that holds the journal. An
+    instance takes a journal no instance holds by creating that file; it takes over from a holder that ended by being the
+    first to create ``<owner>/instance.<pid>-<start>.next`` for that holder, and then naming itself in ``instance.json``; a
+    successor that ended before naming itself is taken over from the same way. Each file is created whole under its final
+    name by a hard link, which fails when the name exists, so of instances taking the journal at once exactly one takes it.
+    """
+
+    def __init__(self, owner: Path, instance: _Instance) -> None:
+        """
+        :param owner: the directory of the journal's owner.
+        :param instance: the instance taking the journal.
+        """
+        self._owner = owner
+        self._instance = instance
+        self._holder = owner / "instance.json"
+
+    def take(self) -> None:
+        """
+        Makes this instance the journal's holder.
+
+        :raises JournalHeldError: when another live instance holds the journal, or this instance holds it already.
+        """
+        descriptor, name = tempfile.mkstemp(dir=self._owner, suffix=".tmp")
+        named = Path(name)
+        try:
+            with os.fdopen(descriptor, "w") as file:
+                json.dump({"instance": {"pid": self._instance.pid, "start": self._instance.start}}, file)
+
+            # each attempt that fails was overtaken by another instance's change to the tenancy, which the next one reads
+            while not self._took(named):
+                continue
+        finally:
+            named.unlink(missing_ok=True)
+
+    def release(self) -> None:
+        """
+        Ends this instance's tenancy, after which another instance may take the journal.
+        """
+        if self._read(self._holder) == self._instance:
+            self._holder.unlink(missing_ok=True)
+
+    def _took(self, named: Path) -> bool:
+        """
+        :param named: a file naming this instance.
+        :return: whether this instance took the journal; False when another instance changed the tenancy meanwhile.
+        :raises JournalHeldError: when a live instance holds the journal.
+        """
+        # the journal, held by none, taken by naming this instance its holder
+        try:
+            os.link(named, self._holder)
+            return True
+        except FileExistsError:
+            pass
+
+        # the holder, and the successors that took over from it and ended before naming themselves its holder
+        holder = self._read(self._holder)
+        if holder is None:
+            return False
+        chain: list[Path] = []
+        current = holder
+        while True:
+            if current.alive():
+                raise JournalHeldError(f"another live instance of serena holds {self._holder}, so the calls under it are that instance's")
+            successor = self._owner / f"instance.{current.pid}-{current.start}.next"
+            chain.append(successor)
+            try:
+                os.link(named, successor)
+                break
+            except FileExistsError:
+                following = self._read(successor)
+            if following is None:
+                return False
+            current = following
+
+        # the takeover, made only while the holder read is still the one named, so that no later holder is displaced
+        if self._read(self._holder) != holder:
+            chain[-1].unlink(missing_ok=True)
+            return False
+        os.replace(named, self._holder)
+        for successor in chain:
+            successor.unlink(missing_ok=True)
+        return True
+
+    @staticmethod
+    def _read(path: Path) -> _Instance | None:
+        """
+        :param path: a file naming an instance.
+        :return: the instance it names, or None when there is no such file.
+        """
+        try:
+            return _Instance.of(json.loads(path.read_text()))
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            return _Instance(0, "")
+
+
+@dataclass(frozen=True)
+class _Operation:
+    """A change to the journal, run on the journal's owner thread, and the future its outcome is delivered to."""
+
+    run: Callable[[], Any]
+    """the change, returning its outcome."""
+    outcome: Future
+    """the future the change's outcome, or its failure, is delivered to."""
+
+
 class CallJournal:
-    """The calls this instance and the ones before it received, opened under the lock that admits one live instance."""
+    """
+    The calls this instance and the ones before it received, opened under the tenancy that admits one live instance. Every
+    change to the journal runs on the journal's owner thread, one after another in the order they are asked for; a call's
+    entry is read by its id on any thread, since each entry is replaced whole.
+    """
 
     def __init__(self) -> None:
         """
-        :raises JournalHeldError: when another live instance holds the journal's lock.
+        :raises JournalHeldError: when another live instance holds the journal.
         """
         owner = supervise.restart_root() / supervise.OWNER
         owner.mkdir(parents=True, exist_ok=True)
         self._directory = owner / "entry"
+        self._self = _Instance.this()
 
-        # the instance lock, which the kernel releases when this process ends however it ends
-        lock_path = owner / "instance.lock"
-        self._lock_file = lock_path.open("a")
-        try:
-            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as e:
-            self._lock_file.close()
-            raise JournalHeldError(f"another live instance of serena holds {lock_path}, so the calls under it are that instance's") from e
+        # the tenancy, which ends with this process however it ends, since an ended holder is taken over from
+        self._tenancy = _Tenancy(owner, self._self)
+        self._tenancy.take()
 
         # the journal of the layout before entry/, removed whole by its known path, reading no entry in it; a removal an
         # earlier instance began and did not end is finished the same way
@@ -163,21 +272,56 @@ class CallJournal:
             shutil.rmtree(removing)
         self._directory.mkdir(exist_ok=True)
 
-        self._lock = threading.Lock()
-        self._finished = threading.Condition(self._lock)
-        self._open: set[str] = set()
-        self._self = _Instance.this()
+        # the calls this instance answers, each with the event set when it is answered, and the calls it still answers
+        # after it closed the journal, each with its signal's write end; both changed on the owner thread alone
+        self._open: dict[str, threading.Event] = {}
+        self._released: dict[str, int] = {}
+
+        # the owner thread
+        self._operations: queue.SimpleQueue[_Operation] = queue.SimpleQueue()
+        threading.Thread(target=self._own, name="call-journal", daemon=True).start()
 
     def close(self) -> None:
         """
-        Releases the journal's lock, after which another instance may open the journal.
+        Ends this instance's tenancy, after which another instance may open the journal. A call this instance still
+        answers is answered as before, and a ``resume`` of it in the next instance waits for that answer.
         """
-        self._lock_file.close()
+        self._submit(self._release)
+
+    def _own(self) -> None:
+        """
+        Runs the journal's changes, one after another, for as long as the process runs.
+        """
+        while True:
+            operation = self._operations.get()
+            if not operation.outcome.set_running_or_notify_cancel():
+                continue
+            try:
+                operation.outcome.set_result(operation.run())
+            except BaseException as e:
+                operation.outcome.set_exception(e)
+
+    def _submit(self, run: Callable[[], Any]) -> Any:
+        """
+        :param run: a change to the journal.
+        :return: its outcome, once the owner thread has run it.
+        """
+        outcome: Future = Future()
+        self._operations.put(_Operation(run, outcome))
+        return outcome.result()
 
     def _path(self, call_id: str) -> Path:
         if call_id != Path(call_id).name or not call_id:
             raise NoCallError(call_id)
         return self._directory / f"{call_id}.json"
+
+    def _signal(self, call_id: str) -> Path:
+        """
+        :param call_id: a call.
+        :return: the named pipe whose write end an instance that closed the journal while answering the call holds open
+            until it answers the call or ends.
+        """
+        return self._directory / f"{call_id}.fifo"
 
     def _write(self, entry: dict[str, Any]) -> None:
         path = self._path(entry["id"])
@@ -196,16 +340,28 @@ class CallJournal:
         :return: whether the call was recorded, and so is to be run.
         :raises NoCallError: when the call id cannot name an entry of the journal.
         """
-        with self._lock, DescriptorExhaustion.watched("the call journal's record of a received call"):
+        with DescriptorExhaustion.watched("the call journal's record of a received call"):
             path = self._path(call_id)
-            if call_id in self._open or path.exists():
-                return False
             instance = {"pid": self._self.pid, "start": self._self.start}
-            self._write(
-                {"id": call_id, "tool": tool, "arguments": arguments, "received": datetime.now(UTC).isoformat(), "instance": instance}
-            )
-            self._open.add(call_id)
-            return True
+            entry = {"id": call_id, "tool": tool, "arguments": arguments, "received": datetime.now(UTC).isoformat(), "instance": instance}
+            return self._submit(lambda: self._record(path, entry))
+
+    def _record(self, path: Path, entry: dict[str, Any]) -> bool:
+        """
+        :param path: the call's entry.
+        :param entry: the entry of the call received.
+        :return: whether the call was recorded: the journal held no entry of its id.
+        """
+        call_id = entry["id"]
+        if call_id in self._open or path.exists():
+            return False
+        self._open[call_id] = threading.Event()
+        try:
+            self._write(entry)
+        except BaseException:
+            del self._open[call_id]
+            raise
+        return True
 
     def claim(self, call_id: str) -> None:
         """
@@ -214,8 +370,7 @@ class CallJournal:
 
         :param call_id: the call.
         """
-        with self._lock:
-            self._open.add(call_id)
+        self._submit(lambda: self._open.setdefault(call_id, threading.Event()))
 
     def finish(self, call_id: str, result: CallResult) -> None:
         """
@@ -225,14 +380,45 @@ class CallJournal:
         :param call_id: the call.
         :param result: its answer.
         """
-        with self._lock, DescriptorExhaustion.watched("the call journal's record of a call's answer"):
-            entry = json.loads(self._path(call_id).read_text())
-            if "result" not in entry:
-                entry["result"] = {"text": result.text, "is_error": result.is_error}
-                entry["finished"] = datetime.now(UTC).isoformat()
-                self._write(entry)
-            self._open.discard(call_id)
-            self._finished.notify_all()
+        with DescriptorExhaustion.watched("the call journal's record of a call's answer"):
+            self._submit(lambda: self._answer(call_id, result))
+
+    def _answer(self, call_id: str, result: CallResult) -> None:
+        """
+        :param call_id: the call.
+        :param result: its answer, recorded unless the call holds one.
+        """
+        # the answer
+        entry = json.loads(self._path(call_id).read_text())
+        if "result" not in entry:
+            entry["result"] = {"text": result.text, "is_error": result.is_error}
+            entry["finished"] = datetime.now(UTC).isoformat()
+            self._write(entry)
+
+        # the resumes waiting in this instance, and those waiting in the instance after it
+        event = self._open.pop(call_id, None)
+        if event is not None:
+            event.set()
+        writer = self._released.pop(call_id, None)
+        if writer is not None:
+            os.close(writer)
+            self._signal(call_id).unlink(missing_ok=True)
+
+    def _release(self) -> None:
+        """
+        Ends the tenancy, after giving each call this instance still answers a signal that a ``resume`` of it in the next
+        instance waits on.
+        """
+        for call_id in self._open:
+            signal = self._signal(call_id)
+            signal.unlink(missing_ok=True)
+            os.mkfifo(signal)
+            reader = os.open(signal, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                self._released[call_id] = os.open(signal, os.O_WRONLY | os.O_NONBLOCK)
+            finally:
+                os.close(reader)
+        self._tenancy.release()
 
     def resume(self, call_id: str) -> CallResult:
         """
@@ -242,29 +428,65 @@ class CallJournal:
             restart, journaled as the call's answer.
         :raises NoCallError: when the journal holds no such call.
         """
-        with self._lock, DescriptorExhaustion.watched("the call journal's record of a resumed call"):
+        with DescriptorExhaustion.watched("the call journal's record of a resumed call"):
+            path = self._path(call_id)
             while True:
+                # the call's work, waited for where it runs: in this instance, or in one that closed the journal
+                event = self._open.get(call_id)
+                if event is not None:
+                    event.wait()
+                else:
+                    self._await_signal(call_id)
+
+                # the answer, or else, for work that ran only in an instance that is gone, the restart
                 try:
-                    entry = json.loads(self._path(call_id).read_text())
+                    entry = json.loads(path.read_text())
                 except FileNotFoundError as e:
                     raise NoCallError(call_id) from e
                 if entry.get("result"):
                     return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
-                if call_id in self._open:
-                    self._finished.wait()
-                    continue
-                holder = _Instance.of(entry)
-                if holder != self._self and holder.alive():
-                    self._finished.wait(_POLL_SECONDS)
-                    continue
-                break
+                lost = self._submit(lambda: self._lose(call_id))
+                if lost is not None:
+                    return lost
 
-            # the call's work ran only in an instance that is gone, so nothing will answer it
-            text = f"Error: serena restarted while call {call_id} ({entry.get('tool', '')}) ran; its work was lost"
-            entry["result"] = {"text": text, "is_error": True}
-            entry["finished"] = datetime.now(UTC).isoformat()
-            self._write(entry)
-            return CallResult(text, True)
+    def _await_signal(self, call_id: str) -> None:
+        """
+        Returns once no instance holds the write end of the call's signal open: at once when there is no signal, and
+        otherwise when the instance holding it answers the call or ends.
+
+        :param call_id: the call.
+        """
+        try:
+            reader = os.open(self._signal(call_id), os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return
+        try:
+            os.set_blocking(reader, True)
+            os.read(reader, 1)
+        finally:
+            os.close(reader)
+
+    def _lose(self, call_id: str) -> CallResult | None:
+        """
+        :param call_id: a call no live instance answers.
+        :return: the call's answer: the one journaled, or else a failure naming the restart, journaled as its answer; None
+            when this instance claimed the call meanwhile, so that its ``finish`` answers it.
+        :raises NoCallError: when the journal holds no such call.
+        """
+        if call_id in self._open:
+            return None
+        try:
+            entry = json.loads(self._path(call_id).read_text())
+        except FileNotFoundError as e:
+            raise NoCallError(call_id) from e
+        if entry.get("result"):
+            return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
+        text = f"Error: serena restarted while call {call_id} ({entry.get('tool', '')}) ran; its work was lost"
+        entry["result"] = {"text": text, "is_error": True}
+        entry["finished"] = datetime.now(UTC).isoformat()
+        self._write(entry)
+        self._signal(call_id).unlink(missing_ok=True)
+        return CallResult(text, True)
 
     def retire(self, call_id: str) -> None:
         """
@@ -275,15 +497,22 @@ class CallJournal:
         :raises NoCallError: when the journal holds no such call.
         :raises UnansweredError: when the call has no answer yet; its entry is left as it is.
         """
-        with self._lock:
-            path = self._path(call_id)
-            try:
-                entry = json.loads(path.read_text())
-            except FileNotFoundError as e:
-                raise NoCallError(call_id) from e
-            if "result" not in entry:
-                raise UnansweredError(call_id)
-            path.unlink(missing_ok=True)
+        self._submit(lambda: self._remove(call_id))
+
+    def _remove(self, call_id: str) -> None:
+        """
+        :param call_id: an answered call, whose entry is removed.
+        :raises NoCallError: when the journal holds no such call.
+        :raises UnansweredError: when the call has no answer yet.
+        """
+        path = self._path(call_id)
+        try:
+            entry = json.loads(path.read_text())
+        except FileNotFoundError as e:
+            raise NoCallError(call_id) from e
+        if "result" not in entry:
+            raise UnansweredError(call_id)
+        path.unlink(missing_ok=True)
 
 
 class JournaledCallHandler:

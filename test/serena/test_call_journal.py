@@ -32,25 +32,6 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-class _Waits(threading.Condition):
-    """A journal's condition that records the first time a ``resume`` waits on it."""
-
-    def __init__(self, lock: Any) -> None:
-        super().__init__(lock)
-        self.waiting = threading.Event()
-
-    def wait(self, timeout: float | None = None) -> bool:
-        self.waiting.set()
-        return super().wait(timeout)
-
-
-def _watched(journal: CallJournal) -> _Waits:
-    """:return: the condition the journal's resumes now wait on, which records that one waits."""
-    waits = _Waits(journal._lock)
-    journal._finished = waits
-    return waits
-
-
 class _Resume(threading.Thread):
     """A ``resume`` of a call, run on a thread of its own."""
 
@@ -64,10 +45,10 @@ class _Resume(threading.Thread):
         self.answers.append(self._journal.resume(self._call_id))
 
 
-def _await_wait(waits: _Waits, resume: threading.Thread) -> None:
-    """Returns once the resume waits on the journal's condition, or has returned without waiting."""
-    while not waits.waiting.is_set() and resume.is_alive():
-        waits.waiting.wait(0.01)
+def _await_wait(resume: threading.Thread) -> None:
+    """Gives the resume time to answer, and asserts it has not: it waits for the call's answer."""
+    resume.join(timeout=0.1)
+    assert resume.is_alive(), "the resume answered before the call it resumes was answered"
 
 
 _HOLDER = textwrap.dedent(
@@ -152,10 +133,9 @@ def test_a_call_that_holds_an_answer_keeps_it_when_a_process_of_the_call_finishe
 def test_a_call_in_flight_in_this_instance_is_answered_when_it_finishes() -> None:
     journal = CallJournal()
     journal.receive("call-1", "find_symbol", {})
-    waits = _watched(journal)
     resume = _Resume(journal, "call-1")
     resume.start()
-    _await_wait(waits, resume)
+    _await_wait(resume)
 
     journal.finish("call-1", CallResult("found"))
     resume.join()
@@ -196,10 +176,9 @@ def test_a_call_an_instance_claims_is_answered_once_that_instance_finishes_it() 
     journal = CallJournal()
 
     journal.claim("call-1")
-    waits = _watched(journal)
     resume = _Resume(journal, "call-1")
     resume.start()
-    _await_wait(waits, resume)
+    _await_wait(resume)
     journal.finish("call-1", CallResult("found"))
     resume.join()
 
@@ -226,11 +205,9 @@ def test_resume_of_a_call_another_live_instance_received_waits_for_its_answer() 
     holder = _Holder("release")
     try:
         journal = CallJournal()
-        waits = _watched(journal)
         resume = _Resume(journal, "held")
         resume.start()
-        _await_wait(waits, resume)
-        assert waits.waiting.is_set(), f"resume answered {resume.answers} while the instance that received the call ran"
+        _await_wait(resume)
 
         holder.go_on()
         resume.join()
@@ -496,7 +473,6 @@ def test_a_repeated_call_id_is_answered_with_the_journaled_answer_and_run_once(t
 
 def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_runs_once(tools: _Tools) -> None:
     journal = CallJournal()
-    waits = _watched(journal)
     with _serve(journal, tools) as client:
         server = _Server(client)
         first = _Call(server, "call-1", request_id=7, text="first")
@@ -506,8 +482,7 @@ def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_run
         # the repeat, sent while the first runs, waiting on the journal or run a second time
         repeated = _Call(server, "call-1", request_id=8, text="repeated")
         repeated.start()
-        while not waits.waiting.is_set() and tools.runs < 2:
-            waits.waiting.wait(0.01)
+        repeated.join(timeout=0.1)
 
         tools.release.set()
         first.join()
