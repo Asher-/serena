@@ -3,6 +3,7 @@ Descriptor exhaustion is recognised anywhere in a failure's chain and answered o
 """
 
 import errno
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -83,6 +84,22 @@ def test_a_failure_whose_chain_loops_back_on_itself_is_judged_without_looping() 
 def test_the_first_exhaustion_reported_calls_the_responder_and_later_ones_do_not(responder: _CountingResponder) -> None:
     DescriptorExhaustion.report(OSError(errno.EMFILE, "Too many open files"), "a site")
     DescriptorExhaustion.report(OSError(errno.ENFILE, "Too many open files in system"), "another site")
+
+    assert responder.calls == 1
+
+
+def test_of_exhaustions_reported_by_many_threads_at_once_only_one_calls_the_responder(responder: _CountingResponder) -> None:
+    start = threading.Barrier(16)
+
+    def report() -> None:
+        start.wait()
+        DescriptorExhaustion.report(OSError(errno.EMFILE, "Too many open files"), "a site")
+
+    reporters = [threading.Thread(target=report) for _ in range(16)]
+    for reporter in reporters:
+        reporter.start()
+    for reporter in reporters:
+        reporter.join(5)
 
     assert responder.calls == 1
 

@@ -4,7 +4,6 @@ The process's response to running out of file descriptors.
 
 import errno
 import logging
-import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -29,9 +28,30 @@ class DescriptorExhaustion:
             Ends the process, which can no longer do its work.
             """
 
-    _lock: ClassVar[threading.Lock] = threading.Lock()
-    _responder: ClassVar["DescriptorExhaustion.Responder | None"] = None
-    _responded: ClassVar[bool] = False
+    class _Installation:
+        """A responder as installed: armed until the first exhaustion reported after its installation claims it, or until it is removed."""
+
+        def __init__(self, responder: "DescriptorExhaustion.Responder") -> None:
+            """
+            :param responder: the responder
+            """
+            self.responder = responder
+            self._armed = [responder]
+
+        def claim(self) -> "DescriptorExhaustion.Responder | None":
+            """
+            :return: the responder for the one caller that claims it first, and None for every other caller and once disarmed
+            """
+            try:
+                return self._armed.pop()
+            except IndexError:
+                return None
+
+        def disarm(self) -> None:
+            """Leaves the responder for no caller to claim."""
+            self._armed.clear()
+
+    _installation: ClassVar["DescriptorExhaustion._Installation | None"] = None
 
     @classmethod
     def install(cls, responder: "DescriptorExhaustion.Responder") -> None:
@@ -41,9 +61,7 @@ class DescriptorExhaustion:
 
         :param responder: the responder
         """
-        with cls._lock:
-            cls._responder = responder
-            cls._responded = False
+        cls._installation = cls._Installation(responder)
 
     @classmethod
     def uninstall(cls, responder: "DescriptorExhaustion.Responder") -> None:
@@ -52,9 +70,9 @@ class DescriptorExhaustion:
 
         :param responder: the responder
         """
-        with cls._lock:
-            if cls._responder is responder:
-                cls._responder = None
+        installation = cls._installation
+        if installation is not None and installation.responder is responder:
+            installation.disarm()
 
     @staticmethod
     def is_exhaustion(exception: BaseException) -> bool:
@@ -92,11 +110,9 @@ class DescriptorExhaustion:
             return
         log.critical("Serena ran out of file descriptors in %s: %s", site, exception, exc_info=exception)
 
-        # the responder, called once and outside the lock, since ending the process may meet exhaustion again
-        with cls._lock:
-            responder = None if cls._responded else cls._responder
-            if responder is not None:
-                cls._responded = True
+        # the responder, called by the one report that claims it
+        installation = cls._installation
+        responder = installation.claim() if installation is not None else None
         if responder is not None:
             responder.respond()
 

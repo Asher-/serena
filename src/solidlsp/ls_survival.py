@@ -217,16 +217,15 @@ class Holdings:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._held: dict[str, list[KeptState]] = {}
+        self._held: dict[str, dict[str, KeptState]] = {}
+        """the held states of each command's key, by the record each names"""
 
     def hold(self, states: KeptStates[S], state: S) -> None:
         """
         :param states: the state files of the process's command.
         :param state: the process's state, which names this instance.
         """
-        with self._lock:
-            self._held.setdefault(states.key, []).append(state)
+        self._held.setdefault(states.key, {})[state.record] = state
         threading.Thread(target=self._watch, args=(states, state), name=f"held-{Path(state.record).stem}", daemon=True).start()
 
     def take(self, states: KeptStates[S]) -> S | None:
@@ -235,11 +234,11 @@ class Holdings:
         :return: the state of a live process of that command this instance holds, now the caller's, or None. A held
             process found ended has its outcome consumed.
         """
+        held = self._held.get(states.key, {})
         while True:
-            with self._lock:
-                held = self._held.get(states.key)
-                state = held.pop(0) if held else None
-            if state is None:
+            try:
+                _, state = held.popitem()
+            except KeyError:
                 return None
             record = Path(state.record)
             if record.exists() and not supervise.Record.load(record).outcome().ended:
@@ -260,18 +259,14 @@ class Holdings:
             time.sleep(supervise.WATCH_SECONDS)
 
         # its outcome consumed, as the instance that started it would have
-        with self._lock:
-            held = self._held.get(states.key, [])
-            if not any(entry is state for entry in held):
-                return
-            held.remove(state)
+        if self._held.get(states.key, {}).pop(state.record, None) is None:
+            return
         if record is not None:
             record.discard()
         states.remove(state)
 
     def _holds(self, states: KeptStates[S], state: S) -> bool:
-        with self._lock:
-            return any(entry is state for entry in self._held.get(states.key, []))
+        return state.record in self._held.get(states.key, {})
 
 
 HOLDINGS = Holdings()

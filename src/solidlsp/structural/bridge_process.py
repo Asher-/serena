@@ -6,12 +6,15 @@ outlives serena, so the next instance adopts a live one instead of starting anot
 (pg://brain/daemon/restart/cancellation).
 """
 
+import contextvars
 import json
 import logging
+import queue
 import struct
 import subprocess
+import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
@@ -69,10 +72,76 @@ class BridgeStates(KeptStates[BridgeState]):
         super().__init__(list(command))
 
 
+class _Exchange:
+    """A piece of a bridge's work, done on the bridge's own thread in the context of the caller that submitted it."""
+
+    def __init__(self, work: Callable[[], Any]) -> None:
+        """
+        :param work: the work.
+        """
+        self._work: Callable[[], Any] | None = work
+        self._context = contextvars.copy_context()
+        self._done = threading.Event()
+        self._result: Any = None
+        self._error: BaseException | None = None
+
+    def perform(self) -> None:
+        """Does the work, keeping what it returns or raises; the work is let go before its caller is woken."""
+        try:
+            assert self._work is not None
+            self._result = self._context.run(self._work)
+        except BaseException as error:
+            self._error = error
+        finally:
+            self._work = None
+            self._done.set()
+
+    def outcome(self) -> Any:
+        """
+        :return: what the work returned, once it is done.
+        :raises BaseException: what the work raised.
+        """
+        self._done.wait()
+        result, self._result = self._result, None
+        error, self._error = self._error, None
+        if error is not None:
+            raise error
+        return result
+
+
+class _Serial:
+    """
+    The one thread that does a bridge's work, a piece at a time in the order submitted. It holds a piece only while
+    doing it, so a bridge no caller holds can be collected.
+    """
+
+    def __init__(self) -> None:
+        self._exchanges: queue.SimpleQueue[_Exchange | None] = queue.SimpleQueue()
+        threading.Thread(target=self._serve, name="structural-bridge", daemon=True).start()
+
+    def run(self, work: Callable[[], Any]) -> Any:
+        """
+        :param work: the work.
+        :return: what the work returned.
+        :raises BaseException: what the work raised.
+        """
+        exchange = _Exchange(work)
+        self._exchanges.put(exchange)
+        return exchange.outcome()
+
+    def retire(self) -> None:
+        """Ends the thread once it has done the work submitted before."""
+        self._exchanges.put(None)
+
+    def _serve(self) -> None:
+        while (exchange := self._exchanges.get()) is not None:
+            exchange.perform()
+
+
 class StructuralBridge:
     """
-    One structural backend instance's bridge. It starts, or adopts, at the first call. Calls are serialized by a mutex
-    so concurrent callers do not interleave their frames.
+    One structural backend instance's bridge. It starts, or adopts, at the first call. Calls are done one at a time on
+    the bridge's own thread so concurrent callers do not interleave their frames.
     """
 
     def __init__(self, command: Sequence[str], language_key: str) -> None:
@@ -86,7 +155,7 @@ class StructuralBridge:
         self._process: supervise.Popen | None = None
         self._state: BridgeState | None = None
         self._consumed = 0
-        self._lock = threading.Lock()
+        self._serial = _Serial()
 
     def call(self, op: str, **payload: Any) -> dict[str, Any]:
         """
@@ -94,35 +163,47 @@ class StructuralBridge:
         :param payload: the operation's fields.
         :return: the decoded response.
         """
-        with self._lock:
-            process = self._ensure_started()
-            try:
-                self._send(process, {"op": op, **payload})
-                response = self._receive(process)
-            except OSError as exc:
-                stderr = process.stderr.read().decode("utf-8", errors="replace") if process.stderr else ""
-                raise ParseError(
-                    language_key=self._language_key,
-                    source_preview="",
-                    detail=f"bridge communication failed: {exc}; stderr:\n{stderr}",
-                ) from exc
-            self._reclaim(process)
-            return json.loads(response)
+        return self._serial.run(lambda: self._exchange(op, payload))
 
     def close(self) -> None:
         """Stops the bridge. Idempotent. Nothing here runs when a signal ends serena, so a restart stops no bridge."""
-        with self._lock:
-            process, self._process = self._process, None
-            state, self._state = self._state, None
-            if process is None or state is None:
-                return
-            self._stop(process, state)
+        # the interpreter's finalization runs no daemon thread, and leaves the bridge to no other caller
+        if sys.is_finalizing():
+            self._close()
+        else:
+            self._serial.run(self._close)
 
     def __del__(self) -> None:
         try:
             self.close()
         except Exception:
             pass
+        try:
+            self._serial.retire()
+        except Exception:
+            pass
+
+    def _exchange(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        process = self._ensure_started()
+        try:
+            self._send(process, {"op": op, **payload})
+            response = self._receive(process)
+        except OSError as exc:
+            stderr = process.stderr.read().decode("utf-8", errors="replace") if process.stderr else ""
+            raise ParseError(
+                language_key=self._language_key,
+                source_preview="",
+                detail=f"bridge communication failed: {exc}; stderr:\n{stderr}",
+            ) from exc
+        self._reclaim(process)
+        return json.loads(response)
+
+    def _close(self) -> None:
+        process, self._process = self._process, None
+        state, self._state = self._state, None
+        if process is None or state is None:
+            return
+        self._stop(process, state)
 
     def _ensure_started(self) -> supervise.Popen:
         # lazy start; replace a bridge that has ended
