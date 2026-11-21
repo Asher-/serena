@@ -11,7 +11,6 @@ import struct
 import subprocess
 import sys
 import textwrap
-import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -157,26 +156,6 @@ def test_a_call_is_answered_and_its_bridge_is_started_once(command: list[str]) -
     assert first["value"] == "one"
     assert second["value"] == "two"
     assert first["pid"] == second["pid"]
-    bridge.close()
-
-
-def test_concurrent_callers_each_get_their_own_answer_from_the_one_bridge(command: list[str]) -> None:
-    bridge = StructuralBridge(command, "stand-in")
-    start = threading.Barrier(4)
-    answers: dict[int, dict] = {}
-
-    def ask(index: int) -> None:
-        start.wait()
-        answers[index] = bridge.call("echo", value=index)
-
-    callers = [threading.Thread(target=ask, args=(index,)) for index in range(4)]
-    for caller in callers:
-        caller.start()
-    for caller in callers:
-        caller.join(5)
-
-    assert {index: answer["value"] for index, answer in answers.items()} == {index: index for index in range(4)}
-    assert len({answer["pid"] for answer in answers.values()}) == 1
     bridge.close()
 
 

@@ -150,7 +150,6 @@ def test_a_held_process_whose_record_is_discarded_is_taken_by_no_first_use_and_i
 
     assert not watcher.is_alive()
     assert list(states.kind_directory().rglob("*.json")) == []
-    os.kill(process.pid, 9)
 
 
 def test_a_held_process_that_ended_before_its_watcher_looked_again_is_taken_by_no_first_use_and_its_record_discarded(

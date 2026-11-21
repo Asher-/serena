@@ -350,11 +350,11 @@ def records() -> list[Record]:
     """
     :return: every record serena holds whose outcome no instance has consumed, oldest first. Serena discards a record
         once it has consumed the outcome, so this is every record but one another server marked consumed. The records are
-        those the index of live records names, each read by its path; no directory is listed.
+        those the index of live records names, each read by its path.
     """
     owner = restart_root() / OWNER
     found = []
-    for identifier in sorted(_live_ids(owner)):
+    for identifier in LiveIndex(owner).ids():
         path = owner / "process" / f"{identifier}.json"
         try:
             fields = json.loads(path.read_text())
@@ -403,46 +403,50 @@ def _signal(record: Path, sig: int) -> None:
     subprocess.run([program(), "stop", "-signal", name, str(record)], check=False, stderr=subprocess.DEVNULL)
 
 
-def _live_index(owner: Path) -> Path:
+class LiveIndex:
     """
-    :param owner: an owner's directory under the restart root.
-    :return: the index of the owner's live records: the ids of its records whose outcome is unconsumed, as brain-supervise
-        keeps it.
+    The index of an owner's live records: the ids of its records whose outcome is unconsumed. Each id is an entry file of
+    its own, made empty by an exclusive create and removed by unlink, so concurrent writers never contend for one file.
+    The ids brain-supervise keeps in its legacy whole-file index, ``live/process.json``, are held too.
     """
-    return owner / "live" / "process.json"
 
+    def __init__(self, owner: Path) -> None:
+        """
+        :param owner: an owner's directory under the restart root.
+        """
+        self._entries = owner / "live" / "process"
+        self._legacy = owner / "live" / "process.json"
 
-def _live_ids(owner: Path) -> list[str]:
-    """
-    :param owner: an owner's directory under the restart root.
-    :return: the ids the index of the owner's live records holds; none when there is no index.
-    """
-    try:
-        return json.loads(_live_index(owner).read_text())
-    except FileNotFoundError:
-        return []
+    def enter(self, identifier: str) -> None:
+        """
+        :param identifier: the id of a record about to be written.
+        """
+        with DescriptorExhaustion.watched("the restart journal's index of live records"):
+            self._entries.mkdir(parents=True, exist_ok=True)
+            try:
+                os.close(os.open(self._entries / identifier, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            except FileExistsError:
+                pass
 
+    def forget(self, identifier: str) -> None:
+        """
+        :param identifier: the id of a removed record.
+        """
+        (self._entries / identifier).unlink(missing_ok=True)
 
-def _forget(owner: Path, identifier: str) -> None:
-    """
-    Takes the id of a removed record out of the index of its owner's live records, holding the index's lock while it reads
-    and replaces it, as every writer of the index does; the index is replaced whole by rename, so a reader needs no lock.
-
-    :param owner: an owner's directory under the restart root.
-    :param identifier: the removed record's id.
-    """
-    index = _live_index(owner)
-    with DescriptorExhaustion.watched("the restart journal's index of live records"):
-        index.parent.mkdir(parents=True, exist_ok=True)
-        with open(index.parent / "process.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            ids = _live_ids(owner)
-            if identifier not in ids:
-                return
-            kept = json.dumps([kept for kept in ids if kept != identifier], separators=(",", ":"))
-            with tempfile.NamedTemporaryFile("w", dir=index.parent, prefix=".process-", delete=False) as replacement:
-                replacement.write(kept)
-            os.replace(replacement.name, index)
+    def ids(self) -> list[str]:
+        """
+        :return: every id held, in order.
+        """
+        try:
+            entered = set(os.listdir(self._entries))
+        except FileNotFoundError:
+            entered = set()
+        try:
+            legacy = set(json.loads(self._legacy.read_text()))
+        except FileNotFoundError:
+            legacy = set()
+        return sorted(entered | legacy)
 
 
 def _discard(directory: Path, identifier: str) -> None:
@@ -452,7 +456,7 @@ def _discard(directory: Path, identifier: str) -> None:
     """
     for suffix in (".json", ".in", ".out", ".err"):
         (directory / f"{identifier}{suffix}").unlink(missing_ok=True)
-    _forget(directory.parent, identifier)
+    LiveIndex(directory.parent).forget(identifier)
 
 
 class _Growth:
@@ -676,6 +680,10 @@ class Popen:
             "env": None if env is None else [f"{key}={value}" for key, value in env.items()],
         }
 
+        # the id, entered into the index of live records before its record exists and forgotten when no process starts
+        index = LiveIndex(directory.parent)
+        index.enter(self.identifier)
+
         # the streams, each a path or a descriptor the supervisor hands on
         handed: list[int] = []
         try:
@@ -683,11 +691,16 @@ class Popen:
             self._place_output(spec, "stdout", stdout, handed)
             self._place_output(spec, "stderr", stderr, handed)
             report = self._start(spec, handed)
+        except BaseException:
+            index.forget(self.identifier)
+            raise
         finally:
             for fd in handed:
                 os.close(fd)
 
         # the supervisor's failure, as the OS error it met when it names one
+        if report.get("errno") or report.get("error"):
+            index.forget(self.identifier)
         if report.get("errno"):
             raise OSError(report["errno"], report["error"])
         if report.get("error"):

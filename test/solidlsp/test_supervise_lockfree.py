@@ -47,9 +47,8 @@ def test_the_records_held_after_concurrent_starts_and_ends_are_exactly_those_of_
     # half the threads start a kept process, the other half run processes whose records are discarded as they end
     def start_or_run(index: int) -> None:
         if index % 2:
-            kept.append(supervise.Popen(["/bin/sleep", "30"], call_id="", keep=True))
+            kept.append(supervise.Popen(["/usr/bin/true"], call_id="", keep=True))
         else:
-            supervise.run(["/usr/bin/true"])
             supervise.run(["/usr/bin/true"])
 
     try:

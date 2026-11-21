@@ -186,7 +186,7 @@ def test_a_discarded_record_leaves_the_live_index_and_the_others_stay(root: Path
 
     supervise.Record.load(root / supervise.OWNER / "process" / "discarded.json").discard()
 
-    assert _live(root) == ["kept"]
+    assert [record.path.stem for record in supervise.records()] == ["kept"]
     assert not (root / supervise.OWNER / "process" / "discarded.json").exists()
 
 
