@@ -124,7 +124,8 @@ class LanguageServerManager:
         self._language_server_factory = language_server_factory
         self._file_change_notifier = LanguageServerFileChangeNotifier(project, self) if project is not None else None
         self._unavailable_languages: dict[LanguageServerIdLike, BaseException] = dict(unavailable_languages or {})
-        self._slot_changes = SerialExecutor("LanguageServerSlotChanges")
+        self._slot_owners: dict[LanguageServerIdLike, SerialExecutor] = {}
+        """the owner thread of each language's slot changes (see :meth:`_slot_owner`)"""
 
     @property
     def _default_language_server(self) -> SolidLanguageServer:
@@ -227,16 +228,32 @@ class LanguageServerManager:
     def _ensure_functional_ls(self, ls: SolidLanguageServer) -> SolidLanguageServer:
         if ls.is_running():
             return ls
-        return self._await_slot_change(lambda done: self._begin_replacement_unless_replaced(ls, done))
+        return self._await_slot_change(ls.ls_id, lambda done: self._begin_replacement_unless_replaced(ls, done))
 
-    def _await_slot_change(self, begin: "Callable[[Future[T]], None]") -> T:
+    def _slot_owner(self, ls_id: LanguageServerIdLike) -> SerialExecutor:
         """
-        Submits a slot change and waits for its outcome. Slot changes are begun on the owner thread of slot changes one
-        at a time; the start or stop of a server a change needs runs on a thread of its own, and the next change begins
-        once the change has ended (see :meth:`SerialExecutor.hold_while`).
+        :param ls_id: a language
+        :return: the owner thread of the changes of the language's slot, made on the first change; of concurrent first
+            changes, the one whose owner a single setdefault keeps makes it, and the others retire theirs
+        """
+        owner = self._slot_owners.get(ls_id)
+        if owner is None:
+            candidate = SerialExecutor(f"LanguageServerSlotChanges:{ls_id.get_key()}")
+            owner = self._slot_owners.setdefault(ls_id, candidate)
+            if owner is not candidate:
+                candidate.retire()
+        return owner
 
-        :param begin: begins the change on the owner thread of slot changes, and sets the outcome it is given once the
-            change has ended
+    def _await_slot_change(self, ls_id: LanguageServerIdLike, begin: "Callable[[Future[T]], None]") -> T:
+        """
+        Submits a change of a language's slot and waits for its outcome. The changes of one slot are begun on the slot's
+        owner thread one at a time; the start or stop of a server a change needs runs on a thread of its own, and the
+        slot's next change begins once the change has ended (see :meth:`SerialExecutor.hold_while`). The changes of
+        other slots wait on none of them.
+
+        :param ls_id: the language whose slot the change changes
+        :param begin: begins the change on the slot's owner thread, and sets the outcome it is given once the change has
+            ended
         :return: the outcome of the change
         :raises BaseException: what the change raised
         """
@@ -249,7 +266,7 @@ class LanguageServerManager:
                 if not done.done():
                     done.set_exception(e)
 
-        self._slot_changes.post(begin_guarded)
+        self._slot_owner(ls_id).post(begin_guarded)
         return done.result()
 
     def _begin_replacement_unless_replaced(self, ls: SolidLanguageServer, done: "Future[SolidLanguageServer]") -> None:
@@ -298,7 +315,7 @@ class LanguageServerManager:
             except BaseException as e:
                 done.set_exception(e)
 
-        self._slot_changes.hold_while(f"StartLS:{ls_id.get_key()}", lambda: self._create_and_start_language_server(ls_id), started)
+        self._slot_owner(ls_id).hold_while(f"StartLS:{ls_id.get_key()}", lambda: self._create_and_start_language_server(ls_id), started)
 
     def _install(
         self,
@@ -339,7 +356,7 @@ class LanguageServerManager:
             else:
                 done.set_result(kept)
 
-        self._slot_changes.hold_while(f"StopLS:{ls_id.get_key()}", not_kept.stop, stopped)
+        self._slot_owner(ls_id).hold_while(f"StopLS:{ls_id.get_key()}", not_kept.stop, stopped)
 
     def _get_suitable_language_server(self, relative_path: str) -> SolidLanguageServer | None:
         """:param relative_path: relative path to a file"""
@@ -417,7 +434,7 @@ class LanguageServerManager:
             as unavailable with the new failure cause
         :raises ValueError: if the language was never requested for this manager
         """
-        return self._await_slot_change(lambda done: self._begin_restart(ls_id, done))
+        return self._await_slot_change(ls_id, lambda done: self._begin_restart(ls_id, done))
 
     def add_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
         """
@@ -427,7 +444,7 @@ class LanguageServerManager:
         :return: the newly created language server
         :raises ValueError: if the manager already holds a server for the language
         """
-        return self._await_slot_change(lambda done: self._begin_addition(ls_id, done))
+        return self._await_slot_change(ls_id, lambda done: self._begin_addition(ls_id, done))
 
     def _begin_addition(self, ls_id: LanguageServerIdLike, done: "Future[SolidLanguageServer]") -> None:
         """
@@ -449,7 +466,7 @@ class LanguageServerManager:
             except BaseException as e:
                 done.set_exception(e)
 
-        self._slot_changes.hold_while(f"StartLS:{ls_id.get_key()}", lambda: self._create_and_start_language_server(ls_id), started)
+        self._slot_owner(ls_id).hold_while(f"StartLS:{ls_id.get_key()}", lambda: self._create_and_start_language_server(ls_id), started)
 
     def remove_language_server(self, ls_id: LanguageServerIdLike, save_cache: bool = False) -> None:
         """
@@ -457,7 +474,7 @@ class LanguageServerManager:
 
         :param ls_id: the language
         """
-        self._await_slot_change(lambda done: self._begin_removal(ls_id, save_cache, done))
+        self._await_slot_change(ls_id, lambda done: self._begin_removal(ls_id, save_cache, done))
 
     def _begin_removal(self, ls_id: LanguageServerIdLike, save_cache: bool, done: "Future[None]") -> None:
         """
@@ -478,7 +495,9 @@ class LanguageServerManager:
             else:
                 done.set_result(None)
 
-        self._slot_changes.hold_while(f"StopLS:{ls_id.get_key()}", lambda: self._stop_language_server(ls, save_cache=save_cache), stopped)
+        self._slot_owner(ls_id).hold_while(
+            f"StopLS:{ls_id.get_key()}", lambda: self._stop_language_server(ls, save_cache=save_cache), stopped
+        )
 
     def get_active_language_server_ids(self) -> list[LanguageServerIdLike]:
         """

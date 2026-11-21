@@ -85,7 +85,12 @@ def _in_frame(thread: threading.Thread, function: str, line: int | None = None) 
 
 
 def _watch_wait_line() -> int:
-    """:return: the line of a watcher's wait between its looks at the process it holds."""
+    """
+    :return: the line of a watcher's wait between its looks at the process it holds. The watcher is located by its
+        source line because its timed wait is the only point at which a test can tell it has looked once and not yet
+        again; the wait is bug://serena/ls_survival/holdings/watcher/poll, and once it waits on the process's exit as an
+        event, the tests using this line are rewritten on that event.
+    """
     lines, first = inspect.getsourcelines(Holdings._watch)
     return next(first + index for index, text in enumerate(lines) if "time.sleep(" in text)
 

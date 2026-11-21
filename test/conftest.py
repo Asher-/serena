@@ -440,9 +440,27 @@ def language_tests_enabled(language: LanguageServerId) -> bool:
 PYTEST_LOG_LEVEL = logging.DEBUG
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     if os.getenv("PYCHARM_HOSTED") == "1":
         config.option.patch_pycharm_diff = True
+
+    # a base directory of tmp_path of this session's own: pytest's numbered base directories under SCRATCH_ROOT are
+    # removed by whichever session starts later, including those of a session still running in the same checkout
+    if config.option.basetemp is None and not hasattr(config, "workerinput"):
+        config.option.basetemp = tempfile.mkdtemp(prefix="pytest-session-", dir=SCRATCH_ROOT)
+        config.stash[_SESSION_BASETEMP] = Path(config.option.basetemp)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    # the base directory this session made for itself goes with the session
+    session_basetemp = config.stash.get(_SESSION_BASETEMP, None)
+    if session_basetemp is not None:
+        _sh.rmtree(session_basetemp, ignore_errors=True)
+
+
+_SESSION_BASETEMP = pytest.StashKey[Path]()
+"""the base directory of tmp_path that this session made for itself, if it made one"""
 
 
 @pytest.fixture(autouse=True)

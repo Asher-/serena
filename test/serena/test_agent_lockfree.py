@@ -54,7 +54,12 @@ def _await_posted_work(agent: SerenaAgent) -> None:
 
 
 def _bind_all(agent: SerenaAgent, projects_by_session: dict[str, Project]) -> None:
-    """Binds each session's slot to its project at once, as the sessions' activations do before they start any server."""
+    """
+    Binds each session's slot to its project at once, as the sessions' activations do before they start any server.
+    The slots are bound through the agent's own session-state owner rather than through activations: no public
+    operation binds a slot without also building and starting the project's language servers, which these tests do
+    not exercise.
+    """
     agent._session_state.run(lambda: [agent._set_session_slot(key, project) for key, project in projects_by_session.items()])
 
 

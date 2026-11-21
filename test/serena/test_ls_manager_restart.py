@@ -35,24 +35,27 @@ class _GatedLanguageServerFactory(LanguageServerFactory):
         self.start_entered = threading.Event()
         self.start_gate = threading.Event()
         self.start_failure: Exception | None = None
-        self._hold_starts = False
+        self._held: set[LanguageServerId] | None = set()
 
-    def hold_starts(self) -> None:
-        """Makes the ``start`` of every server started from now on wait on :attr:`start_gate`."""
-        self._hold_starts = True
+    def hold_starts(self, *languages: LanguageServerId) -> None:
+        """
+        Makes the ``start`` of every server started from now on wait on :attr:`start_gate`, or only of the given
+        languages' servers if any are given.
+        """
+        self._held = set(languages) if languages else None
 
     def create_language_server(self, language: LanguageServerId) -> SolidLanguageServer:  # type: ignore[override]
         server = MagicMock(spec=SolidLanguageServer)
         server.language = language
         server.ls_id = language
         server.is_running.return_value = True
-        server.start.side_effect = self._start
+        server.start.side_effect = lambda: self._start(language)
         self.created.append(server)
         return server
 
-    def _start(self) -> None:
+    def _start(self, language: LanguageServerId) -> None:
         # hold on the gate when asked to, then fail when asked to
-        if self._hold_starts:
+        if self._held is None or language in self._held:
             self.start_entered.set()
             assert self.start_gate.wait(timeout=_GATE_TIMEOUT), "the test never released the start gate"
         if self.start_failure is not None:
@@ -193,6 +196,33 @@ class TestRestartStopsReplacedServer:
         # the refusal reached the caller, and the manager still holds the server it held
         assert raised.value is failure
         assert list(manager.iter_language_servers()) == [held]
+
+
+class TestSlotsChangeIndependently:
+    """verifies that the changes of one language's slot wait on no change of another language's slot."""
+
+    def test_a_restart_held_in_one_language_s_start_holds_no_restart_of_another_language(self) -> None:
+        # a restart of Python holds in its replacement's start
+        factory = _GatedLanguageServerFactory()
+        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        factory.hold_starts(LanguageServerId.PYTHON)
+        python_restart = threading.Thread(target=manager.restart_language_server, args=(LanguageServerId.PYTHON,), daemon=True)
+        python_restart.start()
+        assert factory.start_entered.wait(timeout=_GATE_TIMEOUT)
+
+        # a restart of TypeScript ends meanwhile
+        results: list[SolidLanguageServer] = []
+        typescript_restart = threading.Thread(
+            target=lambda: results.append(manager.restart_language_server(LanguageServerId.TYPESCRIPT)), daemon=True
+        )
+        typescript_restart.start()
+        typescript_restart.join(timeout=_GATE_TIMEOUT)
+        assert not typescript_restart.is_alive() and python_restart.is_alive()
+        assert results == [factory.created[-1]]
+
+        factory.start_gate.set()
+        python_restart.join(timeout=_GATE_TIMEOUT)
+        assert not python_restart.is_alive()
 
 
 class TestSlotChangedDuringRestart:
