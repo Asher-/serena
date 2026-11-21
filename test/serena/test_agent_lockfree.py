@@ -13,19 +13,23 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from pathlib import Path
+from typing import TypeVar
 from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import _SESSION_KEY_VAR, SerenaAgent
+from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 
+T = TypeVar("T")
 _SESSION_COUNT = 12
 _PROJECT_COUNT = 4
 """the number of projects the sessions of a test share, each built on disk"""
@@ -102,6 +106,40 @@ def _activate(agent: SerenaAgent, session_key: str, project: Project) -> None:
 def _bind(agent: SerenaAgent, session_key: str, project: Project | None) -> None:
     """Binds the session's slot to the project, as an activation from that session does before it starts any server."""
     _in_session(session_key, lambda: setattr(agent, "_active_project", project))
+
+
+class _QueuedRuns:
+    """
+    The agent's owner of the session state, reporting each piece of work another thread runs on it once that piece is
+    queued, through the event named after the thread, so a test can queue pieces in an order of its choosing.
+    """
+
+    def __init__(self, owner: SerialExecutor, queued: dict[str, threading.Event]) -> None:
+        self._owner = owner
+        self._queued = queued
+
+    def run(self, work: Callable[[], T]) -> T:
+        if self._owner.is_owner_thread():
+            return work()
+        result: Future[T] = Future()
+
+        def item() -> None:
+            try:
+                result.set_result(work())
+            except BaseException as e:
+                result.set_exception(e)
+
+        self._owner.post(item)
+        queued = self._queued.get(threading.current_thread().name)
+        if queued is not None:
+            queued.set()
+        return result.result()
+
+    def post(self, work: Callable[[], None]) -> None:
+        self._owner.post(work)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._owner, name)
 
 
 def _run_concurrently(actions: list[Callable[[], None]]) -> None:
@@ -198,8 +236,9 @@ class TestConcurrentSessionsHoldTheirProjects:
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
         held_manager.stop_all.assert_called_once()
 
-    def test_a_call_whose_project_is_replaced_right_after_the_call_reads_it_keeps_it_running(
-        self, agent: SerenaAgent, work_dir: Path
+    @pytest.mark.parametrize("pin_first", [True, False], ids=["pin_then_move", "move_then_pin"])
+    def test_a_call_starting_as_its_project_is_replaced_keeps_the_project_it_took_up_running_in_either_order(
+        self, agent: SerenaAgent, work_dir: Path, pin_first: bool
     ) -> None:
         replaced = _project(agent, work_dir / "replaced")
         replaced_manager = replaced.language_server_manager
@@ -207,27 +246,40 @@ class TestConcurrentSessionsHoldTheirProjects:
         replacement = _project(agent, work_dir / "replacement")
         _activate(agent, "session-calling", replaced)
 
-        # the replacement moves the session's holders off the project at the moment the starting call has read it
-        moved: list[bool] = []
+        # the owner thread held behind a gate while the call's pin and the replacement's move queue on it in the order
+        # under test, each thread starting only once the one before it has queued its work
+        queued = {"pin": threading.Event(), "move": threading.Event()}
+        agent._session_state = _QueuedRuns(agent._session_state, queued)
+        gate = threading.Event()
+        agent._session_state.post(lambda: gate.wait(_GATE_TIMEOUT))
+        call_holds: list[_CallHold] = []
+        pin = threading.Thread(name="pin", target=lambda: call_holds.append(agent._pin_session_project_for_call("session-calling")))
+        move = threading.Thread(name="move", target=lambda: agent._move_holders_onto_replacement(replaced, replacement))
+        for thread in (pin, move) if pin_first else (move, pin):
+            thread.start()
+            assert queued[thread.name].wait(_GATE_TIMEOUT)
+        gate.set()
+        for thread in (pin, move):
+            thread.join(_GATE_TIMEOUT)
+            assert not thread.is_alive()
 
-        class _ReplacedOnceRead(dict):
-            def get(self, key: object, default: object = None) -> object:
-                project = super().get(key, default)
-                if key == "session-calling" and project is replaced and not moved:
-                    moved.append(True)
-                    agent._move_holders_onto_replacement(replaced, replacement)
-                return project
-
-        agent._active_projects_by_session = _ReplacedOnceRead(agent._active_projects_by_session)
-        call_hold = agent._pin_session_project_for_call("session-calling")
-        assert moved and call_hold.project is replaced
-
-        # the project the call took up runs for as long as the call holds it, and stops once the call ends
-        _await_posted_work(agent)
-        replaced.serialize_language_server_manager_work(lambda: None)
-        replaced_manager.stop_all.assert_not_called()
-        agent._unpin_project_for_call(call_hold)
-        assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
+        # the session is on the replacement either way; the call holds the project its session held when it was pinned
+        assert _in_session("session-calling", agent.get_active_project) is replacement
+        (call_hold,) = call_holds
+        if pin_first:
+            # the project the call took up runs for as long as the call holds it, and stops once the call ends
+            assert call_hold.project is replaced
+            _await_posted_work(agent)
+            replaced.serialize_language_server_manager_work(lambda: None)
+            replaced_manager.stop_all.assert_not_called()
+            agent._unpin_project_for_call(call_hold)
+            assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
+        else:
+            # the call took up the replacement, so the replaced project stops while the call runs
+            assert call_hold.project is replacement
+            assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
+            agent._unpin_project_for_call(call_hold)
+        replaced_manager.stop_all.assert_called_once()
 
     def test_a_session_that_activates_a_project_gets_it_as_its_active_project_at_once(self, agent: SerenaAgent, work_dir: Path) -> None:
         projects = [_project(agent, work_dir / f"project_{index}") for index in range(3)]

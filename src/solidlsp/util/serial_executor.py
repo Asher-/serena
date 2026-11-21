@@ -59,6 +59,12 @@ class SerialExecutor:
         self._thread.start()
         weakref.finalize(self, self._queue.put, None)
 
+    def is_owner_thread(self) -> bool:
+        """
+        :return: whether the calling thread is the owner thread
+        """
+        return threading.current_thread() is self._thread
+
     def retire(self) -> None:
         """
         Ends the owner thread once it has run every piece of work submitted before this call; work submitted after it is

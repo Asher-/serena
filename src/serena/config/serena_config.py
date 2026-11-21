@@ -5,9 +5,7 @@ The Serena Model Context Protocol (MCP) Server
 
 import dataclasses
 import hashlib
-import itertools
 import os
-import queue
 import re
 import shutil
 import stat
@@ -40,6 +38,7 @@ from serena.util.inspection import compute_language_server_support_composition
 from serena.util.text_utils import GlobMatcher
 from serena.util.yaml import YamlCommentNormalisation, load_yaml, normalise_yaml_comments, save_yaml, transfer_yaml_comments
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
+from solidlsp.util.serial_executor import SerialExecutor
 
 from ..analytics import RegisteredTokenCountEstimator
 from ..language_backend import BuiltinLanguageBackend, LanguageBackend, LanguageBackendRegistry
@@ -224,99 +223,48 @@ Uses $projectDir and $projectFolderName as placeholders.
 """
 
 
-@dataclass
-class _SerialJob:
-    """
-    A change submitted to the serial worker, together with the outcome it ended with.
-    """
-
-    action: Callable[[], Any]
-    done: threading.Event = field(default_factory=threading.Event)
-    result: Any = None
-    error: BaseException | None = None
-    awaited: bool = True
-    """
-    whether the submitter waits for the outcome; the failure of a change no submitter waits for is logged
-    """
-
-
 class _SerialWorker:
     """
-    The single thread of this process that applies every change to Serena's configuration files and project registries,
-    one at a time in the order of submission, so that no change falls between the read and the write of another.
-    The files themselves are replaced atomically, so that another process reads either the old text or the new one.
+    The process's one owner of Serena's configuration files and project registries: a :class:`SerialExecutor` that
+    applies every change to them one at a time in the order of submission, so that no change falls between the read and
+    the write of another. The files themselves are replaced atomically, so that another process reads either the old
+    text or the new one. A process forked from this one gets an executor of its own (see :meth:`_renew`), since it
+    holds none of this process's threads.
     """
 
-    _current: "_SerialWorker"
-
-    def __init__(self) -> None:
-        self._jobs: queue.SimpleQueue[_SerialJob] = queue.SimpleQueue()
-        self._starts = itertools.count()
-        self._thread = threading.Thread(target=self._work, name="serena-config-worker", daemon=True)
+    _current: SerialExecutor
 
     @classmethod
     def run(cls, action: Callable[[], T]) -> T:
         """
-        Applies the given change on the worker thread, waiting for it to end; a change submitted by the worker thread
+        Applies the given change on the owner thread, waiting for it to end; a change submitted by the owner thread
         itself is applied directly.
 
         :param action: the change
         :return: the change's result
         """
-        return cls._current._submit(action)
+        return cls._current.run(action)
 
     @classmethod
     def post(cls, action: Callable[[], Any]) -> None:
         """
-        Queues the given change for the worker thread, after every change submitted before it, without waiting for it;
-        a failure of the change is logged on the worker thread.
+        Queues the given change for the owner thread, after every change submitted before it, without waiting for it;
+        a failure of the change is logged on the owner thread.
 
         :param action: the change
         """
-        cls._current._enqueue(_SerialJob(action, awaited=False))
+        cls._current.post(action)
 
     @classmethod
     def is_worker_thread(cls) -> bool:
         """
-        :return: whether the calling thread is the worker thread
+        :return: whether the calling thread is the owner thread
         """
-        return threading.current_thread() is cls._current._thread
+        return cls._current.is_owner_thread()
 
     @classmethod
     def _renew(cls) -> None:
-        cls._current = _SerialWorker()
-
-    def _submit(self, action: Callable[[], T]) -> T:
-        if threading.current_thread() is self._thread:
-            return action()
-
-        job = _SerialJob(action)
-        self._enqueue(job)
-        job.done.wait()
-        if job.error is not None:
-            raise job.error
-        return job.result
-
-    def _enqueue(self, job: _SerialJob) -> None:
-        # the thread is started by the first submission
-        if next(self._starts) == 0:
-            self._thread.start()
-        self._jobs.put(job)
-
-    def _work(self) -> None:
-        while True:
-            job = self._jobs.get()
-            try:
-                job.result = job.action()
-            except BaseException as e:
-                job.error = e
-                if not job.awaited:
-                    log.error(f"Error in a change posted to the configuration worker: {e}", exc_info=e)
-            finally:
-                job.done.set()
-
-            # drop the finished job, so that it holds nothing alive while the next is awaited
-            del job
+        cls._current = SerialExecutor("serena-config-worker")
 
 
 def post_config_file_change(change: Callable[[], Any]) -> None:

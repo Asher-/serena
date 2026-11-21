@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import logging
-import queue
-import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
 from copy import copy
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
+
+from solidlsp.util.serial_executor import SerialExecutor
 
 if TYPE_CHECKING:
     # Imported for annotations only: loading the anthropic package costs seconds on some
@@ -21,8 +20,6 @@ if TYPE_CHECKING:
     from anthropic.types import MessageTokensCount
 
 log = logging.getLogger(__name__)
-
-T = TypeVar("T")
 
 
 class TokenCountEstimator(ABC):
@@ -135,10 +132,9 @@ class ToolUsageStats:
     def __init__(self, token_count_estimator: RegisteredTokenCountEstimator = RegisteredTokenCountEstimator.TIKTOKEN_GPT4O):
         self._token_count_estimator = token_count_estimator.load_estimator()
         self._token_estimator_name = token_count_estimator.value
-        # the statistics, accessed only by the owner thread, which executes the queued operations
+        # the statistics, accessed only by the owner thread, which executes the submitted operations
         self._tool_stats: dict[str, ToolUsageStats.Entry] = defaultdict(ToolUsageStats.Entry)
-        self._operations: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
-        threading.Thread(target=self._serve, name="tool-usage-stats", daemon=True).start()
+        self._owner = SerialExecutor("tool-usage-stats")
 
     @property
     def token_estimator_name(self) -> str:
@@ -164,48 +160,19 @@ class ToolUsageStats:
     def _estimate_token_count(self, text: str) -> int:
         return self._token_count_estimator.estimate_token_count(text)
 
-    def _serve(self) -> None:
-        """
-        Runs the owner thread, the sole accessor of the statistics, executing queued operations in order.
-        """
-        while True:
-            operation = self._operations.get()
-            try:
-                operation()
-            except Exception:
-                log.exception("Error in tool usage statistics operation")
-
-    def _query(self, read: Callable[[], T]) -> T:
-        """
-        :param read: the read to execute on the owner thread
-        :return: the read's result, which reflects every operation queued before the call
-        """
-        results: list[T] = []
-        done = threading.Event()
-
-        def operation() -> None:
-            try:
-                results.append(read())
-            finally:
-                done.set()
-
-        self._operations.put(operation)
-        done.wait()
-        return results[0]
-
     def get_stats(self, tool_name: str) -> ToolUsageStats.Entry:
         """
         Get (a copy of) the current usage statistics for a specific tool.
         """
-        return self._query(lambda: copy(self._tool_stats[tool_name]))
+        return self._owner.run(lambda: copy(self._tool_stats[tool_name]))
 
     def record_tool_usage(self, tool_name: str, input_str: str, output_str: str) -> None:
         input_tokens = self._estimate_token_count(input_str)
         output_tokens = self._estimate_token_count(output_str)
-        self._operations.put(lambda: self._tool_stats[tool_name].update_on_call(input_tokens, output_tokens))
+        self._owner.post(lambda: self._tool_stats[tool_name].update_on_call(input_tokens, output_tokens))
 
     def get_tool_stats_dict(self) -> dict[str, dict[str, int]]:
-        return self._query(lambda: {name: asdict(entry) for name, entry in self._tool_stats.items()})
+        return self._owner.run(lambda: {name: asdict(entry) for name, entry in self._tool_stats.items()})
 
     def clear(self) -> None:
-        self._query(self._tool_stats.clear)
+        self._owner.run(self._tool_stats.clear)
