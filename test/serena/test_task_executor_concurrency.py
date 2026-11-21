@@ -24,7 +24,10 @@ def _issue_from_many_threads(executor: TaskExecutor, body_of: Callable[[int], Ca
 
     def issue(issuer: int) -> list[TaskExecutor.Task]:
         start.wait()
-        return [executor.issue_task(body_of(issuer * _TASKS_PER_ISSUER + i), name=f"t{issuer}-{i}") for i in range(_TASKS_PER_ISSUER)]
+        return [
+            executor.issue_task(body_of(issuer * _TASKS_PER_ISSUER + i), name=f"t{issuer}-{i}", logged=False)
+            for i in range(_TASKS_PER_ISSUER)
+        ]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=_ISSUER_COUNT) as pool:
         batches = list(pool.map(issue, range(_ISSUER_COUNT)))

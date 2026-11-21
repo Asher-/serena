@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
-from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig, SerenaPaths
+from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from serena.util.yaml import load_yaml
@@ -66,17 +66,17 @@ def _run_at_once(calls: list[Callable[[], object]]) -> tuple[list[object], list[
 
 def _registered_config(directory: Path, count: int) -> tuple[SerenaConfig, Path]:
     """
-    :return: a configuration with the given number of projects registered, and the root of the last one registered
+    :return: a configuration with the given number of projects registered, and the root of the last one registered, the
+        only one that exists on disk
     """
-    config = SerenaConfig()
     directory.mkdir()
-    root = directory
-    for i in range(count):
-        root = directory / f"{directory.name}_{i}"
-        root.mkdir()
-        project_config = ProjectConfig(project_name=root.name, language_servers=[])
-        config.add_registered_project(RegisteredProject(project_root=str(root), project_config=project_config))
-    return config, root
+    roots = [directory / f"{directory.name}_{i}" for i in range(count)]
+    roots[-1].mkdir()
+    projects = [
+        RegisteredProject(project_root=str(root), project_config=ProjectConfig(project_name=root.name, language_servers=[]))
+        for root in roots
+    ]
+    return SerenaConfig(projects=ProjectRegistry(projects)), roots[-1]
 
 
 def _median_seconds(call: Callable[[], object]) -> float:
