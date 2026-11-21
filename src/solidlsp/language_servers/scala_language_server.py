@@ -117,20 +117,30 @@ class MetalsProgressTracker:
     """
 
     def __init__(self) -> None:
-        # the outstanding tokens' titles and whether any work was reported; changed only by the server's message dispatch thread
+        # the outstanding tokens' titles, and whether none or some are outstanding (complementary events, since an event
+        # can be awaited only to be set); changed only by the server's message dispatch thread
         self._active: dict[str, str] = {}
-        self._seen_work = False
-        # the number of progress notifications handled; changed only by the server's message dispatch thread
-        self._generation = 0
         self._idle = threading.Event()
         self._idle.set()
+        self._busy = threading.Event()
+        # set by the message dispatch thread once work is announced after the last expectation of work; replaced, by the
+        # expectation alone, with an unset event
+        self._work_announced = threading.Event()
 
     def expect_work(self) -> None:
         """
-        Mark the tracker busy ahead of an action that is expected to make Metals do something,
-        so that a wait started before the first token arrives blocks rather than returning at once.
+        Expect work ahead of an action that is expected to make Metals do something, so that a wait
+        started before the first token arrives waits for it, for up to its start grace.
+        """
+        self._work_announced = threading.Event()
+
+    def _on_work_announced(self) -> None:
+        """
+        Records that work is outstanding; runs on the message dispatch thread.
         """
         self._idle.clear()
+        self._busy.set()
+        self._work_announced.set()
 
     def on_create(self, params: dict) -> dict:
         """
@@ -142,10 +152,8 @@ class MetalsProgressTracker:
         :param params: the request's `WorkDoneProgressCreateParams`
         :return: the empty result the request expects
         """
-        self._generation += 1
         self._active.setdefault(str(params.get("token", "")), "")
-        self._seen_work = True
-        self._idle.clear()
+        self._on_work_announced()
         return {}
 
     def on_progress(self, params: dict) -> None:
@@ -159,33 +167,15 @@ class MetalsProgressTracker:
         kind = value.get("kind")
         if kind == "begin":
             title = str(value.get("title", ""))
-            self._generation += 1
             self._active[token] = title
-            self._seen_work = True
-            self._idle.clear()
+            self._on_work_announced()
             log.info(f"Metals progress [{token}] started: {title}")
         elif kind == "end":
-            self._generation += 1
             title = self._active.pop(token, "")
             if not self._active:
+                self._busy.clear()
                 self._idle.set()
             log.info(f"Metals progress [{token}] ended: {title}")
-
-    def _settle_idle(self) -> None:
-        """
-        Marks the tracker idle exactly if no token is outstanding, from a thread other than the message dispatch thread.
-        The mark is re-applied until it was applied with no progress notification handled in between, so that a token
-        handled concurrently is neither missed nor leaves the tracker marked busy after it ended.
-        """
-        while True:
-            generation = self._generation
-            idle = not self._active
-            if idle:
-                self._idle.set()
-            else:
-                self._idle.clear()
-            if self._generation == generation and (not self._active) == idle:
-                return
 
     def wait_until_idle(self, timeout: float, start_grace: float, quiet_period: float) -> IndexingOutcome:
         """
@@ -201,17 +191,10 @@ class MetalsProgressTracker:
         :param quiet_period: how long, in seconds, Metals must report nothing to count as finished
         :return: how the wait ended
         """
-        grace_deadline = time.monotonic() + start_grace
-        while time.monotonic() < grace_deadline:
-            if self._active or self._seen_work:
-                break
-            time.sleep(0.05)
-
-        # withdraw an expectation no work answered
-        if not self._active and not self._seen_work:
-            self._settle_idle()
-            if not self._seen_work:
-                return IndexingOutcome.NO_WORK
+        # wait for work to be announced; work announced as the expectation replaced the event it set is outstanding, and is
+        # waited for below
+        if not self._work_announced.wait(timeout=start_grace) and self._idle.is_set():
+            return IndexingOutcome.NO_WORK
 
         deadline = time.monotonic() + timeout
         while True:
@@ -227,12 +210,7 @@ class MetalsProgressTracker:
         :param deadline: the monotonic time at which to give up regardless
         :return: whether the tracker stayed idle for the whole quiet period
         """
-        quiet_end = time.monotonic() + quiet_period
-        while time.monotonic() < min(quiet_end, deadline):
-            if not self._idle.is_set():
-                return False
-            time.sleep(0.05)
-        return self._idle.is_set()
+        return not self._busy.wait(timeout=max(0.0, min(quiet_period, deadline - time.monotonic())))
 
     def describe(self) -> str:
         """:return: compact diagnostic state of Metals' outstanding work."""

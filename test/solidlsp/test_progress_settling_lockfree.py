@@ -1,8 +1,7 @@
 """
 Readiness decisions a request thread makes while the message dispatch thread handles progress concurrently.
 
-Each test interposes the dispatch thread's progress handling right after the request thread has observed that no
-progress is running, and before it records that observation; events, not sleeps, order the two threads.
+The dispatch thread's progress handling runs on a thread of its own; events, not sleeps, order it with the request thread.
 """
 
 import threading
@@ -12,126 +11,124 @@ from solidlsp.language_servers.scala_language_server import IndexingOutcome, Met
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.settings import SolidLSPSettings
 
-_SETTLING_SNAPSHOT_READ = 2
-"""
-the read of the outstanding progress after which the interleaving runs: the first read finds no progress, the second is the
-settling step's observation, which precedes its recording
-"""
+_BOUND = 1.0
+"""the seconds within which every wait in these tests ends"""
 
 
-class _InterposingSet(set):
+def _on_dispatch_thread(handling: Callable[[], None]) -> None:
     """
-    A set that, on the settling snapshot's read of its size, runs a progress interleaving on a dispatch thread before
-    answering.
+    Runs progress handling on a dispatch thread of its own and waits for it.
+
+    :param handling: the progress handling
     """
-
-    def __init__(self, interleave: Callable[[], None]) -> None:
-        super().__init__()
-        self._interleave = interleave
-        self._reads = 0
-
-    def __len__(self) -> int:
-        size = super().__len__()
-        if threading.current_thread() is threading.main_thread():
-            self._reads += 1
-            if self._reads == _SETTLING_SNAPSHOT_READ:
-                _run_on_dispatch_thread(self._interleave)
-        return size
+    thread = threading.Thread(target=handling, name="test-dispatch")
+    thread.start()
+    thread.join(timeout=_BOUND)
+    assert not thread.is_alive()
 
 
-class _InterposingDict(dict):
+class _Waiter:
     """
-    A dict that, on the settling snapshot's read of its size, runs a progress interleaving on a dispatch thread before
-    answering.
+    A readiness wait running on a request thread of its own.
     """
 
-    def __init__(self, interleave: Callable[[], None]) -> None:
-        super().__init__()
-        self._interleave = interleave
-        self._reads = 0
+    def __init__(self, wait: Callable[[], object]) -> None:
+        """
+        :param wait: the wait, whose result is kept
+        """
+        self.result: object = None
+        self.returned = threading.Event()
 
-    def __len__(self) -> int:
-        size = super().__len__()
-        if threading.current_thread() is threading.main_thread():
-            self._reads += 1
-            if self._reads == _SETTLING_SNAPSHOT_READ:
-                _run_on_dispatch_thread(self._interleave)
-        return size
+        def run() -> None:
+            self.result = wait()
+            self.returned.set()
 
-
-def _run_on_dispatch_thread(interleave: Callable[[], None]) -> None:
-    done = threading.Event()
-
-    def dispatch() -> None:
-        try:
-            interleave()
-        finally:
-            done.set()
-
-    threading.Thread(target=dispatch, name="test-dispatch").start()
-    assert done.wait(timeout=1)
+        threading.Thread(target=run, name="test-request", daemon=True).start()
 
 
-def _bare_ts_server(interleave: Callable[[TypeScriptLanguageServer], None]) -> TypeScriptLanguageServer:
+def _ts_server() -> TypeScriptLanguageServer:
     server = object.__new__(TypeScriptLanguageServer)
-    server._active_progress_tokens = _InterposingSet(lambda: interleave(server))
-    server._progress_generation = 0
+    server._active_progress_tokens = set()
     server._indexing_complete = threading.Event()
+    server._indexing_complete.set()
+    server._indexing_began = threading.Event()
+    server._indexing_began.set()
     server._crash_message = None
     server._custom_settings = SolidLSPSettings.CustomLSSettings(None)
     return server
 
 
-class TestTypeScriptReadinessWithoutProgress:
-    def test_a_token_beginning_and_ending_meanwhile_leaves_indexing_complete(self) -> None:
-        interleaved = threading.Event()
+class TestTypeScriptReadiness:
+    def test_progress_beginning_and_ending_after_the_expectation_leaves_indexing_complete(self) -> None:
+        server = _ts_server()
+        server.expect_indexing()
 
-        def begin_and_end(server: TypeScriptLanguageServer) -> None:
+        def begin_and_end() -> None:
             server._on_progress_begin("t")
             server._on_progress_end("t")
-            interleaved.set()
 
-        server = _bare_ts_server(begin_and_end)
+        _on_dispatch_thread(begin_and_end)
 
-        assert server._wait_for_indexing_start_or_completion(timeout=1.0, start_grace=0.0) is True
-        assert interleaved.is_set()
+        assert server._wait_for_indexing_start_or_completion(timeout=_BOUND, start_grace=_BOUND) is True
         assert "complete=True" in server.describe_indexing_state()
 
-    def test_a_token_beginning_meanwhile_is_waited_for(self) -> None:
-        began = threading.Event()
+    def test_progress_beginning_after_the_expectation_is_waited_for_until_it_ends(self) -> None:
+        server = _ts_server()
+        server.expect_indexing()
+        _on_dispatch_thread(lambda: server._on_progress_begin("t"))
 
-        def begin(server: TypeScriptLanguageServer) -> None:
-            server._on_progress_begin("t")
-            began.set()
+        waiter = _Waiter(lambda: server._wait_for_indexing_start_or_completion(timeout=_BOUND, start_grace=_BOUND))
+        _on_dispatch_thread(lambda: server._on_progress_end("t"))
 
-        def end_after_begin() -> None:
-            began.wait(timeout=1)
-            server._on_progress_end("t")
+        assert waiter.returned.wait(timeout=_BOUND)
+        assert waiter.result is True
 
-        server = _bare_ts_server(begin)
-        threading.Thread(target=end_after_begin, name="test-dispatch-end").start()
+    def test_progress_running_from_before_the_expectation_is_waited_for_until_it_ends(self) -> None:
+        server = _ts_server()
+        _on_dispatch_thread(lambda: server._on_progress_begin("t"))
+        server.expect_indexing()
 
-        assert server._wait_for_indexing_start_or_completion(timeout=1.0, start_grace=0.0) is True
+        waiter = _Waiter(lambda: server._wait_for_indexing_start_or_completion(timeout=_BOUND, start_grace=0.0))
+        _on_dispatch_thread(lambda: server._on_progress_end("t"))
+
+        assert waiter.returned.wait(timeout=_BOUND)
+        assert waiter.result is True
         assert "complete=True" in server.describe_indexing_state()
 
+    def test_progress_absent_throughout_the_grace_is_readiness(self) -> None:
+        server = _ts_server()
+        server.expect_indexing()
 
-class TestMetalsReadinessWithoutWork:
-    def _tracker(self, interleave: Callable[[MetalsProgressTracker], None]) -> MetalsProgressTracker:
+        assert server._wait_for_indexing_start_or_completion(timeout=_BOUND, start_grace=0.0) is True
+
+
+class TestMetalsReadiness:
+    def test_work_announced_and_ended_after_the_expectation_leaves_the_tracker_idle(self) -> None:
         tracker = MetalsProgressTracker()
-        tracker._active = _InterposingDict(lambda: interleave(tracker))
         tracker.expect_work()
-        return tracker
 
-    def test_a_token_beginning_and_ending_meanwhile_is_counted_and_leaves_the_tracker_idle(self) -> None:
-        interleaved = threading.Event()
-
-        def begin_and_end(tracker: MetalsProgressTracker) -> None:
+        def begin_and_end() -> None:
             tracker.on_progress({"token": "t", "value": {"kind": "begin", "title": "compiling"}})
             tracker.on_progress({"token": "t", "value": {"kind": "end"}})
-            interleaved.set()
 
-        tracker = self._tracker(begin_and_end)
+        _on_dispatch_thread(begin_and_end)
 
-        assert tracker.wait_until_idle(timeout=1.0, start_grace=0.0, quiet_period=0.05) == IndexingOutcome.IDLE
-        assert interleaved.is_set()
+        assert tracker.wait_until_idle(timeout=_BOUND, start_grace=_BOUND, quiet_period=0.0) == IndexingOutcome.IDLE
         assert "idle=True" in tracker.describe()
+
+    def test_work_running_from_before_the_expectation_is_waited_for_until_it_ends(self) -> None:
+        tracker = MetalsProgressTracker()
+        _on_dispatch_thread(lambda: tracker.on_progress({"token": "t", "value": {"kind": "begin", "title": "indexing"}}))
+        tracker.expect_work()
+
+        waiter = _Waiter(lambda: tracker.wait_until_idle(timeout=_BOUND, start_grace=0.0, quiet_period=0.0))
+        _on_dispatch_thread(lambda: tracker.on_progress({"token": "t", "value": {"kind": "end"}}))
+
+        assert waiter.returned.wait(timeout=_BOUND)
+        assert waiter.result == IndexingOutcome.IDLE
+
+    def test_no_work_announced_within_the_grace_is_no_work(self) -> None:
+        tracker = MetalsProgressTracker()
+        tracker.expect_work()
+
+        assert tracker.wait_until_idle(timeout=_BOUND, start_grace=0.0, quiet_period=0.0) == IndexingOutcome.NO_WORK

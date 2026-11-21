@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import threading
-import time
 from collections.abc import Hashable
 from typing import Any
 
@@ -167,12 +166,14 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         self._published_diagnostics_timeout = 5.0
 
         # tracking project indexing progress
-        # the progress tokens still running; changed only by the server's message dispatch thread
+        # the progress tokens still running, and whether none is; changed only by the server's message dispatch thread
         self._active_progress_tokens: set[str] = set()
-        # the number of progress notifications handled; changed only by the server's message dispatch thread
-        self._progress_generation = 0
         self._indexing_complete = threading.Event()
         self._indexing_complete.set()  # Initially set (no active work)
+        # set by the message dispatch thread once progress begins after the last expectation of indexing; replaced, by the
+        # expectation alone, with an unset event. Initially set (no indexing expected)
+        self._indexing_began = threading.Event()
+        self._indexing_began.set()
         # set from window/logMessage when tsserver reports its own abnormal exit;
         # a crash mid-indexing still drains _active_progress_tokens via a $/progress
         # "end" event, so that alone cannot distinguish a crash from real completion
@@ -214,41 +215,14 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         """
         grace = self.INDEXING_START_GRACE if start_grace is None else start_grace
 
-        # wait for progress to begin
-        progress_deadline = time.monotonic() + grace
-        while time.monotonic() < progress_deadline:
-            if self._active_progress_tokens:
-                break
-            if self._indexing_complete.is_set():
-                self._raise_if_crashed()
-                return True
-            time.sleep(0.05)
+        # treat progress absent throughout the grace as ready; progress that began as the expectation replaced the event
+        # it set has made indexing incomplete, and is waited for below
+        if not self._indexing_began.wait(timeout=grace) and self._indexing_complete.is_set():
+            self._raise_if_crashed()
+            return True
 
-        # treat absent progress as ready
-        if not self._active_progress_tokens:
-            self._settle_indexing_complete()
-            if self._indexing_complete.is_set():
-                self._raise_if_crashed()
-                return True
-
-        # wait for active progress to drain
+        # wait for the progress to drain
         return self.wait_for_indexing(timeout=timeout)
-
-    def _settle_indexing_complete(self) -> None:
-        """
-        Marks indexing complete exactly if no progress token is running, from a thread other than the message dispatch
-        thread. The mark is re-applied until it was applied with no progress notification handled in between, so that a
-        token handled concurrently is neither missed nor leaves indexing marked incomplete after it ended.
-        """
-        while True:
-            generation = self._progress_generation
-            idle = not self._active_progress_tokens
-            if idle:
-                self._indexing_complete.set()
-            else:
-                self._indexing_complete.clear()
-            if self._progress_generation == generation and (not self._active_progress_tokens) == idle:
-                return
 
     def _on_progress_begin(self, token: str) -> None:
         """
@@ -256,9 +230,9 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
         :param token: the progress token
         """
-        self._progress_generation += 1
         self._active_progress_tokens.add(token)
         self._indexing_complete.clear()
+        self._indexing_began.set()
 
     def _on_progress_end(self, token: str) -> None:
         """
@@ -266,7 +240,6 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
         :param token: the progress token
         """
-        self._progress_generation += 1
         self._active_progress_tokens.discard(token)
         if not self._active_progress_tokens:
             self._indexing_complete.set()
@@ -274,11 +247,10 @@ class TypeScriptLanguageServer(SolidLanguageServer):
     def expect_indexing(self) -> None:
         """Signal that new files are about to be opened and async indexing should be awaited.
 
-        Clears the internal indexing-complete event so that a subsequent
-        :meth:`wait_for_indexing` call blocks until all $/progress tokens
-        complete (or the timeout expires).
+        A subsequent :meth:`_wait_for_indexing_start_or_completion` waits, for up to its grace,
+        for $/progress to begin, and then until all $/progress tokens complete (or the timeout expires).
         """
-        self._indexing_complete.clear()
+        self._indexing_began = threading.Event()
 
     def describe_indexing_state(self) -> str:
         """:return: compact diagnostic state for TypeScript indexing progress."""

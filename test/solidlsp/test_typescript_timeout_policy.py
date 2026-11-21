@@ -24,9 +24,10 @@ def _bare_ts_server(cls: type[TypeScriptLanguageServer], custom_settings: dict |
     server = object.__new__(cls)
     server.server_ready = threading.Event()
     server._active_progress_tokens = set()
-    server._progress_generation = 0
     server._indexing_complete = threading.Event()
     server._indexing_complete.set()  # mirrors __init__: initially no active work
+    server._indexing_began = threading.Event()
+    server._indexing_began.set()  # mirrors __init__: initially no indexing expected
     server._crash_message = None  # mirrors __init__: no crash observed yet
     server._custom_settings = SolidLSPSettings.CustomLSSettings(custom_settings)
     return server
@@ -83,7 +84,7 @@ class TestSvelteCompanionTimeoutPolicy:
     def test_indexing_timeout_raises_with_diagnostic_state(self) -> None:
         server = _bare_ts_server(SvelteTypeScriptServer)
         server.expect_indexing()
-        server._active_progress_tokens.add("initializing-js-ts-features")
+        server._on_progress_begin("initializing-js-ts-features")
 
         with pytest.raises(TimeoutError) as exc_info:
             server._handle_project_indexing_timeout(120.0)
@@ -103,7 +104,7 @@ class TestWaitForIndexingStartOrCompletion:
     def test_returns_false_when_active_progress_never_completes(self) -> None:
         server = _bare_ts_server(TypeScriptLanguageServer)
         server.expect_indexing()
-        server._active_progress_tokens.add("stuck-progress")
+        server._on_progress_begin("stuck-progress")
 
         assert server._wait_for_indexing_start_or_completion(timeout=0.1, start_grace=0.0) is False
 
@@ -127,11 +128,10 @@ class TestWaitForIndexingStartOrCompletion:
     def test_returns_true_when_progress_completes(self) -> None:
         server = _bare_ts_server(TypeScriptLanguageServer)
         server.expect_indexing()
-        server._active_progress_tokens.add("indexing-1")
+        server._on_progress_begin("indexing-1")
 
         def finish_indexing() -> None:
-            server._active_progress_tokens.clear()
-            server._indexing_complete.set()
+            server._on_progress_end("indexing-1")
 
         timer = threading.Timer(0.05, finish_indexing)
         timer.start()
@@ -217,7 +217,9 @@ class TestTsserverCrashDetection:
         server = _bare_ts_server(TypeScriptLanguageServer)
         server.expect_indexing()
         server._crash_message = "tsserver exited abnormally: [tsserver] Exited. Code: null. Signal: SIGABRT"
-        server._indexing_complete.set()  # progress already drained by the time we start waiting
+        # progress already drained by the time we start waiting
+        server._on_progress_begin("646a4e19")
+        server._on_progress_end("646a4e19")
 
         with pytest.raises(TypeScriptServerCrashedError, match="SIGABRT"):
             server._wait_for_indexing_start_or_completion(timeout=1.0, start_grace=1.0)
