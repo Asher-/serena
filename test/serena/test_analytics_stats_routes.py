@@ -1,0 +1,50 @@
+import threading
+from concurrent.futures import Future
+
+from serena.analytics import RegisteredTokenCountEstimator, ToolUsageStats
+
+
+class TestToolUsageStatsReads:
+    def test_a_tool_never_recorded_reads_as_no_calls(self) -> None:
+        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats.record_tool_usage("read_file", "x", "y")
+
+        assert stats.get_stats("find_symbol") == ToolUsageStats.Entry()
+
+    def test_the_stats_dict_of_no_recordings_is_empty(self) -> None:
+        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+
+        assert stats.get_tool_stats_dict() == {}
+
+
+class TestToolUsageStatsWithItsOwnerThread:
+    def test_reads_proceed_while_the_owner_is_busy_and_recordings_accumulate(self) -> None:
+        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats.record_tool_usage("find_symbol", "hello world", "result")
+        first = stats.get_stats("find_symbol")
+
+        # occupy the owner thread until released, so that a recording queued behind it cannot yet apply
+        release = threading.Event()
+        entered = threading.Event()
+
+        def hold_owner() -> None:
+            entered.set()
+            release.wait()
+
+        threading.Thread(target=lambda: stats._owner.run(hold_owner), daemon=True).start()
+        assert entered.wait(1)
+        done: Future[None] = Future()
+        threading.Thread(target=lambda: (stats.record_tool_usage("find_symbol", "held", "result"), done.set_result(None)), daemon=True).start()
+
+        # reads answer from the entries as they stand while the owner is busy
+        assert stats.get_stats("find_symbol") == first
+        assert stats.get_tool_stats_dict() == {
+            "find_symbol": {"num_times_called": 1, "input_tokens": first.input_tokens, "output_tokens": first.output_tokens}
+        }
+
+        release.set()
+        done.result(timeout=1)
+        second = stats.get_stats("find_symbol")
+        assert second.num_times_called == 2
+        assert second.output_tokens == 2 * first.output_tokens
+        assert second.input_tokens > first.input_tokens

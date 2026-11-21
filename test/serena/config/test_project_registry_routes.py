@@ -1,0 +1,203 @@
+import threading
+from concurrent.futures import Future
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+
+import pytest
+
+from serena.config import serena_config
+from serena.config.serena_config import ProjectRegistry, RegisteredProject, _ProjectInstanceSlot, _SerialWorker
+
+
+def _project(root: Path) -> RegisteredProject:
+    return RegisteredProject(str(root), SimpleNamespace(project_name=root.name))  # type: ignore[arg-type]
+
+
+def _in_thread(call: Callable[[], Any]) -> Future:
+    future: Future = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(call())
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future
+
+
+@pytest.fixture
+def awaiting(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    """an event set when a caller of get_or_register starts awaiting another caller's registration"""
+    entered = threading.Event()
+    original = serena_config._RegistrationClaim.await_project
+
+    def await_project(self: Any) -> RegisteredProject:
+        entered.set()
+        return original(self)
+
+    monkeypatch.setattr(serena_config._RegistrationClaim, "await_project", await_project)
+    return entered
+
+
+class TestProjectRegistryGetOrRegister:
+    def test_the_configuration_worker_is_refused(self, tmp_path: Path) -> None:
+        registry = ProjectRegistry()
+
+        with pytest.raises(RuntimeError):
+            _SerialWorker.run(lambda: registry.get_or_register(tmp_path, lambda: registry.register(_project(tmp_path))))
+
+    def test_a_registered_root_returns_its_project_without_registering(self, tmp_path: Path) -> None:
+        project = _project(tmp_path)
+        registry = ProjectRegistry([project])
+
+        assert registry.get_or_register(tmp_path, lambda: pytest.fail("registered again")) is project
+
+    def test_the_claimant_registers_the_project(self, tmp_path: Path) -> None:
+        registry = ProjectRegistry()
+        project = _project(tmp_path)
+
+        assert registry.get_or_register(tmp_path, lambda: registry.register(project)) is project
+        assert registry.find_by_root(tmp_path) is project
+
+    def test_the_claimant_finds_a_registration_ended_since_its_lookup(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        registry = ProjectRegistry()
+        project = _project(tmp_path)
+        original_init = serena_config._RegistrationClaim.__init__
+
+        def init_after_another_registration(self: Any) -> None:
+            # another registration of the root ends after the caller's lookup and before its claim
+            registry.register(project)
+            original_init(self)
+
+        monkeypatch.setattr(serena_config._RegistrationClaim, "__init__", init_after_another_registration)
+
+        assert registry.get_or_register(tmp_path, lambda: pytest.fail("registered again")) is project
+
+    def test_a_caller_waits_for_the_claimants_registration_and_receives_its_project(
+        self, tmp_path: Path, awaiting: threading.Event
+    ) -> None:
+        registry = ProjectRegistry()
+        project = _project(tmp_path)
+        registering, release = threading.Event(), threading.Event()
+
+        def register() -> RegisteredProject:
+            registering.set()
+            release.wait()
+            return registry.register(project)
+
+        claimant = _in_thread(lambda: registry.get_or_register(tmp_path, register))
+        assert registering.wait(1)
+        waiter = _in_thread(lambda: registry.get_or_register(tmp_path, lambda: pytest.fail("registered twice")))
+        assert awaiting.wait(1)
+
+        release.set()
+        assert claimant.result(timeout=1) is project
+        assert waiter.result(timeout=1) is project
+
+    def test_a_failed_registration_reaches_its_waiters_and_a_later_call_registers_anew(
+        self, tmp_path: Path, awaiting: threading.Event
+    ) -> None:
+        registry = ProjectRegistry()
+        failing, release = threading.Event(), threading.Event()
+        error = OSError("project.yml unreadable")
+
+        def fail() -> RegisteredProject:
+            failing.set()
+            release.wait()
+            raise error
+
+        claimant = _in_thread(lambda: registry.get_or_register(tmp_path, fail))
+        assert failing.wait(1)
+        waiter = _in_thread(lambda: registry.get_or_register(tmp_path, lambda: pytest.fail("registered while claimed")))
+        assert awaiting.wait(1)
+
+        release.set()
+        assert claimant.exception(timeout=1) is error
+        assert waiter.exception(timeout=1) is error
+        project = _project(tmp_path)
+        assert registry.get_or_register(tmp_path, lambda: registry.register(project)) is project
+
+
+class _ObservedEvent(threading.Event):
+    """an event that tells when a caller first waits on it"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waiting.set()
+        return super().wait(timeout)
+
+
+class TestProjectInstanceSlotGet:
+    def test_a_settled_slot_returns_its_instance_without_building(self) -> None:
+        instance = object()
+        slot = _ProjectInstanceSlot(SimpleNamespace(), instance=instance)  # type: ignore[arg-type]
+
+        assert slot.get(lambda config, replaced: pytest.fail("built again")) is instance
+
+    def test_the_claimant_builds_the_instance_from_the_config_and_the_replaced_instance(self) -> None:
+        config, replaced, built = SimpleNamespace(), object(), object()
+        slot = _ProjectInstanceSlot(config, replaced=replaced)  # type: ignore[arg-type]
+        calls = []
+
+        def build(c: Any, r: Any) -> Any:
+            calls.append((c, r))
+            return built
+
+        assert slot.get(build) is built
+        assert calls == [(config, replaced)]
+        assert slot.instance is built
+
+    def test_a_failed_build_raises_to_its_caller_and_to_every_later_caller(self) -> None:
+        slot = _ProjectInstanceSlot(SimpleNamespace())  # type: ignore[arg-type]
+        error = RuntimeError("language server failed to start")
+
+        def build(config: Any, replaced: Any) -> Any:
+            raise error
+
+        with pytest.raises(RuntimeError) as first:
+            slot.get(build)
+        with pytest.raises(RuntimeError) as later:
+            slot.get(lambda config, replaced: pytest.fail("built again"))
+        assert first.value is error and later.value is error
+
+    def _contend(self, build: Callable[[Any, Any], Any]) -> tuple[Future, Future, threading.Event]:
+        slot = _ProjectInstanceSlot(SimpleNamespace())  # type: ignore[arg-type]
+        settled = _ObservedEvent()
+        slot._settled = settled
+        building, release = threading.Event(), threading.Event()
+
+        def held_build(config: Any, replaced: Any) -> Any:
+            building.set()
+            release.wait()
+            return build(config, replaced)
+
+        builder = _in_thread(lambda: slot.get(held_build))
+        assert building.wait(1)
+        waiter = _in_thread(lambda: slot.get(lambda config, replaced: pytest.fail("built twice")))
+        assert settled.waiting.wait(1)
+        return builder, waiter, release
+
+    def test_a_caller_waits_for_anothers_build_and_receives_its_instance(self) -> None:
+        built = object()
+        builder, waiter, release = self._contend(lambda config, replaced: built)
+
+        release.set()
+        assert builder.result(timeout=1) is built
+        assert waiter.result(timeout=1) is built
+
+    def test_a_caller_waiting_for_anothers_build_receives_its_error(self) -> None:
+        error = RuntimeError("language server failed to start")
+
+        def build(config: Any, replaced: Any) -> Any:
+            raise error
+
+        builder, waiter, release = self._contend(build)
+
+        release.set()
+        assert builder.exception(timeout=1) is error
+        assert waiter.exception(timeout=1) is error
