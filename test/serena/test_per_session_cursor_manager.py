@@ -29,7 +29,6 @@ and assert that each session reads back its own manager bound to its own project
 from __future__ import annotations
 
 import contextvars as _contextvars
-import threading
 from contextlib import contextmanager
 from typing import Iterator
 from unittest.mock import MagicMock, patch
@@ -39,6 +38,7 @@ import pytest
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.cursor import CursorManager
+from serena.ls_manager import SerialExecutor
 from serena.project import Project
 
 
@@ -53,8 +53,10 @@ def agent() -> SerenaAgent:
     a._cursor_managers_by_session = {}
     a._legacy_cursor_manager = None
     a._session_finalizers = {}
-    a._session_finalizers_lock = threading.Lock()
-    a._project_holders_lock = threading.Lock()
+    a._session_state = SerialExecutor("test")
+    a._holds_by_project = {}
+    a._session_keys_by_project = {}
+    a._cursor_session_keys_by_project = {}
     return a
 
 

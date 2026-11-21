@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import contextvars
 import logging
 import os.path
+import queue
 import threading
-from collections.abc import Iterator
+import weakref
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from sensai.util.logging import LogTime
 
@@ -20,6 +24,65 @@ if TYPE_CHECKING:
     from .project import Project
 
 log = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+class SerialExecutor:
+    """
+    A single owner thread that runs submitted work one piece at a time, in submission order. Work submitted from the
+    owner thread itself runs at once, so a piece of work may submit further work without waiting on itself. The owner
+    thread ends once the executor has been garbage-collected.
+    """
+
+    def __init__(self, name: str) -> None:
+        """
+        :param name: the name of the owner thread
+        """
+        self._queue: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
+        self._thread = threading.Thread(target=self._serve, args=(self._queue,), name=name, daemon=True)
+        self._thread.start()
+        weakref.finalize(self, self._queue.put, None)
+
+    @staticmethod
+    def _serve(work_queue: "queue.SimpleQueue[Callable[[], None] | None]") -> None:
+        """
+        Runs the pieces of work taken from the queue until it yields None.
+
+        :param work_queue: the queue the work is submitted to
+        """
+        while True:
+            item = work_queue.get()
+            if item is None:
+                return
+            item()
+
+            # drop the finished piece, so that it holds nothing alive while the next is awaited
+            del item
+
+    def run(self, work: Callable[[], T]) -> T:
+        """
+        Runs the work on the owner thread, after every piece submitted before it, in the context variables of the caller.
+
+        :param work: the work to run
+        :return: the value the work returned
+        :raises BaseException: whatever the work raised
+        """
+        if threading.current_thread() is self._thread:
+            return work()
+
+        # the piece of work, handing its outcome to the caller
+        future: Future[T] = Future()
+        context = contextvars.copy_context()
+
+        def item() -> None:
+            try:
+                future.set_result(context.run(work))
+            except BaseException as e:
+                future.set_exception(e)
+
+        self._queue.put(item)
+        return future.result()
 
 
 class LanguageUnavailableError(Exception):
@@ -120,8 +183,7 @@ class LanguageServerManager:
         self._language_server_factory = language_server_factory
         self._file_change_notifier = LanguageServerFileChangeNotifier(project, self) if project is not None else None
         self._unavailable_languages: dict[LanguageServerIdLike, BaseException] = dict(unavailable_languages or {})
-        self._restart_locks: dict[LanguageServerIdLike, threading.RLock] = {}
-        self._restart_locks_guard = threading.Lock()
+        self._slot_changes = SerialExecutor("LanguageServerSlotChanges")
 
     @property
     def _default_language_server(self) -> SolidLanguageServer:
@@ -221,25 +283,22 @@ class LanguageServerManager:
 
         return LanguageServerManager(language_servers, factory, project, unavailable)
 
-    def _restart_lock(self, ls_id: LanguageServerIdLike) -> threading.RLock:
-        """
-        :param ls_id: the language server id
-        :return: the lock that serializes the replacement of the given language's server
-        """
-        with self._restart_locks_guard:
-            return self._restart_locks.setdefault(ls_id, threading.RLock())
-
     def _ensure_functional_ls(self, ls: SolidLanguageServer) -> SolidLanguageServer:
         if ls.is_running():
             return ls
+        return self._slot_changes.run(lambda: self._replace_unless_replaced(ls))
 
-        # replace the server under its language's restart lock, unless a caller that held the lock first already did
-        with self._restart_lock(ls.ls_id):
-            current = self._language_servers.get(ls.ls_id)
-            if current is not None and current is not ls and current.is_running():
-                return current
-            log.warning(f"Language server for language {ls.ls_id} is not running; restarting ...")
-            return self.restart_language_server(ls.ls_id)
+    def _replace_unless_replaced(self, ls: SolidLanguageServer) -> SolidLanguageServer:
+        """
+        :param ls: a server found not running
+        :return: the running server a slot change made before this one put in the place of ``ls``, if any; else the
+            server newly started in its place
+        """
+        current = self._language_servers.get(ls.ls_id)
+        if current is not None and current is not ls and current.is_running():
+            return current
+        log.warning(f"Language server for language {ls.ls_id} is not running; restarting ...")
+        return self._restart(ls.ls_id)
 
     def _get_suitable_language_server(self, relative_path: str) -> SolidLanguageServer | None:
         """:param relative_path: relative path to a file"""
@@ -317,28 +376,36 @@ class LanguageServerManager:
             as unavailable with the new failure cause
         :raises ValueError: if the language was never requested for this manager
         """
-        with self._restart_lock(ls_id):
-            if ls_id not in self._language_servers and ls_id not in self._unavailable_languages:
-                raise ValueError(f"No language server for language {ls_id.get_key()} is known to this manager; cannot restart")
-            replaced = self._language_servers.get(ls_id)
-            try:
-                ls = self._create_and_start_language_server(ls_id)
-            except BaseException as e:
-                self._unavailable_languages[ls_id] = e
-                raise LanguageUnavailableError(
-                    f"Failed to (re)start language server for {ls_id.get_key()}: {e}",
-                    language=ls_id,
-                    cause=e,
-                    unavailable_languages=dict(self._unavailable_languages),
-                ) from e
-            self._language_servers[ls_id] = ls
-            # successful startup clears any prior unavailability for the language
-            self._unavailable_languages.pop(ls_id, None)
+        return self._slot_changes.run(lambda: self._restart(ls_id))
 
-            # stop the replaced server now that its replacement holds the slot
-            if replaced is not None:
-                replaced.stop()
-            return ls
+    def _restart(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
+        """
+        Implements :meth:`restart_language_server`; to be run as a slot change.
+
+        :param ls_id: the language server identifier
+        :return: the newly created language server
+        """
+        if ls_id not in self._language_servers and ls_id not in self._unavailable_languages:
+            raise ValueError(f"No language server for language {ls_id.get_key()} is known to this manager; cannot restart")
+        replaced = self._language_servers.get(ls_id)
+        try:
+            ls = self._create_and_start_language_server(ls_id)
+        except BaseException as e:
+            self._unavailable_languages[ls_id] = e
+            raise LanguageUnavailableError(
+                f"Failed to (re)start language server for {ls_id.get_key()}: {e}",
+                language=ls_id,
+                cause=e,
+                unavailable_languages=dict(self._unavailable_languages),
+            ) from e
+        self._language_servers[ls_id] = ls
+        # successful startup clears any prior unavailability for the language
+        self._unavailable_languages.pop(ls_id, None)
+
+        # stop the replaced server now that its replacement holds the slot
+        if replaced is not None:
+            replaced.stop()
+        return ls
 
     def add_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
         """
@@ -348,12 +415,20 @@ class LanguageServerManager:
         :return: the newly created language server
         :raises ValueError: if the manager already holds a server for the language
         """
-        with self._restart_lock(ls_id):
-            if ls_id in self._language_servers:
-                raise ValueError(f"Language server {ls_id.get_key()} already present")
-            ls = self._create_and_start_language_server(ls_id)
-            self._language_servers[ls_id] = ls
-            return ls
+        return self._slot_changes.run(lambda: self._add(ls_id))
+
+    def _add(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
+        """
+        Implements :meth:`add_language_server`; to be run as a slot change.
+
+        :param ls_id: the language server to add
+        :return: the newly created language server
+        """
+        if ls_id in self._language_servers:
+            raise ValueError(f"Language server {ls_id.get_key()} already present")
+        ls = self._create_and_start_language_server(ls_id)
+        self._language_servers[ls_id] = ls
+        return ls
 
     def remove_language_server(self, ls_id: LanguageServerIdLike, save_cache: bool = False) -> None:
         """
@@ -361,11 +436,19 @@ class LanguageServerManager:
 
         :param ls_id: the language
         """
-        with self._restart_lock(ls_id):
-            if ls_id not in self._language_servers:
-                raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot remove")
-            ls = self._language_servers.pop(ls_id)
-            self._stop_language_server(ls, save_cache=save_cache)
+        self._slot_changes.run(lambda: self._remove(ls_id, save_cache))
+
+    def _remove(self, ls_id: LanguageServerIdLike, save_cache: bool) -> None:
+        """
+        Implements :meth:`remove_language_server`; to be run as a slot change.
+
+        :param ls_id: the language
+        :param save_cache: whether to save the cache of the server before stopping it
+        """
+        if ls_id not in self._language_servers:
+            raise ValueError(f"No language server for language {ls_id.get_key()} present; cannot remove")
+        ls = self._language_servers.pop(ls_id)
+        self._stop_language_server(ls, save_cache=save_cache)
 
     def get_active_language_server_ids(self) -> list[LanguageServerIdLike]:
         """
@@ -473,12 +556,36 @@ class LanguageServerFileChangeNotifier:
         self._project = project
         self._language_server_manager = language_server_manager
         self._freshness_last_seen_mtimes: dict[str, float] | None = None
-        self._freshness_lock = threading.Lock()
+        self._baseline_exchanges = SerialExecutor("FileChangeBaselineExchanges")
 
         if initial_poll:
             # Establish the baseline for the first poll; no notifications are sent on the first call.
             with LogTime("Initialising file change notifier (polling for baseline)"):
                 self.poll_and_notify()
+
+    def _exchange_baseline(self, current: dict[str, float]) -> list[tuple[str, FileChangeType]]:
+        """
+        Makes the given modification times the baseline of the next comparison; to be run as a baseline exchange.
+
+        :param current: the modification times of the tracked source files, by relative path
+        :return: the events (created, changed, deleted) that lead from the previous baseline to ``current``; none if
+            there was no previous baseline
+        """
+        previous = self._freshness_last_seen_mtimes
+        self._freshness_last_seen_mtimes = current
+        if previous is None:
+            return []
+
+        # the individual events (created, changed, deleted)
+        events: list[tuple[str, FileChangeType]] = []
+        for rel_path, mtime in current.items():
+            prev_mtime = previous.get(rel_path)
+            if prev_mtime is None:
+                events.append((rel_path, FileChangeType.Created))
+            elif mtime > prev_mtime:
+                events.append((rel_path, FileChangeType.Changed))
+        events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
+        return events
 
     def poll_and_notify(self) -> int:
         """
@@ -507,25 +614,9 @@ class LanguageServerFileChangeNotifier:
             except OSError:
                 continue
 
-        # Read-diff-swap under the lock only; the filesystem walk above and the LSP notifications
-        # below stay outside it so concurrent callers do not serialize on I/O.
-        with self._freshness_lock:
-            previous = self._freshness_last_seen_mtimes
-            self._freshness_last_seen_mtimes = current
-
-            if previous is None:
-                return 0
-
-            # compute the set of individual events (created, changed, deleted)
-            events: list[tuple[str, FileChangeType]] = []
-            for rel_path, mtime in current.items():
-                prev_mtime = previous.get(rel_path)
-                if prev_mtime is None:
-                    events.append((rel_path, FileChangeType.Created))
-                elif mtime > prev_mtime:
-                    events.append((rel_path, FileChangeType.Changed))
-            events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
-
+        # only the comparison with the baseline is serialised; the filesystem walk above and the LSP notifications
+        # below stay outside it so concurrent callers do not serialize on I/O
+        events = self._baseline_exchanges.run(lambda: self._exchange_baseline(current))
         if not events:
             return 0
 

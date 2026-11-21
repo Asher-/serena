@@ -5,7 +5,7 @@ import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
 import pathspec
 from sensai.util.logging import LogTime
@@ -17,7 +17,7 @@ from serena.config.serena_config import (
     SerenaConfig,
 )
 from serena.language_backend import LanguageBackend
-from serena.ls_manager import LanguageServerFactory, LanguageServerManager
+from serena.ls_manager import LanguageServerFactory, LanguageServerManager, SerialExecutor
 from serena.memories.memory_manager import MemoryManager
 from serena.util.file_proxy import FileCollection, FileProxy
 from serena.util.file_system import GitignoreParser, ScanResult, dir_entry_from_path, match_path, walk_dir_entries
@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from serena.agent import SerenaAgent
 
 log = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 def merge_ls_specific_settings(global_settings: dict, project_settings: dict) -> dict:
@@ -120,6 +122,7 @@ class Project(ToStringMixin):
         # set once this instance's language servers have been stopped for want of any holder (see
         # mark_language_servers_stopped), cleared when it creates a language server manager
         self._language_servers_stopped = threading.Event()
+        self._language_server_manager_work = SerialExecutor(f"LanguageServerManagerWork[{project_config.project_name}]")
         self.is_newly_created = is_newly_created
         self._agent: Optional["SerenaAgent"] = None
 
@@ -776,11 +779,12 @@ class Project(ToStringMixin):
         :return: the language server manager, also stored in ``self.language_server_manager``.
         """
         # an instance replacing another of the same root starts no language servers while that one still runs its own; the
-        # wait comes before the lock, so it never blocks a release of this instance
+        # wait comes before the serialised work, so it never blocks a release of this instance
         self.wait_for_replaced_project()
-        # serialise concurrent calls on this Project so two activations cannot race through
-        # the create path and leak managers
-        with self.language_server_manager_lock():
+
+        # the creation, serialised with every other creation and release so two activations cannot race through the
+        # create path and leak managers
+        def create() -> LanguageServerManager:
             # idempotent get-or-create: a non-None manager satisfies the same contract as
             # :meth:`get_language_server_manager_or_raise` (the read path), so return early
             if self.language_server_manager is not None and not force_recreate:
@@ -855,12 +859,18 @@ class Project(ToStringMixin):
                 # during the recreate window)
                 self._lsm_ready_event.set()
 
-    def language_server_manager_lock(self) -> threading.RLock:
+        return self.serialize_language_server_manager_work(create)
+
+    def serialize_language_server_manager_work(self, work: Callable[[], T]) -> T:
         """
-        :return: the lock that serialises the creation of this project's language server manager with its release;
-            it is created lazily because Project's existing initialiser does not own a dedicated slot for it
+        Runs work on the creation and release of this project's language server manager one piece at a time, in
+        submission order, on the project's owner thread. Work submitted from within such work runs at once.
+
+        :param work: the work to run
+        :return: the value the work returned
+        :raises BaseException: whatever the work raised
         """
-        return self.__dict__.setdefault("_lsm_lock", threading.RLock())
+        return self._language_server_manager_work.run(work)
 
     def detach_language_server_manager(self) -> LanguageServerManager | None:
         """
@@ -880,8 +890,9 @@ class Project(ToStringMixin):
         Waits until the language servers of the instance this instance replaces (see :attr:`replaced_project`) have
         stopped, if it replaces one, and then forgets that instance. An instance replaced before it started language servers
         of its own still waits for the one it replaces, so the wait follows that chain until it reaches an instance whose
-        servers have stopped and which waits for none. Called before :meth:`language_server_manager_lock` is taken, so the
-        wait never blocks a release of this instance's language servers.
+        servers have stopped and which waits for none. Called before work is submitted to
+        :meth:`serialize_language_server_manager_work`, so the wait never blocks a release of this instance's language
+        servers.
         """
         replaced_project = self._replaced_project
         if replaced_project is not None:

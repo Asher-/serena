@@ -325,7 +325,8 @@ class TestReloadStopsAnInstanceOnlyWhenNothingHoldsIt:
         sessions.activate(_SESSION_1, root)
         sessions.activate(_SESSION_2, root)
         (old_manager,) = managers.await_managers(root, 1)
-        agent._cursor_managers_by_session[_SESSION_2] = MagicMock(project=sessions.held(_SESSION_2))
+        held = sessions.held(_SESSION_2)
+        agent._session_state.run(lambda: agent._set_session_cursor_manager(_SESSION_2, MagicMock(project=held)))
 
         _change_project_yml(agent, root, initial_prompt="changed")
         sessions.activate(_SESSION_1, root)
@@ -653,7 +654,8 @@ class TestTheSingleSlotsCursorManagerHoldsItsInstance:
         sessions = _Sessions(agent)
         sessions.activate(_SESSION_1, root)
         (manager,) = managers.await_managers(root, 1)
-        agent._legacy_cursor_manager = MagicMock(project=sessions.held(_SESSION_1))
+        held = sessions.held(_SESSION_1)
+        agent._session_state.run(lambda: agent._set_legacy_cursor_manager(MagicMock(project=held)))
 
         sessions.activate(_SESSION_1, other)
 

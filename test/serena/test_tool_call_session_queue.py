@@ -475,12 +475,18 @@ def test_an_activation_outside_any_session_queues_language_server_startup_on_the
     """
     project = _project(tmp_path, agent)
     started_on: list[str] = []
+    serialize = project.serialize_language_server_manager_work
 
     def create_language_server_manager() -> None:
-        started_on.append(threading.current_thread().name)
         project._lsm_ready_event.set()
 
+    def serialize_language_server_manager_work(work):
+        # the start is issued from the thread of the task that runs it; its work then runs on the project's own thread
+        started_on.append(threading.current_thread().name)
+        return serialize(work)
+
     monkeypatch.setattr(project, "create_language_server_manager", create_language_server_manager)
+    monkeypatch.setattr(project, "serialize_language_server_manager_work", serialize_language_server_manager_work)
 
     agent._activate_project(project, update_active_modes=False, update_active_tools=False, record_explicit=False)
     project._lsm_ready_event.wait()
