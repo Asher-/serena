@@ -277,8 +277,10 @@ class LanguageServerInterface(ABC):
 
     def run_serialized(self, operation: Callable[[], T]) -> T:
         """
-        Runs an operation in order with every message sent to the server and every other serialized operation, and
-        waits for it. Messages the operation sends reach the server within it, before anything submitted after it.
+        Runs an operation on the owner thread, in order with every other serialized operation and every message submitted
+        before it, and waits for it. Messages the operation sends are queued on the owner thread and written after the
+        operation ends: after the messages other threads submitted while it ran, and before the messages of every
+        serialized operation that runs after it.
 
         :param operation: the operation.
         :return: the operation's result; an exception it raises is raised here.
