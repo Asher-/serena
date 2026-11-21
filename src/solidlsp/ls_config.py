@@ -1116,15 +1116,31 @@ class LanguageServerRegistry:
     """
 
     _instance = None
-    _instance_lock = threading.Lock()
+    _constructions: "dict[type[LanguageServerRegistry], threading.Event]" = {}
+    """
+    the event set once the singleton has been constructed, keyed by the class; the caller whose event a single setdefault
+    stores constructs the singleton, and every other caller waits for that event
+    """
 
     @classmethod
     def get_instance(cls):
-        if cls._instance is None:
-            with cls._instance_lock:
-                if cls._instance is None:
-                    cls._instance = cls(True)
-                    cls._discover_language_server_registrations_from_entry_points()
+        instance = cls._instance
+        if instance is not None:
+            return instance
+
+        # elect the constructing caller
+        constructed = threading.Event()
+        elected = cls._constructions.setdefault(LanguageServerRegistry, constructed)
+        if elected is not constructed:
+            elected.wait()
+            return cls._instance
+
+        # construct the singleton, which registration entry points already reach during discovery
+        try:
+            cls._instance = cls(True)
+            cls._discover_language_server_registrations_from_entry_points()
+        finally:
+            constructed.set()
         return cls._instance
 
     def __init__(self, _singleton: bool):

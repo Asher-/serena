@@ -86,8 +86,8 @@ class NextflowLanguageServer(SolidLanguageServer):
         # The workspace scan is asynchronous and reported via $/progress under the "initialize" token;
         # requests answered before it ends see an empty AST cache.
         self._scan_complete = threading.Event()
+        # the progress tokens still running; touched only by the server's message dispatch thread
         self._active_progress_tokens: set[str] = set()
-        self._progress_lock = threading.Lock()
 
         # Whether the server's deferred workspace scan has been observed to complete
         # (see _flush_deferred_workspace_scan).
@@ -243,9 +243,8 @@ class NextflowLanguageServer(SolidLanguageServer):
 
         def work_done_progress_create(params: dict) -> dict:
             token = str(params.get("token", ""))
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._scan_complete.clear()
+            self._active_progress_tokens.add(token)
+            self._scan_complete.clear()
             return {}
 
         def progress_handler(params: dict) -> None:
@@ -253,17 +252,15 @@ class NextflowLanguageServer(SolidLanguageServer):
             value = params.get("value", {})
             kind = value.get("kind")
             if kind == "begin":
-                with self._progress_lock:
-                    self._active_progress_tokens.add(token)
-                    self._scan_complete.clear()
+                self._active_progress_tokens.add(token)
+                self._scan_complete.clear()
                 log.info("Nextflow LS progress [%s]: started - %s", token, value.get("title", ""))
             elif kind == "report":
                 log.debug("Nextflow LS progress [%s]: %s", token, value.get("message", ""))
             elif kind == "end":
-                with self._progress_lock:
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._scan_complete.set()
+                self._active_progress_tokens.discard(token)
+                if not self._active_progress_tokens:
+                    self._scan_complete.set()
                 log.info("Nextflow LS progress [%s]: ended", token)
 
         self.server.on_request("client/registerCapability", do_nothing)

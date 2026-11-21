@@ -50,7 +50,7 @@ class GleamLanguageServer(SolidLanguageServer):
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         super().__init__(config, repository_root_path, None, "gleam", solidlsp_settings)
-        self._progress_lock = threading.Lock()
+        # the progress tokens still running; touched only by the server's message dispatch thread
         self._active_progress_tokens: set[str | int] = set()
         self._first_progress_seen = threading.Event()
         self._idle = threading.Event()
@@ -174,21 +174,20 @@ class GleamLanguageServer(SolidLanguageServer):
             if not isinstance(value, dict) or token is None:
                 return
             kind = value.get("kind")
-            with self._progress_lock:
-                if kind == "begin":
-                    self._active_progress_tokens.add(token)
-                    self._first_progress_seen.set()
-                    self._idle.clear()
-                    log.info(
-                        "Gleam LSP: progress begin (token=%s), active=%d",
-                        token,
-                        len(self._active_progress_tokens),
-                    )
-                elif kind == "end":
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._idle.set()
-                        log.info("Gleam LSP: all progress phases finished")
+            if kind == "begin":
+                self._active_progress_tokens.add(token)
+                self._first_progress_seen.set()
+                self._idle.clear()
+                log.info(
+                    "Gleam LSP: progress begin (token=%s), active=%d",
+                    token,
+                    len(self._active_progress_tokens),
+                )
+            elif kind == "end":
+                self._active_progress_tokens.discard(token)
+                if not self._active_progress_tokens:
+                    self._idle.set()
+                    log.info("Gleam LSP: all progress phases finished")
 
         def do_nothing(_params: dict) -> None:
             return

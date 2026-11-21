@@ -167,7 +167,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         self._published_diagnostics_timeout = 5.0
 
         # tracking project indexing progress
-        self._progress_lock = threading.Lock()
+        # the progress tokens still running; changed only by the server's message dispatch thread
         self._active_progress_tokens: set[str] = set()
         self._indexing_complete = threading.Event()
         self._indexing_complete.set()  # Initially set (no active work)
@@ -215,21 +215,20 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         # wait for progress to begin
         progress_deadline = time.monotonic() + grace
         while time.monotonic() < progress_deadline:
-            with self._progress_lock:
-                if self._active_progress_tokens:
-                    break
-                if self._indexing_complete.is_set():
-                    self._raise_if_crashed()
-                    return True
-            time.sleep(0.05)
-
-        # treat absent progress as ready
-        with self._progress_lock:
-            has_active_progress = bool(self._active_progress_tokens)
-            if not has_active_progress:
-                self._indexing_complete.set()
+            if self._active_progress_tokens:
+                break
+            if self._indexing_complete.is_set():
                 self._raise_if_crashed()
                 return True
+            time.sleep(0.05)
+
+        # treat absent progress as ready, withdrawing the readiness again should a token have begun meanwhile
+        if not self._active_progress_tokens:
+            self._indexing_complete.set()
+            if self._active_progress_tokens:
+                self._indexing_complete.clear()
+            self._raise_if_crashed()
+            return True
 
         # wait for active progress to drain
         return self.wait_for_indexing(timeout=timeout)
@@ -245,9 +244,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
     def describe_indexing_state(self) -> str:
         """:return: compact diagnostic state for TypeScript indexing progress."""
-        with self._progress_lock:
-            active_tokens = sorted(token for token in self._active_progress_tokens if token)
-            complete = self._indexing_complete.is_set()
+        active_tokens = sorted(token for token in tuple(self._active_progress_tokens) if token)
+        complete = self._indexing_complete.is_set()
 
         token_text = ", ".join(active_tokens) if active_tokens else "<none>"
         return f"complete={complete}, active_progress_tokens={token_text}"
@@ -520,9 +518,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             """
             token = str(params.get("token", ""))
             log.debug(f"TypeScript LSP workDoneProgress/create: token={token!r}")
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._indexing_complete.clear()
+            self._active_progress_tokens.add(token)
+            self._indexing_complete.clear()
             return {}
 
         def progress_handler(params: dict) -> None:
@@ -538,9 +535,8 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             if kind == "begin":
                 title = value.get("title", "")
                 log.info(f"TypeScript LSP progress [{token}]: started - {title}")
-                with self._progress_lock:
-                    self._active_progress_tokens.add(token)
-                    self._indexing_complete.clear()
+                self._active_progress_tokens.add(token)
+                self._indexing_complete.clear()
             elif kind == "report":
                 pct = value.get("percentage")
                 msg = value.get("message", "")
@@ -549,10 +545,9 @@ class TypeScriptLanguageServer(SolidLanguageServer):
             elif kind == "end":
                 msg = value.get("message", "")
                 log.info(f"TypeScript LSP progress [{token}]: ended - {msg}")
-                with self._progress_lock:
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._indexing_complete.set()
+                self._active_progress_tokens.discard(token)
+                if not self._active_progress_tokens:
+                    self._indexing_complete.set()
 
         self.server.on_request("client/registerCapability", register_capability_handler)
         self.server.on_request("workspace/configuration", configuration_handler)
@@ -672,9 +667,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
 
         # The latch above only covers the first query; a later one can still open a file from a
         # project tsserver has not loaded before, starting a fresh $/progress cycle to drain.
-        with self._progress_lock:
-            indexing_in_progress = bool(self._active_progress_tokens)
-        if indexing_in_progress:
+        if self._active_progress_tokens:
             self._log_cross_file_indexing_wait_outcome(self.wait_for_indexing(timeout=timeout), timeout)
 
     def _log_cross_file_indexing_wait_outcome(self, completed: bool, timeout: float) -> None:

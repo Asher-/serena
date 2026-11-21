@@ -33,7 +33,6 @@ import stat
 import threading
 from dataclasses import dataclass
 
-from filelock import FileLock, Timeout
 from overrides import override
 
 from solidlsp.dependency_provider import DownloadedDependency, DownloadedDependencyHashDatabase
@@ -45,6 +44,7 @@ from solidlsp.ls import (
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import FileUtils, PlatformId, PlatformUtils
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.util.claim_file import ClaimFile
 
 log = logging.getLogger(__name__)
 
@@ -122,8 +122,8 @@ class KotlinLanguageServer(SolidLanguageServer):
         self._indexing_complete = threading.Event()
         self._indexing_complete.set()
         self._intellij_server_ready = threading.Event()
+        # the progress tokens still running; touched only by the server's message dispatch thread
         self._active_progress_tokens: set[str] = set()
-        self._progress_lock = threading.Lock()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, str(self.cache_dir))
@@ -131,7 +131,7 @@ class KotlinLanguageServer(SolidLanguageServer):
     class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, project_cache_dir: str):
             super().__init__(custom_settings, ls_resources_dir)
-            self._storage_lock: FileLock | None = None
+            self._storage_claim: ClaimFile | None = None
             self._is_fallback_storage_dir = False
             self.storage_dir = self._claim_storage_dir(project_cache_dir)
             self._system_dir = os.path.join(self.storage_dir, "kotlin-lsp-system")
@@ -139,17 +139,16 @@ class KotlinLanguageServer(SolidLanguageServer):
         def _claim_storage_dir(self, project_cache_dir: str) -> str:
             """Claims the on-disk directory this instance's Kotlin LSP process will use for its index storage.
 
-            Tries the shared, deterministic per-project directory first via a non-blocking file lock, so a
+            Tries the shared, deterministic per-project directory first via a cross-process claim file, so a
             single Serena instance keeps reusing its index across restarts (the primary use case, which must
             not regress). If another live Serena instance already holds that directory (concurrent sessions
             on the same project, see oraios/serena#1966), falls back to a directory unique to this process
             instead of two Kotlin LSP processes contending for the same index. That fallback directory is
             this instance's alone, so it is removed once the instance releases it (see release_storage_lock).
             """
-            lock = FileLock(f"{project_cache_dir}.lock")
-            try:
-                lock.acquire(timeout=0)
-            except Timeout:
+            os.makedirs(os.path.dirname(project_cache_dir) or os.curdir, exist_ok=True)
+            claim = ClaimFile(f"{project_cache_dir}.claim")
+            if not claim.try_claim():
                 # named by a token rather than this instance's pid, which no launch command may hold, since the server outlives this instance
                 instance_dir = f"{project_cache_dir}-instance-{secrets.token_hex(8)}"
                 os.makedirs(instance_dir, exist_ok=True)
@@ -160,16 +159,16 @@ class KotlinLanguageServer(SolidLanguageServer):
                     instance_dir,
                 )
                 return instance_dir
-            self._storage_lock = lock
+            self._storage_claim = claim
             return project_cache_dir
 
         def release_storage_lock(self) -> None:
             if self._is_fallback_storage_dir:
                 shutil.rmtree(self.storage_dir, ignore_errors=True)
                 self._is_fallback_storage_dir = False
-            if self._storage_lock is not None:
-                self._storage_lock.release()
-                self._storage_lock = None
+            if self._storage_claim is not None:
+                self._storage_claim.release()
+                self._storage_claim = None
 
         @classmethod
         def _create_artifact(cls, version: str, platform_id: PlatformId) -> KotlinLSPArtifact:
@@ -578,9 +577,8 @@ class KotlinLanguageServer(SolidLanguageServer):
             """
             token = str(params.get("token", ""))
             log.debug(f"Kotlin LSP workDoneProgress/create: token={token!r}")
-            with self._progress_lock:
-                self._active_progress_tokens.add(token)
-                self._indexing_complete.clear()
+            self._active_progress_tokens.add(token)
+            self._indexing_complete.clear()
             return {}
 
         def progress_handler(params: dict) -> None:
@@ -591,9 +589,8 @@ class KotlinLanguageServer(SolidLanguageServer):
             if kind == "begin":
                 title = value.get("title", "")
                 log.info(f"Kotlin LSP progress [{token}]: started - {title}")
-                with self._progress_lock:
-                    self._active_progress_tokens.add(token)
-                    self._indexing_complete.clear()
+                self._active_progress_tokens.add(token)
+                self._indexing_complete.clear()
             elif kind == "report":
                 pct = value.get("percentage")
                 msg = value.get("message", "")
@@ -602,10 +599,9 @@ class KotlinLanguageServer(SolidLanguageServer):
             elif kind == "end":
                 msg = value.get("message", "")
                 log.info(f"Kotlin LSP progress [{token}]: ended - {msg}")
-                with self._progress_lock:
-                    self._active_progress_tokens.discard(token)
-                    if not self._active_progress_tokens:
-                        self._indexing_complete.set()
+                self._active_progress_tokens.discard(token)
+                if not self._active_progress_tokens:
+                    self._indexing_complete.set()
 
         self.server.on_request("client/registerCapability", do_nothing)
         # We advertise `refreshSupport` for these features in the client

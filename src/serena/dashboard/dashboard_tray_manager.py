@@ -77,7 +77,7 @@ class SerenaDashboardTrayManager:
         import pystray
 
         self._instances: dict[int, TrayManagedInstance] = {}
-        self._lock = threading.Lock()
+        """the registered instances by port, read and changed by single dictionary operations only"""
         self._tray_icon: Optional["pystray.Icon"] = None
         self._alive_check_use_pid = True
         """
@@ -111,8 +111,7 @@ class SerenaDashboardTrayManager:
                 started_at=data["started_at"],
             )
             log.info("Registering instance on port %d (project=%s)", instance.port, instance.project)
-            with self._lock:
-                self._instances[instance.port] = instance
+            self._instances[instance.port] = instance
             self._update_menu()
 
             # open a viewer immediately if requested
@@ -126,9 +125,9 @@ class SerenaDashboardTrayManager:
             data = request.get_json()
             port = data["port"]
             project = data.get("project")
-            with self._lock:
-                if port in self._instances:
-                    self._instances[port].project = project
+            instance = self._instances.get(port)
+            if instance is not None:
+                instance.project = project
             self._update_menu()
             log.info("Updated project for instance on port %d to '%s'", port, project)
             return {"status": "updated"}
@@ -137,8 +136,7 @@ class SerenaDashboardTrayManager:
         def unregister() -> dict[str, str]:
             data = request.get_json()
             port = data["port"]
-            with self._lock:
-                self._instances.pop(port, None)
+            self._instances.pop(port, None)
             self._update_menu()
             log.info("Unregistered instance on port %d", port)
             return {"status": "unregistered"}
@@ -178,8 +176,7 @@ class SerenaDashboardTrayManager:
         """
         from pystray import MenuItem as Item
 
-        with self._lock:
-            instances = list(self._instances.values())
+        instances = list(self._instances.values())
 
         if not instances:
             return (Item("No instances", None, enabled=False),)
@@ -247,8 +244,7 @@ class SerenaDashboardTrayManager:
                 dead_ports: list[int] = []
 
                 if self._alive_check_use_pid:
-                    with self._lock:
-                        ports_and_processes = [(port, inst.parent_process) for port, inst in self._instances.items()]
+                    ports_and_processes = [(port, inst.parent_process) for port, inst in list(self._instances.items())]
 
                     dead_ports = []
                     for port, process in ports_and_processes:
@@ -263,8 +259,7 @@ class SerenaDashboardTrayManager:
                             dead_ports.append(port)
                 else:
                     # collect ports to check
-                    with self._lock:
-                        ports_to_check = list(self._instances.keys())
+                    ports_to_check = list(self._instances.keys())
 
                     # probe each instance
                     for port in ports_to_check:
@@ -277,16 +272,13 @@ class SerenaDashboardTrayManager:
 
                 # remove dead instances
                 if dead_ports:
-                    with self._lock:
-                        for port in dead_ports:
-                            self._instances.pop(port, None)
-                            log.info("Removed unreachable instance on port %d", port)
+                    for port in dead_ports:
+                        self._instances.pop(port, None)
+                        log.info("Removed unreachable instance on port %d", port)
                     self._update_menu()
 
                 # terminate if no instances remain
-                with self._lock:
-                    remaining = len(self._instances)
-                if remaining == 0:
+                if not self._instances:
                     log.info("No dashboard instances remaining; shutting down tray manager")
                     if self._tray_icon is not None:
                         self._tray_icon.stop()

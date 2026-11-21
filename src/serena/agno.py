@@ -50,7 +50,11 @@ class SerenaAgnoToolkit(Toolkit):
 
 class SerenaAgnoAgentProvider:
     _agent: Agent | None = None
-    _lock = threading.Lock()
+    _creations: "dict[type[SerenaAgnoAgentProvider], threading.Event]" = {}
+    """
+    the event set once the agent's creation has ended, keyed by the class; the caller whose event a single setdefault
+    stores creates the agent, and every other caller waits for that event
+    """
 
     @classmethod
     def get_agent(cls, model: Model) -> Agent:
@@ -63,83 +67,103 @@ class SerenaAgnoAgentProvider:
         :param model: the large language model to use for the agent
         :return: the agent instance
         """
-        with cls._lock:
-            if cls._agent is not None:
-                return cls._agent
+        agent = cls._agent
+        if agent is not None:
+            return agent
 
-            # change to Serena root
-            os.chdir(REPO_ROOT)
+        # elect the creating caller
+        created = threading.Event()
+        elected = cls._creations.setdefault(SerenaAgnoAgentProvider, created)
+        if elected is not created:
+            elected.wait()
+            if cls._agent is None:
+                raise RuntimeError("The creation of the Serena agent failed")
+            return cls._agent
 
-            load_dotenv()
+        # create the agent
+        try:
+            cls._agent = cls._create_agent(model)
+        finally:
+            created.set()
+        return cls._agent
 
-            parser = argparse.ArgumentParser(description="Serena coding assistant")
+    @classmethod
+    def _create_agent(cls, model: Model) -> Agent:
+        """
+        :param model: the large language model to use for the agent
+        :return: a new agent
+        """
+        # change to Serena root
+        os.chdir(REPO_ROOT)
 
-            # Create a mutually exclusive group
-            group = parser.add_mutually_exclusive_group()
+        load_dotenv()
 
-            # Add arguments to the group, both pointing to the same destination
-            group.add_argument(
-                "--project-file",
-                required=False,
-                help="Path to the project (or project.yml file).",
-            )
-            group.add_argument(
-                "--project",
-                required=False,
-                help="Path to the project (or project.yml file).",
-            )
-            args = parser.parse_args()
+        parser = argparse.ArgumentParser(description="Serena coding assistant")
 
-            args_project_file = args.project or args.project_file
+        # Create a mutually exclusive group
+        group = parser.add_mutually_exclusive_group()
 
-            if args_project_file:
-                project_file = Path(args_project_file).resolve()
-                # If project file path is relative, make it absolute by joining with project root
-                if not project_file.is_absolute():
-                    # Get the project root directory (parent of scripts directory)
-                    project_root = Path(REPO_ROOT)
-                    project_file = project_root / args_project_file
+        # Add arguments to the group, both pointing to the same destination
+        group.add_argument(
+            "--project-file",
+            required=False,
+            help="Path to the project (or project.yml file).",
+        )
+        group.add_argument(
+            "--project",
+            required=False,
+            help="Path to the project (or project.yml file).",
+        )
+        args = parser.parse_args()
 
-                # Ensure the path is normalized and absolute
-                project_file = str(project_file.resolve())
-            else:
-                project_file = None
+        args_project_file = args.project or args.project_file
 
-            with LogTime("Loading Serena agent"):
-                try:
-                    serena_agent = SerenaAgent(project_file, context=SerenaAgentContext.load("agent"))
-                except Exception as e:
-                    show_fatal_exception_safe(e)
-                    raise
+        if args_project_file:
+            project_file = Path(args_project_file).resolve()
+            # If project file path is relative, make it absolute by joining with project root
+            if not project_file.is_absolute():
+                # Get the project root directory (parent of scripts directory)
+                project_root = Path(REPO_ROOT)
+                project_file = project_root / args_project_file
 
-            # Even though we don't want to keep history between sessions,
-            # for agno-ui to work as a conversation, we use a persistent database on disk.
-            # This database should be deleted between sessions.
-            # Note that this might collide with custom options for the agent, like adding vector-search based tools.
-            sql_db_path = (Path("temp") / "agno_agent_storage.db").absolute()
-            sql_db_path.parent.mkdir(exist_ok=True)
-            # delete the db file if it exists
-            log.info(f"Deleting DB from PID {os.getpid()}")
-            if sql_db_path.exists():
-                sql_db_path.unlink()
+            # Ensure the path is normalized and absolute
+            project_file = str(project_file.resolve())
+        else:
+            project_file = None
 
-            agno_agent = Agent(
-                name="Serena",
-                model=model,
-                # See explanation above on why database is needed
-                db=SqliteDb(db_file=str(sql_db_path)),
-                description="A fully-featured coding assistant",
-                tools=[SerenaAgnoToolkit(serena_agent)],
-                # Tool calls will be shown in the UI since that's configurable per tool
-                # To see detailed logs, you should use the serena logger (configure it in the project file path)
-                markdown=True,
-                system_message=serena_agent.create_system_prompt(),
-                telemetry=False,
-                memory_manager=MemoryManager(),
-                add_history_to_context=True,
-                num_history_runs=100,  # you might want to adjust this (expense vs. history awareness)
-            )
-            cls._agent = agno_agent
-            log.info(f"Agent instantiated: {agno_agent}")
+        with LogTime("Loading Serena agent"):
+            try:
+                serena_agent = SerenaAgent(project_file, context=SerenaAgentContext.load("agent"))
+            except Exception as e:
+                show_fatal_exception_safe(e)
+                raise
 
+        # Even though we don't want to keep history between sessions,
+        # for agno-ui to work as a conversation, we use a persistent database on disk.
+        # This database should be deleted between sessions.
+        # Note that this might collide with custom options for the agent, like adding vector-search based tools.
+        sql_db_path = (Path("temp") / "agno_agent_storage.db").absolute()
+        sql_db_path.parent.mkdir(exist_ok=True)
+        # delete the db file if it exists
+        log.info(f"Deleting DB from PID {os.getpid()}")
+        if sql_db_path.exists():
+            sql_db_path.unlink()
+
+        agno_agent = Agent(
+            name="Serena",
+            model=model,
+            # See explanation above on why database is needed
+            db=SqliteDb(db_file=str(sql_db_path)),
+            description="A fully-featured coding assistant",
+            tools=[SerenaAgnoToolkit(serena_agent)],
+            # Tool calls will be shown in the UI since that's configurable per tool
+            # To see detailed logs, you should use the serena logger (configure it in the project file path)
+            markdown=True,
+            system_message=serena_agent.create_system_prompt(),
+            telemetry=False,
+            memory_manager=MemoryManager(),
+            add_history_to_context=True,
+            num_history_runs=100,  # you might want to adjust this (expense vs. history awareness)
+        )
+        log.info(f"Agent instantiated: {agno_agent}")
         return agno_agent

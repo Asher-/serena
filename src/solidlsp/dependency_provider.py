@@ -6,7 +6,6 @@ import os
 import platform
 import shutil
 import tempfile
-import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -299,8 +298,8 @@ class LanguageServerDependencyProviderUvx(LanguageServerDependencyProviderBaseCo
 
 class DownloadedDependencyHashDatabase:
     RESOURCE_FILE_NAME = "downloaded_dependency_hashes.json"
-    _instance: "DownloadedDependencyHashDatabase | None" = None
-    _instance_lock: threading.Lock = threading.Lock()
+    _instances: "dict[type[DownloadedDependencyHashDatabase], DownloadedDependencyHashDatabase]" = {}
+    """the singleton, keyed by its class; a single setdefault elects it among concurrently constructed candidates"""
 
     def __init__(self, _singleton: bool):
         self._json_file = os.path.join(SOLIDLSP_RESOURCES_DIR, self.RESOURCE_FILE_NAME)
@@ -314,11 +313,10 @@ class DownloadedDependencyHashDatabase:
 
     @classmethod
     def get_instance(cls) -> "DownloadedDependencyHashDatabase":
-        if cls._instance is None:
-            with cls._instance_lock:
-                if cls._instance is None:
-                    cls._instance = DownloadedDependencyHashDatabase(True)
-        return cls._instance
+        instance = cls._instances.get(DownloadedDependencyHashDatabase)
+        if instance is None:
+            instance = cls._instances.setdefault(DownloadedDependencyHashDatabase, DownloadedDependencyHashDatabase(True))
+        return instance
 
     def get_sha256(self, dep: "DownloadedDependency") -> str | None:
         return self._hashes.get(dep.get_url())

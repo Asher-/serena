@@ -7,7 +7,6 @@ import concurrent
 import json
 import logging
 import re
-import threading
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,7 +83,6 @@ class JetBrainsPluginClientManager:
     def __init__(self) -> None:
         self._clients: dict[int, "JetBrainsPluginClient"] = {}
         self._matched_clients: list[MatchedClient] = []
-        self._lock = threading.Lock()
 
     def _submit_scan(self) -> list[concurrent.futures.Future["JetBrainsPluginClient"]]:
         """
@@ -95,8 +93,7 @@ class JetBrainsPluginClientManager:
 
         def scan_port(port: int) -> JetBrainsPluginClient:
             client = JetBrainsPluginClient(port)
-            with self._lock:
-                self._clients[port] = client
+            self._clients[port] = client
             return client
 
         futures = []

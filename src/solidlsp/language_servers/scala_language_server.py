@@ -117,7 +117,7 @@ class MetalsProgressTracker:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # the outstanding tokens' titles and whether any work was reported; changed only by the server's message dispatch thread
         self._active: dict[str, str] = {}
         self._seen_work = False
         self._idle = threading.Event()
@@ -140,10 +140,9 @@ class MetalsProgressTracker:
         :param params: the request's `WorkDoneProgressCreateParams`
         :return: the empty result the request expects
         """
-        with self._lock:
-            self._active.setdefault(str(params.get("token", "")), "")
-            self._seen_work = True
-            self._idle.clear()
+        self._active.setdefault(str(params.get("token", "")), "")
+        self._seen_work = True
+        self._idle.clear()
         return {}
 
     def on_progress(self, params: dict) -> None:
@@ -157,16 +156,14 @@ class MetalsProgressTracker:
         kind = value.get("kind")
         if kind == "begin":
             title = str(value.get("title", ""))
-            with self._lock:
-                self._active[token] = title
-                self._seen_work = True
-                self._idle.clear()
+            self._active[token] = title
+            self._seen_work = True
+            self._idle.clear()
             log.info(f"Metals progress [{token}] started: {title}")
         elif kind == "end":
-            with self._lock:
-                title = self._active.pop(token, "")
-                if not self._active:
-                    self._idle.set()
+            title = self._active.pop(token, "")
+            if not self._active:
+                self._idle.set()
             log.info(f"Metals progress [{token}] ended: {title}")
 
     def wait_until_idle(self, timeout: float, start_grace: float, quiet_period: float) -> IndexingOutcome:
@@ -185,15 +182,16 @@ class MetalsProgressTracker:
         """
         grace_deadline = time.monotonic() + start_grace
         while time.monotonic() < grace_deadline:
-            with self._lock:
-                if self._active or self._seen_work:
-                    break
+            if self._active or self._seen_work:
+                break
             time.sleep(0.05)
 
-        with self._lock:
-            if not self._active and not self._seen_work:
-                self._idle.set()
-                return IndexingOutcome.NO_WORK
+        # withdraw an expectation no work answered, restoring it should a token have arrived meanwhile
+        if not self._active and not self._seen_work:
+            self._idle.set()
+            if self._active:
+                self._idle.clear()
+            return IndexingOutcome.NO_WORK
 
         deadline = time.monotonic() + timeout
         while True:
@@ -218,9 +216,8 @@ class MetalsProgressTracker:
 
     def describe(self) -> str:
         """:return: compact diagnostic state of Metals' outstanding work."""
-        with self._lock:
-            titles = sorted(title for title in self._active.values() if title)
-            idle = self._idle.is_set()
+        titles = sorted(title for title in tuple(self._active.values()) if title)
+        idle = self._idle.is_set()
         return f"idle={idle}, active={', '.join(titles) or '<none>'}"
 
 

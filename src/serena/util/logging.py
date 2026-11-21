@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import itertools
 import queue
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Optional
@@ -30,9 +32,9 @@ class MemoryLogHandler(logging.Handler):
         super().__init__(level=level)
         self.setFormatter(logging.Formatter(SERENA_LOG_FORMAT))
         self._log_buffer = LogBuffer(max_messages=max_messages)
-        self._log_queue: queue.Queue[str | None] = queue.Queue()
+        # the worker thread's input: a message with its emission number, or None to stop
+        self._log_queue: queue.Queue[tuple[int, str] | None] = queue.Queue()
         self._stop_event = threading.Event()
-        self._state_lock = threading.Lock()
         self._emit_callbacks: list[Callable[[str], None]] = []
 
         # start background thread to process logs
@@ -48,24 +50,23 @@ class MemoryLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         msg = self.format(record)
-        with self._state_lock:
-            if not self._stop_event.is_set():
-                self._log_queue.put_nowait(msg)
+        if not self._stop_event.is_set():
+            self._log_queue.put_nowait((self._log_buffer.number_emission(), msg))
 
     def close(self) -> None:
-        with self._state_lock:
-            if not self._stop_event.is_set():
-                self._stop_event.set()
-                self._log_queue.put_nowait(None)
+        if not self._stop_event.is_set():
+            self._stop_event.set()
+            self._log_queue.put_nowait(None)
         super().close()
 
     def _process_queue(self) -> None:
         while True:
-            msg = self._log_queue.get()
+            item = self._log_queue.get()
             try:
-                if msg is None:  # None is explicitly inserted in close() to signal the thread to exit
+                if item is None:  # None is explicitly inserted in close() to signal the thread to exit
                     return
-                self._log_buffer.append(msg)
+                emission, msg = item
+                self._log_buffer.append(emission, msg)
                 for callback in self._emit_callbacks:
                     try:
                         callback(msg)
@@ -78,35 +79,84 @@ class MemoryLogHandler(logging.Handler):
         return self._log_buffer.get_log_messages(from_idx=from_idx)
 
     def clear_log_messages(self) -> None:
+        """
+        Clears the buffered log messages: no message emitted before the call is reported afterwards.
+        The call never waits, neither on the worker thread nor on :meth:`close`.
+        """
         self._log_buffer.clear()
 
 
 class LogBuffer:
     """
-    A thread-safe buffer for storing (an optionally limited number of) log messages.
+    A buffer storing (an optionally limited number of) log messages.
+
+    Messages are appended by a single writing thread; any thread may number emissions, clear and read.
+    Each message carries the number of its emission, and a clear only raises the floor below which emissions are
+    no longer reported, so clearing never touches the entries the writer owns.
     """
 
-    def __init__(self, max_messages: int | None = None) -> None:
-        self._max_messages = max_messages
-        self._log_messages: list[str] = []
-        self._lock = threading.Lock()
-        self._max_idx = -1
+    @dataclass(frozen=True)
+    class _Entry:
         """
-        the 0-based index of the most recently added log message
+        A buffered log message.
         """
 
-    def append(self, msg: str) -> None:
-        with self._lock:
-            self._log_messages.append(msg)
-            self._max_idx += 1
-            if self._max_messages is not None and len(self._log_messages) > self._max_messages:
-                excess = len(self._log_messages) - self._max_messages
-                self._log_messages = self._log_messages[excess:]
+        emission: int
+        """the number of the message's emission"""
+        position: int
+        """the 0-based position at which the writer appended the message"""
+        msg: str
+        """the log message"""
+
+    @dataclass(frozen=True)
+    class _Origin:
+        """
+        The start of the reported history: the first entry appended after the clear that raised the floor to ``floor``.
+        """
+
+        floor: int
+        """the emission floor this origin belongs to"""
+        position: int
+        """the position of the first entry reported under that floor; reported indices count from it"""
+
+    def __init__(self, max_messages: int | None = None) -> None:
+        self._entries: deque[LogBuffer._Entry] = deque(maxlen=max_messages)
+        self._emissions = itertools.count()
+        self._floor = 0
+        """the lowest emission number still reported; raised by each clear"""
+        self._origin = LogBuffer._Origin(floor=0, position=0)
+        """the start of the reported history, maintained by the writing thread"""
+        self._next_position = 0
+
+    def number_emission(self) -> int:
+        """
+        :return: the number of an emission made now; numbers increase with the order of the calls
+        """
+        return next(self._emissions)
+
+    def append(self, emission: int, msg: str) -> None:
+        """
+        Adds a message; to be called only by the buffer's writing thread.
+
+        :param emission: the number of the message's emission, as returned by :meth:`number_emission`
+        :param msg: the log message
+        """
+        position = self._next_position
+        self._next_position += 1
+        self._entries.append(self._Entry(emission=emission, position=position, msg=msg))
+
+        # the first message reported after a clear starts the reported history; earlier entries are dropped
+        floor = self._floor
+        if floor != self._origin.floor and emission >= floor:
+            self._origin = LogBuffer._Origin(floor=floor, position=position)
+            while self._entries[0].position < position:
+                self._entries.popleft()
 
     def clear(self) -> None:
-        with self._lock:
-            self._log_messages = []
-            self._max_idx = -1
+        """
+        Stops reporting every message emitted before the call, and restarts the reported index count.
+        """
+        self._floor = self.number_emission()
 
     def get_log_messages(self, from_idx: int = 0) -> LogMessages:
         """
@@ -115,15 +165,15 @@ class LogBuffer:
             then all messages in the buffer will be returned.
         :return: the list of messages
         """
-        from_idx = max(from_idx, 0)
-        with self._lock:
-            first_stored_idx = self._max_idx - len(self._log_messages) + 1
-            if from_idx <= first_stored_idx:
-                messages = self._log_messages.copy()
-            else:
-                start_idx = from_idx - first_stored_idx
-                messages = self._log_messages[start_idx:].copy()
-            return LogMessages(messages=messages, max_idx=self._max_idx)
+        floor = self._floor
+        origin = self._origin
+        if origin.floor != floor:
+            return LogMessages(messages=[], max_idx=-1)
+
+        reported = [entry for entry in tuple(self._entries) if entry.position >= origin.position and entry.emission >= floor]
+        messages = [entry.msg for entry in reported if entry.position - origin.position >= from_idx]
+        max_idx = reported[-1].position - origin.position if reported else -1
+        return LogMessages(messages=messages, max_idx=max_idx)
 
 
 class SuspendedLoggersContext:
