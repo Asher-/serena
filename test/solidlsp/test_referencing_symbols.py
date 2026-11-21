@@ -38,6 +38,7 @@ class _ScriptedLanguageServer(SolidLanguageServer):
         server = MagicMock()
         server.send.references.side_effect = lambda _params: self._references
         server.send.document_symbol.side_effect = lambda params: self._document_symbols[params["textDocument"]["uri"]]
+        server.run_serialized.side_effect = lambda operation: operation()
         return server
 
     def _start_server(self) -> None:

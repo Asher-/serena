@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Generic, TypeVar
@@ -218,7 +219,9 @@ class Holdings:
 
     def __init__(self) -> None:
         self._held: dict[str, dict[str, KeptState]] = {}
-        """the held states of each command's key, by the record each names"""
+        """the held states of each command's key, by the record each names; removing a state claims it"""
+        self._order: dict[str, deque[KeptState]] = {}
+        """the states each command's key was held with, oldest first, including ones since claimed by their watcher"""
 
     def hold(self, states: KeptStates[S], state: S) -> None:
         """
@@ -226,20 +229,26 @@ class Holdings:
         :param state: the process's state, which names this instance.
         """
         self._held.setdefault(states.key, {})[state.record] = state
+        self._order.setdefault(states.key, deque()).append(state)
         threading.Thread(target=self._watch, args=(states, state), name=f"held-{Path(state.record).stem}", daemon=True).start()
 
     def take(self, states: KeptStates[S]) -> S | None:
         """
         :param states: the state files of a command.
-        :return: the state of a live process of that command this instance holds, now the caller's, or None. A held
-            process found ended has its outcome consumed.
+        :return: the state of a live process of that command this instance holds, the one held longest, now the
+            caller's, or None. A held process found ended has its outcome consumed.
         """
         held = self._held.get(states.key, {})
+        order = self._order.get(states.key, deque())
         while True:
+            # the oldest state not yet claimed by its watcher
             try:
-                _, state = held.popitem()
-            except KeyError:
+                state = order.popleft()
+            except IndexError:
                 return None
+            if held.pop(state.record, None) is None:
+                continue
+
             record = Path(state.record)
             if record.exists() and not supervise.Record.load(record).outcome().ended:
                 return state  # type: ignore[return-value]

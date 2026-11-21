@@ -82,6 +82,8 @@ PID_BOOKKEEPING = {
     ("solidlsp/ls_survival.py", "hold"),
     ("solidlsp/ls_survival.py", "_claimed"),
     ("solidlsp/ls_survival.py", "save"),
+    ("solidlsp/util/claim_file.py", "current"),
+    ("solidlsp/util/claim_file.py", "release"),
 }
 """The functions, by file under src, that read serena's pid for a record of serena's own and build no launch command."""
 

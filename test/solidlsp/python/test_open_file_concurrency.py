@@ -6,7 +6,6 @@ from typing import Any
 import pytest
 
 from solidlsp import SolidLanguageServer
-from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls_config import LanguageServerId
 
 pytestmark = pytest.mark.python
@@ -79,10 +78,9 @@ def test_a_file_taken_again_while_its_last_holder_closes_it_is_reopened_after_th
     notifications: list[str] = []
     open_document = notify.did_open_text_document
     close_document = notify.did_close_text_document
-    ensure_open_in_ls = LSPFileBuffer.ensure_open_in_ls
     close_started = threading.Event()
-    second_holder_entered = threading.Event()
-    close_held_until_second_holder_entered: list[bool] = []
+    second_holder_taking = threading.Event()
+    close_held_until_second_holder_taking: list[bool] = []
 
     def recorded_open_document(params: Any) -> None:
         if params["textDocument"]["uri"].endswith("variables.py"):
@@ -93,18 +91,12 @@ def test_a_file_taken_again_while_its_last_holder_closes_it_is_reopened_after_th
         if params["textDocument"]["uri"].endswith("variables.py"):
             if not close_started.is_set():
                 close_started.set()
-                close_held_until_second_holder_entered.append(second_holder_entered.wait(timeout=30))
+                close_held_until_second_holder_taking.append(second_holder_taking.wait(timeout=1))
             notifications.append("didClose")
         close_document(params)
 
-    def signalling_ensure_open_in_ls(file_buffer: LSPFileBuffer) -> None:
-        if close_started.is_set():
-            second_holder_entered.set()
-        ensure_open_in_ls(file_buffer)
-
     monkeypatch.setattr(notify, "did_open_text_document", recorded_open_document)
     monkeypatch.setattr(notify, "did_close_text_document", held_back_close_document)
-    monkeypatch.setattr(LSPFileBuffer, "ensure_open_in_ls", signalling_ensure_open_in_ls)
     errors: list[BaseException] = []
     second_holder_is_registered: list[bool] = []
     notifications_seen_by_second_holder: list[str] = []
@@ -114,7 +106,8 @@ def test_a_file_taken_again_while_its_last_holder_closes_it_is_reopened_after_th
             pass
 
     def second_holder() -> None:
-        assert close_started.wait(timeout=30)
+        assert close_started.wait(timeout=1)
+        second_holder_taking.set()
         with language_server.open_file(_FILE) as file_buffer:
             second_holder_is_registered.append(language_server.open_file_buffers.get(file_buffer.uri) is file_buffer)
             notifications_seen_by_second_holder.extend(notifications)
@@ -136,7 +129,7 @@ def test_a_file_taken_again_while_its_last_holder_closes_it_is_reopened_after_th
     assert not any(thread.is_alive() for thread in threads)
 
     assert errors == []
-    assert close_held_until_second_holder_entered == [True]
+    assert close_held_until_second_holder_taking == [True]
     assert second_holder_is_registered == [True]
     assert notifications_seen_by_second_holder == ["didOpen", "didClose", "didOpen"]
 
