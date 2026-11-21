@@ -5,6 +5,7 @@ file raises its generation by exactly one, and every retry of a claimer follows 
 the retries of a take never outnumber the other claimers' writes.
 """
 
+import os
 import random
 import threading
 from collections.abc import Callable
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from solidlsp.util.claim_file import ClaimFile
 from solidlsp.util.file_takeover import FileTakeover, Outcome, TakeoverError, TakeoverFiles
 
 _CLAIMERS = 3
@@ -259,6 +261,54 @@ def test_a_released_resource_is_taken_and_a_held_one_is_refused_naming_its_holde
     first.release()
     assert second.take().took
     assert files.files == {_HOLDER: "2 held\nsecond"}
+
+
+def _contend_in_processes(holder: Path, count: int) -> list[bool]:
+    """
+    Forks ``count`` processes, each of which takes the claim on ``holder`` once the test writes the event on a pipe they
+    all wait on, reports whether it took it, and ends without releasing it.
+
+    :return: whether each process took the claim
+    """
+    go_read, go_write = os.pipe()
+    report_read, report_write = os.pipe()
+    children = []
+    for _ in range(count):
+        pid = os.fork()
+        if pid == 0:
+            os.close(go_write)
+            os.close(report_read)
+            os.read(go_read, 1)
+            took = ClaimFile(holder).try_claim()
+            os.write(report_write, b"1" if took else b"0")
+            os._exit(0)
+        children.append(pid)
+    os.close(go_read)
+    os.close(report_write)
+
+    # the event every process waits on, written once for each, so they take the claim at once
+    os.write(go_write, b"g" * count)
+    os.close(go_write)
+    with os.fdopen(report_read, "rb") as reports:
+        outcomes = reports.read()
+    for pid in children:
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    return [outcome == ord("1") for outcome in outcomes]
+
+
+def test_of_processes_contending_on_the_filesystem_exactly_one_takes_and_after_it_ends_exactly_one_takes_over(
+    tmp_path: Path,
+) -> None:
+    holder = tmp_path / "resource.claim"
+
+    first = _contend_in_processes(holder, _CLAIMERS)
+    assert len(first) == _CLAIMERS and first.count(True) == 1
+
+    # the process that took the claim has ended without releasing it, so of the next contenders one takes it over
+    second = _contend_in_processes(holder, _CLAIMERS)
+    assert len(second) == _CLAIMERS and second.count(True) == 1
+    assert holder.read_text().startswith("1 held\n")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["resource.claim"]
 
 
 def test_a_holder_file_written_before_generations_is_taken_over_from_its_ended_owner() -> None:
