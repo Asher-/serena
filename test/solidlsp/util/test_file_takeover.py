@@ -1,0 +1,268 @@
+"""
+The file takeover under concurrent claimers, driven through deterministic interleavings: one claimer at a time performs
+one file operation, in an order a seeded schedule picks, so each interleaving is reproducible. Every write of the holder
+file raises its generation by exactly one, and every retry of a claimer follows a write another claimer completed, so
+the retries of a take never outnumber the other claimers' writes.
+"""
+
+import random
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from solidlsp.util.file_takeover import FileTakeover, Outcome, TakeoverError, TakeoverFiles
+
+_CLAIMERS = 3
+_ROUNDS = 2
+"""the takes each claimer makes, releasing what it took after each"""
+_SCHEDULES = 6
+_TURN_TIMEOUT = 5.0
+"""the seconds a claimer waits for its turn before the test fails; a bound on a hang, never the ordering under test"""
+
+_ENDED = "ended"
+"""the owner that held the resource and ended before releasing it"""
+
+
+@dataclass(frozen=True)
+class _Owner:
+    """an owner whose aliveness the test decides: every claimer is alive, the owner that held the resource first is not"""
+
+    name: str
+
+    @property
+    def tag(self) -> str:
+        return self.name
+
+    def is_alive(self) -> bool:
+        return self.name != _ENDED
+
+    def format(self) -> str:
+        return self.name
+
+
+def _parse(text: str) -> _Owner:
+    return _Owner(text.strip())
+
+
+class _Schedule:
+    """
+    Turns of the claimers at the file operations: only the claimer whose turn it is performs one, and the claimer that
+    performed it picks who goes next, by a seeded choice among the claimers not yet finished.
+    """
+
+    def __init__(self, names: list[str], seed: int) -> None:
+        self._random = random.Random(seed)
+        self._unfinished = sorted(names)
+        self._turns = {name: threading.Event() for name in names}
+        self.step = 0
+        """the number of file operations performed"""
+
+    def begin(self) -> None:
+        self._pass_turn()
+
+    def take_turn(self, name: str) -> None:
+        assert self._turns[name].wait(_TURN_TIMEOUT), f"{name} never got its turn"
+        self._turns[name].clear()
+
+    def end_turn(self) -> None:
+        self.step += 1
+        self._pass_turn()
+
+    def finish(self, name: str) -> None:
+        self.take_turn(name)
+        self._unfinished.remove(name)
+        self._pass_turn()
+
+    def _pass_turn(self) -> None:
+        if self._unfinished:
+            self._turns[self._random.choice(self._unfinished)].set()
+
+
+class _MemoryFiles(TakeoverFiles):
+    """
+    Files held in memory, shared by the claimers of a test, with the semantics the takeover relies on: a file is created
+    whole and never changed, a link fails when its name exists, and a replace moves a file onto a name in one step.
+    """
+
+    def __init__(self, files: dict[Path, str]) -> None:
+        self.files = files
+
+    def create(self, path: Path, text: str) -> None:
+        if path in self.files:
+            raise FileExistsError(path)
+        self.files[path] = text
+
+    def link(self, source: Path, target: Path) -> None:
+        if target in self.files:
+            raise FileExistsError(target)
+        self.files[target] = self.files[source]
+
+    def read(self, path: Path) -> str | None:
+        return self.files.get(path)
+
+    def replace(self, source: Path, target: Path) -> None:
+        self.files[target] = self.files.pop(source)
+
+    def unlink(self, path: Path) -> None:
+        self.files.pop(path, None)
+
+
+class _ScheduledFiles(_MemoryFiles):
+    """The file operations of one claimer, each performed in its turn, recording every write of the holder file."""
+
+    def __init__(self, files: dict[Path, str], name: str, schedule: _Schedule, holder: Path, writes: list[tuple[str, int]]) -> None:
+        super().__init__(files)
+        self._name = name
+        self._schedule = schedule
+        self._holder = holder
+        self._writes = writes
+
+    def _in_turn(self, operation: Callable[[], object]) -> object:
+        self._schedule.take_turn(self._name)
+        try:
+            return operation()
+        finally:
+            self._schedule.end_turn()
+
+    def _record(self, source: Path, target: Path) -> None:
+        if target == self._holder:
+            self._writes.append((self._name, int(self.files[source].split()[0])))
+
+    def create(self, path: Path, text: str) -> None:
+        self._in_turn(lambda: super(_ScheduledFiles, self).create(path, text))
+
+    def link(self, source: Path, target: Path) -> None:
+        def link() -> None:
+            super(_ScheduledFiles, self).link(source, target)
+            self._record(source, target)
+
+        self._in_turn(link)
+
+    def read(self, path: Path) -> str | None:
+        return self._in_turn(lambda: super(_ScheduledFiles, self).read(path))
+
+    def replace(self, source: Path, target: Path) -> None:
+        def replace() -> None:
+            self._record(source, target)
+            super(_ScheduledFiles, self).replace(source, target)
+
+        self._in_turn(replace)
+
+    def unlink(self, path: Path) -> None:
+        self._in_turn(lambda: super(_ScheduledFiles, self).unlink(path))
+
+
+@dataclass
+class _Run:
+    outcomes: dict[str, list[Outcome[_Owner]]]
+    writes: list[tuple[str, int]]
+    """each write of the holder file, in order: the claimer that wrote it and the generation written"""
+
+
+_DIRECTORY = Path("/claims")
+_HOLDER = _DIRECTORY / "resource.holder"
+
+
+def _run_schedule(seed: int) -> _Run:
+    holder = _HOLDER
+    files = {holder: f"0 held\n{_ENDED}"}
+    names = [f"claimer-{i}" for i in range(_CLAIMERS)]
+    schedule = _Schedule(names, seed)
+    writes: list[tuple[str, int]] = []
+    outcomes: dict[str, list[Outcome[_Owner]]] = {name: [] for name in names}
+    failures: list[BaseException] = []
+
+    def claim(name: str) -> None:
+        takeover = FileTakeover(holder, _Owner(name), _parse, _ScheduledFiles(files, name, schedule, holder, writes))
+        try:
+            for _ in range(_ROUNDS):
+                outcome = takeover.take()
+                outcomes[name].append(outcome)
+                if outcome.took:
+                    takeover.release()
+        except BaseException as e:
+            failures.append(e)
+        finally:
+            schedule.finish(name)
+
+    threads = [threading.Thread(target=claim, args=(name,), daemon=True) for name in names]
+    for thread in threads:
+        thread.start()
+    schedule.begin()
+    for thread in threads:
+        thread.join(_TURN_TIMEOUT * 10)
+        assert not thread.is_alive(), f"a claimer did not finish under schedule {seed}"
+    if failures:
+        raise failures[0]
+    return _Run(outcomes, writes)
+
+
+def test_every_write_of_the_holder_file_raises_its_generation_by_one_and_every_retry_follows_another_claimers_write() -> None:
+    retries = 0
+    for seed in range(_SCHEDULES):
+        run = _run_schedule(seed)
+
+        # no write undoes or skips another: the generations written are 1, 2, 3, ... in the order written
+        assert [generation for _, generation in run.writes] == list(range(1, len(run.writes) + 1)), f"schedule {seed}"
+        writer_of = {generation: writer for writer, generation in run.writes}
+
+        for name, outcomes in run.outcomes.items():
+            for outcome in outcomes:
+                # each retry consumed a distinct write that another claimer completed, observed in the order written
+                observed = [change.after for change in outcome.changes]
+                assert observed == sorted(set(observed)), f"schedule {seed}: {name} observed {observed}"
+                assert all(writer_of[generation] != name for generation in observed), f"schedule {seed}: {name}"
+                assert all(change.before < change.after for change in outcome.changes)
+                retries += len(outcome.changes)
+
+            # the retries of the claimer never outnumber the writes the other claimers completed
+            others_writes = sum(1 for writer, _ in run.writes if writer != name)
+            assert sum(len(outcome.changes) for outcome in outcomes) <= others_writes, f"schedule {seed}: {name}"
+
+            # a take that failed names the live owner holding or taking over the resource
+            for outcome in outcomes:
+                assert outcome.took or (outcome.holder is not None and outcome.holder.is_alive())
+
+    assert retries > 0, "no schedule overtook an attempt, so none exercised a retry"
+
+
+def test_an_attempt_overtaken_by_no_new_write_raises() -> None:
+    class _TokenTakenThenGone(_MemoryFiles):
+        """another party creates the takeover token and removes it without ever writing the holder file"""
+
+        def link(self, source: Path, target: Path) -> None:
+            if target.name.endswith(".next"):
+                raise FileExistsError(target)
+            super().link(source, target)
+
+        def read(self, path: Path) -> str | None:
+            return None if path.name.endswith(".next") else super().read(path)
+
+    files = _TokenTakenThenGone({_HOLDER: f"0 held\n{_ENDED}"})
+
+    with pytest.raises(TakeoverError):
+        FileTakeover(_HOLDER, _Owner("claimer"), _parse, files).take()
+
+
+def test_a_released_resource_is_taken_and_a_held_one_is_refused_naming_its_holder() -> None:
+    files = _MemoryFiles({})
+    first = FileTakeover(_HOLDER, _Owner("first"), _parse, files)
+    second = FileTakeover(_HOLDER, _Owner("second"), _parse, files)
+
+    assert first.take().took
+    refused = second.take()
+    assert not refused.took and refused.holder == _Owner("first")
+
+    first.release()
+    assert second.take().took
+    assert files.files == {_HOLDER: "2 held\nsecond"}
+
+
+def test_a_holder_file_written_before_generations_is_taken_over_from_its_ended_owner() -> None:
+    files = _MemoryFiles({_HOLDER: _ENDED})
+
+    assert FileTakeover(_HOLDER, _Owner("claimer"), _parse, files).take().took
+    assert files.files == {_HOLDER: "1 held\nclaimer"}

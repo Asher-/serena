@@ -4,22 +4,21 @@ Exclusive cross-process claims held through files naming their owning process.
 # SPDX-License-Identifier: MIT
 
 import os
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
+
+from solidlsp.util.file_takeover import FileTakeover
 
 
 class ClaimFile:
     """
     An exclusive claim, shared by all processes, on the resource a file path stands for.
 
-    The claim is held by the process the claim file names. A claim whose owner has ended is stale and is taken over by the
-    first claimer to create ``<name>.<pid>-<start time>.next`` for that owner, which then names itself in the claim file;
-    a taker that ended before naming itself is taken over from the same way. Each file is created whole under its final
-    name by a hard link, which fails when the name exists, so of several concurrent claimers exactly one succeeds. Within
-    one process the claim is held by the process as a whole: a second claim made while it is held fails.
+    The claim is held by the process the claim file names, and taken over from a process that ended or released it (see
+    :class:`FileTakeover`), so that of several concurrent claimers exactly one succeeds. Within one process the claim is
+    held by the process as a whole: a second claim made while it is held fails.
     """
 
     @dataclass(frozen=True)
@@ -44,20 +43,25 @@ class ClaimFile:
             return cls(pid=os.getpid(), start_time=psutil.Process().create_time())
 
         @classmethod
-        def parse(cls, text: str) -> "ClaimFile._Owner | None":
+        def parse(cls, text: str) -> "ClaimFile._Owner":
             """
-            :param text: a claim file's contents
-            :return: the owner the contents name, or None if they name none
+            :param text: the text naming an owner in a claim file
+            :return: the owner the text names, or one that is not alive if it names none
             """
             try:
                 pid, start_time = text.split()
                 return cls(pid=int(pid), start_time=float(start_time))
             except ValueError:
-                return None
+                return cls(pid=0, start_time=0.0)
+
+        @property
+        def tag(self) -> str:
+            """The owner's name in a file name."""
+            return f"{self.pid}-{self.start_time!r}"
 
         def format(self) -> str:
             """
-            :return: the claim file contents naming this owner
+            :return: the text naming this owner in a claim file
             """
             return f"{self.pid} {self.start_time!r}"
 
@@ -80,91 +84,22 @@ class ClaimFile:
         """
         self._path = Path(path)
 
+    def _takeover(self) -> FileTakeover["ClaimFile._Owner"]:
+        """
+        :return: the takeover of the claim by the calling process
+        """
+        return FileTakeover(self._path, self._Owner.current(), self._Owner.parse)
+
     def try_claim(self) -> bool:
         """
         Claims the resource unless a running process holds it, taking over a stale claim.
 
         :return: whether the calling process now holds the claim
         """
-        # the contents, written aside first so that no file of the claim is ever seen incomplete
-        candidate = self._unique_sibling("candidate")
-        with open(candidate, "x", encoding="utf-8") as f:
-            f.write(self._Owner.current().format())
-
-        # each attempt that decides nothing was overtaken by another claimer's change to the claim, which the next one reads
-        try:
-            while (claimed := self._claimed(candidate)) is None:
-                continue
-            return claimed
-        finally:
-            candidate.unlink(missing_ok=True)
+        return self._takeover().take().took
 
     def release(self) -> None:
         """
         Releases the claim if the calling process holds it.
         """
-        holder = self._read_owner(self._path)
-        if holder is not None and holder.pid == os.getpid():
-            try:
-                self._path.unlink()
-            except FileNotFoundError:
-                pass
-
-    def _claimed(self, candidate: Path) -> bool | None:
-        """
-        :param candidate: a file naming the calling process.
-        :return: whether the calling process now holds the claim; None when another claimer changed the claim meanwhile.
-        """
-        # the resource, claimed by none, claimed by naming the calling process its holder
-        try:
-            os.link(candidate, self._path)
-            return True
-        except FileExistsError:
-            pass
-
-        # the holder, and the takers that took over from it and ended before naming themselves its holder
-        holder = self._read_owner(self._path)
-        if holder is None:
-            return None
-        chain: list[Path] = []
-        current = holder
-        while True:
-            if current.is_alive():
-                return False
-            successor = self._path.with_name(f"{self._path.name}.{current.pid}-{current.start_time!r}.next")
-            chain.append(successor)
-            try:
-                os.link(candidate, successor)
-                break
-            except FileExistsError:
-                following = self._read_owner(successor)
-            if following is None:
-                return None
-            current = following
-
-        # the takeover, made only while the holder read is still the one named, so that no later holder is displaced
-        if self._read_owner(self._path) != holder:
-            chain[-1].unlink(missing_ok=True)
-            return None
-        os.replace(candidate, self._path)
-        for successor in chain:
-            successor.unlink(missing_ok=True)
-        return True
-
-    def _unique_sibling(self, purpose: str) -> Path:
-        """
-        :param purpose: what the file is for
-        :return: a path in the claim file's directory that no other caller uses
-        """
-        return self._path.with_name(f"{self._path.name}.{purpose}-{secrets.token_hex(8)}")
-
-    def _read_owner(self, path: Path) -> "ClaimFile._Owner | None":
-        """
-        :param path: a claim file's path
-        :return: the owner the file names, one that is not alive when the file names none, or None if the file is missing
-        """
-        try:
-            text = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
-        return self._Owner.parse(text) or self._Owner(pid=0, start_time=0.0)
+        self._takeover().release()

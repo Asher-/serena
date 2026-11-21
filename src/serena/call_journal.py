@@ -10,7 +10,6 @@ on any other port (:func:`daemon_owner`).
 import json
 import os
 import shutil
-import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -26,6 +25,7 @@ from mcp.types import CallToolRequestParams, CallToolResult, TextContent
 
 from solidlsp.util import supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.file_takeover import FileTakeover
 from solidlsp.util.serial_executor import SerialExecutor
 
 CALL_ID_HEADER = "X-Brain-Call-Id"
@@ -120,7 +120,29 @@ class _Instance:
         named = entry.get("instance") or {}
         return cls(int(named.get("pid", 0)), str(named.get("start", "")))
 
-    def alive(self) -> bool:
+    @classmethod
+    def parse(cls, text: str) -> "_Instance":
+        """
+        :param text: the text naming an instance in ``instance.json``.
+        :return: the instance it names, or one that is not alive when it names none.
+        """
+        try:
+            return cls.of(json.loads(text))
+        except (ValueError, AttributeError):
+            return cls(0, "")
+
+    @property
+    def tag(self) -> str:
+        """The instance's name in a file name."""
+        return f"{self.pid}-{self.start}"
+
+    def format(self) -> str:
+        """
+        :return: the text naming this instance in ``instance.json``.
+        """
+        return json.dumps({"instance": {"pid": self.pid, "start": self.start}})
+
+    def is_alive(self) -> bool:
         """
         :return: whether the process is running: a process of its pid exists, started when it did, and is no zombie.
         """
@@ -133,11 +155,9 @@ class _Instance:
 
 class _Tenancy:
     """
-    An instance's tenancy of a journal. ``<owner>/instance.json`` names the one instance that holds the journal. An
-    instance takes a journal no instance holds by creating that file; it takes over from a holder that ended by being the
-    first to create ``<owner>/instance.<pid>-<start>.next`` for that holder, and then naming itself in ``instance.json``; a
-    successor that ended before naming itself is taken over from the same way. Each file is created whole under its final
-    name by a hard link, which fails when the name exists, so of instances taking the journal at once exactly one takes it.
+    An instance's tenancy of a journal: ``<owner>/instance.json`` names the one instance that holds the journal, which
+    takes it over from an instance that ended or released it (see :class:`FileTakeover`), so that of instances taking
+    the journal at once exactly one takes it.
     """
 
     def __init__(self, owner: Path, instance: _Instance) -> None:
@@ -145,9 +165,8 @@ class _Tenancy:
         :param owner: the directory of the journal's owner.
         :param instance: the instance taking the journal.
         """
-        self._owner = owner
-        self._instance = instance
         self._holder = owner / "instance.json"
+        self._takeover = FileTakeover(self._holder, instance, _Instance.parse)
 
     def take(self) -> None:
         """
@@ -155,79 +174,14 @@ class _Tenancy:
 
         :raises JournalHeldError: when another live instance holds the journal, or this instance holds it already.
         """
-        descriptor, name = tempfile.mkstemp(dir=self._owner, suffix=".tmp")
-        named = Path(name)
-        try:
-            with os.fdopen(descriptor, "w") as file:
-                json.dump({"instance": {"pid": self._instance.pid, "start": self._instance.start}}, file)
-
-            # each attempt that fails was overtaken by another instance's change to the tenancy, which the next one reads
-            while not self._took(named):
-                continue
-        finally:
-            named.unlink(missing_ok=True)
+        if not self._takeover.take().took:
+            raise JournalHeldError(f"another live instance of serena holds {self._holder}, so the calls under it are that instance's")
 
     def release(self) -> None:
         """
         Ends this instance's tenancy, after which another instance may take the journal.
         """
-        if self._read(self._holder) == self._instance:
-            self._holder.unlink(missing_ok=True)
-
-    def _took(self, named: Path) -> bool:
-        """
-        :param named: a file naming this instance.
-        :return: whether this instance took the journal; False when another instance changed the tenancy meanwhile.
-        :raises JournalHeldError: when a live instance holds the journal.
-        """
-        # the journal, held by none, taken by naming this instance its holder
-        try:
-            os.link(named, self._holder)
-            return True
-        except FileExistsError:
-            pass
-
-        # the holder, and the successors that took over from it and ended before naming themselves its holder
-        holder = self._read(self._holder)
-        if holder is None:
-            return False
-        chain: list[Path] = []
-        current = holder
-        while True:
-            if current.alive():
-                raise JournalHeldError(f"another live instance of serena holds {self._holder}, so the calls under it are that instance's")
-            successor = self._owner / f"instance.{current.pid}-{current.start}.next"
-            chain.append(successor)
-            try:
-                os.link(named, successor)
-                break
-            except FileExistsError:
-                following = self._read(successor)
-            if following is None:
-                return False
-            current = following
-
-        # the takeover, made only while the holder read is still the one named, so that no later holder is displaced
-        if self._read(self._holder) != holder:
-            chain[-1].unlink(missing_ok=True)
-            return False
-        os.replace(named, self._holder)
-        for successor in chain:
-            successor.unlink(missing_ok=True)
-        return True
-
-    @staticmethod
-    def _read(path: Path) -> _Instance | None:
-        """
-        :param path: a file naming an instance.
-        :return: the instance it names, or None when there is no such file.
-        """
-        try:
-            return _Instance.of(json.loads(path.read_text()))
-        except FileNotFoundError:
-            return None
-        except ValueError:
-            return _Instance(0, "")
+        self._takeover.release()
 
 
 class _Owner:
