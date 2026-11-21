@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
+from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -28,7 +29,6 @@ from solidlsp.structural.errors import (
 from solidlsp.structural.kinds import AttributeSpec, KindName, KindSchema, KindSpec
 from solidlsp.structural.names import LogicalName, LogicalNameResolver, NameResolution
 from solidlsp.structural.patterns import AstPattern, PatternMatch
-from solidlsp.util import supervise
 
 # -----------------------------------------------------------------------------
 # Attribute specs
@@ -427,42 +427,10 @@ def _bridge_binary_path() -> Path:
 
 def _build_bridge_if_needed() -> Path:
     """Build the Swift bridge if its binary is absent; return the path."""
-    binary = _bridge_binary_path()
-    if binary.exists():
-        return binary
-    # serialize concurrent first-use builds under a file lock
-    lock_path = _BRIDGE_PACKAGE_DIR / ".build.lock"
-    _BRIDGE_PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w") as lock_file:
-        try:
-            # posix advisory lock; no-op on systems without fcntl
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        if binary.exists():
-            return binary
-        result = supervise.run(
-            ["swift", "build", "-c", "release"],
-            check=False,
-            cwd=str(_BRIDGE_PACKAGE_DIR),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise ParseError(
-                language_key="swift",
-                source_preview="",
-                detail=f"failed to build serena-swift-bridge:\n{result.stderr}",
-            )
-    if not binary.exists():
-        raise ParseError(
-            language_key="swift",
-            source_preview="",
-            detail=f"bridge build reported success but binary is missing at {binary}",
-        )
-    return binary
+    builder = PackageCopyBuilder(
+        "swift", _BRIDGE_PACKAGE_DIR, _BRIDGE_BINARY_RELATIVE, ["swift", "build", "-c", "release"], frozenset({".build"})
+    )
+    return PublishedArtifact(_bridge_binary_path(), builder).ensure()
 
 
 class _SwiftBridge(StructuralBridge):

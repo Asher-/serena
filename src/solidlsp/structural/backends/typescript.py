@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
+from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -30,7 +31,6 @@ from solidlsp.structural.errors import (
 from solidlsp.structural.kinds import AttributeSpec, KindName, KindSchema, KindSpec
 from solidlsp.structural.names import LogicalName, LogicalNameResolver, NameResolution
 from solidlsp.structural.patterns import AstPattern, PatternMatch
-from solidlsp.util import supervise
 
 # -----------------------------------------------------------------------------
 # Attribute specs
@@ -421,44 +421,10 @@ def _bridge_entry_path() -> Path:
 
 
 def _install_dependencies_if_needed() -> None:
-    """Install node_modules the first time the bridge is used.
-
-    Matches the Swift bridge's lazy-build pattern: if ``node_modules``
-    is absent under the bridge package dir, run ``npm install --omit=dev``
-    under a file lock so concurrent first-use calls don't race.
-    """
-    if _BRIDGE_NODE_MODULES.is_dir():
-        return
-    _BRIDGE_PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_path = _BRIDGE_PACKAGE_DIR / ".install.lock"
-    with lock_path.open("w") as lock_file:
-        try:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        if _BRIDGE_NODE_MODULES.is_dir():
-            return
-        result = supervise.run(
-            ["npm", "install", "--omit=dev", "--no-audit", "--no-fund"],
-            check=False,
-            cwd=str(_BRIDGE_PACKAGE_DIR),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise ParseError(
-                language_key="typescript",
-                source_preview="",
-                detail=f"failed to install serena-typescript-bridge dependencies:\n{result.stderr}",
-            )
-    if not _BRIDGE_NODE_MODULES.is_dir():
-        raise ParseError(
-            language_key="typescript",
-            source_preview="",
-            detail=f"npm install reported success but node_modules is missing at {_BRIDGE_NODE_MODULES}",
-        )
+    """Install node_modules the first time the bridge is used."""
+    command = ["npm", "install", "--omit=dev", "--no-audit", "--no-fund"]
+    builder = PackageCopyBuilder("typescript", _BRIDGE_PACKAGE_DIR, Path("node_modules"), command, frozenset({"node_modules"}))
+    PublishedArtifact(_BRIDGE_NODE_MODULES, builder).ensure()
 
 
 class _TsBridge(StructuralBridge):

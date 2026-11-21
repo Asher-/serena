@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
+from solidlsp.structural.bridge_build import PublishedArtifact, ToolchainBuilder
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -30,7 +31,6 @@ from solidlsp.structural.errors import (
 from solidlsp.structural.kinds import AttributeSpec, KindName, KindSchema, KindSpec
 from solidlsp.structural.names import LogicalName, LogicalNameResolver, NameResolution
 from solidlsp.structural.patterns import AstPattern, PatternMatch
-from solidlsp.util import supervise
 
 # -----------------------------------------------------------------------------
 # Attribute specs
@@ -278,48 +278,23 @@ def _bridge_binary_path() -> Path:
     return _BRIDGE_PACKAGE_DIR / _BRIDGE_BINARY_RELATIVE
 
 
+class _GoBuilder(ToolchainBuilder):
+    """``go build`` of the Go bridge, run in its package directory and writing the binary into the private staging directory."""
+
+    def __init__(self) -> None:
+        super().__init__("go")
+
+    def build(self, staging: Path) -> Path:
+        binary = staging / _BRIDGE_BINARY_RELATIVE.name
+        return self._run(["go", "build", "-o", str(binary), "."], _BRIDGE_PACKAGE_DIR, binary)
+
+
 def _build_bridge_if_needed() -> Path:
     """Compile the Go bridge the first time the backend is used.
 
-    Mirrors the Swift bridge's lazy-build pattern: if the binary is absent,
-    run ``go build`` under a file lock so concurrent first-use calls do
-    not race. Go's stdlib-only source means no dependencies need to be
-    downloaded.
+    The bridge's source is stdlib-only, so no dependencies are downloaded.
     """
-    binary = _bridge_binary_path()
-    if binary.exists():
-        return binary
-    _BRIDGE_PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_path = _BRIDGE_PACKAGE_DIR / ".build.lock"
-    with lock_path.open("w") as lock_file:
-        try:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        if binary.exists():
-            return binary
-        result = supervise.run(
-            ["go", "build", "-o", str(binary), "."],
-            check=False,
-            cwd=str(_BRIDGE_PACKAGE_DIR),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise ParseError(
-                language_key="go",
-                source_preview="",
-                detail=f"failed to build serena-go-bridge:\n{result.stderr}",
-            )
-    if not binary.exists():
-        raise ParseError(
-            language_key="go",
-            source_preview="",
-            detail=f"go build reported success but binary is missing at {binary}",
-        )
-    return binary
+    return PublishedArtifact(_bridge_binary_path(), _GoBuilder()).ensure()
 
 
 class _GoBridge(StructuralBridge):

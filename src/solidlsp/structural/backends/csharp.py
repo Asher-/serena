@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
+from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -37,7 +38,6 @@ from solidlsp.structural.errors import (
 from solidlsp.structural.kinds import AttributeSpec, KindName, KindSchema, KindSpec
 from solidlsp.structural.names import LogicalName, LogicalNameResolver, NameResolution
 from solidlsp.structural.patterns import AstPattern, PatternMatch
-from solidlsp.util import supervise
 
 # -----------------------------------------------------------------------------
 # Attribute specs
@@ -433,45 +433,13 @@ def _dotnet_binary() -> str:
 def _build_bridge_if_needed() -> Path:
     """Compile the C# bridge the first time the backend is used.
 
-    Mirrors the Java / Rust / Go / Swift bridges' lazy-build pattern: if
-    the dll is absent, run ``dotnet build --configuration Release`` under
-    a file lock so concurrent first-use calls do not race. The dotnet SDK
-    handles dependency resolution (Microsoft.CodeAnalysis.CSharp) via
-    NuGet.
+    ``dotnet build --configuration Release`` resolves the dependencies (Microsoft.CodeAnalysis.CSharp) via NuGet. The
+    dll is published with the build output directory holding it, which it needs to run.
     """
+    command = [_dotnet_binary(), "build", "--configuration", "Release", "--nologo"]
+    builder = PackageCopyBuilder("csharp", _BRIDGE_PACKAGE_DIR, _BRIDGE_DLL_RELATIVE.parent, command, frozenset({"bin", "obj"}))
     dll = _bridge_dll_path()
-    if dll.exists():
-        return dll
-    _BRIDGE_PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_path = _BRIDGE_PACKAGE_DIR / ".build.lock"
-    with lock_path.open("w") as lock_file:
-        try:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        if dll.exists():
-            return dll
-        result = supervise.run(
-            [_dotnet_binary(), "build", "--configuration", "Release", "--nologo"],
-            check=False,
-            cwd=str(_BRIDGE_PACKAGE_DIR),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise ParseError(
-                language_key="csharp",
-                source_preview="",
-                detail=f"failed to build serena-csharp-bridge:\n{result.stdout}\n{result.stderr}",
-            )
-    if not dll.exists():
-        raise ParseError(
-            language_key="csharp",
-            source_preview="",
-            detail=f"dotnet build reported success but dll is missing at {dll}",
-        )
+    PublishedArtifact(dll.parent, builder).ensure()
     return dll
 
 

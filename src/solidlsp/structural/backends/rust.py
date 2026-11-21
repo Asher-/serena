@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
+from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -30,7 +31,6 @@ from solidlsp.structural.errors import (
 from solidlsp.structural.kinds import AttributeSpec, KindName, KindSchema, KindSpec
 from solidlsp.structural.names import LogicalName, LogicalNameResolver, NameResolution
 from solidlsp.structural.patterns import AstPattern, PatternMatch
-from solidlsp.util import supervise
 
 # -----------------------------------------------------------------------------
 # Attribute specs
@@ -387,45 +387,12 @@ def _bridge_binary_path() -> Path:
 def _build_bridge_if_needed() -> Path:
     """Compile the Rust bridge the first time the backend is used.
 
-    Mirrors the Swift / Go bridges' lazy-build pattern: if the binary is
-    absent, run ``cargo build --release`` under a file lock so concurrent
-    first-use calls do not race. cargo handles dependency resolution
-    (``syn``, ``proc-macro2``, ``serde_json``) via crates.io.
+    ``cargo build --release`` resolves the dependencies (``syn``, ``proc-macro2``, ``serde_json``) via crates.io.
     """
-    binary = _bridge_binary_path()
-    if binary.exists():
-        return binary
-    _BRIDGE_PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_path = _BRIDGE_PACKAGE_DIR / ".build.lock"
-    with lock_path.open("w") as lock_file:
-        try:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        if binary.exists():
-            return binary
-        result = supervise.run(
-            ["cargo", "build", "--release"],
-            check=False,
-            cwd=str(_BRIDGE_PACKAGE_DIR),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise ParseError(
-                language_key="rust",
-                source_preview="",
-                detail=f"failed to build serena-rust-bridge:\n{result.stderr}",
-            )
-    if not binary.exists():
-        raise ParseError(
-            language_key="rust",
-            source_preview="",
-            detail=f"cargo build reported success but binary is missing at {binary}",
-        )
-    return binary
+    builder = PackageCopyBuilder(
+        "rust", _BRIDGE_PACKAGE_DIR, _BRIDGE_BINARY_RELATIVE, ["cargo", "build", "--release"], frozenset({"target"})
+    )
+    return PublishedArtifact(_bridge_binary_path(), builder).ensure()
 
 
 class _RustBridge(StructuralBridge):

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
+from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -398,45 +399,10 @@ def _java_binary() -> str:
 def _build_bridge_if_needed() -> Path:
     """Compile the Java bridge the first time the backend is used.
 
-    Mirrors the Swift / Rust / Go bridges' lazy-build pattern: if the jar
-    is absent, run ``mvn package`` under a file lock so concurrent
-    first-use calls do not race. Maven handles dependency resolution
-    (javaparser-core, gson) via Maven Central.
+    ``mvn package`` resolves the dependencies (javaparser-core, gson) via Maven Central.
     """
-    jar = _bridge_jar_path()
-    if jar.exists():
-        return jar
-    _BRIDGE_PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_path = _BRIDGE_PACKAGE_DIR / ".build.lock"
-    with lock_path.open("w") as lock_file:
-        try:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        if jar.exists():
-            return jar
-        result = supervise.run(
-            ["mvn", "-q", "-B", "package"],
-            check=False,
-            cwd=str(_BRIDGE_PACKAGE_DIR),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise ParseError(
-                language_key="java",
-                source_preview="",
-                detail=f"failed to build serena-java-bridge:\n{result.stdout}\n{result.stderr}",
-            )
-    if not jar.exists():
-        raise ParseError(
-            language_key="java",
-            source_preview="",
-            detail=f"mvn package reported success but jar is missing at {jar}",
-        )
-    return jar
+    builder = PackageCopyBuilder("java", _BRIDGE_PACKAGE_DIR, _BRIDGE_JAR_RELATIVE, ["mvn", "-q", "-B", "package"], frozenset({"target"}))
+    return PublishedArtifact(_bridge_jar_path(), builder).ensure()
 
 
 class _JavaBridge(StructuralBridge):
