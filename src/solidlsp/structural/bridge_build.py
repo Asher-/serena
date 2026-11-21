@@ -11,10 +11,13 @@ import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from concurrent.futures import Future
 from pathlib import Path
+from typing import ClassVar
 
 from solidlsp.structural.errors import ParseError
 from solidlsp.util import supervise
+from solidlsp.util.claim_file import ClaimFile
 
 
 class ArtifactBuilder(ABC):
@@ -34,12 +37,15 @@ class PublishedArtifact:
     """
     A product published at a fixed path, built where absent.
 
-    Each session that finds the product absent builds its own in a private staging directory beside the published
-    path, then publishes it with one atomic file-system operation that fails where the product is already published
-    (a hard link for a file, a rename for a directory). The first build to publish wins; every other build is
-    discarded and its session uses the published product. The published path therefore only ever holds one complete
-    product.
+    One build runs for all the first uses of an absent product. Within a process, the first use elects itself by one
+    setdefault and the others wait for its outcome; across processes, the builder is the process that claims the build
+    (see :class:`ClaimFile`), and the others wait for it to release the claim or end, then use the product or claim the
+    build anew. The product is built in a private staging directory beside the published path and published whole with
+    one atomic file-system operation (a hard link for a file, a rename for a directory).
     """
+
+    _builds: ClassVar[dict[Path, "Future[Path]"]] = {}
+    """the builds under way in this process, by published path; each is removed once it has ended"""
 
     def __init__(self, path: Path, builder: ArtifactBuilder) -> None:
         """
@@ -57,14 +63,48 @@ class PublishedArtifact:
         if self._path.exists():
             return self._path
 
-        # a private build beside the published path, discarded whether or not it is published
+        # the first use of this process to find the product absent ensures it; every other one waits for that
+        build: Future[Path] = Future()
+        elected = self._builds.setdefault(self._path, build)
+        if elected is not build:
+            return elected.result()
+        try:
+            build.set_result(self._ensure_published())
+        except BaseException as e:
+            build.set_exception(e)
+            raise
+        finally:
+            del self._builds[self._path]
+        return self._path
+
+    def _ensure_published(self) -> Path:
+        """
+        :return: the path of the published product, built by this process if it claims the build while the product is
+            absent, else by the process holding the claim, whose release or end is awaited.
+        """
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        claim = ClaimFile(self._path.with_name(f".{self._path.name}.build"), signalled=True)
+        while not self._path.exists():
+            outcome = claim.claim()
+            if not outcome.took:
+                claim.await_holder(outcome)
+                continue
+            try:
+                if not self._path.exists():
+                    self._build()
+            finally:
+                claim.release()
+        return self._path
+
+    def _build(self) -> None:
+        """
+        Builds the product in a private staging directory beside the published path, and publishes it.
+        """
         staging = Path(tempfile.mkdtemp(dir=self._path.parent, prefix=f".{self._path.name}."))
         try:
             self._publish(self._builder.build(staging))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-        return self._path
 
     def _publish(self, built: Path) -> None:
         """

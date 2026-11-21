@@ -1,8 +1,12 @@
 """
-A bridge's build product, ensured by concurrent sessions that each find it absent, ends as the one complete product of a
-single build, and every session uses that product.
+A bridge's build product, ensured by concurrent first uses that each find it absent, is built once, by one of them,
+and every use gets it; a builder that ends mid-build is taken over by one of the uses that waited for it.
 """
 
+import multiprocessing
+import os
+import select
+import signal
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,47 +15,48 @@ import pytest
 
 from solidlsp.structural.bridge_build import ArtifactBuilder, PublishedArtifact
 
+_BOUND = 1.0
+"""the seconds within which every wait in these tests ends"""
+
 _SESSIONS = 8
 
 
-class _OverlappingBuilder(ArtifactBuilder):
-    """A build that writes its product in two parts, the second only once every session's build has written its first."""
+class _CountingBuilder(ArtifactBuilder):
+    """A build that records itself and writes a file or a directory product."""
 
-    def __init__(self, identity: int, all_started: threading.Barrier, directory: bool) -> None:
+    def __init__(self, builds: list[int], identity: int, directory: bool) -> None:
+        self._builds = builds
         self._identity = identity
-        self._all_started = all_started
         self._directory = directory
 
     def build(self, staging: Path) -> Path:
+        self._builds.append(self._identity)
         product = staging / "product"
         content_file = product / "content" if self._directory else product
         content_file.parent.mkdir(parents=True, exist_ok=True)
-
-        content_file.write_text(f"first part of build {self._identity}\n")
-        self._all_started.wait(timeout=5)
-        with content_file.open("a") as written:
-            written.write(f"second part of build {self._identity}\n")
+        content_file.write_text(f"build {self._identity}\n")
         return product
 
 
 @pytest.mark.parametrize("directory", [False, True], ids=["file", "directory"])
-def test_concurrent_sessions_end_with_the_one_complete_product_of_a_single_build(tmp_path: Path, directory: bool) -> None:
+def test_concurrent_first_uses_in_one_process_run_one_build_and_all_get_its_product(tmp_path: Path, directory: bool) -> None:
     published = tmp_path / "bridge" / "out" / "product"
-    all_started = threading.Barrier(_SESSIONS)
+    builds: list[int] = []
+    all_ready = threading.Barrier(_SESSIONS, timeout=_BOUND)
 
-    def session(identity: int) -> str:
-        path = PublishedArtifact(published, _OverlappingBuilder(identity, all_started, directory)).ensure()
+    def use(identity: int) -> str:
+        all_ready.wait()
+        path = PublishedArtifact(published, _CountingBuilder(builds, identity, directory)).ensure()
         return ((path / "content") if directory else path).read_text()
 
     with ThreadPoolExecutor(max_workers=_SESSIONS) as pool:
-        seen = list(pool.map(session, range(_SESSIONS)))
+        seen = list(pool.map(use, range(_SESSIONS)))
 
-    complete = {f"first part of build {i}\nsecond part of build {i}\n" for i in range(_SESSIONS)}
-    assert len(set(seen)) == 1
-    assert seen[0] in complete
+    assert len(builds) == 1
+    assert seen == [f"build {builds[0]}\n"] * _SESSIONS
 
 
-def test_a_session_finding_the_product_published_uses_it_without_building(tmp_path: Path) -> None:
+def test_a_use_finding_the_product_published_uses_it_without_building(tmp_path: Path) -> None:
     published = tmp_path / "product"
     published.write_text("published\n")
 
@@ -60,3 +65,94 @@ def test_a_session_finding_the_product_published_uses_it_without_building(tmp_pa
             raise AssertionError("built although the product was published")
 
     assert PublishedArtifact(published, _UnexpectedBuilder()).ensure().read_text() == "published\n"
+
+
+class _HeldBuilder(ArtifactBuilder):
+    """A build in a process of its own that reports its start and writes its product only once released."""
+
+    def __init__(self, started: int, release: int) -> None:
+        self._started = started
+        self._release = release
+
+    def build(self, staging: Path) -> Path:
+        os.write(self._started, f"{os.getpid()}\n".encode())
+        os.read(self._release, 1)
+        product = staging / "product"
+        product.write_text(f"build {os.getpid()}\n")
+        return product
+
+
+class _ColdStart:
+    """Processes that each ensure one absent product at once, reporting the builds that start and the uses that end."""
+
+    def __init__(self, published: Path, count: int) -> None:
+        self._started_read, started_write = os.pipe()
+        release_read, self._release_write = os.pipe()
+        self._done_read, done_write = os.pipe()
+
+        def use() -> None:
+            path = PublishedArtifact(published, _HeldBuilder(started_write, release_read)).ensure()
+            os.write(done_write, path.read_text().encode())
+
+        context = multiprocessing.get_context("fork")
+        self.processes = [context.Process(target=use) for _ in range(count)]
+        for process in self.processes:
+            process.start()
+
+    def started_build(self) -> int:
+        """:return: the pid of the next process whose build started"""
+        assert select.select([self._started_read], [], [], _BOUND)[0], "no build started"
+        return int(os.read(self._started_read, 64).decode().split()[0])
+
+    def release_build(self) -> None:
+        os.write(self._release_write, b"x")
+
+    def uses_ended(self, count: int) -> list[str]:
+        """:return: the product each of the given number of uses got, as they end"""
+        seen = b""
+        while seen.count(b"\n") < count:
+            assert select.select([self._done_read], [], [], _BOUND)[0], "a use did not end"
+            seen += os.read(self._done_read, 4096)
+        return seen.decode().splitlines()
+
+    def no_other_build_started(self) -> bool:
+        return not select.select([self._started_read], [], [], 0)[0]
+
+    def reap(self, pid: int) -> None:
+        """Waits for the process of the given pid to end, as its parent does, so that it no longer counts as running."""
+        process = next(process for process in self.processes if process.pid == pid)
+        process.join(timeout=_BOUND)
+        assert process.exitcode is not None
+
+    def join(self) -> None:
+        for process in self.processes:
+            process.join(timeout=_BOUND)
+
+
+def test_processes_racing_a_cold_start_run_one_build_and_all_get_its_product(tmp_path: Path) -> None:
+    cold_start = _ColdStart(tmp_path / "product", 3)
+
+    builder = cold_start.started_build()
+    cold_start.release_build()
+    seen = cold_start.uses_ended(3)
+    cold_start.join()
+
+    assert seen == [f"build {builder}"] * 3
+    assert cold_start.no_other_build_started()
+
+
+def test_a_builder_killed_mid_build_is_taken_over_by_one_waiting_process(tmp_path: Path) -> None:
+    cold_start = _ColdStart(tmp_path / "product", 3)
+
+    killed = cold_start.started_build()
+    os.kill(killed, signal.SIGKILL)
+    cold_start.reap(killed)
+    taker = cold_start.started_build()
+    cold_start.release_build()
+    seen = cold_start.uses_ended(2)
+    cold_start.join()
+
+    assert taker != killed
+    assert seen == [f"build {taker}"] * 2
+    assert cold_start.no_other_build_started()
+    assert list(tmp_path.glob(f"*{killed}-*.held")) == []

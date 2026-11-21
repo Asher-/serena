@@ -180,6 +180,13 @@ class FileTakeover(Generic[O]):
         took, holder = outcome
         return Outcome(took, holder, tuple(changes))
 
+    def holder(self) -> O | None:
+        """
+        :return: the owner the holder file names, which may have ended or released the resource; None if there is no file
+        """
+        holding = self._read(self._holder)
+        return None if holding is None else holding.owner
+
     def release(self) -> None:
         """
         Releases the resource if the taking owner holds it.
