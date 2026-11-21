@@ -59,6 +59,13 @@ class SerialExecutor:
         self._thread.start()
         weakref.finalize(self, self._queue.put, None)
 
+    def retire(self) -> None:
+        """
+        Ends the owner thread once it has run every piece of work submitted before this call; work submitted after it is
+        not run.
+        """
+        self._queue.put(None)
+
     @staticmethod
     def _serve(
         work_queue: "queue.SimpleQueue[Callable[[], None] | SerialExecutor._Resumption | None]", holding: "SerialExecutor._Holding"

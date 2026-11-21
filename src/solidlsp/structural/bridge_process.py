@@ -6,15 +6,13 @@ outlives serena, so the next instance adopts a live one instead of starting anot
 (pg://brain/daemon/restart/cancellation).
 """
 
-import contextvars
 import json
 import logging
-import queue
 import struct
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
@@ -24,6 +22,7 @@ from solidlsp.ls_survival import HOLDINGS, KeptState, KeptStates
 from solidlsp.structural.errors import ParseError
 from solidlsp.util import supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.serial_executor import SerialExecutor
 
 log = logging.getLogger(__name__)
 
@@ -72,94 +71,6 @@ class BridgeStates(KeptStates[BridgeState]):
         super().__init__(list(command))
 
 
-class _Exchange:
-    """A piece of a bridge's work, done on the bridge's own thread in the context of the caller that submitted it."""
-
-    def __init__(self, work: Callable[[], Any]) -> None:
-        """
-        :param work: the work.
-        """
-        self._work: Callable[[], Any] | None = work
-        self._context = contextvars.copy_context()
-        self._done = threading.Event()
-        self._result: Any = None
-        self._error: BaseException | None = None
-
-    def perform(self) -> None:
-        """Does the work, keeping what it returns or raises; the work is let go before its caller is woken."""
-        try:
-            assert self._work is not None
-            self._result = self._context.run(self._work)
-        except BaseException as error:
-            self._error = error
-        finally:
-            self._work = None
-            self._done.set()
-
-    def outcome(self) -> Any:
-        """
-        :return: what the work returned, once it is done.
-        :raises BaseException: what the work raised.
-        """
-        self._done.wait()
-        result, self._result = self._result, None
-        error, self._error = self._error, None
-        if error is not None:
-            raise error
-        return result
-
-
-class _Serial:
-    """
-    The one thread that does a bridge's work, a piece at a time in the order submitted. It holds a piece only while
-    doing it, so a bridge no caller holds can be collected.
-    """
-
-    def __init__(self) -> None:
-        self._exchanges: queue.SimpleQueue[_Exchange | None] = queue.SimpleQueue()
-        self._thread = threading.Thread(target=self._serve, name="structural-bridge", daemon=True)
-        self._thread.start()
-
-    def run(self, work: Callable[[], Any]) -> Any:
-        """
-        Does the work after every piece submitted before it, and waits for it. Work submitted from the bridge's own
-        thread is done at once, within the piece that submits it.
-
-        :param work: the work.
-        :return: what the work returned.
-        :raises BaseException: what the work raised.
-        """
-        if threading.current_thread() is self._thread:
-            return work()
-        exchange = _Exchange(work)
-        self._exchanges.put(exchange)
-        return exchange.outcome()
-
-    def post(self, work: Callable[[], Any]) -> None:
-        """
-        Submits the work to be done after every piece submitted before it, without waiting for it; an exception it raises
-        is logged.
-
-        :param work: the work.
-        """
-
-        def logged() -> None:
-            try:
-                work()
-            except Exception as error:
-                log.error(f"Error in work posted to a structural bridge: {error}", exc_info=error)
-
-        self._exchanges.put(_Exchange(logged))
-
-    def retire(self) -> None:
-        """Ends the thread once it has done the work submitted before."""
-        self._exchanges.put(None)
-
-    def _serve(self) -> None:
-        while (exchange := self._exchanges.get()) is not None:
-            exchange.perform()
-
-
 class StructuralBridge:
     """
     One structural backend instance's bridge. It starts, or adopts, at the first call. Calls are done one at a time on
@@ -177,7 +88,7 @@ class StructuralBridge:
         self._process: supervise.Popen | None = None
         self._state: BridgeState | None = None
         self._consumed = 0
-        self._serial = _Serial()
+        self._serial = SerialExecutor("structural-bridge")
 
     def call(self, op: str, **payload: Any) -> dict[str, Any]:
         """
