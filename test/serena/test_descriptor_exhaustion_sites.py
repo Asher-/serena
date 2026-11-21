@@ -10,6 +10,7 @@ import os
 import resource
 import signal
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -46,6 +47,12 @@ class _Ending:
 
     shutdowns: int = 0
     signals: list[tuple[int, int]] = field(default_factory=list)
+    signalled: threading.Event = field(default_factory=threading.Event)
+    """set once the process has sent a signal; the shutdown that sends it runs on a thread of its own"""
+
+    def record_signal(self, process_id: int, signal_number: int) -> None:
+        self.signals.append((process_id, signal_number))
+        self.signalled.set()
 
 
 @pytest.fixture(autouse=True)
@@ -70,7 +77,7 @@ def ending(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Ending]:
         real_shutdown()
 
     monkeypatch.setattr(agent, "shutdown", shutdown)
-    monkeypatch.setattr(os, "kill", lambda process_id, signal_number: observed.signals.append((process_id, signal_number)))
+    monkeypatch.setattr(os, "kill", observed.record_signal)
     yield observed
     agent.on_shutdown(timeout=0.5)
 
@@ -91,6 +98,7 @@ def _descriptors_exhausted() -> Iterator[None]:
 
 
 def _assert_ended(ending: _Ending) -> None:
+    assert ending.signalled.wait(timeout=10.0), "the daemon was never ended"
     assert ending.shutdowns == 1
     assert ending.signals == [(os.getpid(), signal.SIGTERM)]
 
@@ -148,18 +156,12 @@ def test_a_call_the_journal_cannot_record_for_another_os_error_leaves_the_daemon
     assert ending.signals == []
 
 
-def test_a_record_discarded_with_no_descriptor_left_ends_the_daemon(ending: _Ending, root: Path) -> None:
-    """A process record whose removal from the live index cannot be written for want of file descriptors ends the daemon."""
-    process = root / supervise.OWNER / "process"
-    process.mkdir(parents=True, exist_ok=True)
-    (process / "discarded.json").write_text(json.dumps({"owner": supervise.OWNER, "id": "discarded"}))
-    live = root / supervise.OWNER / "live" / "process.json"
-    live.parent.mkdir(parents=True, exist_ok=True)
-    live.write_text(json.dumps(["discarded"]))
-    record = supervise.Record.load(process / "discarded.json")
+def test_a_record_entered_with_no_descriptor_left_ends_the_daemon(ending: _Ending, root: Path) -> None:
+    """A process record whose entry in the live index cannot be created for want of file descriptors ends the daemon."""
+    index = supervise.LiveIndex(root / supervise.OWNER)
 
     with _descriptors_exhausted(), pytest.raises(OSError) as raised:
-        record.discard()
+        index.enter("entered")
 
     assert raised.value.errno == errno.EMFILE
     _assert_ended(ending)
