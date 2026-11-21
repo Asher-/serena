@@ -12,9 +12,8 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future
 from dataclasses import dataclass
-from queue import Empty, Queue, SimpleQueue
+from queue import Empty, Queue
 from typing import IO, Any, AnyStr, TypeVar
 
 from sensai.util.string import ToStringMixin
@@ -40,6 +39,7 @@ from solidlsp.lsp_protocol_handler.server import (
 )
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.serial_executor import SerialExecutor
 
 log = logging.getLogger(__name__)
 
@@ -61,60 +61,6 @@ _CONTENT_MODIFIED_MAX_ATTEMPTS = 3
 _CONTENT_MODIFIED_RETRY_DELAY = 0.2
 
 T = TypeVar("T")
-
-
-class _OwnerThread:
-    """
-    The single thread that owns a language server's connection: it runs the operations submitted to it one at a time,
-    in the order of their submission, so that what they write to the server and the bookkeeping they do never interleave.
-    """
-
-    def __init__(self, name: str) -> None:
-        """
-        :param name: the thread's name.
-        """
-        self._operations: SimpleQueue[Callable[[], None]] = SimpleQueue()
-        self._thread = threading.Thread(target=self._run_operations, name=name, daemon=True)
-        self._thread.start()
-
-    def _run_operations(self) -> None:
-        while True:
-            operation = self._operations.get()
-            try:
-                operation()
-            except Exception as ex:
-                log.error("Error in an operation of %s: %s", self._thread.name, ex, exc_info=ex)
-                DescriptorExhaustion.report(ex, f"the owner thread {self._thread.name}")
-
-    def post(self, operation: Callable[[], None]) -> None:
-        """
-        Submits an operation without waiting for it.
-
-        :param operation: the operation; an exception it raises is logged.
-        """
-        self._operations.put(operation)
-
-    def run(self, operation: Callable[[], T]) -> T:
-        """
-        Runs an operation after every operation submitted before it, and waits for it. An operation the owner thread
-        itself runs this way runs at once, within the operation that runs it.
-
-        :param operation: the operation.
-        :return: the operation's result; an exception it raises is raised here.
-        """
-        if threading.current_thread() is self._thread:
-            return operation()
-
-        outcome: Future[T] = Future()
-
-        def run_operation() -> None:
-            try:
-                outcome.set_result(operation())
-            except BaseException as ex:
-                outcome.set_exception(ex)
-
-        self._operations.put(run_operation)
-        return outcome.result()
 
 
 class LanguageServerTerminatedException(Exception):
@@ -220,7 +166,7 @@ class LanguageServerInterface(ABC):
         maps request ids to Request objects that store the results or errors of the requests; a request is registered
         before it is sent, and taken out, with a single pop, by whichever of its response or a cancellation comes first
         """
-        self._owner = _OwnerThread(f"LSP-owner:{ls_id.get_key()}")
+        self._owner = SerialExecutor(f"LSP-owner:{ls_id.get_key()}")
         """
         the thread that writes to the server, in order, and keeps the bookkeeping those writes depend on
         """

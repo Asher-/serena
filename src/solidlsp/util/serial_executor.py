@@ -12,6 +12,8 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import TypeVar
 
+from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -164,7 +166,8 @@ class SerialExecutor:
     def post(self, work: Callable[[], None]) -> None:
         """
         Queues the work to run on the owner thread, after every piece submitted before it, in the context variables of the
-        caller, and returns without waiting for it. An exception the work raises is logged on the owner thread.
+        caller, and returns without waiting for it. An exception the work raises is logged on the owner thread, and reported
+        when it is descriptor exhaustion.
 
         :param work: the work to run
         """
@@ -175,5 +178,6 @@ class SerialExecutor:
                 context.run(work)
             except Exception as e:
                 log.error(f"Error in work posted to {self._thread.name}: {e}", exc_info=e)
+                DescriptorExhaustion.report(e, f"work posted to {self._thread.name}")
 
         self._queue.put(item)
