@@ -18,7 +18,7 @@ from serena.config.serena_config import (
     SerenaConfig,
 )
 from serena.language_backend import LanguageBackend
-from serena.ls_manager import LanguageServerFactory, LanguageServerManager, SerialExecutor
+from serena.ls_manager import LanguageServerFactory, LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
 from serena.util.file_proxy import FileCollection, FileProxy
 from serena.util.file_system import GitignoreParser, ScanResult, dir_entry_from_path, match_path, walk_dir_entries
@@ -26,6 +26,7 @@ from serena.util.inspection import compute_language_server_support_composition
 from serena.util.text_utils import MatchedConsecutiveLines, search_files
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerIdLike
+from solidlsp.util.serial_executor import SerialExecutor
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent

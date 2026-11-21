@@ -29,17 +29,16 @@ and assert that each session reads back its own manager bound to its own project
 from __future__ import annotations
 
 import contextvars as _contextvars
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import SerenaConfig
 from serena.cursor import CursorManager
-from serena.ls_manager import SerialExecutor
 from serena.project import Project
+from solidlsp.util.serial_executor import SerialExecutor
 
 
 @pytest.fixture

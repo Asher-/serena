@@ -52,7 +52,7 @@ from serena.dashboard.dashboard_api import SerenaDashboardAPI
 from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
-from serena.ls_manager import LanguageServerManager, SerialExecutor
+from serena.ls_manager import LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
 from serena.project import Project, UnconfiguredLanguageServersError
 from serena.prompt_factory import SerenaPromptFactory
@@ -90,6 +90,7 @@ from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.serial_executor import SerialExecutor
 from solidlsp.util.subprocess_util import terminate_process_tree_with_kill_fallback
 
 if TYPE_CHECKING:
