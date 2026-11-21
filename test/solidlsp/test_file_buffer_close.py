@@ -1,4 +1,3 @@
-import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -10,6 +9,7 @@ def _open_buffer(tmp_path: Path, notify: MagicMock, ref_count: int) -> LSPFileBu
     path.write_text("x = 1\n", encoding="utf-8")
     language_server = MagicMock()
     language_server.server.notify = notify
+    language_server.server.run_serialized.side_effect = lambda operation: operation()
     return LSPFileBuffer(
         abs_path=path,
         uri=path.as_uri(),
@@ -38,13 +38,12 @@ def test_close_sends_one_did_close_and_a_later_open_reopens_the_file(tmp_path: P
 
 def test_a_referenced_buffer_is_left_open_and_an_unreferenced_one_is_closed(tmp_path: Path) -> None:
     notify = MagicMock()
-    ref_count_lock = threading.Lock()
     buffer = _open_buffer(tmp_path, notify, ref_count=1)
 
-    assert buffer.close_if_unreferenced(ref_count_lock) is False
+    assert buffer.close_if_unreferenced() is False
     notify.did_close_text_document.assert_not_called()
 
     buffer.ref_count = 0
 
-    assert buffer.close_if_unreferenced(ref_count_lock) is True
+    assert buffer.close_if_unreferenced() is True
     notify.did_close_text_document.assert_called_once()

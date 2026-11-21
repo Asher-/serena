@@ -10,7 +10,6 @@ The module builds on the language-server fixture of test_edit_report_reanchor.py
 its tests of new behaviour are observed failing against the branch's src before the change.
 """
 
-import threading
 from pathlib import Path
 
 import pytest
@@ -75,11 +74,11 @@ class _ReleaseFailureAfterSave:
         """
         original = LSPFileBuffer.close_if_unreferenced
 
-        def close_if_unreferenced(buffer: LSPFileBuffer, ref_count_lock: threading.Lock) -> bool:
+        def close_if_unreferenced(buffer: LSPFileBuffer) -> bool:
             if not self.raised and Path(buffer.abs_path) == self._path and self._marker in self._path.read_text(encoding="utf-8"):
                 self.raised = True
                 raise BrokenPipeError(RELEASE_FAILURE_MESSAGE)
-            return original(buffer, ref_count_lock)
+            return original(buffer)
 
         monkeypatch.setattr(LSPFileBuffer, "close_if_unreferenced", close_if_unreferenced)
 

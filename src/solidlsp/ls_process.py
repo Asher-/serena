@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -11,9 +12,10 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
 from dataclasses import dataclass
-from queue import Empty, Queue
-from typing import IO, Any, AnyStr
+from queue import Empty, Queue, SimpleQueue
+from typing import IO, Any, AnyStr, TypeVar
 
 from sensai.util.string import ToStringMixin
 
@@ -57,6 +59,62 @@ Default request timeout, in seconds, when callers do not pass an explicit timeou
 # that hasn't declared such methods.
 _CONTENT_MODIFIED_MAX_ATTEMPTS = 3
 _CONTENT_MODIFIED_RETRY_DELAY = 0.2
+
+T = TypeVar("T")
+
+
+class _OwnerThread:
+    """
+    The single thread that owns a language server's connection: it runs the operations submitted to it one at a time,
+    in the order of their submission, so that what they write to the server and the bookkeeping they do never interleave.
+    """
+
+    def __init__(self, name: str) -> None:
+        """
+        :param name: the thread's name.
+        """
+        self._operations: SimpleQueue[Callable[[], None]] = SimpleQueue()
+        self._thread = threading.Thread(target=self._run_operations, name=name, daemon=True)
+        self._thread.start()
+
+    def _run_operations(self) -> None:
+        while True:
+            operation = self._operations.get()
+            try:
+                operation()
+            except Exception as ex:
+                log.error("Error in an operation of %s: %s", self._thread.name, ex, exc_info=ex)
+                DescriptorExhaustion.report(ex, f"the owner thread {self._thread.name}")
+
+    def post(self, operation: Callable[[], None]) -> None:
+        """
+        Submits an operation without waiting for it.
+
+        :param operation: the operation; an exception it raises is logged.
+        """
+        self._operations.put(operation)
+
+    def run(self, operation: Callable[[], T]) -> T:
+        """
+        Runs an operation after every operation submitted before it, and waits for it. An operation the owner thread
+        itself runs this way runs at once, within the operation that runs it.
+
+        :param operation: the operation.
+        :return: the operation's result; an exception it raises is raised here.
+        """
+        if threading.current_thread() is self._thread:
+            return operation()
+
+        outcome: Future[T] = Future()
+
+        def run_operation() -> None:
+            try:
+                outcome.set_result(operation())
+            except BaseException as ex:
+                outcome.set_exception(ex)
+
+        self._operations.put(run_operation)
+        return outcome.result()
 
 
 class LanguageServerTerminatedException(Exception):
@@ -148,13 +206,18 @@ class LanguageServerInterface(ABC):
         """
         an object that can be used to send notifications to the server
         """
-        self.request_id = 1
+        self._request_ids = itertools.count(1)
         """
-        the next request id to use for requests
+        the ids of the requests to send, in order
         """
         self._pending_requests: dict[Any, Request] = {}
         """
-        maps request ids to Request objects that store the results or errors of the requests
+        maps request ids to Request objects that store the results or errors of the requests; a request is registered
+        before it is sent, and taken out, with a single pop, by whichever of its response or a cancellation comes first
+        """
+        self._owner = _OwnerThread(f"LSP-owner:{ls_id.get_key()}")
+        """
+        the thread that writes to the server, in order, and keeps the bookkeeping those writes depend on
         """
         self.on_request_handlers: dict[str, Callable[[Any], Any]] = {}
         self.on_notification_handlers: dict[str, Callable[[Any], None]] = {}
@@ -171,11 +234,6 @@ class LanguageServerInterface(ABC):
         """
         self._incoming_messages_queue: Queue[bytes] = Queue()
         self._request_timeout = request_timeout
-
-        # Add thread locks for shared resources to prevent race conditions
-        self._request_id_lock = threading.Lock()
-        self._response_handlers_lock = threading.Lock()
-        self._tasks_lock = threading.Lock()
 
         self._content_modified_retry_methods: frozenset[str] = frozenset()
         """
@@ -211,6 +269,16 @@ class LanguageServerInterface(ABC):
         if max_attempts < 1:
             raise ValueError("ContentModified max_attempts must be at least 1")
         self._content_modified_max_attempts = max_attempts
+
+    def run_serialized(self, operation: Callable[[], T]) -> T:
+        """
+        Runs an operation in order with every message sent to the server and every other serialized operation, and
+        waits for it. Messages the operation sends reach the server within it, before anything submitted after it.
+
+        :param operation: the operation.
+        :return: the operation's result; an exception it raises is raised here.
+        """
+        return self._owner.run(operation)
 
     @property
     def adopted(self) -> bool:
@@ -332,7 +400,14 @@ class LanguageServerInterface(ABC):
 
     def send_notification(self, method: str, params: dict | None = None) -> None:
         """
-        Send notification pertaining to the given method to the server with the given parameters
+        Send notification pertaining to the given method to the server with the given parameters, and wait until it is
+        written
+        """
+        self._owner.run(lambda: self._deliver_notification(method, params))
+
+    def _deliver_notification(self, method: str, params: dict | None) -> None:
+        """
+        Writes a notification to the server; runs on the owner thread.
         """
         self._send_payload(make_notification(method, params))
 
@@ -340,50 +415,51 @@ class LanguageServerInterface(ABC):
         """
         Send response to the given request id to the server with the given parameters
         """
-        self._send_payload(make_response(request_id, params))
+        self._owner.post(lambda: self._send_payload(make_response(request_id, params)))
 
     def send_error_response(self, request_id: Any, err: LSPError) -> None:
         """
         Send error response to the given request id to the server with the given error
         """
-        self._send_payload(make_error_response(request_id, err))
+        self._owner.post(lambda: self._send_payload(make_error_response(request_id, err)))
 
     def _cancel_pending_requests(self, exception: Exception) -> None:
         """
         Cancel all pending requests by setting their results to an error
         """
-        with self._response_handlers_lock:
-            log.info("Cancelling %d pending language server requests", len(self._pending_requests))
-            for request in self._pending_requests.values():
+        request_ids = list(self._pending_requests)
+        log.info("Cancelling %d pending language server requests", len(request_ids))
+        for request_id in request_ids:
+            request = self._pending_requests.pop(request_id, None)
+            if request is not None:
                 log.info("Cancelling %s", request)
                 request.on_error(exception)
-            self._pending_requests.clear()
 
     def _send_request_once(self, method: str, params: dict | None) -> Request.Result:
         """
         Sends a single request to the server (no retries) and waits for its response.
         """
-        with self._request_id_lock:
-            request_id = self.request_id
-            self.request_id += 1
-        self._on_request_numbered()
-
+        request_id = next(self._request_ids)
         request = Request(request_id=request_id, method=method)
         log.debug("Starting: %s", request)
+        self._pending_requests[request_id] = request
 
-        with self._response_handlers_lock:
-            self._pending_requests[request_id] = request
+        def send() -> None:
+            self._on_request_numbered(request_id)
+            self._send_payload(make_request(method, request_id, params))
 
-        self._send_payload(make_request(method, request_id, params))
+        self._owner.post(send)
 
         log.debug("Waiting for response to request %s with params:\n%s", method, params)
         result = request.get_result(timeout=self._request_timeout)
         log.debug("Completed: %s", request)
         return result
 
-    def _on_request_numbered(self) -> None:
+    def _on_request_numbered(self, request_id: int) -> None:
         """
-        Called once a request has taken its id, before the request is sent.
+        Called on the owner thread for each request, before the request is sent.
+
+        :param request_id: the request's id.
         """
 
     def send_request(self, method: str, params: dict | None = None) -> PayloadLike:
@@ -444,14 +520,13 @@ class LanguageServerInterface(ABC):
         Handle the response received from the server for a request, using the id to determine the request
         """
         response_id = response["id"]
-        with self._response_handlers_lock:
-            request = self._pending_requests.pop(response_id, None)
-            if request is None and isinstance(response_id, str) and response_id.isdigit():
-                request = self._pending_requests.pop(int(response_id), None)
+        request = self._pending_requests.pop(response_id, None)
+        if request is None and isinstance(response_id, str) and response_id.isdigit():
+            request = self._pending_requests.pop(int(response_id), None)
 
-            if request is None:  # need to convert response_id to the right type
-                log.debug("Request interrupted by user or not found for ID %s", response_id)
-                return
+        if request is None:  # need to convert response_id to the right type
+            log.debug("Request interrupted by user or not found for ID %s", response_id)
+            return
 
         if "result" in response and "error" not in response:
             request.on_result(response["result"])
@@ -544,12 +619,14 @@ class StdioLanguageServer(LanguageServerInterface):
         self._process_launch_info = process_launch_info
         self._process: supervise.Popen | None = None
         self._state: LanguageServerState | None = None
+        """
+        the state kept for an instance adopting the server; once the server is started, changed and saved only on the
+        owner thread
+        """
         self._states: LanguageServerStates | None = None
-        self._state_lock = threading.Lock()
         self._reclaimed = 0
         self._adopted = False
         self._start_independent_lsp_process = start_independent_lsp_process
-        self._stdin_lock = threading.Lock()
 
     @property
     def process(self) -> supervise.Popen | None:
@@ -582,7 +659,7 @@ class StdioLanguageServer(LanguageServerInterface):
         if adoptable is not None:
             log.info("Adopting language server %s from its record", adoptable.record)
             process = supervise.Popen.adopt(pathlib.Path(adoptable.record), adoptable.stdout_offset)
-            self.request_id = adoptable.request_id
+            self._request_ids = itertools.count(adoptable.request_id)
             self._state, self._adopted = adoptable, True
         else:
             process = supervise.Popen(
@@ -759,13 +836,14 @@ class StdioLanguageServer(LanguageServerInterface):
         else:
             log.info("Language server stderr reader thread has terminated")
 
-    def send_notification(self, method: str, params: dict | None = None) -> None:
+    def _deliver_notification(self, method: str, params: dict | None) -> None:
         if self._admit_notification(method, params):
-            super().send_notification(method, params)
+            super()._deliver_notification(method, params)
 
-    def _on_request_numbered(self) -> None:
+    def _on_request_numbered(self, request_id: int) -> None:
         # the next id persisted before the request is sent, so an instance adopting the server numbers past it
-        with self._state_lock:
+        if self._state is not None:
+            self._state.request_id = max(self._state.request_id, request_id + 1)
             self._save_state()
 
     def send_request(self, method: str, params: dict | None = None) -> PayloadLike:
@@ -780,19 +858,27 @@ class StdioLanguageServer(LanguageServerInterface):
         result = super().send_request(method, params)
 
         if method == "initialize" and self._state is not None:
-            with self._state_lock:
-                self._state.initialize_result = result
-                self._save_state()
+            self._owner.run(lambda: self._keep_initialize_result(result))
 
         return result
 
+    def _keep_initialize_result(self, result: PayloadLike) -> None:
+        if self._state is not None:
+            self._state.initialize_result = result
+            self._save_state()
+
     def _save_state(self) -> None:
         if self._state is not None and self._states is not None:
-            self._state.request_id = self.request_id
             self._states.save(self._state)
 
     def _mark_consumed(self, count: int) -> None:
-        with self._state_lock:
+        """
+        Advances the saved offset of the server's stdout past what was read from it, without waiting.
+
+        :param count: the number of bytes read.
+        """
+
+        def advance() -> None:
             if self._state is not None:
                 self._state.stdout_offset += count
                 self._save_state()
@@ -802,9 +888,12 @@ class StdioLanguageServer(LanguageServerInterface):
                     self._process.reclaim_stdout(self._state.stdout_offset)
                     self._reclaimed = self._state.stdout_offset
 
+        self._owner.post(advance)
+
     def _admit_notification(self, method: str, params: dict | None) -> bool:
         """
-        Keeps the state of the documents the server holds, and holds back what an adopted server has had.
+        Keeps the state of the documents the server holds, and holds back what an adopted server has had; runs on the
+        owner thread.
 
         :param method: the notification's method.
         :param params: the notification's parameters.
@@ -821,28 +910,27 @@ class StdioLanguageServer(LanguageServerInterface):
         document = params["textDocument"]
         uri = document["uri"]
         admit = True
-        with self._state_lock:
-            known = state.open_documents.get(uri)
-            if method == "textDocument/didClose":
-                state.open_documents.pop(uri, None)
-            elif method == "textDocument/didChange":
-                changes = params.get("contentChanges", [])
-                whole = len(changes) == 1 and "range" not in changes[0]
+        known = state.open_documents.get(uri)
+        if method == "textDocument/didClose":
+            state.open_documents.pop(uri, None)
+        elif method == "textDocument/didChange":
+            changes = params.get("contentChanges", [])
+            whole = len(changes) == 1 and "range" not in changes[0]
 
-                # a server's versions only rise, and a client that reopened a document an adopted server holds counts from 0
-                document["version"] = max(document.get("version", 0), known.version + 1 if known is not None else 0)
-                state.open_documents[uri] = OpenDocument(document["version"], text_digest(changes[0]["text"]) if whole else None)
-            elif known is None or not self._adopted:
-                state.open_documents[uri] = OpenDocument(document.get("version", 0), text_digest(document["text"]))
-            else:
-                admit = False
-                digest = text_digest(document["text"])
-                if known.digest != digest:
-                    version = known.version + 1
-                    change = {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": document["text"]}]}
-                    self._send_payload(make_notification("textDocument/didChange", change))
-                    state.open_documents[uri] = OpenDocument(version, digest)
-            self._save_state()
+            # a server's versions only rise, and a client that reopened a document an adopted server holds counts from 0
+            document["version"] = max(document.get("version", 0), known.version + 1 if known is not None else 0)
+            state.open_documents[uri] = OpenDocument(document["version"], text_digest(changes[0]["text"]) if whole else None)
+        elif known is None or not self._adopted:
+            state.open_documents[uri] = OpenDocument(document.get("version", 0), text_digest(document["text"]))
+        else:
+            admit = False
+            digest = text_digest(document["text"])
+            if known.digest != digest:
+                version = known.version + 1
+                change = {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": document["text"]}]}
+                self._send_payload(make_notification("textDocument/didChange", change))
+                state.open_documents[uri] = OpenDocument(version, digest)
+        self._save_state()
         return admit
 
     def _send_payload(self, payload: StringDict) -> None:
@@ -856,20 +944,19 @@ class StdioLanguageServer(LanguageServerInterface):
         self._trace("solidlsp", "ls", payload)
         msg = create_message(payload)
 
-        # Use lock to prevent concurrent writes to stdin that cause buffer corruption
-        with self._stdin_lock:
-            try:
-                stdin.writelines(msg)
-                stdin.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError, ValueError) as e:
-                # The server is gone; a pipe that broke raises OSError, a stdin which `_stop`
-                # already closed raises ValueError. Either way fail fast with
-                # LanguageServerTerminatedException (the restart path's signal) instead of
-                # stranding the just-registered request until its timeout (#2004).
-                # Mirrors TCPLanguageServer.
-                log.error(f"Failed to write to stdin: {e}")
-                self._cancel_pending_requests(LanguageServerTerminatedException("Stdio send error", self.ls_id, cause=e))
-                return
+        # only the owner thread writes, so the messages written never interleave
+        try:
+            stdin.writelines(msg)
+            stdin.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError, ValueError) as e:
+            # The server is gone; a pipe that broke raises OSError, a stdin which `_stop`
+            # already closed raises ValueError. Either way fail fast with
+            # LanguageServerTerminatedException (the restart path's signal) instead of
+            # stranding the just-registered request until its timeout (#2004).
+            # Mirrors TCPLanguageServer.
+            log.error(f"Failed to write to stdin: {e}")
+            self._cancel_pending_requests(LanguageServerTerminatedException("Stdio send error", self.ls_id, cause=e))
+            return
 
 
 @dataclass
@@ -903,7 +990,6 @@ class TCPLanguageServer(LanguageServerInterface):
         self._connection_info = connection_info
         self._sock: socket.socket | None = None
         self._file: Any = None  # socket.makefile("rb") - buffered reader
-        self._write_lock = threading.Lock()
 
     def is_running(self) -> bool:
         return self._sock is not None
@@ -971,15 +1057,15 @@ class TCPLanguageServer(LanguageServerInterface):
             return
         self._trace("solidlsp", "ls", payload)
         data = b"".join(create_message(payload))
-        with self._write_lock:
-            try:
-                sock.sendall(data)
-            except OSError as e:
-                log.error("Failed to write to TCP language server: %s", e)
-                self._sock = None
-                self._file = None
-                self._cancel_pending_requests(LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e))
-                DescriptorExhaustion.report(e, f"the sender to TCP language server {self.ls_id.get_key()}")
+        # only the owner thread writes, so the messages written never interleave
+        try:
+            sock.sendall(data)
+        except OSError as e:
+            log.error("Failed to write to TCP language server: %s", e)
+            self._sock = None
+            self._file = None
+            self._cancel_pending_requests(LanguageServerTerminatedException("TCP send error", self.ls_id, cause=e))
+            DescriptorExhaustion.report(e, f"the sender to TCP language server {self.ls_id.get_key()}")
 
     def _read_loop(self) -> None:
         """Read Content-Length-framed LSP messages from the TCP socket and dispatch them."""

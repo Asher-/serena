@@ -1,0 +1,115 @@
+"""
+Concurrent requests to one language server each get the response the server gave to that request, whatever the order
+in which the server answers them, while notifications sent at the same time reach the server intact.
+"""
+
+import json
+import logging
+import socket
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from solidlsp.ls_config import LanguageServerId
+from solidlsp.ls_process import TCPConnectionInfo, TCPLanguageServer
+
+
+class _ReversingPeer:
+    """
+    A TCP language server that, once it holds a given number of requests, answers them in the reverse order of their
+    arrival, each with its own parameters; it counts the notifications it receives.
+    """
+
+    def __init__(self, request_count: int) -> None:
+        """
+        :param request_count: the number of requests to hold before answering any of them.
+        """
+        self._request_count = request_count
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self._listener.getsockname()[1]
+        self.notifications: list[dict] = []
+        self._connection: socket.socket | None = None
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        connection, _ = self._listener.accept()
+        self._connection = connection
+        reader = connection.makefile("rb")
+        held: list[dict] = []
+        while True:
+            message = self._read(reader)
+            if message is None:
+                return
+            if "id" not in message:
+                self.notifications.append(message)
+                continue
+            held.append(message)
+            if len(held) == self._request_count:
+                for request in reversed(held):
+                    body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": request["params"]}).encode()
+                    connection.sendall(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                held = []
+
+    @staticmethod
+    def _read(reader) -> dict | None:  # type: ignore[no-untyped-def]
+        length = 0
+        while True:
+            line = reader.readline()
+            if not line:
+                return None
+            if not line.strip():
+                break
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":")[1])
+        return json.loads(reader.read(length))
+
+    def close(self) -> None:
+        if self._connection is not None:
+            self._connection.close()
+        self._listener.close()
+
+
+_REQUEST_COUNT = 32
+
+
+@pytest.fixture
+def peer() -> Iterator[_ReversingPeer]:
+    peer = _ReversingPeer(_REQUEST_COUNT)
+    try:
+        yield peer
+    finally:
+        peer.close()
+
+
+@pytest.fixture
+def client(peer: _ReversingPeer) -> Iterator[TCPLanguageServer]:
+    client = TCPLanguageServer(
+        TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO, request_timeout=1.0
+    )
+    client.start()
+    try:
+        yield client
+    finally:
+        client.stop()
+
+
+def test_concurrent_requests_each_get_their_own_response(client: TCPLanguageServer) -> None:
+    with ThreadPoolExecutor(max_workers=_REQUEST_COUNT) as executor:
+        results = list(executor.map(lambda n: client.send_request("test/echo", {"n": n, "pad": "x" * 4096 * n}), range(_REQUEST_COUNT)))
+
+    assert [result["n"] for result in results] == list(range(_REQUEST_COUNT))  # type: ignore[index]
+    assert [len(result["pad"]) for result in results] == [4096 * n for n in range(_REQUEST_COUNT)]  # type: ignore[index]
+
+
+def test_notifications_sent_alongside_concurrent_requests_reach_the_server_intact(client: TCPLanguageServer, peer: _ReversingPeer) -> None:
+    def request_and_notify(n: int) -> object:
+        client.send_notification("test/note", {"n": n})
+        return client.send_request("test/echo", {"n": n})
+
+    with ThreadPoolExecutor(max_workers=_REQUEST_COUNT) as executor:
+        results = list(executor.map(request_and_notify, range(_REQUEST_COUNT)))
+
+    assert results == [{"n": n} for n in range(_REQUEST_COUNT)]
+    assert sorted(note["params"]["n"] for note in peer.notifications) == list(range(_REQUEST_COUNT))

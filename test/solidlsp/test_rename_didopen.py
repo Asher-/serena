@@ -26,6 +26,7 @@ def test_request_rename_symbol_edit_opens_file_before_rename(tmp_path) -> None:
     server = MagicMock()
     server.notify = notify
     server.send = send
+    server.run_serialized.side_effect = lambda operation: operation()
 
     language_server = object.__new__(DummyLanguageServer)
     language_server.repository_root_path = str(tmp_path)

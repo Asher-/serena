@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 
 import dataclasses
+import functools
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -92,6 +94,19 @@ class ReferenceInSymbol:
     character: int
 
 
+@dataclass(frozen=True)
+class _PublishedDiagnostics:
+    """
+    The diagnostics a language server published for a document.
+    """
+
+    generation: int
+    """
+    the publication's place among all the publications of the language server, in increasing order
+    """
+    diagnostics: tuple[ls_types.Diagnostic, ...]
+
+
 class LSPFileBuffer:
     """
     This class is used to store the contents of an open LSP file in memory.
@@ -119,10 +134,10 @@ class LSPFileBuffer:
         self.ref_count = ref_count
         self.encoding = encoding
         self._content_hash: str | None = None
+        # this document's didOpen, the didChange sent by ensure_open_in_ls and reload_from_disk, its didClose, and the
+        # open-in-LS flag they change, are serialized with everything sent to the language server, so that they reach it
+        # in the order in which they were requested
         self._is_open_in_ls = False
-        # serializes this document's didOpen, the didChange sent by ensure_open_in_ls and reload_from_disk, its didClose,
-        # and the open-in-LS flag they change, so that they reach the language server in the order in which they were requested
-        self._notification_lock = threading.Lock()
         if open_in_ls:
             self._open_in_ls()
 
@@ -131,7 +146,8 @@ class LSPFileBuffer:
         Open the file in the language server if it is not already open.
         If it is already open, make sure the language server has the latest contents of the file.
         """
-        with self._notification_lock:
+
+        def open_in_ls() -> None:
             if not self._is_open_in_ls:
                 self._is_open_in_ls = True
                 current_contents = self.contents
@@ -170,28 +186,31 @@ class LSPFileBuffer:
                         }
                     )
 
+        self.language_server.server.run_serialized(open_in_ls)
+
     def close(self) -> None:
         """
         Closes the file in the language server if it is open there; a later :meth:`ensure_open_in_ls` opens it again.
         """
-        with self._notification_lock:
-            self._close_in_ls()
+        self.language_server.server.run_serialized(self._close_in_ls)
 
-    def close_if_unreferenced(self, ref_count_lock: threading.Lock) -> bool:
+    def close_if_unreferenced(self) -> bool:
         """
         Closes the file in the language server if no holder references this buffer.
         A holder that takes the buffer while it is being closed, and then calls :meth:`ensure_open_in_ls`,
         opens it again only after the close has been sent.
+        :attr:`ref_count` is read in the same serialized operation in which the language server's holders change it.
 
-        :param ref_count_lock: the lock that guards :attr:`ref_count`; it is held only while the count is read
         :return: whether the buffer was unreferenced and is now closed
         """
-        with self._notification_lock:
-            with ref_count_lock:
-                if self.ref_count > 0:
-                    return False
+
+        def close_if_unreferenced() -> bool:
+            if self.ref_count > 0:
+                return False
             self._close_in_ls()
             return True
+
+        return self.language_server.server.run_serialized(close_if_unreferenced)
 
     def _close_in_ls(self) -> None:
         if self._is_open_in_ls:
@@ -229,7 +248,8 @@ class LSPFileBuffer:
         :return: True if a reload was performed, False if the buffer was already
             in sync with disk
         """
-        with self._notification_lock:
+
+        def reload() -> bool:
             # no prior read → nothing to reload; the first read through the contents
             # property will populate the cache naturally
             if self._read_file_modified_date is None:
@@ -259,6 +279,8 @@ class LSPFileBuffer:
                     }
                 )
             return True
+
+        return self.language_server.server.run_serialized(reload)
 
     def _invalidate_cached_data(self, mtime: float | None = None) -> float | None:
         """
@@ -718,8 +740,10 @@ class SolidLanguageServer(ABC):
         default language identifier to be passed to the language server in `textDocument/didOpen` notifications.
         """
         self.open_file_buffers: dict[str, LSPFileBuffer] = {}
-        # guards open_file_buffers and the reference counts of its buffers; never held while the language server is notified
-        self._open_file_buffers_lock = threading.Lock()
+        """
+        maps URIs to the shared buffers of the open files; it and the reference counts of its buffers change only in
+        operations serialized by :meth:`LanguageServerInterface.run_serialized`
+        """
         self.ls_id = ls_id
         """
         identifies the language server (not to be confused with the language_id passed to the language server)
@@ -729,10 +753,15 @@ class SolidLanguageServer(ABC):
         # starts from the language's default extensions, then language-server subclasses re-apply
         # their own settings during the rest of __init__.
         self.ls_id.get_source_fn_matcher().reset()
-        self._published_diagnostics: dict[str, list[ls_types.Diagnostic]] = {}
-        self._published_diagnostics_generation_by_uri: dict[str, int] = {}
-        self._published_diagnostics_generation = 0
-        self._published_diagnostics_condition = threading.Condition()
+        self._published_diagnostics: dict[str, _PublishedDiagnostics] = {}
+        """
+        maps canonical URIs to the diagnostics last published for them
+        """
+        self._published_diagnostics_generations = itertools.count(1)
+        self._published_diagnostics_arrivals: dict[str, threading.Event] = {}
+        """
+        maps canonical URIs to the event that the next publication for the URI sets, shared by all who await it
+        """
 
         # initialise symbol caches
         self.cache_dir = Path(self._solidlsp_settings.project_data_path) / self.CACHE_FOLDER_NAME / self.ls_id.get_key()
@@ -899,11 +928,13 @@ class SolidLanguageServer(ABC):
         # what servers publish (e.g. file:///c%3A/... or file:///c:/... vs. file:///C:/...)
         key = self._canonicalize_published_diagnostics_uri(uri)
 
-        with self._published_diagnostics_condition:
-            self._published_diagnostics_generation += 1
-            self._published_diagnostics[key] = normalized_diagnostics
-            self._published_diagnostics_generation_by_uri[key] = self._published_diagnostics_generation
-            self._published_diagnostics_condition.notify_all()
+        # the publication stored before its awaiters are woken, so an awaiter that registers after the wake-up finds it
+        self._published_diagnostics[key] = _PublishedDiagnostics(
+            next(self._published_diagnostics_generations), tuple(normalized_diagnostics)
+        )
+        arrival = self._published_diagnostics_arrivals.pop(key, None)
+        if arrival is not None:
+            arrival.set()
 
     @staticmethod
     def _canonicalize_published_diagnostics_uri(uri: str) -> str:
@@ -936,8 +967,8 @@ class SolidLanguageServer(ABC):
 
     def _get_published_diagnostics_generation(self, uri: str) -> int:
         key = self._canonicalize_published_diagnostics_uri(uri)
-        with self._published_diagnostics_condition:
-            return self._published_diagnostics_generation_by_uri.get(key, -1)
+        published = self._published_diagnostics.get(key)
+        return -1 if published is None else published.generation
 
     def _wait_for_published_diagnostics(
         self,
@@ -947,24 +978,27 @@ class SolidLanguageServer(ABC):
     ) -> list[ls_types.Diagnostic] | None:
         key = self._canonicalize_published_diagnostics_uri(uri)
         deadline = perf_counter() + timeout
-        with self._published_diagnostics_condition:
-            while True:
-                current_generation = self._published_diagnostics_generation_by_uri.get(key, -1)
-                if current_generation > after_generation:
-                    return list(self._published_diagnostics.get(key, []))
+        while True:
+            published = self._published_diagnostics.get(key)
+            if published is not None and published.generation > after_generation:
+                return list(published.diagnostics)
 
-                remaining_timeout = deadline - perf_counter()
-                if remaining_timeout <= 0:
-                    return None
-                self._published_diagnostics_condition.wait(timeout=remaining_timeout)
+            # the arrival registered before the store is read again, so a publication either is found or sets it
+            arrival = self._published_diagnostics_arrivals.setdefault(key, threading.Event())
+            published = self._published_diagnostics.get(key)
+            if published is not None and published.generation > after_generation:
+                return list(published.diagnostics)
+
+            remaining_timeout = deadline - perf_counter()
+            if remaining_timeout <= 0 or not arrival.wait(timeout=remaining_timeout):
+                return None
 
     def _get_cached_published_diagnostics(self, uri: str) -> list[ls_types.Diagnostic] | None:
         key = self._canonicalize_published_diagnostics_uri(uri)
-        with self._published_diagnostics_condition:
-            diagnostics = self._published_diagnostics.get(key)
-            if diagnostics is None:
-                return None
-            return list(diagnostics)
+        published = self._published_diagnostics.get(key)
+        if published is None:
+            return None
+        return list(published.diagnostics)
 
     @staticmethod
     def _diagnostic_matches_range(diagnostic: ls_types.Diagnostic, start_line: int, end_line: int) -> bool:
@@ -1352,8 +1386,7 @@ class SolidLanguageServer(ABC):
                 language_server=self,
                 open_in_ls=True,
             )
-            with self._open_file_buffers_lock:
-                self.open_file_buffers[uri] = fb
+            self.server.run_serialized(functools.partial(self.open_file_buffers.__setitem__, uri, fb))
             opened_count += 1
 
         if opened_count > 0:
@@ -1616,9 +1649,8 @@ class SolidLanguageServer(ABC):
         uri = absolute_file_path.as_uri()
 
         # take a reference to the shared buffer, creating it if absent
-        with self._open_file_buffers_lock:
+        def take_reference() -> tuple[LSPFileBuffer, bool]:
             fb = self.open_file_buffers.get(uri)
-            is_new_buffer = fb is None
             if fb is None:
                 fb = LSPFileBuffer(
                     abs_path=absolute_file_path,
@@ -1631,11 +1663,14 @@ class SolidLanguageServer(ABC):
                     open_in_ls=False,
                 )
                 self.open_file_buffers[uri] = fb
-            else:
-                fb.ref_count += 1
+                return fb, True
+            fb.ref_count += 1
+            return fb, False
+
+        fb, is_new_buffer = self.server.run_serialized(take_reference)
 
         try:
-            # notify the language server outside the registry lock
+            # notify the language server in operations of their own, so that the server's traffic is held up only by them
             if open_in_ls:
                 fb.ensure_open_in_ls()
             if not is_new_buffer:
@@ -1654,13 +1689,13 @@ class SolidLanguageServer(ABC):
 
         :param fb: the buffer, registered in :attr:`open_file_buffers` and referenced by the caller
         """
-        with self._open_file_buffers_lock:
+
+        def release() -> None:
             fb.ref_count -= 1
-            is_unreferenced = fb.ref_count == 0
-        if is_unreferenced and fb.close_if_unreferenced(self._open_file_buffers_lock):
-            with self._open_file_buffers_lock:
-                if fb.ref_count == 0 and self.open_file_buffers.get(fb.uri) is fb:
-                    del self.open_file_buffers[fb.uri]
+            if fb.close_if_unreferenced() and self.open_file_buffers.get(fb.uri) is fb:
+                del self.open_file_buffers[fb.uri]
+
+        self.server.run_serialized(release)
 
     def retain_open_file(self, relative_file_path: str) -> str:
         """
@@ -1671,8 +1706,11 @@ class SolidLanguageServer(ABC):
         :return: the URI of the retained file
         """
         with self.open_file(relative_file_path) as fb:
-            with self._open_file_buffers_lock:
+
+            def take_reference() -> None:
                 fb.ref_count += 1
+
+            self.server.run_serialized(take_reference)
             return fb.uri
 
     def release_retained_file(self, uri: str) -> None:
@@ -1682,8 +1720,7 @@ class SolidLanguageServer(ABC):
 
         :param uri: the URI returned by :meth:`retain_open_file`
         """
-        with self._open_file_buffers_lock:
-            fb = self.open_file_buffers.get(uri)
+        fb = self.open_file_buffers.get(uri)
         if fb is not None:
             self._release_file_buffer(fb)
 

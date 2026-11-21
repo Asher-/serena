@@ -102,6 +102,14 @@ def test_execute_task_timeout_returns_while_task_is_held_on_gate() -> None:
     assert isinstance(outcome["result"], TimeoutError), repr(outcome["result"])
 
 
+class _InlineServer:
+    """The server half of a language server stand-in, which runs each serialized operation on the calling thread."""
+
+    @staticmethod
+    def run_serialized(operation):
+        return operation()
+
+
 # bug://serena/language_server/file/buffer/reference/release
 def test_open_file_whose_body_raises_leaves_no_buffer(tmp_path) -> None:
     class BareServer(SolidLanguageServer):
@@ -115,6 +123,7 @@ def test_open_file_whose_body_raises_leaves_no_buffer(tmp_path) -> None:
     server.repository_root_path = str(tmp_path)
     server.open_file_buffers = {}
     server._encoding = "utf-8"
+    server.server = _InlineServer()
     _write(tmp_path, "a.py", "x = 1\n")
 
     class BodyFailure(Exception):
