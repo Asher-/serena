@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock
 
 from solidlsp.ls import SolidLanguageServer
+from solidlsp.util.serial_executor import SerialExecutor
 
 
 class DummyLanguageServer(SolidLanguageServer):
@@ -26,12 +27,12 @@ def test_request_rename_symbol_edit_opens_file_before_rename(tmp_path) -> None:
     server = MagicMock()
     server.notify = notify
     server.send = send
-    server.run_serialized.side_effect = lambda operation: operation()
 
     language_server = object.__new__(DummyLanguageServer)
     language_server.repository_root_path = str(tmp_path)
     language_server.server_started = True
     language_server.open_file_buffers = {}
+    language_server._open_files = SerialExecutor("test-open-files")
     language_server._encoding = "utf-8"
     language_server.language_id = "typescript"
     language_server.server = server

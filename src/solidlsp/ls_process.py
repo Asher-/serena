@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import IO, Any, AnyStr, TypeVar
+from typing import IO, Any, AnyStr
 
 from sensai.util.string import ToStringMixin
 
@@ -59,8 +59,6 @@ Default request timeout, in seconds, when callers do not pass an explicit timeou
 # that hasn't declared such methods.
 _CONTENT_MODIFIED_MAX_ATTEMPTS = 3
 _CONTENT_MODIFIED_RETRY_DELAY = 0.2
-
-T = TypeVar("T")
 
 
 class LanguageServerTerminatedException(Exception):
@@ -220,18 +218,6 @@ class LanguageServerInterface(ABC):
         if max_attempts < 1:
             raise ValueError("ContentModified max_attempts must be at least 1")
         self._content_modified_max_attempts = max_attempts
-
-    def run_serialized(self, operation: Callable[[], T]) -> T:
-        """
-        Runs an operation on the owner thread, in order with every other serialized operation and every message submitted
-        before it, and waits for it. Messages the operation sends are queued on the owner thread and written after the
-        operation ends: after the messages other threads submitted while it ran, and before the messages of every
-        serialized operation that runs after it.
-
-        :param operation: the operation.
-        :return: the operation's result; an exception it raises is raised here.
-        """
-        return self._owner.run(operation)
 
     @property
     def adopted(self) -> bool:

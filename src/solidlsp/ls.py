@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 
 import dataclasses
-import functools
 import hashlib
 import itertools
 import json
@@ -63,6 +62,7 @@ from solidlsp.lsp_protocol_handler.server import (
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.cache import load_cache, save_cache
 from solidlsp.util.pickle_util import SafePickleLoader
+from solidlsp.util.serial_executor import SerialExecutor
 
 RawDocumentSymbol = Union[DocumentSymbol, SymbolInformation]
 """
@@ -132,11 +132,17 @@ class LSPFileBuffer:
         self.version = version
         self.language_id = language_id
         self.ref_count = ref_count
+        """
+        the number of holders referencing the buffer; changed only by the language server's registry of open files
+        """
         self.encoding = encoding
         self._content_hash: str | None = None
-        # this document's didOpen, the didChange sent by ensure_open_in_ls and reload_from_disk, its didClose, and the
-        # open-in-LS flag they change, are serialized with everything sent to the language server, so that they reach it
-        # in the order in which they were requested
+        self._document = SerialExecutor(f"LSP-document:{uri}")
+        """
+        the owner of this document's didOpen, of the didChange sent by ensure_open_in_ls and reload_from_disk, of its
+        didClose, and of the open-in-LS flag they change, so that they reach the language server in the order in which
+        they were requested, independently of every other document's
+        """
         self._is_open_in_ls = False
         if open_in_ls:
             self._open_in_ls()
@@ -186,31 +192,27 @@ class LSPFileBuffer:
                         }
                     )
 
-        self.language_server.server.run_serialized(open_in_ls)
+        self._document.run(open_in_ls)
 
     def close(self) -> None:
         """
         Closes the file in the language server if it is open there; a later :meth:`ensure_open_in_ls` opens it again.
         """
-        self.language_server.server.run_serialized(self._close_in_ls)
+        self._document.run(self._close_in_ls)
 
     def close_if_unreferenced(self) -> bool:
         """
-        Closes the file in the language server if no holder references this buffer.
-        A holder that takes the buffer while it is being closed, and then calls :meth:`ensure_open_in_ls`,
-        opens it again only after the close has been sent.
-        :attr:`ref_count` is read in the same serialized operation in which the language server's holders change it.
+        Closes the file in the language server, and ends the buffer, if no holder references it. Must be called by the
+        language server's registry of open files, which alone changes :attr:`ref_count`; the didClose is submitted
+        before the call returns, so that it precedes the didOpen of any buffer the registry creates for the file later.
 
         :return: whether the buffer was unreferenced and is now closed
         """
-
-        def close_if_unreferenced() -> bool:
-            if self.ref_count > 0:
-                return False
-            self._close_in_ls()
-            return True
-
-        return self.language_server.server.run_serialized(close_if_unreferenced)
+        if self.ref_count > 0:
+            return False
+        self._document.run(self._close_in_ls)
+        self._document.retire()
+        return True
 
     def _close_in_ls(self) -> None:
         if self._is_open_in_ls:
@@ -280,7 +282,7 @@ class LSPFileBuffer:
                 )
             return True
 
-        return self.language_server.server.run_serialized(reload)
+        return self._document.run(reload)
 
     def _invalidate_cached_data(self, mtime: float | None = None) -> float | None:
         """
@@ -741,12 +743,16 @@ class SolidLanguageServer(ABC):
         """
         self.open_file_buffers: dict[str, LSPFileBuffer] = {}
         """
-        maps URIs to the shared buffers of the open files; it and the reference counts of its buffers change only in
-        operations serialized by :meth:`LanguageServerInterface.run_serialized`
+        maps URIs to the shared buffers of the open files; it and the reference counts of its buffers change only on
+        :attr:`_open_files`
         """
         self.ls_id = ls_id
         """
         identifies the language server (not to be confused with the language_id passed to the language server)
+        """
+        self._open_files = SerialExecutor(f"LSP-open-files:{ls_id.get_key()}")
+        """
+        the registry of open files: the owner of :attr:`open_file_buffers` and of the reference counts of its buffers
         """
         # The source filename matcher is a @cache'd per-language singleton. A previous project may
         # have extended it (e.g. Perl's file_filter adding .cgi); reset it here so every activation
@@ -1386,12 +1392,24 @@ class SolidLanguageServer(ABC):
                 language_server=self,
                 open_in_ls=True,
             )
-            self.server.run_serialized(functools.partial(self.open_file_buffers.__setitem__, uri, fb))
+            self._register_open_file(fb)
             opened_count += 1
 
         if opened_count > 0:
             log.info("Waiting for %d additional workspace(s) to index...", opened_count)
             self._wait_for_additional_workspace_indexing()
+
+    def _register_open_file(self, fb: LSPFileBuffer) -> None:
+        """
+        Registers a buffer, referenced by the caller, as the shared buffer of its file.
+
+        :param fb: the buffer
+        """
+
+        def register() -> None:
+            self.open_file_buffers[fb.uri] = fb
+
+        self._open_files.run(register)
 
     def _find_representative_source_file(self, directory: str) -> str | None:
         """Find a source file suitable for triggering project loading in the given directory.
@@ -1667,10 +1685,10 @@ class SolidLanguageServer(ABC):
             fb.ref_count += 1
             return fb, False
 
-        fb, is_new_buffer = self.server.run_serialized(take_reference)
+        fb, is_new_buffer = self._open_files.run(take_reference)
 
         try:
-            # notify the language server in operations of their own, so that the server's traffic is held up only by them
+            # notify the language server on the document's own owner, so that the registry is held up by no document
             if open_in_ls:
                 fb.ensure_open_in_ls()
             if not is_new_buffer:
@@ -1695,7 +1713,7 @@ class SolidLanguageServer(ABC):
             if fb.close_if_unreferenced() and self.open_file_buffers.get(fb.uri) is fb:
                 del self.open_file_buffers[fb.uri]
 
-        self.server.run_serialized(release)
+        self._open_files.run(release)
 
     def retain_open_file(self, relative_file_path: str) -> str:
         """
@@ -1710,7 +1728,7 @@ class SolidLanguageServer(ABC):
             def take_reference() -> None:
                 fb.ref_count += 1
 
-            self.server.run_serialized(take_reference)
+            self._open_files.run(take_reference)
             return fb.uri
 
     def release_retained_file(self, uri: str) -> None:

@@ -264,10 +264,6 @@ class _RecordingServer:
     def __init__(self) -> None:
         self.notify = _RecordingNotifier()
 
-    @staticmethod
-    def run_serialized(operation):
-        return operation()
-
 
 class _RecordingLanguageServer:
     """The language server a file buffer belongs to, reduced to the notification channel the buffer reaches."""

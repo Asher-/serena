@@ -9,7 +9,6 @@ def _open_buffer(tmp_path: Path, notify: MagicMock, ref_count: int) -> LSPFileBu
     path.write_text("x = 1\n", encoding="utf-8")
     language_server = MagicMock()
     language_server.server.notify = notify
-    language_server.server.run_serialized.side_effect = lambda operation: operation()
     return LSPFileBuffer(
         abs_path=path,
         uri=path.as_uri(),
