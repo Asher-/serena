@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold
+from serena.agent import _SESSION_KEY_VAR, SerenaAgent
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
@@ -198,32 +198,36 @@ class TestConcurrentSessionsHoldTheirProjects:
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
         held_manager.stop_all.assert_called_once()
 
-    def test_a_call_starting_while_its_session_leaves_the_project_keeps_the_project_it_took_up_running(
+    def test_a_call_whose_project_is_replaced_right_after_the_call_reads_it_keeps_it_running(
         self, agent: SerenaAgent, work_dir: Path
     ) -> None:
-        for attempt in range(5):
-            left = _project(agent, work_dir / f"left_{attempt}")
-            left_manager = left.language_server_manager
-            assert isinstance(left_manager, MagicMock)
-            joined = _project(agent, work_dir / f"joined_{attempt}")
-            _activate(agent, "session-calling", left)
-            call_holds: list[_CallHold] = []
+        replaced = _project(agent, work_dir / "replaced")
+        replaced_manager = replaced.language_server_manager
+        assert isinstance(replaced_manager, MagicMock)
+        replacement = _project(agent, work_dir / "replacement")
+        _activate(agent, "session-calling", replaced)
 
-            # the call starts at the moment its session moves to another project
-            _run_concurrently(
-                [
-                    lambda call_holds=call_holds: call_holds.append(agent._pin_session_project_for_call("session-calling")),
-                    lambda joined=joined: _activate(agent, "session-calling", joined),
-                ]
-            )
+        # the replacement moves the session's holders off the project at the moment the starting call has read it
+        moved: list[bool] = []
 
-            # the project the call took up runs for as long as the call holds it
-            _await_posted_work(agent)
-            left.serialize_language_server_manager_work(lambda: None)
-            if call_holds[0].project is left:
-                left_manager.stop_all.assert_not_called()
-            agent._unpin_project_for_call(call_holds[0])
-            assert left_manager.stopped.wait(_GATE_TIMEOUT)
+        class _ReplacedOnceRead(dict):
+            def get(self, key: object, default: object = None) -> object:
+                project = super().get(key, default)
+                if key == "session-calling" and project is replaced and not moved:
+                    moved.append(True)
+                    agent._move_holders_onto_replacement(replaced, replacement)
+                return project
+
+        agent._active_projects_by_session = _ReplacedOnceRead(agent._active_projects_by_session)
+        call_hold = agent._pin_session_project_for_call("session-calling")
+        assert moved and call_hold.project is replaced
+
+        # the project the call took up runs for as long as the call holds it, and stops once the call ends
+        _await_posted_work(agent)
+        replaced.serialize_language_server_manager_work(lambda: None)
+        replaced_manager.stop_all.assert_not_called()
+        agent._unpin_project_for_call(call_hold)
+        assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
 
     def test_a_session_that_activates_a_project_gets_it_as_its_active_project_at_once(self, agent: SerenaAgent, work_dir: Path) -> None:
         projects = [_project(agent, work_dir / f"project_{index}") for index in range(3)]
