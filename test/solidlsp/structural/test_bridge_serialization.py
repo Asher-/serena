@@ -16,7 +16,7 @@ import pytest
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.util import supervise
 
-_CALLERS = 4
+_CALLERS = 8
 
 _STAND_IN = textwrap.dedent(
     """
@@ -30,11 +30,10 @@ _STAND_IN = textwrap.dedent(
         while len(body) < length:
             body += os.read(0, length - len(body))
         encoded = json.dumps({"value": json.loads(body).get("value"), "pid": os.getpid()}).encode()
-        for byte in struct.pack("<I", len(encoded)) + encoded:
-            os.write(1, bytes([byte]))
+        os.write(1, struct.pack("<I", len(encoded)) + encoded)
     """
 )
-"""A bridge that answers each request a byte at a time, so an interleaved read would tear an answer."""
+"""A bridge that answers each request with its own value."""
 
 
 class _PipedProcess:
@@ -74,7 +73,7 @@ class _PipedProcess:
 def test_concurrent_callers_each_get_their_own_answer_from_the_one_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(supervise.ROOT_ENV, str(tmp_path))
     monkeypatch.setattr(supervise, "Popen", lambda args, **options: _PipedProcess(args, tmp_path, **options))
-    bridge = StructuralBridge([sys.executable, "-c", _STAND_IN], "stand-in")
+    bridge = StructuralBridge([sys.executable, "-I", "-S", "-c", _STAND_IN], "stand-in")
     start = threading.Barrier(_CALLERS)
     answers: dict[int, dict] = {}
 

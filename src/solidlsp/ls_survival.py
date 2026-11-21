@@ -248,15 +248,18 @@ class Holdings:
             states.remove(state)  # type: ignore[arg-type]
 
     def _watch(self, states: KeptStates[S], state: S) -> None:
-        # the process's end, unless a first use takes the process first
-        try:
-            record: supervise.Record | None = supervise.Record.load(Path(state.record))
-        except FileNotFoundError:
-            record = None
-        while record is not None and not record.outcome().ended:
+        # the process's end, unless a first use takes the process first; a process that ends before the first look is
+        # one a first use finds ended, so the first look waits as every later one does
+        while True:
+            time.sleep(supervise.WATCH_SECONDS)
             if not self._holds(states, state):
                 return
-            time.sleep(supervise.WATCH_SECONDS)
+            try:
+                record: supervise.Record | None = supervise.Record.load(Path(state.record))
+            except FileNotFoundError:
+                record = None
+            if record is None or record.outcome().ended:
+                break
 
         # its outcome consumed, as the instance that started it would have
         if self._held.get(states.key, {}).pop(state.record, None) is None:

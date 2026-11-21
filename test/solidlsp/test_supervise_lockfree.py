@@ -62,10 +62,10 @@ def test_the_records_held_after_concurrent_starts_and_ends_are_exactly_those_of_
     assert supervise.records() == []
 
 
-def _live_record(directory: Path, index: int) -> Path:
-    """:return: a record of a live process, which is this test's own."""
+def _live_record(directory: Path, index: int, start: str) -> Path:
+    """:return: a record of a live process, which is this test's own, whose kernel start time is the one given."""
     path = directory / f"20261120T000000-{index:04d}.json"
-    path.write_text(json.dumps({"pid": os.getpid(), "start": supervise.start_time(os.getpid())}))
+    path.write_text(json.dumps({"pid": os.getpid(), "start": start}))
     return path
 
 
@@ -73,7 +73,8 @@ def test_each_kept_process_held_while_first_uses_take_them_is_taken_exactly_once
     states = LanguageServerStates(["concurrent"], str(tmp_path / "states"))
     records = tmp_path / "records"
     records.mkdir()
-    held = [LanguageServerState(record=str(_live_record(records, index)), instance_pid=0) for index in range(_THREADS)]
+    start = supervise.start_time(os.getpid())
+    held = [LanguageServerState(record=str(_live_record(records, index, start)), instance_pid=0) for index in range(_THREADS)]
     holdings = Holdings()
     taken: list[LanguageServerState] = []
 

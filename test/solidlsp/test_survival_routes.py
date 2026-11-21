@@ -141,7 +141,7 @@ def test_a_held_process_whose_record_is_discarded_is_taken_by_no_first_use_and_i
     monkeypatch.setattr(supervise, "WATCH_SECONDS", 2.0)
     holdings.hold(states, state)
     watcher = _watcher(state)
-    _await(lambda: _in_frame(watcher, "_watch", 259), "the watcher did not wait on the process")
+    _await(lambda: _in_frame(watcher, "_watch", 254), "the watcher did not wait on the process")
 
     # the record discarded while the watcher waits, and the first use finding nothing to take
     process.release()
@@ -159,7 +159,7 @@ def test_a_held_process_that_ended_before_its_watcher_looked_again_is_taken_by_n
     holdings = Holdings()
     monkeypatch.setattr(supervise, "WATCH_SECONDS", 60.0)
     holdings.hold(states, state)
-    _await(lambda: _in_frame(_watcher(state), "_watch", 259), "the watcher did not wait on the process")
+    _await(lambda: _in_frame(_watcher(state), "_watch", 254), "the watcher did not wait on the process")
 
     process.kill()
     process.wait()
