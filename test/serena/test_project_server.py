@@ -1,7 +1,7 @@
+import contextvars
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -19,10 +19,7 @@ from serena.project_server import ProjectServer, ProjectServerClient, QueryProje
 def project_server() -> ProjectServer:
     server = ProjectServer.__new__(ProjectServer)
     server._agent = MagicMock()
-    server._loaded_projects_by_root = {}
-    server._project_load_locks_by_root = {}
-    server._active_project_lock = threading.Lock()
-    server._loaded_projects_lock = threading.Lock()
+    server._project_loads_by_root = {}
     return server
 
 
@@ -88,14 +85,15 @@ def test_cached_project_lookup_is_not_blocked_by_unrelated_cold_load(project_ser
         cold_load_started.set()
         assert allow_cold_load_to_finish.wait(timeout=5)
 
+    cached_registration.get_project_instance.return_value = cached_project
     cold_registration.get_project_instance.return_value = cold_project
     cold_project.create_language_server_manager.side_effect = block_cold_load
-    project_server._loaded_projects_by_root[str(cached_root)] = cached_project
     serena_config = cast(Any, project_server._agent.serena_config)
     serena_config.get_registered_project.side_effect = {
         "cached": cached_registration,
         "cold": cold_registration,
     }.get
+    assert project_server._get_project("cached") is cached_project
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         cold_future = executor.submit(project_server._get_project, "cold")
@@ -190,43 +188,30 @@ def test_concurrent_lookups_load_each_project_only_once(project_server: ProjectS
     project.create_language_server_manager.assert_called_once_with()
 
 
-def test_concurrent_queries_serialize_active_project_context(project_server: ProjectServer) -> None:
+def test_concurrent_queries_each_run_in_their_own_project_without_waiting_for_one_another(project_server: ProjectServer) -> None:
     first_query_started = threading.Event()
-    second_lookup_finished = threading.Event()
     allow_first_query_to_finish = threading.Event()
-    state_lock = threading.Lock()
-    state: dict[str, str | None] = {"active_project": None}
-
-    def get_project(project_name: str) -> str:
-        if project_name == "second":
-            second_lookup_finished.set()
-        return project_name
+    active_project: contextvars.ContextVar[str | None] = contextvars.ContextVar("active_project", default=None)
 
     @contextmanager
     def active_project_context(project: str) -> Iterator[None]:
-        with state_lock:
-            assert state["active_project"] is None
-            state["active_project"] = project
+        token = active_project.set(project)
         try:
             yield
         finally:
-            with state_lock:
-                state["active_project"] = None
+            active_project.reset(token)
 
-    def apply_tool(hold: bool = False) -> str:
+    def apply_tool(hold: bool = False) -> str | None:
         if hold:
             first_query_started.set()
-            assert allow_first_query_to_finish.wait(timeout=5)
-        with state_lock:
-            active_project = state["active_project"]
-        assert active_project is not None
-        return active_project
+            assert allow_first_query_to_finish.wait(timeout=1)
+        return active_project.get()
 
     tool = MagicMock()
     tool.is_readonly.return_value = True
     tool.apply_ex.side_effect = apply_tool
     server = cast(Any, project_server)
-    server._get_project = MagicMock(side_effect=get_project)
+    server._get_project = MagicMock(side_effect=lambda project_name: project_name)
     agent = cast(Any, project_server._agent)
     agent.active_project_context.side_effect = active_project_context
     agent.get_tool_by_name.return_value = tool
@@ -237,13 +222,40 @@ def test_concurrent_queries_serialize_active_project_context(project_server: Pro
         first_future = executor.submit(project_server._query_project, first_request)
         assert first_query_started.wait(timeout=1)
         second_future = executor.submit(project_server._query_project, second_request)
-        assert second_lookup_finished.wait(timeout=1)
-
         try:
-            with pytest.raises(FutureTimeoutError):
-                second_future.result(timeout=0.1)
+            assert second_future.result(timeout=1) == "second"
         finally:
             allow_first_query_to_finish.set()
 
         assert first_future.result(timeout=1) == "first"
-        assert second_future.result(timeout=1) == "second"
+
+
+def test_many_concurrent_lookups_of_one_project_load_it_once_and_share_it(project_server: ProjectServer) -> None:
+    lookup_count = 16
+    registration = MagicMock(project_root=Path("/project"))
+    registration.get_project_instance.side_effect = lambda config: MagicMock()
+    cast(Any, project_server._agent.serena_config).get_registered_project.return_value = registration
+    start = threading.Barrier(lookup_count)
+
+    def look_up(_: int) -> Any:
+        start.wait()
+        return project_server._get_project("project")
+
+    with ThreadPoolExecutor(max_workers=lookup_count) as executor:
+        projects = list(executor.map(look_up, range(lookup_count)))
+
+    assert registration.get_project_instance.call_count == 1
+    assert all(project is projects[0] for project in projects)
+
+
+def test_a_failed_load_raises_and_a_later_lookup_loads_afresh(project_server: ProjectServer) -> None:
+    project = MagicMock()
+    registration = MagicMock(project_root=Path("/project"))
+    registration.get_project_instance.side_effect = [RuntimeError("load failed"), project]
+    cast(Any, project_server._agent.serena_config).get_registered_project.return_value = registration
+
+    with pytest.raises(RuntimeError, match="load failed"):
+        project_server._get_project("project")
+
+    assert project_server._get_project("project") is project
+    assert project_server._get_project("project") is project

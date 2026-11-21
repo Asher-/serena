@@ -10,7 +10,10 @@ the disk.
 from __future__ import annotations
 
 import json
+import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from serena.config.serena_config import SerenaPaths
@@ -246,3 +249,40 @@ class TestDegradesRatherThanRaises:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         assert list((tmp_path / "state").glob("*.tmp")) == []
+
+
+class TestConcurrentWrites:
+    """Sessions activating at once each read-modify-write the one file; none may lose another's record."""
+
+    _SESSION_COUNT = 16
+
+    def _run_concurrently(self, action: Callable[[int], None]) -> None:
+        start = threading.Barrier(self._SESSION_COUNT)
+
+        def act(session: int) -> None:
+            start.wait()
+            action(session)
+
+        with ThreadPoolExecutor(max_workers=self._SESSION_COUNT) as pool:
+            list(pool.map(act, range(self._SESSION_COUNT)))
+
+    def test_concurrent_activations_of_different_sessions_are_all_recorded(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+
+        self._run_concurrently(lambda session: store.set(f"cc-session-{session}", f"/tmp/project-{session}"))
+
+        reloaded = _store(tmp_path)
+        for session in range(self._SESSION_COUNT):
+            assert reloaded.get(f"cc-session-{session}") == f"/tmp/project-{session}"
+
+    def test_concurrent_discards_remove_only_their_own_records(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        for session in range(self._SESSION_COUNT):
+            store.set(f"cc-session-{session}", f"/tmp/project-{session}")
+
+        self._run_concurrently(lambda session: store.discard(f"cc-session-{session}") if session % 2 == 0 else None)
+
+        reloaded = _store(tmp_path)
+        for session in range(self._SESSION_COUNT):
+            expected = None if session % 2 == 0 else f"/tmp/project-{session}"
+            assert reloaded.get(f"cc-session-{session}") == expected

@@ -37,10 +37,7 @@ def project_server(serena_config: SerenaConfig) -> Iterator[tuple[ProjectServer,
     # construct the server around an agent with the test configuration (the constructor would load the user's configuration)
     server = ProjectServer.__new__(ProjectServer)
     server._agent = SerenaAgent(serena_config=config)
-    server._loaded_projects_by_root = {}
-    server._project_load_locks_by_root = {}
-    server._active_project_lock = threading.Lock()
-    server._loaded_projects_lock = threading.Lock()
+    server._project_loads_by_root = {}
     server._port = port
     server._host = "127.0.0.1"
     from flask import Flask
@@ -98,7 +95,7 @@ def test_external_project_context_in_repl(
             "[s.name for s in result.symbols]"
         )
         assert tool.apply(session_id, code) == "create_user"
-        assert server._loaded_projects_by_root, "the operation was not executed by the project server"
+        assert server._project_loads_by_root, "the operation was not executed by the project server"
 
         # the result persists and can be used after the context; the active project is restored
         assert "services.py" in tool.apply(session_id, "result.represent()")

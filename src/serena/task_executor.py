@@ -3,8 +3,8 @@
 import concurrent.futures
 import contextvars
 import itertools
+import queue
 import threading
-import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -39,27 +39,38 @@ class TaskExecutor:
         """
         self._name = name
         self._idle_keepalive_seconds = self.IDLE_KEEPALIVE_SECONDS if idle_keepalive_seconds is None else idle_keepalive_seconds
-        self._task_executor_lock = threading.Lock()
-        self._task_executor_queue: list[TaskExecutor.Task] = []
+        # the tasks in issue order, followed by ``None`` once shutdown was requested
+        self._task_queue: queue.SimpleQueue[TaskExecutor.Task | None] = queue.SimpleQueue()
+        # the tasks issued and not yet taken up by the worker, by task identifier, in issue order
+        self._queued_tasks_by_id: dict[int, TaskExecutor.Task] = {}
         # set by :meth:`shutdown` to stop the worker permanently (distinct from idle relinquishment).
         self._shutdown_requested = threading.Event()
-        # whether a worker thread is currently servicing the queue. A worker idle past
-        # _idle_keepalive_seconds clears this and exits, so per-session threads do not
-        # accumulate one-per-ever-connected-session; issue_task revives one under the same
-        # lock, so the empty-queue exit and the enqueue can never strand a task.
-        self._worker_alive = False
-        self._task_executor_thread: Thread | None = None
-        self._task_executor_task_index = 1
+        # the thread servicing the queue, under _WORKER_KEY, while there is one. A worker idle past
+        # _idle_keepalive_seconds withdraws itself and exits, so per-session threads do not accumulate
+        # one-per-ever-connected-session; issue_task starts a new one when none is present.
+        self._workers: dict[str, Thread] = {}
+        self._task_indices: Iterator[int] = itertools.count(1)
         self._task_executor_current_task: TaskExecutor.Task | None = None
         self._task_executor_last_executed_task_info: TaskExecutor.TaskInfo | None = None
         self._task_completion_callback = task_completion_callback
         self._start_worker()
 
+    _WORKER_KEY = "worker"
+
     def _start_worker(self) -> None:
-        """Start a fresh daemon worker for the queue and mark a worker live. Caller holds the lock (or is __init__)."""
-        self._worker_alive = True
-        self._task_executor_thread = Thread(target=self._process_task_queue, name=self._name, daemon=True)
-        self._task_executor_thread.start()
+        """
+        Starts a worker for the queue unless a worker is servicing it already.
+        """
+        worker = Thread(target=self._process_task_queue, name=self._name, daemon=True)
+        if self._claim_queue(worker):
+            worker.start()
+
+    def _claim_queue(self, worker: Thread) -> bool:
+        """
+        :param worker: the thread to service the queue
+        :return: whether the thread is now the queue's worker; False if another thread is
+        """
+        return self._workers.setdefault(self._WORKER_KEY, worker) is worker
 
     class Task(ToStringMixin, Generic[T]):
         def __init__(self, function: Callable[[], T], name: str, logged: bool = True, timeout: float | None = None):
@@ -177,28 +188,19 @@ class TaskExecutor:
             return True
 
     def _process_task_queue(self) -> None:
-        last_active = time.monotonic()
-        while not self._shutdown_requested.is_set():
+        while True:
             # obtain task from the queue
-            task: TaskExecutor.Task | None = None
-            with self._task_executor_lock:
-                if len(self._task_executor_queue) > 0:
-                    task = self._task_executor_queue.pop(0)
-                elif (time.monotonic() - last_active) > self._idle_keepalive_seconds:
-                    # idle past the keepalive window: relinquish this worker thread. The empty-queue
-                    # check and this exit are atomic under the lock, so a concurrent issue_task either
-                    # appends before we look (we take the task) or revives a fresh worker after we
-                    # clear the flag -- no task is ever stranded on a dead thread.
-                    self._worker_alive = False
-                    return
+            task = self._take_task()
             if task is None:
-                time.sleep(0.1)
+                return
+            if self._shutdown_requested.is_set():
+                self._queued_tasks_by_id.pop(id(task), None)
+                task.cancel()
                 continue
-            last_active = time.monotonic()
 
-            # start task execution asynchronously
-            with self._task_executor_lock:
-                self._task_executor_current_task = task
+            # start task execution asynchronously; the task becomes current before it leaves the queued tasks
+            self._task_executor_current_task = task
+            self._queued_tasks_by_id.pop(id(task), None)
             if task.logged:
                 log.info("Starting execution of %s", task.name)
             task.start()
@@ -207,12 +209,11 @@ class TaskExecutor:
             is_done = task.wait_until_done()
             if not is_done:
                 log.warning("Task %s did not complete within the timeout of %s seconds; continuing ...", task.name, task.timeout)
-            with self._task_executor_lock:
-                self._task_executor_current_task = None
-                if task.logged:
-                    self._task_executor_last_executed_task_info = self.TaskInfo.from_task(
-                        task, is_running=False, completion_index=next(TaskExecutor._completion_indices)
-                    )
+            if task.logged:
+                self._task_executor_last_executed_task_info = self.TaskInfo.from_task(
+                    task, is_running=False, completion_index=next(TaskExecutor._completion_indices)
+                )
+            self._task_executor_current_task = None
 
             # call the task completion callback if provided
             if self._task_completion_callback is not None:
@@ -220,6 +221,24 @@ class TaskExecutor:
                     self._task_completion_callback()
                 except Exception as e:
                     log.error(f"Error in task completion callback after executing {task.name}: {e}", exc_info=e)
+
+    def _take_task(self) -> "TaskExecutor.Task | None":
+        """
+        Waits for the next task on the worker's thread.
+
+        A worker idle past the keepalive window withdraws itself as the queue's worker. A task issued meanwhile is
+        then taken up either by this worker, which reclaims the queue on finding it non-empty, or by a worker the
+        issuer starts; the claim decides which.
+
+        :return: the next task; None once the worker is to exit
+        """
+        while True:
+            try:
+                return self._task_queue.get(timeout=self._idle_keepalive_seconds)
+            except queue.Empty:
+                self._workers.pop(self._WORKER_KEY, None)
+                if self._task_queue.empty() or not self._claim_queue(threading.current_thread()):
+                    return None
 
     @dataclass
     class TaskInfo:
@@ -264,19 +283,23 @@ class TaskExecutor:
 
         :return: the list of tasks in the execution order (running task first)
         """
+        # the queued tasks are read before the current task: a task becomes current before it leaves the queued tasks
+        queued_tasks = tuple(self._queued_tasks_by_id.values())
+        current_task = self._task_executor_current_task
+
         tasks = []
-        with self._task_executor_lock:
-            if self._task_executor_current_task is not None:
-                tasks.append(self.TaskInfo.from_task(self._task_executor_current_task, True))
-            for task in self._task_executor_queue:
-                if not task.is_done():
-                    tasks.append(self.TaskInfo.from_task(task, False))
+        if current_task is not None:
+            tasks.append(self.TaskInfo.from_task(current_task, True))
+        for task in queued_tasks:
+            if task is not current_task and not task.is_done():
+                tasks.append(self.TaskInfo.from_task(task, False))
         return tasks
 
     def issue_task(self, task: Callable[[], T], name: str | None = None, logged: bool = True, timeout: float | None = None) -> Task[T]:
         """
         Issue a task to the executor for asynchronous execution.
         It is ensured that tasks are executed in the order they are issued, one after another.
+        A task issued after :meth:`shutdown` is cancelled.
 
         :param task: the task to execute
         :param name: the name of the task for logging purposes; if None, use the task function's name
@@ -284,22 +307,24 @@ class TaskExecutor:
         :param timeout: the maximum time to wait for task completion in seconds, or None to wait indefinitely
         :return: the task object, through which the task's future result can be accessed
         """
-        with self._task_executor_lock:
-            if logged:
-                task_prefix_name = f"Task-{self._task_executor_task_index}"
-                self._task_executor_task_index += 1
-            else:
-                task_prefix_name = "BackgroundTask"
-            task_name = f"{task_prefix_name}:{name or getattr(task, '__name__', 'task')}"
-            if logged:
-                log.info(f"Scheduling {task_name}")
-            task_obj = self.Task(function=task, name=task_name, logged=logged, timeout=timeout)
-            self._task_executor_queue.append(task_obj)
-            # revive a worker that relinquished itself after going idle; under the same lock as the
-            # worker's empty-queue exit, so enqueue and exit can never race a task onto a dead thread.
-            if not self._worker_alive and not self._shutdown_requested.is_set():
-                self._start_worker()
-            return task_obj
+        # create the task
+        task_prefix_name = f"Task-{next(self._task_indices)}" if logged else "BackgroundTask"
+        task_name = f"{task_prefix_name}:{name or getattr(task, '__name__', 'task')}"
+        if logged:
+            log.info(f"Scheduling {task_name}")
+        task_obj = self.Task(function=task, name=task_name, logged=logged, timeout=timeout)
+
+        # enqueue it, making sure a worker services the queue
+        self._queued_tasks_by_id[id(task_obj)] = task_obj
+        self._task_queue.put(task_obj)
+        if not self._shutdown_requested.is_set():
+            self._start_worker()
+
+        # a task enqueued behind the shutdown marker is never taken up
+        if self._shutdown_requested.is_set():
+            self._queued_tasks_by_id.pop(id(task_obj), None)
+            task_obj.cancel()
+        return task_obj
 
     def execute_task(self, task: Callable[[], T], name: str | None = None, logged: bool = True, timeout: float | None = None) -> T:
         """
@@ -321,8 +346,7 @@ class TaskExecutor:
 
         :return: TaskInfo of the last executed task, or None if no task has been executed yet.
         """
-        with self._task_executor_lock:
-            return self._task_executor_last_executed_task_info
+        return self._task_executor_last_executed_task_info
 
     def shutdown(self) -> None:
         """
@@ -333,13 +357,19 @@ class TaskExecutor:
         :class:`concurrent.futures.CancelledError` instead of hanging.
 
         Per-session :class:`TaskExecutor` instances are shut down explicitly when their
-        owning session is evicted (so the daemon thread does not idle in
-        ``time.sleep(0.1)`` for the rest of the process lifetime). The daemon-wide
-        executor on :class:`SerenaAgent` does not normally need to be shut down — its
-        worker is a daemon thread and dies on process exit.
+        owning session is evicted (so their worker thread does not wait out its keepalive
+        window). The daemon-wide executor on :class:`SerenaAgent` does not normally need to
+        be shut down — its worker is a daemon thread and dies on process exit.
         """
         self._shutdown_requested.set()
-        with self._task_executor_lock:
-            for task in self._task_executor_queue:
+
+        # cancel the queued tasks, then mark the end of the queue for the worker
+        while True:
+            try:
+                task = self._task_queue.get_nowait()
+            except queue.Empty:
+                break
+            if task is not None:
+                self._queued_tasks_by_id.pop(id(task), None)
                 task.cancel()
-            self._task_executor_queue.clear()
+        self._task_queue.put(None)

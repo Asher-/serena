@@ -28,10 +28,14 @@ raised.
 
 import json
 import os
+import queue
 import re
 import threading
 import time
-from typing import Any, Final
+from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass
+from typing import Any, ClassVar, Final
 
 from sensai.util import logging
 
@@ -62,7 +66,33 @@ class ExplicitProjectRootStore:
     share one ``SERENA_HOME``, and a stale in-process cache would resurrect a
     root the user has since re-pointed elsewhere -- the exact class of error
     this store exists to prevent.
+
+    Every write is a read-modify-write of the whole file. The writes of all stores in the process are therefore
+    applied one after another by a single writer thread, so no write loses another's record.
     """
+
+    @dataclass(frozen=True)
+    class _Write:
+        """
+        A read-modify-write of a store's file, applied by the writer thread.
+        """
+
+        store: "ExplicitProjectRootStore"
+        revise: Callable[[dict[str, dict[str, Any]]], bool]
+        """
+        changes the entries read from the file in place and returns whether the changed entries are to be written
+        """
+        done: "Future[None]"
+
+    _WRITER_THREAD_KEY: ClassVar[str] = "writer"
+    _writes: ClassVar["queue.SimpleQueue[ExplicitProjectRootStore._Write]"] = queue.SimpleQueue()
+    _writer_threads: ClassVar[dict[str, threading.Thread]] = {}
+    """
+    the writer thread, under :attr:`_WRITER_THREAD_KEY`, once one was started in this process
+    """
+
+    # a forked child inherits the record of the parent's writer thread but not the thread itself
+    os.register_at_fork(after_in_child=_writer_threads.clear)
 
     def __init__(self, path: str, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
         """
@@ -72,7 +102,6 @@ class ExplicitProjectRootStore:
         """
         self._path = path
         self._max_age_seconds = max_age_seconds
-        self._lock = threading.Lock()
 
     def get(self, session_key: str | int) -> str | None:
         """
@@ -84,8 +113,7 @@ class ExplicitProjectRootStore:
         """
         if not isinstance(session_key, str):
             return None
-        with self._lock:
-            entries = self._read()
+        entries = self._read()
         entry = entries.get(self._record_key(session_key), entries.get(session_key))
         return entry["root"] if entry is not None else None
 
@@ -99,10 +127,13 @@ class ExplicitProjectRootStore:
         """
         if not isinstance(session_key, str):
             return
-        with self._lock:
-            entries = self._read()
-            entries[self._record_key(session_key)] = {"root": project_root, "updated_at": time.time()}
-            self._write(entries)
+        record_key = self._record_key(session_key)
+
+        def revise(entries: dict[str, dict[str, Any]]) -> bool:
+            entries[record_key] = {"root": project_root, "updated_at": time.time()}
+            return True
+
+        self._apply(revise)
 
     def discard(self, session_key: str | int) -> None:
         """
@@ -113,11 +144,46 @@ class ExplicitProjectRootStore:
         """
         if not isinstance(session_key, str):
             return
-        with self._lock:
-            entries = self._read()
-            removed = [entries.pop(key, None) for key in (self._record_key(session_key), session_key)]
-            if any(removed):
-                self._write(entries)
+        keys = (self._record_key(session_key), session_key)
+
+        def revise(entries: dict[str, dict[str, Any]]) -> bool:
+            removed = [entries.pop(key, None) for key in keys]
+            return any(removed)
+
+        self._apply(revise)
+
+    def _apply(self, revise: Callable[[dict[str, dict[str, Any]]], bool]) -> None:
+        """
+        Applies a read-modify-write to the file on the writer thread and waits until it is applied.
+
+        :param revise: changes the entries read from the file in place and returns whether the changed entries are
+            to be written
+        """
+        # start the writer thread unless one was started already
+        writer = threading.Thread(target=self._serve_writes, name="ExplicitProjectRootStoreWriter", daemon=True)
+        if self._writer_threads.setdefault(self._WRITER_THREAD_KEY, writer) is writer:
+            writer.start()
+
+        # hand over the write and wait for it
+        write = self._Write(store=self, revise=revise, done=Future())
+        self._writes.put(write)
+        write.done.result()
+
+    @classmethod
+    def _serve_writes(cls) -> None:
+        """
+        Applies the queued writes one after another, for the life of the process.
+        """
+        while True:
+            write = cls._writes.get()
+            try:
+                entries = write.store._read()
+                if write.revise(entries):
+                    write.store._write(entries)
+            except BaseException as e:
+                write.done.set_exception(e)
+            else:
+                write.done.set_result(None)
 
     @staticmethod
     def _record_key(session_key: str) -> str:

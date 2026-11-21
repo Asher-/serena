@@ -184,17 +184,25 @@ def test_task_executor_cancellation_via_task_info(executor):
     assert (end_time - start_time) < 9, "Cancelled task did not stop in time"
 
 
+def _queue_workers(executor_name: str) -> list[threading.Thread]:
+    """
+    :param executor_name: the name of an executor
+    :return: the live threads servicing the queue of the executor with that name
+    """
+    return [thread for thread in threading.enumerate() if thread.name == executor_name]
+
+
 def test_keepalive_idle_worker_relinquishes_and_revives() -> None:
     """A per-session executor's worker exits after its idle window; the next task revives it."""
     ex = TaskExecutor("KeepaliveIdle", idle_keepalive_seconds=0.2)
-    assert ex._worker_alive is True
+    workers = _queue_workers("KeepaliveIdle")
+    assert len(workers) == 1
     # after the idle window with no work, the worker relinquishes its thread
-    time.sleep(0.6)
-    assert ex._worker_alive is False
-    assert ex._task_executor_thread is not None and not ex._task_executor_thread.is_alive()
+    workers[0].join(timeout=1)
+    assert _queue_workers("KeepaliveIdle") == []
     # the next task revives a worker and runs to completion
     assert ex.execute_task(lambda: 42, name="after-idle") == 42
-    assert ex._worker_alive is True
+    assert len(_queue_workers("KeepaliveIdle")) == 1
     ex.shutdown()
 
 
@@ -213,8 +221,9 @@ def test_keepalive_ordering_preserved_across_revival() -> None:
     """After an idle relinquish-and-revive cycle, subsequently issued tasks still run in order."""
     ex = TaskExecutor("KeepaliveRevive", idle_keepalive_seconds=0.2)
     assert ex.execute_task(lambda: "a", name="a") == "a"
-    time.sleep(0.6)
-    assert ex._worker_alive is False
+    for worker in _queue_workers("KeepaliveRevive"):
+        worker.join(timeout=1)
+    assert _queue_workers("KeepaliveRevive") == []
     order: list[int] = []
     tasks = [ex.issue_task((lambda i=i: order.append(i)), name=f"r{i}") for i in range(5)]
     for t in tasks:
@@ -390,8 +399,7 @@ def test_queue_worker_exits_once_the_executor_is_shut_down() -> None:
     Ordering is fixed by joining the worker's thread, never by the clock.
     """
     ex = TaskExecutor("ShutdownExit", idle_keepalive_seconds=3600)
-    worker = ex._task_executor_thread
-    assert worker is not None and worker.is_alive()
+    (worker,) = _queue_workers("ShutdownExit")
     ex.shutdown()
     worker.join()
     assert not worker.is_alive()

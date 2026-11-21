@@ -4,7 +4,7 @@ import json
 import logging
 import pickle
 import secrets
-import threading
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import requests as requests_lib
@@ -77,10 +77,8 @@ class ProjectServer:
         serena_config.set_builtin_language_backend(BuiltinLanguageBackend.LSP)
 
         self._agent = SerenaAgent(serena_config=serena_config)
-        self._loaded_projects_by_root: dict[str, "Project"] = {}
-        self._project_load_locks_by_root: dict[str, threading.Lock] = {}
-        self._active_project_lock = threading.Lock()
-        self._loaded_projects_lock = threading.Lock()
+        # the load of each project by project root; the first lookup of a root publishes its future and runs the load
+        self._project_loads_by_root: dict[str, Future["Project"]] = {}
         self._port = port
         self._host = host
 
@@ -138,41 +136,28 @@ class ProjectServer:
 
         key = str(registered_project.project_root)
 
-        # find or publish the per-project load lock while holding the shared dictionaries
-        with self._loaded_projects_lock:
-            project = self._loaded_projects_by_root.get(key)
-            if project is not None:
-                return project
-            project_load_lock = self._project_load_locks_by_root.get(key)
-            if project_load_lock is None:
-                project_load_lock = threading.Lock()
-                self._project_load_locks_by_root[key] = project_load_lock
+        # claim the load of this project, or wait for the lookup that claimed it
+        load: Future["Project"] = Future()
+        claimed_load = self._project_loads_by_root.setdefault(key, load)
+        if claimed_load is not load:
+            return claimed_load.result()
 
-        # initialize only this project; another project's cached lookup or cold load can proceed
-        with project_load_lock:
-            with self._loaded_projects_lock:
-                project = self._loaded_projects_by_root.get(key)
-                if project is not None:
-                    return project
-
+        # load the project; a failed load is withdrawn so that a later lookup loads afresh
+        try:
             with LogTime(f"Loading project '{project_root_or_name}'"):
                 project = registered_project.get_project_instance(serena_config)
                 project.create_language_server_manager()
-
-            with self._loaded_projects_lock:
-                self._loaded_projects_by_root[key] = project
-            return project
+        except BaseException as e:
+            self._project_loads_by_root.pop(key, None)
+            load.set_exception(e)
+            raise
+        load.set_result(project)
+        return project
 
     def _query_project(self, req: QueryProjectRequest) -> str:
-        """Handle a /query_project request by invoking the agent on the specified project and tool.
-
-        The active project is process-wide state, whereas ``apply_ex`` runs the tool on the
-        agent's task executor thread. Without the lock, a second request entering
-        ``active_project_context`` while the first request's tool is still executing would
-        redirect that tool to the wrong project (and restore the wrong project afterwards).
-        """
+        """Handle a /query_project request by invoking the agent on the specified project and tool."""
         project = self._get_project(req.project_name)
-        with self._active_project_lock, self._agent.active_project_context(project):
+        with self._agent.active_project_context(project):
             tool = self._agent.get_tool_by_name(req.tool_name)
             if not tool.is_readonly():
                 raise ValueError(f"Tool '{req.tool_name}' is not read-only and cannot be executed via the query_project route")
@@ -182,10 +167,10 @@ class ProjectServer:
     def _call_facade_method(self, req: CallFacadeMethodRequest) -> Any:
         """
         Handles a /call_facade_method request by executing the facade method on the agent's REPL facades in the
-        context of the specified project (see `_query_project` regarding the lock).
+        context of the specified project.
         """
         project = self._get_project(req.project_name)
-        with self._active_project_lock, self._agent.active_project_context(project):
+        with self._agent.active_project_context(project):
             facade = self._agent.get_repl().entrypoint.get_facade_(req.facade_name)
             method = facade.get_method(req.method_name)
             return self._agent.execute_task(lambda: method(*req.args, **req.kwargs))

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib
 import logging
-import threading
 from abc import ABC, abstractmethod
+from concurrent.futures import Future
+from contextvars import ContextVar
 from enum import Enum
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from serena.util.file_proxy import FileProxy
 
@@ -185,17 +186,44 @@ class LanguageBackendRegistry:
     `LanguageBackendRegistry.get_instance().register(...)` to register a backend
     """
 
-    _instance = None
-    _instance_lock = threading.Lock()
+    _instances_by_type: ClassVar[dict[type["LanguageBackendRegistry"], "Future[LanguageBackendRegistry]"]] = {}
+    """
+    the creation of each registry type's instance; the first request for a type publishes its future and creates it
+    """
+    _registry_under_discovery: ClassVar[ContextVar["LanguageBackendRegistry | None"]] = ContextVar(
+        "registry_under_discovery", default=None
+    )
+    """
+    the registry whose backends the registration functions running in the current context are discovered for
+    """
 
     @classmethod
     def get_instance(cls):
-        if cls._instance is None:
-            with cls._instance_lock:
-                if cls._instance is None:
-                    cls._instance = cls(True)
-                    cls._discover_backends_from_entry_points()
-        return cls._instance
+        # the registry under discovery, for the registration functions run to discover its backends
+        registry_under_discovery = cls._registry_under_discovery.get()
+        if type(registry_under_discovery) is cls:
+            return registry_under_discovery
+
+        # claim the creation of the instance, or wait for the request that claimed it
+        creation: Future[LanguageBackendRegistry] = Future()
+        claimed_creation = cls._instances_by_type.setdefault(cls, creation)
+        if claimed_creation is not creation:
+            return claimed_creation.result()
+
+        # create the instance and discover its backends; a failed creation is withdrawn so that a later request retries
+        try:
+            instance = cls(True)
+            token = cls._registry_under_discovery.set(instance)
+            try:
+                cls._discover_backends_from_entry_points()
+            finally:
+                cls._registry_under_discovery.reset(token)
+        except BaseException as e:
+            cls._instances_by_type.pop(cls, None)
+            creation.set_exception(e)
+            raise
+        creation.set_result(instance)
+        return instance
 
     def __init__(self, _singleton: bool):
         if not _singleton:
