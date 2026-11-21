@@ -84,10 +84,11 @@ class PublishedArtifact:
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         claim = ClaimFile(self._path.with_name(f".{self._path.name}.build"), signalled=True)
+        ended = None
         while not self._path.exists():
-            outcome = claim.claim()
+            outcome = claim.claim(ended)
             if not outcome.took:
-                claim.await_holder(outcome)
+                ended = claim.await_holder(outcome)
                 continue
             try:
                 if not self._path.exists():

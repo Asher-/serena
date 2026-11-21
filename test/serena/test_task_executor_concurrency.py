@@ -141,6 +141,10 @@ def test_a_task_issued_as_the_worker_goes_idle_and_before_it_withdraws_is_run_by
     """
     A task issued once the worker's idle window has passed, while the worker is still the queue's worker, starts no
     worker of its own; the idle worker finds it queued and runs it.
+
+    The queue type is patched rather than passed to the executor: the instant between the idle wait timing out and the
+    worker withdrawing is reached only from inside the queue, and a constructor parameter for the queue would be
+    production surface that nothing but this test uses.
     """
     constructed = threading.Event()
     idle_issue_made = threading.Event()
@@ -187,6 +191,10 @@ def test_a_task_issued_after_the_idle_worker_withdrew_is_run_by_the_worker_its_i
     """
     A task issued once the idle worker has withdrawn as the queue's worker starts a worker of its own, which runs it;
     the idle worker, finding the queue claimed by that worker, exits.
+
+    The queue type is patched rather than passed to the executor: the instant after the worker withdraws and before it
+    checks the queue again is reached only from inside the queue, and a constructor parameter for the queue would be
+    production surface that nothing but this test uses.
     """
     constructed = threading.Event()
     withdrawn_issue_made = threading.Event()

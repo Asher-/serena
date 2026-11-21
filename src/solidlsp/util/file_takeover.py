@@ -62,6 +62,19 @@ class Change:
 
 
 @dataclass(frozen=True)
+class Ended:
+    """
+    A holding the taker observed to have ended, by an event of its own, whatever the owner's liveness says: an owner that
+    held the resource, or was taking it over, at a generation of the holder file.
+    """
+
+    tag: str
+    """the owner's tag"""
+    generation: int
+    """the generation at which the owner held the resource or was taking it over"""
+
+
+@dataclass(frozen=True)
 class Outcome(Generic[O]):
     """
     How a take ended.
@@ -71,6 +84,8 @@ class Outcome(Generic[O]):
     """whether the taking owner now holds the resource"""
     holder: O | None
     """the live owner that holds the resource or is taking it over, when the taking owner did not take it"""
+    generation: int | None
+    """the generation at which the holder holds the resource or is taking it over, when the taking owner did not take it"""
     changes: tuple[Change, ...]
     """the changes that overtook the attempts before the last one, in the order they were observed"""
 
@@ -160,25 +175,27 @@ class FileTakeover(Generic[O]):
         self._parse = parse
         self._files = files or TakeoverFiles()
 
-    def take(self) -> Outcome[O]:
+    def take(self, ended: Ended | None = None) -> Outcome[O]:
         """
         Takes the resource unless a live owner holds it or is taking it over.
 
+        :param ended: a holding the taker observed to have ended, which counts as ended although its owner is alive
         :return: how the take ended
         :raises TakeoverError: when an attempt was overtaken by no write it did not know already
         """
         changes: list[Change] = []
         seen = self._read(self._holder)
-        outcome = self._attempt(seen)
+        outcome = self._attempt(seen, ended)
         while isinstance(outcome, Holding):
             before = seen.generation if seen is not None else self._NO_FILE
             if outcome.generation <= before:
                 raise TakeoverError(f"an attempt to take {self._holder} at generation {before} observed generation {outcome.generation}")
             changes.append(Change(before, outcome.generation))
             seen = outcome
-            outcome = self._attempt(seen)
+            outcome = self._attempt(seen, ended)
         took, holder = outcome
-        return Outcome(took, holder, tuple(changes))
+        generation = seen.generation if holder is not None and seen is not None else None
+        return Outcome(took, holder, generation, tuple(changes))
 
     def holder(self) -> O | None:
         """
@@ -200,15 +217,21 @@ class FileTakeover(Generic[O]):
         finally:
             self._files.unlink(candidate)
 
-    def _attempt(self, seen: Holding[O] | None) -> tuple[bool, O | None] | Holding[O]:
+    def _attempt(self, seen: Holding[O] | None, ended: Ended | None) -> tuple[bool, O | None] | Holding[O]:
         """
         :param seen: what the holder file said when last read, or None if there was no file
+        :param ended: as :meth:`take`
         :return: whether the taking owner took the resource, and the live owner holding it or taking it over if not; or,
             when another claimer's write of the holder file overtook the attempt, what the file says after that write
         """
         if seen is None:
             return self._create()
-        if not seen.released and seen.owner.is_alive():
+
+        # an owner holding or taking over at the generation seen lives unless the taker observed that holding end
+        def lives(owner: O) -> bool:
+            return Ended(owner.tag, seen.generation) != ended and owner.is_alive()
+
+        if not seen.released and lives(seen.owner):
             return False, seen.owner
 
         candidate = self._candidate(seen.generation + 1, released=False)
@@ -225,7 +248,7 @@ class FileTakeover(Generic[O]):
                     # the token's taker wrote the holder file, or withdrew because another had written it
                     return self._overtaken()
                 taker = self._decode(text).owner
-                if taker.is_alive():
+                if lives(taker):
                     return False, taker
                 tokens.append(self._holder.with_name(f"{self._holder.name}.{seen.generation}.{taker.tag}.next"))
 

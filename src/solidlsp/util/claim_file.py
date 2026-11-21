@@ -10,7 +10,8 @@ from pathlib import Path
 
 import psutil
 
-from solidlsp.util.file_takeover import FileTakeover
+from solidlsp.util.file_takeover import Ended, FileTakeover
+from solidlsp.util.file_takeover import Outcome as TakeoverOutcome
 
 
 class ClaimFile:
@@ -105,6 +106,18 @@ class ClaimFile:
         holder_tag: str | None
         """the tag of the running process that holds the claim or is taking it over, when the calling process did not
         take it: its pid and start time, free of path separators"""
+        holder_generation: int | None = None
+        """the generation of the claim file at which that process holds the claim or is taking it over, when the claim
+        file names it"""
+
+        @classmethod
+        def of(cls, outcome: TakeoverOutcome["ClaimFile._Owner"]) -> "ClaimFile.Outcome":
+            """
+            :param outcome: how a takeover of the claim ended
+            :return: how the claim ended
+            """
+            holder = outcome.holder
+            return cls(outcome.took, holder.tag if holder is not None else None, outcome.generation)
 
     _signals: dict[Path, object] = {}
     """
@@ -112,16 +125,17 @@ class ClaimFile:
     the process holds its signal open, a claim being made to the call making it, elected by one setdefault
     """
 
-    def claim(self) -> "ClaimFile.Outcome":
+    def claim(self, ended: Ended | None = None) -> "ClaimFile.Outcome":
         """
         Claims the resource unless a running process holds it, taking over a stale claim. A claimer holds its signal (see
         :meth:`await_holder`) open from before it takes the claim until it releases it, or ends.
 
+        :param ended: a holding :meth:`await_holder` observed to have ended, which counts as ended although its process
+            is still reported as running
         :return: how the claim ended, naming the process holding it when the calling process did not take it
         """
         if not self._signalled:
-            outcome = self._takeover().take()
-            return self.Outcome(outcome.took, outcome.holder.tag if outcome.holder is not None else None)
+            return self.Outcome.of(self._takeover().take(ended))
 
         # one call of this process makes the claim at a time; the others find the process claiming or holding it
         call = object()
@@ -140,7 +154,7 @@ class ClaimFile:
 
         takeover = self._takeover()
         previous = takeover.holder()
-        outcome = takeover.take()
+        outcome = takeover.take(ended)
         if outcome.took:
             self._signals[self._path] = descriptor
             # the signal of a holder that ended without releasing the claim, which this takeover displaced
@@ -150,26 +164,29 @@ class ClaimFile:
             signal.unlink(missing_ok=True)
             os.close(descriptor)
             del self._signals[self._path]
-        return self.Outcome(outcome.took, outcome.holder.tag if outcome.holder is not None else None)
+        return self.Outcome.of(outcome)
 
-    def await_holder(self, outcome: "ClaimFile.Outcome") -> None:
+    def await_holder(self, outcome: "ClaimFile.Outcome") -> Ended | None:
         """
         Waits, on a kernel event, until the process that held the claim when :meth:`claim` returned the given outcome has
         released it or ended, removing the signal of a holder that ended without releasing it. A holder whose signal is
         not there has already released the claim or ended.
 
         :param outcome: an outcome of :meth:`claim` that did not take the claim
+        :return: the holding that ended, for the next :meth:`claim` to count as ended although its process, unreaped,
+            is still reported as running; None when the outcome names no holding of the claim file
         :raises ValueError: when the claim is not signalled
         """
         if not self._signalled:
             raise ValueError(f"the claim {self._path} is not signalled, so its holder cannot be awaited")
         if outcome.took or outcome.holder_tag is None:
-            return
+            return None
+        ended = None if outcome.holder_generation is None else Ended(outcome.holder_tag, outcome.holder_generation)
         signal = self._signal(outcome.holder_tag)
         try:
             descriptor = os.open(signal, os.O_RDONLY | os.O_NONBLOCK)
         except FileNotFoundError:
-            return
+            return ended
 
         # a read finds the end of a holder that has already closed its signal; otherwise the close or the end of the
         # holder's process makes the signal readable
@@ -184,6 +201,7 @@ class ClaimFile:
         pid, _, start_time = outcome.holder_tag.partition("-")
         if not self._Owner(pid=int(pid), start_time=float(start_time)).is_alive():
             signal.unlink(missing_ok=True)
+        return ended
 
     def _signal(self, tag: str) -> Path:
         """

@@ -141,12 +141,18 @@ def test_processes_racing_a_cold_start_run_one_build_and_all_get_its_product(tmp
     assert cold_start.no_other_build_started()
 
 
-def test_a_builder_killed_mid_build_is_taken_over_by_one_waiting_process(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "unreaped"])
+def test_a_builder_killed_mid_build_is_taken_over_by_one_waiting_process(tmp_path: Path, reaped: bool) -> None:
+    """
+    A killed builder that its parent has not reaped is still reported as running; the waiting processes observe its end
+    nonetheless, and one of them takes over within the bound.
+    """
     cold_start = _ColdStart(tmp_path / "product", 3)
 
     killed = cold_start.started_build()
     os.kill(killed, signal.SIGKILL)
-    cold_start.reap(killed)
+    if reaped:
+        cold_start.reap(killed)
     taker = cold_start.started_build()
     cold_start.release_build()
     seen = cold_start.uses_ended(2)

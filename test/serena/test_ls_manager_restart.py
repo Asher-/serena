@@ -172,6 +172,10 @@ class TestRestartStopsReplacedServer:
         assert list(manager.iter_language_servers()) == [factory.created[1]]
 
     def test_restart_whose_installation_raises_raises_that_failure(self) -> None:
+        """
+        The refusing mapping is given to the manager's constructor, the seam :meth:`LanguageServerManager.from_languages`
+        uses for the slots.
+        """
         # a manager over a mapping that refuses to take a new server for any language
         factory = _GatedLanguageServerFactory()
         held = factory.create_language_server(LanguageServerId.PYTHON)
@@ -192,7 +196,11 @@ class TestRestartStopsReplacedServer:
 
 
 class TestSlotChangedDuringRestart:
-    """verifies the outcome of a restart whose slot no longer holds the server the start began from."""
+    """
+    verifies the outcome of a restart whose slot no longer holds the server the start began from. The slots are the
+    mapping given to the manager's constructor, the seam :meth:`LanguageServerManager.from_languages` uses; the test
+    changes that mapping while the start is held, since slot changes made through the manager wait for the start to end.
+    """
 
     def test_restart_whose_slot_took_another_server_while_starting_keeps_that_server_and_stops_its_own(self) -> None:
         # a manager over a mapping the test keeps, whose next server start is held

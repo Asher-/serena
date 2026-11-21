@@ -1,8 +1,9 @@
 import threading
+from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,11 @@ def _in_thread(call: Callable[[], Any]) -> Future:
 
 @pytest.fixture
 def awaiting(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
-    """an event set when a caller of get_or_register starts awaiting another caller's registration"""
+    """
+    An event set when a caller of get_or_register starts awaiting another caller's registration. The claim's wait is
+    patched rather than given to the registry: a constructor parameter for the claim would be production surface that
+    nothing but these tests uses.
+    """
     entered = threading.Event()
     original = serena_config._RegistrationClaim.await_project
 
@@ -62,6 +67,11 @@ class TestProjectRegistryGetOrRegister:
         assert registry.find_by_root(tmp_path) is project
 
     def test_the_claimant_finds_a_registration_ended_since_its_lookup(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """
+        The claim's construction is patched to end another registration between the caller's lookup and its claim: that
+        instant is reached only there, and a constructor parameter for the claim would be production surface that nothing
+        but this test uses.
+        """
         registry = ProjectRegistry()
         project = _project(tmp_path)
         original_init = serena_config._RegistrationClaim.__init__
@@ -166,6 +176,11 @@ class TestProjectInstanceSlotGet:
         assert first.value is error and later.value is error
 
     def _contend(self, build: Callable[[Any, Any], Any]) -> tuple[Future, Future, threading.Event]:
+        """
+        :return: a build held until the returned event is set, and a second caller known to be waiting for it. The slot's
+            settlement event is replaced rather than given to the slot, to tell when the second caller waits: a
+            constructor parameter for it would be production surface that nothing but these tests uses.
+        """
         slot = _ProjectInstanceSlot(SimpleNamespace())  # type: ignore[arg-type]
         settled = _ObservedEvent()
         slot._settled = settled

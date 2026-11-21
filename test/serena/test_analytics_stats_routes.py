@@ -19,6 +19,11 @@ class TestToolUsageStatsReads:
 
 class TestToolUsageStatsWithItsOwnerThread:
     def test_reads_proceed_while_the_owner_is_busy_and_recordings_accumulate(self) -> None:
+        """
+        The owner thread is occupied through the stats' own owner rather than one given to them: no public operation
+        holds the owner for longer than an instant, and a constructor parameter for the owner would be production surface
+        that nothing but this test uses.
+        """
         stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
         stats.record_tool_usage("find_symbol", "hello world", "result")
         first = stats.get_stats("find_symbol")
@@ -34,7 +39,9 @@ class TestToolUsageStatsWithItsOwnerThread:
         threading.Thread(target=lambda: stats._owner.run(hold_owner), daemon=True).start()
         assert entered.wait(1)
         done: Future[None] = Future()
-        threading.Thread(target=lambda: (stats.record_tool_usage("find_symbol", "held", "result"), done.set_result(None)), daemon=True).start()
+        threading.Thread(
+            target=lambda: (stats.record_tool_usage("find_symbol", "held", "result"), done.set_result(None)), daemon=True
+        ).start()
 
         # reads answer from the entries as they stand while the owner is busy
         assert stats.get_stats("find_symbol") == first
