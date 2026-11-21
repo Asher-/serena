@@ -132,18 +132,21 @@ def test_invalid_indexing_settings_fall_back_to_the_default(value: object) -> No
 def test_a_gap_between_phases_does_not_end_the_wait(tracker: MetalsProgressTracker) -> None:
     """Metals' token set empties between its phases; the wait must not return in that gap."""
     tracker.on_progress(begin("import", IMPORTING))
+    outcome: list[IndexingOutcome] = []
+    returned = threading.Event()
 
-    def work() -> None:
-        tracker.on_progress(end("import"))
-        time.sleep(0.4)  # the handover, during which nothing is outstanding
-        tracker.on_progress(begin("index", INDEXING))
-        time.sleep(0.2)
-        tracker.on_progress(end("index"))
+    def wait() -> None:
+        outcome.append(tracker.wait_until_idle(timeout=1, start_grace=0, quiet_period=0.3))
+        returned.set()
 
-    threading.Thread(target=work, daemon=True).start()
-    started = time.monotonic()
-    assert tracker.wait_until_idle(timeout=10, start_grace=1, quiet_period=0.6) == IndexingOutcome.IDLE
-    assert time.monotonic() - started >= 0.6, "returned during the gap, before indexing began"
+    threading.Thread(target=wait, daemon=True).start()
+    tracker.on_progress(end("import"))
+    tracker.on_progress(begin("index", INDEXING))  # the handover, within the quiet period
+
+    assert not returned.is_set(), "returned during the gap, before indexing began"
+    tracker.on_progress(end("index"))
+    assert returned.wait(timeout=1)
+    assert outcome == [IndexingOutcome.IDLE]
 
 
 def test_quiet_period_default_is_read() -> None:

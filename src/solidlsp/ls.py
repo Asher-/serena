@@ -1702,8 +1702,8 @@ class SolidLanguageServer(ABC):
 
     def _release_file_buffer(self, fb: LSPFileBuffer) -> None:
         """
-        Releases one reference to a registered buffer. The holder releasing the last reference closes the buffer
-        in the language server and unregisters it, unless another holder took the buffer meanwhile.
+        Releases one reference to a registered buffer, on the registry of open files. The holder releasing the last
+        reference closes the buffer in the language server and unregisters it.
 
         :param fb: the buffer, registered in :attr:`open_file_buffers` and referenced by the caller
         """
