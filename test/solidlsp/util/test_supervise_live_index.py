@@ -55,3 +55,30 @@ def test_an_id_in_the_legacy_index_brain_supervise_keeps_is_held(tmp_path: Path)
     index.enter("entered")
 
     assert index.ids() == ["entered", "legacy"]
+
+
+def test_an_id_entered_twice_is_held_once(tmp_path: Path) -> None:
+    index = LiveIndex(tmp_path / "serena")
+    index.enter("twice")
+
+    index.enter("twice")
+
+    assert index.ids() == ["twice"]
+
+
+def test_forgetting_an_id_never_entered_leaves_the_held_ids_held(tmp_path: Path) -> None:
+    index = LiveIndex(tmp_path / "serena")
+    index.enter("kept")
+
+    index.forget("never-entered")
+
+    assert index.ids() == ["kept"]
+
+
+def test_the_ids_of_an_owner_that_entered_none_are_those_of_its_legacy_index(tmp_path: Path) -> None:
+    owner = tmp_path / "serena"
+    legacy = owner / "live" / "process.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps(["legacy-b", "legacy-a"]))
+
+    assert LiveIndex(owner).ids() == ["legacy-a", "legacy-b"]

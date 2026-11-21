@@ -259,3 +259,51 @@ def test_a_failed_load_raises_and_a_later_lookup_loads_afresh(project_server: Pr
 
     assert project_server._get_project("project") is project
     assert project_server._get_project("project") is project
+
+
+def test_a_lookup_of_a_project_not_registered_is_refused(project_server: ProjectServer) -> None:
+    cast(Any, project_server._agent.serena_config).get_registered_project.return_value = None
+
+    with pytest.raises(ValueError, match="Project 'unknown' is not registered with Serena."):
+        project_server._get_project("unknown")
+
+
+def test_a_query_sent_by_the_client_runs_its_tool_in_the_project_the_server_loads_for_it(project_server: ProjectServer) -> None:
+    # the real client, HTTP routes, query handling and project lookup; only the agent's tools and the project load are doubles
+    project = MagicMock()
+    registration = MagicMock(project_root=Path("/project"))
+    registration.get_project_instance.return_value = project
+    agent = cast(Any, project_server._agent)
+    agent.serena_config.auth_secret = "test-shared-secret"
+    agent.serena_config.get_registered_project.side_effect = {"project": registration}.get
+    active: list[Any] = []
+
+    @contextmanager
+    def active_project_context(active_project: Any) -> Iterator[None]:
+        active.append(active_project)
+        yield
+
+    tool = MagicMock()
+    tool.is_readonly.return_value = True
+    tool.apply_ex.side_effect = lambda **params: f"applied {params['name']}"
+    agent.active_project_context.side_effect = active_project_context
+    agent.get_tool_by_name.return_value = tool
+    project_server._app = Flask(__name__)
+    project_server._setup_routes()
+    http_server = make_server("127.0.0.1", 0, project_server._app)
+    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        serena_config = SerenaConfig()
+        serena_config.auth_secret = "test-shared-secret"
+        client = ProjectServerClient(serena_config, port=http_server.server_port)
+
+        answers = [client.query_project("project", "find_symbol", '{"name": "Foo"}') for _ in range(2)]
+    finally:
+        http_server.shutdown()
+        thread.join(timeout=5)
+        http_server.server_close()
+
+    assert answers == ["applied Foo", "applied Foo"]
+    assert active == [project, project]
+    registration.get_project_instance.assert_called_once_with(agent.serena_config)
