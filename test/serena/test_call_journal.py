@@ -8,11 +8,9 @@ call whose instance ended with the restart, and answers a call the journal never
 import json
 import os
 import signal
-import subprocess
-import sys
-import textwrap
 import threading
-from collections.abc import Iterator
+import traceback
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -51,58 +49,73 @@ def _await_wait(resume: threading.Thread) -> None:
     assert resume.is_alive(), "the resume answered before the call it resumes was answered"
 
 
-_HOLDER = textwrap.dedent(
+def _fork(body: Callable[[], None]) -> int:
     """
-    import sys
-    from serena.call_journal import CallJournal, CallResult
-    journal = CallJournal()
-    if sys.argv[1] == "release":
-        journal.receive("held", "the_tool", {})
-        journal.close()
-    print("ready", flush=True)
-    sys.stdin.readline()
-    if sys.argv[1] == "release":
-        journal.finish("held", CallResult("done"))
+    Runs ``body`` in another instance: a process forked from this one, so it starts with serena already imported, which
+    ends once ``body`` returns, with status 1 if it raised, and runs nothing this process registered to run at its end.
+
+    :return: the process's pid.
     """
-)
+    pid = os.fork()
+    if pid == 0:
+        status = 0
+        try:
+            body()
+        except BaseException:
+            traceback.print_exc()
+            status = 1
+        os._exit(status)
+    return pid
+
+
+def _end_status(pid: int) -> int:
+    """
+    :param pid: a process this one forked.
+    :return: its exit status, once it has ended.
+    """
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 
 
 class _Holder:
     """
     Another live instance: a process that opens the journal and then either holds its lock (``hold``) or receives the
-    call ``held`` and releases the lock (``release``), finishing that call once it reads a line.
+    call ``held`` and releases the lock (``release``), finishing that call once the test writes the event on its pipe.
     """
 
     def __init__(self, mode: str) -> None:
-        self.process = subprocess.Popen(
-            [sys.executable, "-c", _HOLDER, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(os.environ)
-        )
-        assert self.process.stdout is not None
-        assert self.process.stdout.readline() == "ready\n"
+        ready_read, ready_write = os.pipe()
+        go_read, self._go = os.pipe()
+
+        def hold() -> None:
+            os.close(ready_read)
+            os.close(self._go)
+            journal = CallJournal()
+            if mode == "release":
+                journal.receive("held", "the_tool", {})
+                journal.close()
+            os.write(ready_write, b"r")
+            os.read(go_read, 1)
+            if mode == "release":
+                journal.finish("held", CallResult("done"))
+
+        self._pid: int | None = _fork(hold)
+        os.close(ready_write)
+        os.close(go_read)
+        with os.fdopen(ready_read, "rb") as ready:
+            assert ready.read(1) == b"r", "the holder ended before it was ready"
 
     def go_on(self) -> None:
-        assert self.process.stdin is not None
-        self.process.stdin.write("go\n")
-        self.process.stdin.flush()
-        assert self.process.wait() == 0
+        os.write(self._go, b"g")
+        assert self._pid is not None
+        assert _end_status(self._pid) == 0
+        self._pid = None
 
     def kill(self) -> None:
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGKILL)
-            self.process.wait()
-
-
-_ENDED = textwrap.dedent(
-    """
-    import json, sys
-    from serena.call_journal import CallJournal, CallResult
-    journal = CallJournal()
-    for call_id, answer in json.loads(sys.argv[1]).items():
-        journal.receive(call_id, "the_tool", {})
-        if answer is not None:
-            journal.finish(call_id, CallResult(answer))
-    """
-)
+        os.close(self._go)
+        if self._pid is not None:
+            os.kill(self._pid, signal.SIGKILL)
+            _end_status(self._pid)
+            self._pid = None
 
 
 def _ended_instance(calls: dict[str, str | None]) -> None:
@@ -111,7 +124,15 @@ def _ended_instance(calls: dict[str, str | None]) -> None:
 
     :param calls: each call id, with the text of its answer or None for a call left unanswered.
     """
-    subprocess.run([sys.executable, "-c", _ENDED, json.dumps(calls)], check=True, env=dict(os.environ))
+
+    def run() -> None:
+        journal = CallJournal()
+        for call_id, answer in calls.items():
+            journal.receive(call_id, "the_tool", {})
+            if answer is not None:
+                journal.finish(call_id, CallResult(answer))
+
+    assert _end_status(_fork(run)) == 0
 
 
 def test_a_finished_call_is_answered_with_its_result_by_the_next_instance() -> None:
