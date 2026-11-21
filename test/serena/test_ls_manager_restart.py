@@ -157,6 +157,96 @@ class TestRestartStopsReplacedServer:
         assert len(factory.created) == 2
         factory.created[1].stop.assert_called_once()
 
+    def test_restart_whose_replaced_server_fails_to_stop_raises_that_failure_and_keeps_the_replacement(self) -> None:
+        # restart a language whose running server then fails to stop
+        factory = _GatedLanguageServerFactory()
+        manager = _python_manager(factory)
+        failure = OSError(24, "Too many open files")
+        factory.created[0].stop.side_effect = failure
+
+        with pytest.raises(OSError) as raised:
+            manager.restart_language_server(LanguageServerId.PYTHON)
+
+        # the stop's failure was raised, and the manager holds the replacement
+        assert raised.value is failure
+        assert list(manager.iter_language_servers()) == [factory.created[1]]
+
+    def test_restart_whose_installation_raises_raises_that_failure(self) -> None:
+        # a manager over a mapping that refuses to take a new server for any language
+        factory = _GatedLanguageServerFactory()
+        held = factory.create_language_server(LanguageServerId.PYTHON)
+        failure = RuntimeError("slot refused")
+
+        class _RefusingMapping(dict):
+            def __setitem__(self, key: object, value: object) -> None:
+                raise failure
+
+        manager = LanguageServerManager(_RefusingMapping({LanguageServerId.PYTHON: held}), factory)
+
+        with pytest.raises(RuntimeError) as raised:
+            manager.restart_language_server(LanguageServerId.PYTHON)
+
+        # the refusal reached the caller, and the manager still holds the server it held
+        assert raised.value is failure
+        assert list(manager.iter_language_servers()) == [held]
+
+
+class TestSlotChangedDuringRestart:
+    """verifies the outcome of a restart whose slot no longer holds the server the start began from."""
+
+    def test_restart_whose_slot_took_another_server_while_starting_keeps_that_server_and_stops_its_own(self) -> None:
+        # a manager over a mapping the test keeps, whose next server start is held
+        factory = _GatedLanguageServerFactory()
+        servers = {LanguageServerId.PYTHON: factory.create_language_server(LanguageServerId.PYTHON)}
+        manager = LanguageServerManager(servers, factory)
+        other = factory.create_language_server(LanguageServerId.PYTHON)
+        factory.hold_starts()
+        results: list[SolidLanguageServer] = []
+
+        # a restart holds in its replacement's start; the slot is given another server meanwhile
+        restart = threading.Thread(target=lambda: results.append(manager.restart_language_server(LanguageServerId.PYTHON)), daemon=True)
+        restart.start()
+        assert factory.start_entered.wait(timeout=_GATE_TIMEOUT)
+        servers[LanguageServerId.PYTHON] = other
+        factory.start_gate.set()
+        restart.join(timeout=_GATE_TIMEOUT)
+        assert not restart.is_alive()
+
+        # the caller received the server the slot took, which the manager holds, and the started replacement was stopped
+        started = factory.created[2]
+        assert results == [other]
+        assert list(manager.iter_language_servers()) == [other]
+        started.stop.assert_called_once()
+
+    def test_restart_whose_slot_was_emptied_while_starting_raises_and_stops_its_own_server(self) -> None:
+        # a manager over a mapping the test keeps, whose next server start is held
+        factory = _GatedLanguageServerFactory()
+        servers = {LanguageServerId.PYTHON: factory.create_language_server(LanguageServerId.PYTHON)}
+        manager = LanguageServerManager(servers, factory)
+        factory.hold_starts()
+        errors: list[BaseException] = []
+
+        def restart_python() -> None:
+            try:
+                manager.restart_language_server(LanguageServerId.PYTHON)
+            except BaseException as e:
+                errors.append(e)
+
+        # a restart holds in its replacement's start; the slot is emptied meanwhile
+        restart = threading.Thread(target=restart_python, daemon=True)
+        restart.start()
+        assert factory.start_entered.wait(timeout=_GATE_TIMEOUT)
+        del servers[LanguageServerId.PYTHON]
+        factory.start_gate.set()
+        restart.join(timeout=_GATE_TIMEOUT)
+        assert not restart.is_alive()
+
+        # the caller was told the language was removed, and the started replacement was stopped
+        (error,) = errors
+        assert isinstance(error, LanguageUnavailableError) and "removed while starting" in str(error)
+        assert manager.get_active_language_server_ids() == []
+        factory.created[1].stop.assert_called_once()
+
 
 class TestStopAllStartsNoServer:
     """verifies that stopping a manager, or saving its caches, starts no server and stops every server it holds."""

@@ -3,8 +3,10 @@ Behaviour of a :class:`TaskExecutor` whose tasks are issued from many threads at
 """
 
 import concurrent.futures
+import queue
 import threading
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +14,15 @@ from serena.task_executor import TaskExecutor
 
 _ISSUER_COUNT = 4
 _TASKS_PER_ISSUER = 5
+_GATE_TIMEOUT = 5.0
+"""the seconds a test waits on a gate or a thread before failing; a bound on a hang, never the ordering under test"""
+_IDLE_WINDOW = 0.05
+"""the idle window of the executors whose idle worker a test acts on"""
+
+
+def _use_task_queue_type(monkeypatch: pytest.MonkeyPatch, task_queue_type: type) -> None:
+    """Makes the executors created from now on queue their tasks in a queue of the given type."""
+    monkeypatch.setattr("serena.task_executor.queue", SimpleNamespace(SimpleQueue=task_queue_type, Empty=queue.Empty))
 
 
 def _issue_from_many_threads(executor: TaskExecutor, body_of: Callable[[int], Callable[[], object]]) -> list[TaskExecutor.Task]:
@@ -124,3 +135,105 @@ def test_tasks_queued_at_shutdown_are_cancelled_and_the_running_one_finishes() -
     for task in queued:
         with pytest.raises(concurrent.futures.CancelledError):
             task.result(timeout=5)
+
+
+def test_a_task_issued_as_the_worker_goes_idle_and_before_it_withdraws_is_run_by_that_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A task issued once the worker's idle window has passed, while the worker is still the queue's worker, starts no
+    worker of its own; the idle worker finds it queued and runs it.
+    """
+    constructed = threading.Event()
+    idle_issue_made = threading.Event()
+    executors: list[TaskExecutor] = []
+    issued: list[TaskExecutor.Task] = []
+    idle_workers: list[threading.Thread] = []
+    taken_by: list[threading.Thread] = []
+
+    class _IssueOnFirstIdle(queue.SimpleQueue):
+        """
+        a task queue whose first wait to time out issues a task before it reports the queue empty, and which records the
+        thread that takes each task
+        """
+
+        def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
+            try:
+                item = super().get(block, timeout)
+                if item is not None:
+                    taken_by.append(threading.current_thread())
+                return item
+            except queue.Empty:
+                if not issued:
+                    assert constructed.wait(_GATE_TIMEOUT)
+                    idle_workers.append(threading.current_thread())
+                    issued.append(executors[0].issue_task(lambda: "ran", name="at-idle"))
+                    idle_issue_made.set()
+                raise
+
+    _use_task_queue_type(monkeypatch, _IssueOnFirstIdle)
+    executor = TaskExecutor("IdleReclaim", idle_keepalive_seconds=_IDLE_WINDOW)
+    executors.append(executor)
+    constructed.set()
+    try:
+        # the task issued as the worker went idle is taken up and run by the worker that went idle
+        assert idle_issue_made.wait(_GATE_TIMEOUT)
+        (task,) = issued
+        assert task.result(timeout=_GATE_TIMEOUT) == "ran"
+        assert taken_by == idle_workers
+    finally:
+        executor.shutdown()
+
+
+def test_a_task_issued_after_the_idle_worker_withdrew_is_run_by_the_worker_its_issue_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A task issued once the idle worker has withdrawn as the queue's worker starts a worker of its own, which runs it;
+    the idle worker, finding the queue claimed by that worker, exits.
+    """
+    constructed = threading.Event()
+    withdrawn_issue_made = threading.Event()
+    release = threading.Event()
+    executors: list[TaskExecutor] = []
+    issued: list[TaskExecutor.Task] = []
+    first_workers: list[threading.Thread] = []
+    taken_by: list[threading.Thread] = []
+
+    class _IssueOnWithdrawal(queue.SimpleQueue):
+        """
+        a task queue whose first worker, on checking the queue after its withdrawal, issues a task; any later worker waits
+        for the test's release before it takes a task. It records the thread that takes each task.
+        """
+
+        def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
+            if not first_workers:
+                first_workers.append(threading.current_thread())
+            elif threading.current_thread() is not first_workers[0]:
+                assert release.wait(_GATE_TIMEOUT)
+            item = super().get(block, timeout)
+            if item is not None:
+                taken_by.append(threading.current_thread())
+            return item
+
+        def empty(self) -> bool:
+            if threading.current_thread() is first_workers[0] and not issued:
+                assert constructed.wait(_GATE_TIMEOUT)
+                issued.append(executors[0].issue_task(lambda: "ran", name="after-withdrawal"))
+                withdrawn_issue_made.set()
+            return super().empty()
+
+    _use_task_queue_type(monkeypatch, _IssueOnWithdrawal)
+    executor = TaskExecutor("IdleHandOver", idle_keepalive_seconds=_IDLE_WINDOW)
+    executors.append(executor)
+    constructed.set()
+    try:
+        # the idle worker issues the task after its withdrawal and exits
+        assert withdrawn_issue_made.wait(_GATE_TIMEOUT)
+        first_workers[0].join(_GATE_TIMEOUT)
+        assert not first_workers[0].is_alive()
+
+        # the worker the issue started takes the task up and runs it
+        release.set()
+        (task,) = issued
+        assert task.result(timeout=_GATE_TIMEOUT) == "ran"
+        assert len(taken_by) == 1 and taken_by[0] is not first_workers[0] and taken_by[0].name == "IdleHandOver"
+    finally:
+        release.set()
+        executor.shutdown()

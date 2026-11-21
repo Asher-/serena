@@ -326,6 +326,130 @@ def test_a_call_outside_any_session_keeps_the_servers_of_the_legacy_slots_projec
     _assert_a_held_call_activating_a_project_keeps_its_servers_running(idle_agent, factory, tmp_path / "project", monkeypatch, None)
 
 
+@pytest.fixture
+def agent_idle_at_once() -> Iterator[SerenaAgent]:
+    """:return: an agent with no idle-stop thread, to whose idle stop every project counts as idle since its last use"""
+    agent = _agent(0)
+    yield agent
+    agent.on_shutdown(timeout=0.1)
+
+
+@pytest.fixture
+def agent_idle_after_an_hour() -> Iterator[SerenaAgent]:
+    """:return: an agent whose idle stop counts a project as idle an hour after its last use"""
+    agent = _agent(3600)
+    yield agent
+    agent.on_shutdown(timeout=0.1)
+
+
+class TestIdleStopOfOneProject:
+    """the stop, by an agent's idle stop, of the language servers of one project it found idle"""
+
+    def test_the_stop_stops_the_projects_servers_and_keeps_its_manager(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        manager = project.language_server_manager
+        (server,) = factory.created
+
+        agent_idle_at_once._language_server_idle_stop._stop(project)
+
+        server.stop.assert_called_once()
+        assert not server.is_running()
+        assert project.language_server_manager is manager
+
+    def test_a_stop_whose_servers_fail_to_stop_ends_and_logs_the_failure(
+        self,
+        agent_idle_at_once: SerenaAgent,
+        factory: _RunningStateLanguageServerFactory,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        (server,) = factory.created
+        server.stop.side_effect = OSError(24, "Too many open files")
+
+        try:
+            with caplog.at_level(logging.WARNING, logger="serena.agent"):
+                agent_idle_at_once._language_server_idle_stop._stop(project)
+        finally:
+            # the agent's shutdown stops the server again; it then stops without failing
+            server.stop.side_effect = None
+
+        assert any("Error stopping the language servers of project" in record.getMessage() for record in caplog.records)
+        # a call taking the project up afterwards is not held back by the ended stop
+        call_hold = agent_idle_at_once._pin_session_project_for_call("session-1")
+        assert call_hold.project is project
+        agent_idle_at_once._unpin_project_for_call(call_hold)
+
+    def test_the_stop_of_a_project_without_a_manager_ends_at_once(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        # a project without a manager, bound to the session's slot without an activation, so no manager is started for it
+        project = _project(agent_idle_at_once, tmp_path / "project", factory)
+        project.language_server_manager = None
+
+        def bind() -> None:
+            _SESSION_KEY_VAR.set("session-1")
+            agent_idle_at_once._active_project = project
+
+        contextvars.copy_context().run(bind)
+
+        agent_idle_at_once._language_server_idle_stop._stop(project)
+
+        # a call taking the project up afterwards is not held back by the ended stop
+        call_hold = agent_idle_at_once._pin_session_project_for_call("session-1")
+        assert call_hold.project is project
+        agent_idle_at_once._unpin_project_for_call(call_hold)
+
+    def test_a_call_in_flight_on_the_project_keeps_its_servers_running(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        (server,) = factory.created
+        call_hold = agent_idle_at_once._pin_session_project_for_call("session-1")
+        try:
+            agent_idle_at_once._language_server_idle_stop._stop(project)
+
+            assert server.is_running()
+            manager = project.language_server_manager
+            assert manager is not None and manager.get_language_server("main.py") is server
+        finally:
+            agent_idle_at_once._unpin_project_for_call(call_hold)
+
+    def test_a_project_used_within_the_idle_timeout_keeps_its_servers_running(
+        self, agent_idle_after_an_hour: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_after_an_hour, tmp_path / "project", factory)
+        (server,) = factory.created
+
+        agent_idle_after_an_hour._language_server_idle_stop._stop(project)
+
+        assert server.is_running()
+        manager = project.language_server_manager
+        assert manager is not None and manager.get_language_server("main.py") is server
+
+
+def test_a_call_after_the_idle_stop_of_its_project_gets_a_restarted_server_from_the_same_manager(
+    agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+    manager = project.language_server_manager
+    (server,) = factory.created
+    agent_idle_at_once._language_server_idle_stop._stop(project)
+    assert not server.is_running()
+    probe = _activated(_ServerProbeTool(agent_idle_at_once), monkeypatch)
+
+    result = probe.apply_ex(mcp_ctx=_ForwardedMcpContext.for_session("session-1"))
+
+    assert result == "obtained", result
+    (restarted,) = probe.obtained
+    assert restarted.is_running()
+    assert factory.created == [server, restarted]
+    assert project.language_server_manager is manager
+    assert list(manager.iter_language_servers()) == [restarted]
+
+
 def test_an_idle_timeout_of_zero_stops_no_server(factory: _RunningStateLanguageServerFactory, tmp_path: Path) -> None:
     agent = _agent(0)
     try:

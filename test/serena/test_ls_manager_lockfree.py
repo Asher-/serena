@@ -9,6 +9,7 @@ test.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -17,7 +18,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerFileChangeNotifier, LanguageServerManager, SerialExecutor
+from serena.project import Project
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
@@ -181,6 +185,71 @@ class TestConcurrentFreshnessChecks:
         assert notified == sorted(
             [("kept.py", FileChangeType.Changed), ("gone.py", FileChangeType.Deleted), ("new.py", FileChangeType.Created)]
         )
+
+
+class TestFreshnessBaseline:
+    """verifies that the first freshness check sets the baseline the later checks compare against."""
+
+    def test_first_check_without_a_baseline_notifies_nothing_and_the_next_notifies_only_the_changed_file(self, tmp_path: Path) -> None:
+        # a notifier made without a baseline over two files and one language server
+        project = _FakeProject(tmp_path)
+        project.files = {"edited.py": _FakeSourceFile("edited.py", 1.0), "untouched.py": _FakeSourceFile("untouched.py", 1.0)}
+        server = MagicMock()
+        server.is_ignored_path.return_value = False
+        manager = SimpleNamespace(iter_language_servers=lambda: iter([server]))
+        notifier = LanguageServerFileChangeNotifier(project, manager, initial_poll=False)  # type: ignore[arg-type]
+
+        # the first check finds no baseline to compare against
+        assert notifier.poll_and_notify() == 0
+        server.server.notify.did_change_watched_files.assert_not_called()
+
+        # one file changes; the next check notifies that change alone
+        project.files["edited.py"].mtime = 2.0
+        assert notifier.poll_and_notify() == 1
+        (params,), _ = server.server.notify.did_change_watched_files.call_args
+        assert [(change["uri"].rsplit("/", 1)[-1], change["type"]) for change in params["changes"]] == [
+            ("edited.py", FileChangeType.Changed)
+        ]
+
+
+class TestFreshnessCheckOverAProjectTree:
+    """verifies that a manager's freshness check over a real project's tree notifies its server of each change on disk."""
+
+    def test_changes_on_disk_since_the_manager_was_made_are_notified_to_its_server(self, tmp_path: Path) -> None:
+        # a Python project over a tree of two files, whose manager holds one language server double
+        (tmp_path / "kept.py").write_text("KEPT = 1\n", encoding="utf-8")
+        (tmp_path / "gone.py").write_text("GONE = 1\n", encoding="utf-8")
+        project_config = ProjectConfig(
+            project_name="freshness_test",
+            language_servers=[LanguageServerId.PYTHON],
+            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+        )
+        serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False, language_backend=BuiltinLanguageBackend.LSP.get_instance())
+        project = Project(project_root=str(tmp_path), project_config=project_config, serena_config=serena_config)
+        server = MagicMock(spec=SolidLanguageServer)
+        server.ls_id = LanguageServerId.PYTHON
+        server.server = MagicMock()
+        server.is_ignored_path.return_value = False
+        manager = LanguageServerManager({LanguageServerId.PYTHON: server}, project=project)
+
+        # one file is edited later, one is deleted and one is created
+        kept = tmp_path / "kept.py"
+        later = kept.stat().st_mtime + 10
+        os.utime(kept, (later, later))
+        (tmp_path / "gone.py").unlink()
+        (tmp_path / "new.py").write_text("NEW = 1\n", encoding="utf-8")
+
+        # the manager's check notifies the three changes and opens the created file
+        assert manager.sync_file_system_changes() == 3
+        (params,), _ = server.server.notify.did_change_watched_files.call_args
+        notified = sorted((change["uri"].rsplit("/", 1)[-1], change["type"]) for change in params["changes"])
+        assert notified == sorted(
+            [("kept.py", FileChangeType.Changed), ("gone.py", FileChangeType.Deleted), ("new.py", FileChangeType.Created)]
+        )
+        server.notify_files_created.assert_called_once_with(["new.py"])
+
+        # a second check finds nothing new
+        assert manager.sync_file_system_changes() == 0
 
 
 class TestSerialExecutor:

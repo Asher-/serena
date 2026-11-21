@@ -242,6 +242,44 @@ class TestConcurrentSessionsHoldTheirProjects:
         assert _in_session("session-reading", activate_and_read_back) == projects
 
 
+class TestCallHolds:
+    def test_a_call_outside_any_session_holds_the_legacy_slots_project_until_it_ends(self, agent: SerenaAgent, work_dir: Path) -> None:
+        held = _project(agent, work_dir / "held")
+        held_manager = held.language_server_manager
+        assert isinstance(held_manager, MagicMock)
+        agent._active_project = held
+
+        # a call outside any session takes the legacy slot's project up, and the slot is emptied while it runs
+        call_hold = agent._pin_session_project_for_call(None)
+        assert call_hold.project is held
+        agent._active_project = None
+        _await_posted_work(agent)
+        held.serialize_language_server_manager_work(lambda: None)
+        held_manager.stop_all.assert_not_called()
+
+        # the call ends: the project nothing holds any longer is stopped
+        agent._unpin_project_for_call(call_hold)
+        assert held_manager.stopped.wait(_GATE_TIMEOUT)
+        held_manager.stop_all.assert_called_once()
+
+    def test_a_call_of_a_session_holding_no_project_holds_none_and_ends_without_a_release(self, agent: SerenaAgent, work_dir: Path) -> None:
+        bystander = _project(agent, work_dir / "bystander")
+        bystander_manager = bystander.language_server_manager
+        assert isinstance(bystander_manager, MagicMock)
+        _bind(agent, "session-bystander", bystander)
+
+        # a call of a session that holds no project starts and ends
+        call_hold = agent._pin_session_project_for_call("session-without-project")
+        assert call_hold.project is None
+        agent._unpin_project_for_call(call_hold)
+        _await_posted_work(agent)
+
+        # the project another session holds is still that session's and still running
+        assert _in_session("session-bystander", agent.get_active_project) is bystander
+        bystander.serialize_language_server_manager_work(lambda: None)
+        bystander_manager.stop_all.assert_not_called()
+
+
 class TestReleaseDecisionAtScale:
     _MANY_SESSIONS = 200
 
