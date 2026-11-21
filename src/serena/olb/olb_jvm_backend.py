@@ -55,7 +55,7 @@ class OraiosJVMLanguageBackend(JetBrainsLanguageBackend):
         self._check_olb_installed()
         project = agent.get_active_project_or_raise()
         launch_command = ["olb", "start", self._OLB_LANGUAGE_BACKEND]
-        launch_coordinator.launch_and_wait_for_plugin_server(project, launch_command)
+        launch_coordinator.launch_plugin_server(project, launch_command)
 
     @override
     def shutdown_active_project(self, project: "Project", timeout: float) -> None:

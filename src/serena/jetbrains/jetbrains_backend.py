@@ -54,7 +54,7 @@ class JetBrainsLanguageBackend(LanguageBackend):
         project = agent.get_active_project_or_raise()
         launch_command = agent.serena_config.jetbrains_launch_command
         if launch_command:
-            launch_coordinator.launch_and_wait_for_plugin_server(project, launch_command)
+            launch_coordinator.launch_plugin_server(project, launch_command)
 
     @override
     def init_active_project(self, agent: "SerenaAgent") -> None:
