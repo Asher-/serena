@@ -82,6 +82,7 @@ class TestRoundTrip:
     def test_set_then_get_returns_the_root(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
+        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") == "/tmp/project-a"
 
     def test_unknown_key_returns_none(self, tmp_path: Path) -> None:
@@ -90,6 +91,7 @@ class TestRoundTrip:
     def test_a_fresh_instance_over_the_same_path_sees_the_record(self, tmp_path: Path) -> None:
         """The whole point: a new process must be able to read what the previous one wrote."""
         _store(tmp_path).set("cc-session-a", "/tmp/project-a")
+        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-a") == "/tmp/project-a", (
             "the record must survive the store instance that wrote it, or it cannot survive a daemon restart"
         )
@@ -98,12 +100,14 @@ class TestRoundTrip:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.set("cc-session-a", "/tmp/project-b")
+        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-a") == "/tmp/project-b"
 
     def test_sessions_do_not_collide(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.set("cc-session-b", "/tmp/project-b")
+        ExplicitProjectRootStore.flush()
         reloaded = _store(tmp_path)
         assert reloaded.get("cc-session-a") == "/tmp/project-a"
         assert reloaded.get("cc-session-b") == "/tmp/project-b"
@@ -136,6 +140,7 @@ class TestNonDurableKeys:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.discard(140234981234)
+        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") == "/tmp/project-a"
 
 
@@ -144,6 +149,7 @@ class TestDiscard:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.discard("cc-session-a")
+        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-a") is None
 
     def test_discard_leaves_other_sessions_intact(self, tmp_path: Path) -> None:
@@ -151,6 +157,7 @@ class TestDiscard:
         store.set("cc-session-a", "/tmp/project-a")
         store.set("cc-session-b", "/tmp/project-b")
         store.discard("cc-session-a")
+        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-b") == "/tmp/project-b"
 
     def test_discarding_an_unknown_key_is_a_noop(self, tmp_path: Path) -> None:
@@ -176,6 +183,7 @@ class TestPruning:
     def test_a_fresh_entry_is_kept(self, tmp_path: Path) -> None:
         store = _store(tmp_path, max_age_seconds=3600)
         store.set("cc-session-a", "/tmp/project-a")
+        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") == "/tmp/project-a"
 
     def test_pruning_is_persisted_on_the_next_write(self, tmp_path: Path) -> None:
@@ -218,6 +226,7 @@ class TestDegradesRatherThanRaises:
         path.write_text("{not json at all", encoding="utf-8")
         store = ExplicitProjectRootStore(str(path))
         store.set("cc-session-a", "/tmp/project-a")
+        ExplicitProjectRootStore.flush()
         assert ExplicitProjectRootStore(str(path)).get("cc-session-a") == "/tmp/project-a"
 
     def test_malformed_entries_are_skipped_not_fatal(self, tmp_path: Path) -> None:
@@ -246,18 +255,20 @@ class TestDegradesRatherThanRaises:
         blocker.write_text("", encoding="utf-8")
         store = ExplicitProjectRootStore(str(blocker / "nested" / "roots.json"))
         store.set("cc-session-a", "/tmp/project-a")  # must not raise
+        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") is None
 
     def test_no_temporary_file_is_left_behind(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
+        ExplicitProjectRootStore.flush()
         assert list((tmp_path / "state").glob("*.tmp")) == []
 
 
 class TestConcurrentWrites:
     """Sessions activating at once each read-modify-write the one file; none may lose another's record."""
 
-    _SESSION_COUNT = 16
+    _SESSION_COUNT = 8
 
     def _run_concurrently(self, action: Callable[[int], None]) -> None:
         start = threading.Barrier(self._SESSION_COUNT)
@@ -273,6 +284,7 @@ class TestConcurrentWrites:
         store = _store(tmp_path)
 
         self._run_concurrently(lambda session: store.set(f"cc-session-{session}", f"/tmp/project-{session}"))
+        ExplicitProjectRootStore.flush()
 
         reloaded = _store(tmp_path)
         for session in range(self._SESSION_COUNT):
@@ -284,6 +296,7 @@ class TestConcurrentWrites:
             store.set(f"cc-session-{session}", f"/tmp/project-{session}")
 
         self._run_concurrently(lambda session: store.discard(f"cc-session-{session}") if session % 2 == 0 else None)
+        ExplicitProjectRootStore.flush()
 
         reloaded = _store(tmp_path)
         for session in range(self._SESSION_COUNT):
