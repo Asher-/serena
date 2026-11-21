@@ -3,6 +3,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import psutil
+
 from solidlsp.util.claim_file import ClaimFile
 
 
@@ -41,6 +43,17 @@ class TestClaimFile:
         results = _claim_concurrently(path, 16)
 
         assert results.count(True) == 1
+
+    def test_a_refused_claim_names_the_holder_by_its_tag(self, tmp_path: Path) -> None:
+        path = tmp_path / "resource.claim"
+        held = ClaimFile(path).claim()
+        assert held.took and held.holder_tag is None
+
+        # within one process the claim is held by the process as a whole, so a second claim names this process
+        refused = ClaimFile(path).claim()
+
+        assert not refused.took
+        assert refused.holder_tag == f"{os.getpid()}-{psutil.Process().create_time()!r}"
 
     def test_the_holders_release_lets_the_next_claim_succeed(self, tmp_path: Path) -> None:
         path = tmp_path / "resource.claim"

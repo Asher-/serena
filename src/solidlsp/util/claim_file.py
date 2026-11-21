@@ -90,13 +90,34 @@ class ClaimFile:
         """
         return FileTakeover(self._path, self._Owner.current(), self._Owner.parse)
 
+    @dataclass(frozen=True)
+    class Outcome:
+        """
+        How a claim ended.
+        """
+
+        took: bool
+        """whether the calling process now holds the claim"""
+        holder_tag: str | None
+        """the tag of the running process that holds the claim or is taking it over, when the calling process did not
+        take it: its pid and start time, free of path separators"""
+
+    def claim(self) -> "ClaimFile.Outcome":
+        """
+        Claims the resource unless a running process holds it, taking over a stale claim.
+
+        :return: how the claim ended, naming the process holding it when the calling process did not take it
+        """
+        outcome = self._takeover().take()
+        return self.Outcome(outcome.took, outcome.holder.tag if outcome.holder is not None else None)
+
     def try_claim(self) -> bool:
         """
         Claims the resource unless a running process holds it, taking over a stale claim.
 
         :return: whether the calling process now holds the claim
         """
-        return self._takeover().take().took
+        return self.claim().took
 
     def release(self) -> None:
         """
