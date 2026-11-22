@@ -4,13 +4,18 @@ is kept whatever another process saves meanwhile, and the user's configuration f
 (bug://serena/config/file/write/atomicity).
 """
 
+import hashlib
 import os
+import signal
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from serena.config import config_records
 from serena.config.serena_config import SerenaConfig, SerenaPaths
 from serena.language_backend import BuiltinLanguageBackend
 from serena.util import file_lifecycle
@@ -230,3 +235,106 @@ def test_a_load_refuses_a_file_it_cannot_read_and_leaves_it_as_it_was(home: Path
         SerenaConfig.from_config_file()
 
     assert path.read_text() == "projects: [unterminated\n"
+
+
+_COLD_START = """
+import hashlib, sys
+import serena.agent  # the package imports without a cycle only from its entry point
+from serena.config.serena_config import SerenaConfig
+print("imported", flush=True)
+sys.stdin.read()
+sys.stdout.write(hashlib.sha256(SerenaConfig.from_config_file().auth_secret.encode()).hexdigest())
+"""
+"""
+a process that reports its imports done, starts Serena once its stdin closes and writes the SHA-256 of the secret it
+got, never the secret
+"""
+
+
+def _in_home(home: Path) -> dict[str, str]:
+    """:return: the environment of a process whose Serena home is the given one"""
+    return {**os.environ, "SERENA_HOME": str(home)}
+
+
+def test_two_processes_starting_in_a_home_without_a_secret_get_one_secret(home: Path) -> None:
+    # both processes import first, then start together once their stdin closes
+    starts = [
+        subprocess.Popen([sys.executable, "-c", _COLD_START], env=_in_home(home), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        for _ in range(2)
+    ]
+    for start in starts:
+        assert start.stdout is not None
+        assert start.stdout.readline() == b"imported\n"
+    for start in starts:
+        assert start.stdin is not None
+        start.stdin.close()
+    digests = []
+    for start in starts:
+        assert start.stdout is not None
+        digests.append(start.stdout.read().decode())
+        start.stdout.close()
+
+    assert [start.wait(timeout=60) for start in starts] == [0, 0]
+    saved = config_records.SavedSettings(home).merged_into({})[config_records.SavedSetting.AUTH_SECRET.value]
+    assert digests == [hashlib.sha256(saved.encode()).hexdigest()] * 2
+
+
+def test_a_load_that_a_removal_overtakes_reads_the_project_as_removed(
+    home: Path, work_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone, kept = _project(work_dir, "gone"), _project(work_dir, "kept")
+    config = SerenaConfig.from_config_file()
+    config.add_project_from_path(gone)
+    config.add_project_from_path(kept)
+    remover = SerenaConfig.from_config_file()
+    listdir = os.listdir
+
+    def overtaken(path: Any) -> list[str]:
+        # the removal runs whole between the load's listing of the registrations and its reading of them
+        names = listdir(path)
+        monkeypatch.setattr(config_records.os, "listdir", listdir)
+        remover.remove_registered_project(remover.projects.find_by_root(gone))
+        return names
+
+    monkeypatch.setattr(config_records.os, "listdir", overtaken)
+
+    assert _registered() == {str(kept)}
+
+
+_KILLED_REGISTER = """
+import os, signal, sys
+import serena.agent  # the package imports without a cycle only from its entry point
+from serena.config import config_records
+from serena.config.serena_config import SerenaConfig
+
+def killed(self):
+    os.kill(os.getpid(), signal.SIGKILL)
+
+config_records._RecordFile.remove = killed
+SerenaConfig.from_config_file().add_project_from_path(sys.argv[1])
+"""
+"""
+a process killed as its register of a project removes the project's removal record, the second of the register's two
+steps; the record file's private remove is replaced since it is the one step between them and nothing outside the
+process can stop it there
+"""
+
+
+def test_a_register_killed_between_its_two_steps_leaves_the_project_removed_and_a_later_one_registers_it(
+    home: Path, work_dir: Path
+) -> None:
+    root = _project(work_dir, "one")
+    config = SerenaConfig.from_config_file()
+    config.add_project_from_path(root)
+    config.remove_project(config.projects[0].project_name)
+    name = hashlib.sha256(str(root).encode()).hexdigest()
+
+    killed = subprocess.run([sys.executable, "-c", _KILLED_REGISTER, str(root)], env=_in_home(home), timeout=60, check=False)
+
+    # the kill came between the steps: the registration is created and the removal it was to undo is still there
+    assert killed.returncode == -signal.SIGKILL
+    assert (home / "projects" / name).exists()
+    assert (home / "projects" / f"{name}.removed").exists()
+    assert _registered() == set()
+    SerenaConfig.from_config_file().add_project_from_path(root)
+    assert _registered() == {str(root)}
