@@ -193,10 +193,13 @@ def test_a_generated_secret_is_private_and_yields_to_one_the_user_configures(hom
     _configure(home, "projects: []\n")
     generated = SerenaConfig.from_config_file().auth_secret
 
-    assert SerenaConfig.from_config_file().auth_secret == generated
+    # compared outside the assert, whose report would print both secrets
+    is_kept = SerenaConfig.from_config_file().auth_secret == generated
+    assert is_kept, "a later load got another secret than the one generated"
     assert stat.S_IMODE((home / "settings" / "auth_secret.yml").stat().st_mode) == 0o600
     _configure(home, "projects: []\nauth_secret: mine\n")
-    assert SerenaConfig.from_config_file().auth_secret == "mine"
+    is_configured = SerenaConfig.from_config_file().auth_secret == "mine"
+    assert is_configured, "a load got another secret than the one the user configured"
 
 
 def test_a_configuration_with_no_file_saves_nothing(home: Path, work_dir: Path) -> None:

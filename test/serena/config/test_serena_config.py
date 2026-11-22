@@ -1114,13 +1114,18 @@ class TestSerenaConfigLoadSave:
 
         # subsequent loads retain the generated random UUID
         assert UUID(config.auth_secret).version == 4
-        assert SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == config.auth_secret
+        # compared outside the assert, whose report would print both secrets
+        is_kept = SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == config.auth_secret
+        assert is_kept, "a later load got another secret than the one generated"
 
     def test_configured_auth_secret_is_preserved(self) -> None:
         # retain a user-provided secret across loading and migration
         self.master_config_path.write_text("projects: []\nauth_secret: custom-secret\n")
-        assert SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == "custom-secret"
-        assert SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == "custom-secret"
+        # compared outside the assert, whose report would print the loaded secret
+        is_preserved = SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == "custom-secret"
+        assert is_preserved, "the first load got another secret than the one configured"
+        is_preserved = SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == "custom-secret"
+        assert is_preserved, "a later load got another secret than the one configured"
 
     @pytest.mark.parametrize("value", [True, False])
     def test_save_dashboard_launch_preference(self, value: bool) -> None:
@@ -1141,7 +1146,9 @@ class TestSerenaConfigLoadSave:
         # generate the configuration from the template and retain its secret
         config = SerenaConfig.from_config_file()
         assert UUID(config.auth_secret).version == 4
-        assert SerenaConfig.from_config_file().auth_secret == config.auth_secret
+        # compared outside the assert, whose report would print both secrets
+        is_kept = SerenaConfig.from_config_file().auth_secret == config.auth_secret
+        assert is_kept, "a later load got another secret than the one generated"
 
     def test_direct_config_instances_have_distinct_auth_secrets(self) -> None:
         # directly constructed configurations receive independent secrets
@@ -1149,7 +1156,9 @@ class TestSerenaConfigLoadSave:
         second = SerenaConfig()
         assert UUID(first.auth_secret).version == 4
         assert UUID(second.auth_secret).version == 4
-        assert first.auth_secret != second.auth_secret
+        # compared outside the assert, whose report would print both secrets
+        are_distinct = first.auth_secret != second.auth_secret
+        assert are_distinct, "two directly constructed configurations got the same secret"
 
     def test_malformed_project_is_skipped_with_warning(self, caplog):
         """A malformed project.yml must not abort loading of the others."""
