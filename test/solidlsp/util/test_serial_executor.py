@@ -8,7 +8,7 @@ import contextvars
 import errno
 import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 
 import pytest
@@ -88,6 +88,74 @@ class TestRetire:
         thread = owner.result(_WAIT)
         thread.join(_WAIT)
         assert not thread.is_alive()
+
+    def test_work_held_back_when_retired_runs_after_the_end_of_the_hold_and_then_the_owner_thread_ends(self) -> None:
+        # bug://serena/executor/serial/end/backlog/loss, point 1
+        executor = SerialExecutor("test-retire-held")
+        release = threading.Event()
+        order: list[str] = []
+        owner: Future[threading.Thread] = Future()
+
+        def then(result: None, error: BaseException | None) -> None:
+            order.append("then")
+            owner.set_result(threading.current_thread())
+
+        executor.run(lambda: executor.hold_while("test-phase", lambda: release.wait(_WAIT), then))
+        held: Future[None] = Future()
+        executor.post(lambda: (order.append("held"), held.set_result(None)))
+        executor.retire()
+        release.set()
+
+        held.result(_WAIT)
+        assert order == ["then", "held"]
+        thread = owner.result(_WAIT)
+        thread.join(_WAIT)
+        assert not thread.is_alive()
+
+    def test_work_submitted_after_the_owner_thread_ended_fails_at_once(self) -> None:
+        # bug://serena/executor/serial/end/backlog/loss, point 2
+        executor = SerialExecutor("test-retire-after")
+        owner = executor.run(threading.current_thread)
+        executor.retire()
+        owner.join(_WAIT)
+        assert not owner.is_alive()
+
+        assert _outcome_of(lambda: executor.run(lambda: "ran")).result(_WAIT) == SerialExecutor.Ended
+        ran: list[str] = []
+        executor.post(lambda: ran.append("ran"))
+        assert ran == []
+
+    def test_work_submitted_while_a_retired_owner_still_holds_fails_at_once_and_the_held_work_still_runs(self) -> None:
+        # a submission racing the retirement: queued behind it while the owner thread has yet to end
+        executor = SerialExecutor("test-retire-race")
+        release = threading.Event()
+        held: Future[None] = Future()
+        executor.run(lambda: executor.hold_while("test-phase", lambda: release.wait(_WAIT), lambda result, error: None))
+        executor.post(lambda: held.set_result(None))
+        executor.retire()
+
+        assert _outcome_of(lambda: executor.run(lambda: "ran")).result(_WAIT) == SerialExecutor.Ended
+        assert not held.done()
+        release.set()
+        held.result(_WAIT)
+
+
+def _outcome_of(submission: Callable[[], object]) -> "Future[object]":
+    """
+    :param submission: a submission to an executor, made on a thread of its own so that a submission that never ends
+        fails the test instead of hanging it
+    :return: what the submission returned, or the type of what it raised
+    """
+    outcome: Future[object] = Future()
+
+    def submit() -> None:
+        try:
+            outcome.set_result(submission())
+        except BaseException as e:
+            outcome.set_result(type(e))
+
+    threading.Thread(target=submit, daemon=True).start()
+    return outcome
 
 
 class TestHoldWhile:
