@@ -567,6 +567,8 @@ class StdioLanguageServer(LanguageServerInterface):
         owner thread
         """
         self._states: LanguageServerStates | None = None
+        self._readers: tuple[threading.Thread, ...] = ()
+        """the threads reading the server's stdout and stderr, from its start until its stop"""
         self._reclaimed = 0
         self._adopted = False
         self._start_independent_lsp_process = start_independent_lsp_process
@@ -633,16 +635,20 @@ class StdioLanguageServer(LanguageServerInterface):
             raise RuntimeError(f"Process terminated immediately with code {process.returncode}. Error: {error_message}")
 
         # start threads to read stdout and stderr of the process
-        threading.Thread(
-            target=self._read_ls_process_stdout,
-            name=f"LSP-stdout-reader:{self.ls_id.get_key()}",
-            daemon=True,
-        ).start()
-        threading.Thread(
-            target=self._read_ls_process_stderr,
-            name=f"LSP-stderr-reader:{self.ls_id.get_key()}",
-            daemon=True,
-        ).start()
+        self._readers = (
+            threading.Thread(
+                target=self._read_ls_process_stdout,
+                name=f"LSP-stdout-reader:{self.ls_id.get_key()}",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._read_ls_process_stderr,
+                name=f"LSP-stderr-reader:{self.ls_id.get_key()}",
+                daemon=True,
+            ),
+        )
+        for reader in self._readers:
+            reader.start()
 
     def stop(self, timeout: float = 5.0) -> None:
         try:
@@ -653,9 +659,15 @@ class StdioLanguageServer(LanguageServerInterface):
             self._process = None
             if process is not None:
                 self._safely_close_pipe(process.stdin)
+                # a reader waits inside a read until the server writes or ends, and a close of its stream waits on that
+                # read: the streams are closed once the readers have read the server's end
+                for reader in self._readers:
+                    if reader is not threading.current_thread():
+                        reader.join()
                 self._safely_close_pipe(process.stdout)
                 self._safely_close_pipe(process.stderr)
                 process.release()
+            self._readers = ()
             if self._states is not None and self._state is not None:
                 self._states.remove(self._state)
             self._state = None
