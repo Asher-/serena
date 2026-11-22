@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from serena.config import config_records
-from serena.config.serena_config import SerenaConfig, SerenaPaths
+from serena.config.serena_config import AgentInterface, SerenaConfig, SerenaPaths
 from serena.language_backend import BuiltinLanguageBackend
 from serena.util import file_lifecycle
 from serena.util.yaml import load_yaml, save_yaml
@@ -205,6 +205,19 @@ def test_a_generated_secret_is_private_and_yields_to_one_the_user_configures(hom
     _configure(home, "projects: []\nauth_secret: mine\n")
     is_configured = SerenaConfig.from_config_file().auth_secret == "mine"
     assert is_configured, "a load got another secret than the one the user configured"
+
+
+def test_a_configuration_without_the_agent_interface_key_has_the_value_the_removed_backfill_saved(home: Path) -> None:
+    # the backfill, removed by ruling (3) of decision://serena/lock_removal/owner_lifecycle_and_config_rulings, saved the
+    # dataclass default's value for a missing key, and each later load parsed that value back
+    saved_by_backfill = "tools"
+    _configure(home, "projects: []\n")
+
+    config = SerenaConfig.from_config_file()
+
+    assert config.agent_interface is AgentInterface.from_str(saved_by_backfill)
+    assert config.determine_agent_interface() is AgentInterface.from_str(saved_by_backfill)
+    assert not (home / "settings" / "agent_interface.yml").exists()
 
 
 def test_a_configuration_with_no_file_saves_nothing(home: Path, work_dir: Path) -> None:
