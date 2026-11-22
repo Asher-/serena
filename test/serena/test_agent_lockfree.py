@@ -28,6 +28,7 @@ from serena.project import Project
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.util.serial_executor import SerialExecutor
+from test.serena.session_owners import await_release_decisions, run_on_session_owners
 
 T = TypeVar("T")
 _SESSION_COUNT = 12
@@ -49,8 +50,8 @@ def agent() -> Iterator[SerenaAgent]:
 
 
 def _await_posted_work(agent: SerenaAgent) -> None:
-    """Waits until the agent's owner thread has run every piece of work posted to it before this call."""
-    agent._session_state.run(lambda: None)
+    """Waits until every session's owner has run every piece of work posted to it before this call."""
+    run_on_session_owners(agent, lambda: None)
 
 
 def _bind_all(agent: SerenaAgent, projects_by_session: dict[str, Project]) -> None:
@@ -60,7 +61,7 @@ def _bind_all(agent: SerenaAgent, projects_by_session: dict[str, Project]) -> No
     operation binds a slot without also building and starting the project's language servers, which these tests do
     not exercise.
     """
-    agent._session_state.run(lambda: [agent._set_session_slot(key, project) for key, project in projects_by_session.items()])
+    run_on_session_owners(agent, lambda: [agent._set_session_slot(key, project) for key, project in projects_by_session.items()])
 
 
 def _bare_project(name: str) -> Project:
@@ -72,6 +73,7 @@ def _bare_project(name: str) -> Project:
     project.project_name = name
     project.project_root = f"/nonexistent/{name}"
     project.language_server_manager = None
+    project.holders_owner = SerialExecutor(f"Holders[{name}]")
     return project
 
 
@@ -194,8 +196,7 @@ class TestConcurrentSessionsHoldTheirProjects:
         # every session but the last leaves the shared project at once: it is still held
         _run_concurrently([lambda index=index: _activate(agent, f"session-{index}", other) for index in range(_SESSION_COUNT - 1)])
         assert isinstance(shared_manager, MagicMock)
-        _await_posted_work(agent)
-        shared.serialize_language_server_manager_work(lambda: None)
+        await_release_decisions(agent, shared)
         shared_manager.stop_all.assert_not_called()
 
         # the last session leaves it: it is stopped, once, and the project the sessions moved to is not
@@ -215,7 +216,7 @@ class TestConcurrentSessionsHoldTheirProjects:
 
         # the session moves away while its calls run on the held project, and the calls end at once
         _activate(agent, "session-calling", other)
-        _await_posted_work(agent)
+        await_release_decisions(agent, held)
         held_manager.stop_all.assert_not_called()
         _run_concurrently([lambda call_hold=call_hold: agent._unpin_project_for_call(call_hold) for call_hold in call_holds])
 
@@ -234,16 +235,17 @@ class TestConcurrentSessionsHoldTheirProjects:
         # a call takes the project up, and its session leaves the project at once, which decides on its release
         call_hold = agent._pin_session_project_for_call("session-calling")
         _activate(agent, "session-calling", other)
-        _await_posted_work(agent)
+        await_release_decisions(agent, held)
         held_manager.stop_all.assert_not_called()
 
         agent._unpin_project_for_call(call_hold)
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
         held_manager.stop_all.assert_called_once()
 
+    @pytest.mark.parametrize("mover", [None, "session-moving"], ids=["moved_outside_any_session", "moved_by_another_session"])
     @pytest.mark.parametrize("pin_first", [True, False], ids=["pin_then_move", "move_then_pin"])
     def test_a_call_starting_as_its_project_is_replaced_keeps_the_project_it_took_up_running_in_either_order(
-        self, agent: SerenaAgent, work_dir: Path, pin_first: bool
+        self, agent: SerenaAgent, work_dir: Path, pin_first: bool, mover: str | None
     ) -> None:
         replaced = _project(agent, work_dir / "replaced")
         replaced_manager = replaced.language_server_manager
@@ -254,12 +256,19 @@ class TestConcurrentSessionsHoldTheirProjects:
         # the owner thread held behind a gate while the call's pin and the replacement's move queue on it in the order
         # under test, each thread starting only once the one before it has queued its work
         queued = {"pin": threading.Event(), "move": threading.Event()}
-        agent._session_state = _QueuedRuns(agent._session_state, queued)
+        agent._session_owners = tuple(_QueuedRuns(owner, queued) for owner in agent._session_owners)
         gate = threading.Event()
-        agent._session_state.post(lambda: gate.wait(_GATE_TIMEOUT))
+        agent._session_owner("session-calling").post(lambda: gate.wait(_GATE_TIMEOUT))
         call_holds: list[_CallHold] = []
         pin = threading.Thread(name="pin", target=lambda: call_holds.append(agent._pin_session_project_for_call("session-calling")))
-        move = threading.Thread(name="move", target=lambda: agent._move_holders_onto_replacement(replaced, replacement))
+
+        def move_holders() -> None:
+            if mover is None:
+                agent._move_holders_onto_replacement(replaced, replacement)
+            else:
+                _in_session(mover, lambda: agent._move_holders_onto_replacement(replaced, replacement))
+
+        move = threading.Thread(name="move", target=move_holders)
         for thread in (pin, move) if pin_first else (move, pin):
             thread.start()
             assert queued[thread.name].wait(_GATE_TIMEOUT)
@@ -274,8 +283,7 @@ class TestConcurrentSessionsHoldTheirProjects:
         if pin_first:
             # the project the call took up runs for as long as the call holds it, and stops once the call ends
             assert call_hold.project is replaced
-            _await_posted_work(agent)
-            replaced.serialize_language_server_manager_work(lambda: None)
+            await_release_decisions(agent, replaced)
             replaced_manager.stop_all.assert_not_called()
             agent._unpin_project_for_call(call_hold)
             assert replaced_manager.stopped.wait(_GATE_TIMEOUT)

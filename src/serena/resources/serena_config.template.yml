@@ -249,8 +249,12 @@ project_serena_folder_location: "$projectDir/.serena"
 trusted_project_path_patterns: []
 
 # shared secret for authenticating communication between Serena components and services.
-# Keep this value private. When missing, null, or empty, a random UUID is generated and saved on load.
+# Keep this value private. When missing, null, or empty, a random UUID is generated and saved on load
+# in settings/auth_secret.yml beside this file.
 auth_secret:
 
-# the list of registered project paths (updated automatically).
+# project paths to register in addition to those Serena registers itself, in the projects/ directory beside this file.
+# Serena never writes this file. What it saves of the settings web_dashboard_open_on_launch, language_backend,
+# agent_interface, log_level and read_only_memory_patterns is in settings/<setting>.yml beside this file,
+# and takes precedence over the value given here.
 projects: []

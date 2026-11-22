@@ -26,6 +26,7 @@ from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.project import Project
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
+from test.serena.session_owners import run_on_session_owners
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
 
 _HANG_GUARD_SECONDS = 30.0
@@ -148,7 +149,7 @@ class TestCallRunsAgainstProjectHeldWhenItStarts:
         root_x.mkdir()
         root_a.mkdir()
         project_x, project_a = _project_at(root_x, "project-X"), _project_at(root_a, "project-A")
-        agent._session_state.run(lambda: agent._set_session_slot(session, project_x))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(session, project_x))
         gate = _Gate.closed()
         activation = _active(_GatedActivationTool(agent, project_a, gate), monkeypatch)
         write = _active(_RelativeWriteTool(agent), monkeypatch)

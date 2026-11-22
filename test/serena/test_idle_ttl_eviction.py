@@ -38,6 +38,7 @@ import pytest
 from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
+from test.serena.session_owners import run_on_session_owners
 
 # ---------------------------------------------------------------------------
 # Test fixtures and helpers (mirroring test_streamable_http_cc_session_key.py)
@@ -156,7 +157,7 @@ class TestTier2SurvivesTransportGC:
 
         # simulate the tier-2 tool dispatch having stamped the per-session
         # active project slot
-        agent._session_state.run(lambda: agent._set_session_slot(cc_session_id, project))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(cc_session_id, project))
 
         # tier 2 must NOT have registered an mcp_ctx finalizer.
         assert cc_session_id not in agent._session_finalizers, (
@@ -171,7 +172,7 @@ class TestTier2SurvivesTransportGC:
         session_id_int = id(fake_session)
         del fake_session
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
         # the tier-2 slot is intact (the named CC owner is still alive).
         assert cc_session_id in agent._active_projects_by_session, (
@@ -200,7 +201,7 @@ class TestTier3GCEvictionStillWorks:
         # build a tier-3-style key path: id(mcp_session) as the session_key
         mcp_session = _FakeSession()
         session_key = id(mcp_session)
-        agent._session_state.run(lambda: agent._set_session_slot(session_key, MagicMock()))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, MagicMock()))
         agent._register_session_finalizer(mcp_session, session_key)
         assert session_key in agent._session_finalizers, (
             "tier-3 must continue to register a weakref.finalize"
@@ -211,7 +212,7 @@ class TestTier3GCEvictionStillWorks:
         # unreachable, which evicts the per-session entries.
         del mcp_session
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
         assert session_key not in agent._active_projects_by_session, (
             "tier-3 weakref.finalize must still evict on mcp_ctx.session GC; "

@@ -125,6 +125,10 @@ class Project(ToStringMixin):
         # mark_language_servers_stopped), cleared when it creates a language server manager
         self._language_servers_stopped = threading.Event()
         self._language_server_manager_work = SerialExecutor(f"LanguageServerManagerWork[{project_config.project_name}]")
+        # handed from each instance to the one replacing it, so that one registration of a root has one such owner
+        self._holders_owner: SerialExecutor = (
+            replaced_project.holders_owner if replaced_project is not None else SerialExecutor(f"Holders[{project_config.project_name}]")
+        )
         self.is_newly_created = is_newly_created
         self._agent: Optional["SerenaAgent"] = None
 
@@ -994,6 +998,15 @@ class Project(ToStringMixin):
             None otherwise
         """
         return self._replaced_project
+
+    @property
+    def holders_owner(self) -> SerialExecutor:
+        """
+        :return: the owner thread of what holds the instances of this project's registration: one for every instance of
+            the registered root, another once the root is registered anew, ended once the last of those instances has
+            been garbage-collected. Work on it waits on no session's owner.
+        """
+        return self._holders_owner
 
     def get_language_server_manager_status(self) -> str:
         """

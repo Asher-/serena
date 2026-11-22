@@ -35,6 +35,7 @@ from serena.tools.cursor_tools import CursorFindTool
 from serena.tools.file_tools import StatTool
 from serena.tools.tools_base import Tool, ToolCallError, ToolMarkerDoesNotRequireActiveProject
 from solidlsp.ls_config import LanguageServerId
+from test.serena.session_owners import run_on_session_owners
 from test.serena.test_language_server_retention import _CountingLanguageServerFactory
 
 TTool = TypeVar("TTool", bound=Tool)
@@ -312,7 +313,7 @@ def _project(root: Path, agent: SerenaAgent) -> Project:
 def _bind_project(agent: SerenaAgent, session_id: str, root: Path) -> Project:
     """Binds a project over the root as the active project of the session, as an activation by that session does."""
     project = _project(root, agent)
-    agent._session_state.run(lambda: agent._set_session_slot(session_id, project))
+    run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, project))
     return project
 
 

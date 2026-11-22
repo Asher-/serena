@@ -24,6 +24,7 @@ import pytest
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.project import Project
+from test.serena.session_owners import run_on_session_owners
 
 
 class _FakeSession:
@@ -55,7 +56,7 @@ class TestSessionFinalizerEviction:
         project = _project_stub("p1")
 
         agent._register_session_finalizer(session, session_key)
-        agent._session_state.run(lambda: agent._set_session_slot(session_key, project))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, project))
 
         # invariants while the session is alive
         assert agent._active_projects_by_session[session_key] is project
@@ -65,7 +66,7 @@ class TestSessionFinalizerEviction:
         # gc.collect() backstops free-threaded / cycle-affected interpreters.
         del session
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
         assert session_key not in agent._active_projects_by_session
         assert session_key not in agent._session_finalizers
@@ -77,11 +78,11 @@ class TestSessionFinalizerEviction:
         cursor_mgr = MagicMock(name="cursor_manager")
 
         agent._register_session_finalizer(session, session_key)
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
 
         del session
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
         assert session_key not in agent._cursor_managers_by_session
         assert session_key not in agent._session_finalizers
@@ -94,12 +95,12 @@ class TestSessionFinalizerEviction:
         cursor_mgr = MagicMock(name="cursor_manager")
 
         agent._register_session_finalizer(session, session_key)
-        agent._session_state.run(lambda: agent._set_session_slot(session_key, project))
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, project))
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
 
         del session
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
         assert agent._active_projects_by_session == {}
         assert agent._cursor_managers_by_session == {}
@@ -125,12 +126,12 @@ class TestSessionFinalizerEviction:
 
         agent._register_session_finalizer(session_a, key_a)
         agent._register_session_finalizer(session_b, key_b)
-        agent._session_state.run(lambda: agent._set_session_slot(key_a, project_a))
-        agent._session_state.run(lambda: agent._set_session_slot(key_b, project_b))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(key_a, project_a))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(key_b, project_b))
 
         del session_a
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
         assert key_a not in agent._active_projects_by_session
         assert key_a not in agent._session_finalizers
@@ -147,11 +148,11 @@ class TestSessionFinalizerEviction:
         first = _FakeSession()
         first_key = id(first)
         agent._register_session_finalizer(first, first_key)
-        agent._session_state.run(lambda: agent._set_session_slot(first_key, _project_stub("first")))
+        run_on_session_owners(agent, lambda: agent._set_session_slot(first_key, _project_stub("first")))
 
         del first
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
         assert first_key not in agent._active_projects_by_session
 
         # simulate a fresh session arriving — even if its id() collides, no stale state shows up.
@@ -178,7 +179,7 @@ class TestSessionFinalizerEviction:
         # After shutdown, GC of the session must not raise or repopulate state
         del session
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
         assert agent._active_projects_by_session == {}
         assert agent._cursor_managers_by_session == {}
 

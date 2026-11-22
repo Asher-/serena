@@ -39,6 +39,7 @@ from serena.config.serena_config import SerenaConfig
 from serena.mcp import SerenaCatalogProvider, SerenaPipeFrameHandler
 from serena.tools import Tool
 from serena.tools.tools_base import ToolMarkerDoesNotRequireActiveProject
+from test.serena.session_owners import run_on_session_owners
 
 
 @pytest.fixture
@@ -606,7 +607,7 @@ class TestEvictPipeSession:
         # for the eviction contract, just a sentinel that proves the entry
         # was present before evict and absent after
         sentinel = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_slot("pipe-uuid-evict-1", sentinel))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot("pipe-uuid-evict-1", sentinel))  # type: ignore[arg-type]
 
         agent.evict_pipe_session("pipe-uuid-evict-1")
 
@@ -616,7 +617,7 @@ class TestEvictPipeSession:
         # mirror the active-project case for the cursor-manager dict; both
         # are pipe-keyed and both must be cleared on disconnect
         sentinel = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_cursor_manager("pipe-uuid-evict-2", sentinel))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager("pipe-uuid-evict-2", sentinel))  # type: ignore[arg-type]
 
         agent.evict_pipe_session("pipe-uuid-evict-2")
 
@@ -638,8 +639,8 @@ class TestEvictPipeSession:
         # disconnects in another part of the daemon
         legacy_proj = _project_sentinel()
         legacy_cursor = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_legacy_slot(legacy_proj))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_legacy_cursor_manager(legacy_cursor))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_legacy_slot(legacy_proj))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_legacy_cursor_manager(legacy_cursor))  # type: ignore[arg-type]
 
         agent.evict_pipe_session("any-uuid")
 
@@ -654,8 +655,8 @@ class TestEvictPipeSession:
         # entry's str() form must not collide -- str and int are distinct keys
         int_proj = _project_sentinel()
         int_cursor = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_slot(12345, int_proj))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(12345, int_cursor))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot(12345, int_proj))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(12345, int_cursor))  # type: ignore[arg-type]
 
         agent.evict_pipe_session("12345")
 
@@ -669,8 +670,8 @@ class TestEvictPipeSession:
         # inadvertently wipe client B's active project
         sentinel_a = _project_sentinel()
         sentinel_b = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_slot("uuid-a", sentinel_a))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_slot("uuid-b", sentinel_b))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot("uuid-a", sentinel_a))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot("uuid-b", sentinel_b))  # type: ignore[arg-type]
 
         agent.evict_pipe_session("uuid-a")
 
@@ -683,8 +684,8 @@ class TestEvictPipeSession:
         # session that surfaces as "no active project but the cursor still
         # remembers it." The eviction must drop both for the same session_id
         # in a single call
-        agent._session_state.run(lambda: agent._set_session_slot("uuid-paired", _project_sentinel()))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager("uuid-paired", _project_sentinel()))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot("uuid-paired", _project_sentinel()))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager("uuid-paired", _project_sentinel()))  # type: ignore[arg-type]
 
         agent.evict_pipe_session("uuid-paired")
 
@@ -823,8 +824,8 @@ class TestEvictPipeSessionEndToEnd:
                     response = PipeEnvelope.from_bytes(response_line)
                     session_id = PipeHandshake.session_id_from_response(response)
 
-                    agent._session_state.run(lambda: agent._set_session_slot(session_id, _project_sentinel()))  # type: ignore[arg-type]
-                    agent._session_state.run(lambda: agent._set_session_cursor_manager(session_id, _project_sentinel()))  # type: ignore[arg-type]
+                    run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, _project_sentinel()))  # type: ignore[arg-type]
+                    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, _project_sentinel()))  # type: ignore[arg-type]
                     pre_state = (
                         session_id in agent._active_projects_by_session
                         and session_id in agent._cursor_managers_by_session
@@ -908,12 +909,12 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         pipe_session_id = "pipe-uuid-survive-direct"
         pipe_proj = _project_sentinel()
         pipe_cursor = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
 
         int_key = id(object())
-        agent._session_state.run(lambda: agent._set_session_slot(int_key, _project_sentinel()))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(int_key, _project_sentinel()))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot(int_key, _project_sentinel()))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(int_key, _project_sentinel()))  # type: ignore[arg-type]
 
         agent._evict_session_state(int_key)
 
@@ -940,13 +941,13 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         pipe_session_id = "pipe-uuid-survive-gc"
         pipe_proj = _project_sentinel()
         pipe_cursor = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
 
         mock_session = _SessionLike()
         int_key = id(mock_session)
-        agent._session_state.run(lambda: agent._set_session_slot(int_key, _project_sentinel()))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(int_key, _project_sentinel()))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot(int_key, _project_sentinel()))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(int_key, _project_sentinel()))  # type: ignore[arg-type]
         agent._register_session_finalizer(mock_session, int_key)
 
         # drop the only reference and force GC; CPython usually fires
@@ -954,7 +955,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         # platform / GC-edge cases may delay it slightly
         del mock_session
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
         for _ in range(50):
             if int_key not in agent._active_projects_by_session:
                 break
@@ -976,15 +977,15 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         pipe_session_id = "pipe-uuid-survive-many"
         pipe_proj = _project_sentinel()
         pipe_cursor = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
 
         # a fan of 16 fake int-keyed sessions (overlapping streamable-http
         # requests on the same daemon)
         int_keys = [id(object()) + i for i in range(16)]
         for int_key in int_keys:
-            agent._session_state.run(lambda key=int_key: agent._set_session_slot(key, _project_sentinel()))  # type: ignore[misc]
-            agent._session_state.run(lambda key=int_key: agent._set_session_cursor_manager(key, _project_sentinel()))  # type: ignore[misc]
+            run_on_session_owners(agent, lambda key=int_key: agent._set_session_slot(key, _project_sentinel()))  # type: ignore[misc]
+            run_on_session_owners(agent, lambda key=int_key: agent._set_session_cursor_manager(key, _project_sentinel()))  # type: ignore[misc]
         for int_key in int_keys:
             agent._evict_session_state(int_key)
 
@@ -1012,12 +1013,12 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         pipe_session_id = "pipe-uuid-survive-time"
         pipe_proj = _project_sentinel()
         pipe_cursor = _project_sentinel()
-        agent._session_state.run(lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
 
         time.sleep(0.5)
         gc.collect()
-        agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
         # entries are still present with the same identity
         assert agent._active_projects_by_session[pipe_session_id] is pipe_proj
@@ -1078,8 +1079,8 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
                     # state, then verify it landed before any teardown
                     pipe_proj = _project_sentinel()
                     pipe_cursor = _project_sentinel()
-                    agent._session_state.run(lambda: agent._set_session_slot(session_id, pipe_proj))  # type: ignore[arg-type]
-                    agent._session_state.run(lambda: agent._set_session_cursor_manager(session_id, pipe_cursor))  # type: ignore[arg-type]
+                    run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, pipe_proj))  # type: ignore[arg-type]
+                    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, pipe_cursor))  # type: ignore[arg-type]
                     pre_state = (
                         agent._active_projects_by_session.get(session_id) is pipe_proj
                         and agent._cursor_managers_by_session.get(session_id) is pipe_cursor
@@ -1089,13 +1090,13 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
                     # WITHOUT closing the pipe: an int-keyed eviction
                     # arrives at the daemon while the pipe stays connected
                     bogus_int_key = id(object())
-                    agent._session_state.run(lambda: agent._set_session_slot(bogus_int_key, _project_sentinel()))  # type: ignore[arg-type]
+                    run_on_session_owners(agent, lambda: agent._set_session_slot(bogus_int_key, _project_sentinel()))  # type: ignore[arg-type]
                     agent._evict_session_state(bogus_int_key)
                     # let real time pass to falsify any hidden timer-based
                     # eviction; the pipe is the only lifetime gate
                     await asyncio.sleep(0.2)
                     gc.collect()
-                    agent._session_state.run(lambda: None)  # the eviction the finalizer posted
+                    run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
 
                     survived_teardown = (
                         agent._active_projects_by_session.get(session_id) is pipe_proj

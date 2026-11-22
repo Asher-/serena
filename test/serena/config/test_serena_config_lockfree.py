@@ -19,7 +19,6 @@ from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
-from serena.util.yaml import load_yaml
 from test.serena.test_project_instance_reload import _ManagerFactory, _Sessions
 
 _LOOKUPS = 100
@@ -143,8 +142,7 @@ def test_saves_made_at_the_same_time_each_reach_the_configuration_file(work_dir:
         thread.join(timeout=30)
 
     assert errors == []
-    on_file = {str(Path(root).resolve()) for root in load_yaml(str(home / SerenaConfig.CONFIG_FILE))["projects"]}
-    assert on_file == {str(root.resolve()) for root in roots}
+    assert set(SerenaConfig.from_config_file().project_paths) == {str(root.resolve()) for root in roots}
 
 
 def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,8 +158,7 @@ def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(wo
     assert len(registered) == _REGISTERING_THREADS
     assert all(project is registered[0] for project in registered)
     assert [str(project.project_root) for project in config.projects] == [str(root)]
-    listed = [str(Path(listed_root).resolve()) for listed_root in load_yaml(str(home / SerenaConfig.CONFIG_FILE))["projects"]]
-    assert listed == [str(root)]
+    assert SerenaConfig.from_config_file().project_paths == [str(root)]
 
 
 def test_activations_of_one_new_path_made_at_the_same_time_both_succeed_with_one_project(

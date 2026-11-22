@@ -153,11 +153,13 @@ class _CallHold:
     session's slot, so no release stops that project's language servers while the call runs.
     """
 
-    def __init__(self, project: Project | None) -> None:
+    def __init__(self, project: Project | None, session_key: str | int | None = None) -> None:
         """
         :param project: the project the call holds, or None while its session holds none
+        :param session_key: the key of the calling session, on whose owner the hold changes, or None outside any session
         """
         self.project = project
+        self.session_key = session_key
 
 
 class _LanguageServerIdleStop:
@@ -167,17 +169,15 @@ class _LanguageServerIdleStop:
     holding it, so the next call that asks the manager for a server gets that server restarted.
     """
 
-    def __init__(self, agent: "SerenaAgent", idle_timeout: float, session_state: SerialExecutor) -> None:
+    def __init__(self, agent: "SerenaAgent", idle_timeout: float) -> None:
         """
         :param agent: the agent whose held projects are watched
         :param idle_timeout: the seconds without a tool call after which a project's language servers are stopped; a value
             of 0 or less stops none
-        :param session_state: the agent's owner thread of the projects its sessions and calls hold, which also owns the
-            state of this watch
         """
         self._agent = agent
         self._idle_timeout = idle_timeout
-        self._session_state = session_state
+        # what the watch knows of a project is changed on that project's holders owner alone (see Project.holders_owner)
         # the monotonic time each watched project instance was last in use, keyed by the instance's identity
         self._last_use: dict[int, float] = {}
         # the identities of the watched projects whose servers were stopped since their last use
@@ -202,7 +202,16 @@ class _LanguageServerIdleStop:
             self._last_use[id(project)] = time.monotonic()
             self._stopped.discard(id(project))
 
-        self._session_state.run(record)
+        project.holders_owner.run(record)
+
+    def forget(self, project: Project) -> None:
+        """
+        Forgets the use of a project that nothing holds any longer. Must be called on the project's holders owner.
+
+        :param project: the project
+        """
+        self._last_use.pop(id(project), None)
+        self._stopped.discard(id(project))
 
     def shutdown(self) -> None:
         """
@@ -229,28 +238,19 @@ class _LanguageServerIdleStop:
         """
         agent = self._agent
 
-        def select() -> list[Project]:
-            # the projects held by a slot, each once, and those a call in flight holds
-            held: dict[int, Project] = {}
-            for project in [*agent._active_projects_by_session.values(), agent._legacy_active_project]:
-                if project is not None:
-                    held[id(project)] = project
-            in_flight = {
-                id(call_hold.project) for call_hold in list(agent._projects_held_by_calls.values()) if call_hold.project is not None
-            }
+        # the projects held by a slot, each once, and those a call in flight holds
+        held: dict[int, Project] = {}
+        for project in [*list(agent._active_projects_by_session.values()), agent._legacy_active_project]:
+            if project is not None:
+                held[id(project)] = project
+        in_flight = {id(call_hold.project) for call_hold in list(agent._projects_held_by_calls.values()) if call_hold.project is not None}
 
-            # the held projects idle for the timeout, forgetting those no slot holds any longer
-            for key in [key for key in self._last_use if key not in held]:
-                del self._last_use[key]
-            self._stopped.intersection_update(held.keys())
-            idle: list[Project] = []
-            for key, project in held.items():
-                last_use = self._last_use.setdefault(key, now)
-                if key not in in_flight and key not in self._stopped and now - last_use >= self._idle_timeout:
-                    idle.append(project)
-            return idle
+        def is_idle(key: int) -> bool:
+            last_use = self._last_use.setdefault(key, now)
+            return key not in in_flight and key not in self._stopped and now - last_use >= self._idle_timeout
 
-        return self._session_state.run(select)
+        # the held projects idle for the timeout, each judged on its own owner
+        return [project for key, project in held.items() if project.holders_owner.run(lambda key=key: is_idle(key))]
 
     def wait_for_stop(self, project: Project) -> None:
         """
@@ -294,12 +294,12 @@ class _LanguageServerIdleStop:
             self._stopped.add(key)
 
         # the decision, taken on the thread a call takes the project up and records its use on
-        stop = self._session_state.run(decide)
+        stop = project.holders_owner.run(decide)
         if stop is None:
             return
 
         def end(stop: threading.Event) -> None:
-            self._session_state.post(finish)
+            project.holders_owner.post(finish)
             stop.set()
 
         def stopped(stop: threading.Event, error: BaseException | None) -> None:
@@ -895,6 +895,9 @@ class _ShutdownOnDescriptorExhaustion(DescriptorExhaustion.Responder):
 
 
 class SerenaAgent:
+    _SESSION_OWNERS = 16
+    """the number of owner threads the sessions are keyed to"""
+
     def __init__(
         self,
         project: str | None = None,
@@ -953,16 +956,18 @@ class SerenaAgent:
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
-        # the owner thread of the holders of projects, the session finalizers and the per-session task executors: it runs
-        # every write of a project into a session's slot together with the decision to release a project no session
-        # holds (see _release_project_if_unheld_soon), so a session taking a project cannot interleave with its release
-        self._session_state = SerialExecutor("SerenaAgentSessionState")
+        # two levels of owner threads. A session's owner, to which its key is keyed, changes that session's slot, cursor
+        # manager, call holds, finalizer and task executor; the legacy slot has the owner of the key None. A project's
+        # holders owner (Project.holders_owner) changes who holds the project and decides on its release, so a session
+        # taking a project up cannot interleave with its release. A session's owner may wait on a project's, never the
+        # other way round, and none waits on another of its own level
+        self._session_owners = tuple(SerialExecutor(f"SerenaAgentSessionState[{i}]") for i in range(self._SESSION_OWNERS))
         # the hold of each tool call in flight, one entry per call (see _pin_session_project_for_call); a call holds the
         # project its hold is on like a session's slot does, so no release stops that project's servers under it
         self._projects_held_by_calls: dict[int, _CallHold] = {}
         # the number of holders of each held project instance, keyed by the instance's identity: the session slots, the
-        # legacy slot, the cursor managers and the call holds on it; an instance nothing holds has no entry. Changed only
-        # on the _session_state owner thread, through the methods that change a holder
+        # legacy slot, the cursor managers and the call holds on it; an instance nothing holds has no entry. An entry is
+        # changed only on the project's holders owner, through the methods that change a holder
         self._holds_by_project: dict[int, int] = {}
         # the keys of the sessions whose slot holds each project instance, and of those whose cursor manager is built over
         # it, keyed by the instance's identity; changed alongside _holds_by_project
@@ -999,9 +1004,7 @@ class SerenaAgent:
 
         # obtain serena configuration using the decoupled factory function
         self.serena_config = serena_config or SerenaConfig.from_config_file()
-        self._language_server_idle_stop = _LanguageServerIdleStop(
-            self, self.serena_config.language_server_idle_timeout, self._session_state
-        )
+        self._language_server_idle_stop = _LanguageServerIdleStop(self, self.serena_config.language_server_idle_timeout)
         # the process's answer to running out of file descriptors, installed once construction is complete
         self._descriptor_exhaustion_responder = _ShutdownOnDescriptorExhaustion(self)
 
@@ -1364,7 +1367,7 @@ class SerenaAgent:
         """
         :return: a snapshot of the executors of the sessions, in the order in which they were created
         """
-        return self._session_state.run(lambda: list(self._task_executors_by_session.values()))
+        return list(self._task_executors_by_session.values())
 
     def get_language_server_manager(self) -> LanguageServerManager | None:
         if self._active_project is not None:
@@ -1429,7 +1432,7 @@ class SerenaAgent:
                 elif self._legacy_active_project is project:
                     self._set_legacy_cursor_manager(new_mgr)
 
-            self._session_state.run(store)
+            self._session_owner(session_key).run(store)
             return new_mgr
         return existing
 
@@ -1591,8 +1594,8 @@ class SerenaAgent:
                 self._unhold(left_project)
                 hold_moved = True
 
-        self._session_state.run(bind)
-        self._post_release_decision(left_project)
+        self._session_owner(session_key).run(bind)
+        self._post_release_decision(left_project, session_key)
         if hold_moved and project is not None:
             self._language_server_idle_stop.wait_for_stop(project)
         # update the in-flight var only if it has been set on this call's context; otherwise leave the
@@ -1607,8 +1610,8 @@ class SerenaAgent:
         Called from ``Tool.apply_ex`` on every tool dispatch; the guard dict makes registration
         exactly-once per session. When the MCP session object is garbage-collected (its
         ``streamable-http`` task ends and the transport drops its references), the finalizer posts
-        the eviction of ``session_key`` (see :meth:`_evict_session_state`) to the :attr:`_session_state`
-        owner thread without waiting, since a collection may run on any thread, owner threads included.
+        the eviction of ``session_key`` (see :meth:`_evict_session_state`) to the session's owner
+        without waiting, since a collection may run on any thread, owner threads included.
 
         Without this, per-session entries accumulate for every session that ever connected, and
         ``id()`` reuse lets a future session land on a dead session's key and inherit its state.
@@ -1620,13 +1623,13 @@ class SerenaAgent:
         if session_key in self._session_finalizers:
             return
 
+        owner = self._session_owner(session_key)
+
         def register() -> None:
             if session_key in self._session_finalizers:
                 return
             try:
-                finalizer = weakref.finalize(
-                    mcp_session, self._session_state.post, functools.partial(self._evict_session_state, session_key)
-                )
+                finalizer = weakref.finalize(mcp_session, owner.post, functools.partial(self._evict_session_state, session_key))
             except TypeError as e:
                 # weakref.finalize requires the target to support weak references; mock sessions
                 # using plain ``object()`` don't. Skip silently — eviction will not fire, but
@@ -1635,11 +1638,18 @@ class SerenaAgent:
                 return
             self._session_finalizers[session_key] = finalizer
 
-        self._session_state.run(register)
+        owner.run(register)
+
+    def _session_owner(self, session_key: str | int | None) -> SerialExecutor:
+        """
+        :param session_key: the key of a session, or None for the callers outside any session
+        :return: the owner thread the session is keyed to
+        """
+        return self._session_owners[hash(session_key) % len(self._session_owners)]
 
     def _is_project_held(self, project: Project) -> bool:
         """
-        Must be called on the :attr:`_session_state` owner thread.
+        Must be called on the project's holders owner.
 
         :param project: a project
         :return: whether any session's slot or cursor manager, the legacy slot or cursor manager, or a tool call in
@@ -1649,30 +1659,40 @@ class SerenaAgent:
 
     def _hold(self, project: Project | None) -> None:
         """
-        Counts one more holder of a project. Must be called on the :attr:`_session_state` owner thread.
+        Counts one more holder of a project on the project's holders owner, waiting for it.
 
         :param project: the project a holder took, or None
         """
-        if project is not None:
+        if project is None:
+            return
+
+        def count() -> None:
             self._holds_by_project[id(project)] = self._holds_by_project.get(id(project), 0) + 1
+
+        project.holders_owner.run(count)
 
     def _unhold(self, project: Project | None) -> None:
         """
-        Counts one holder fewer of a project. Must be called on the :attr:`_session_state` owner thread.
+        Counts one holder fewer of a project on the project's holders owner, waiting for it.
 
         :param project: the project a holder left, or None
         """
         if project is None:
             return
-        remaining = self._holds_by_project.get(id(project), 0) - 1
-        if remaining > 0:
-            self._holds_by_project[id(project)] = remaining
-        else:
-            self._holds_by_project.pop(id(project), None)
+
+        def count() -> None:
+            remaining = self._holds_by_project.get(id(project), 0) - 1
+            if remaining > 0:
+                self._holds_by_project[id(project)] = remaining
+            else:
+                self._holds_by_project.pop(id(project), None)
+                self._language_server_idle_stop.forget(project)
+
+        project.holders_owner.run(count)
 
     def _set_session_slot(self, session_key: str | int, project: Project | None) -> Project | None:
         """
-        Binds a session's slot to a project, or empties it. Must be called on the :attr:`_session_state` owner thread.
+        Binds a session's slot to a project, or empties it. Must be called on the session's owner.
 
         :param session_key: the key of the session
         :param project: the project the slot holds from now on, or None to empty it
@@ -1693,28 +1713,37 @@ class SerenaAgent:
         session_keys_by_project: dict[int, set[str | int]], session_key: str | int, previous: Project | None, current: Project | None
     ) -> None:
         """
-        Moves a session from the index entry of the project it held to that of the project it holds now. Must be called on
-        the :attr:`_session_state` owner thread.
+        Moves a session from the index entry of the project it held to that of the project it holds now, each entry
+        changed on its project's holders owner. Must be called on the session's owner.
 
         :param session_keys_by_project: the index
         :param session_key: the key of the session
         :param previous: the project the session held before, or None
         :param current: the project the session holds now, or None
         """
-        if previous is not None:
-            session_keys = session_keys_by_project.get(id(previous))
+        if previous is current:
+            return
+
+        def leave(project_id: int) -> None:
+            session_keys = session_keys_by_project.get(project_id)
             if session_keys is not None:
                 session_keys.discard(session_key)
                 if not session_keys:
-                    del session_keys_by_project[id(previous)]
+                    del session_keys_by_project[project_id]
+
+        def enter(project_id: int) -> None:
+            if project_id not in session_keys_by_project:
+                session_keys_by_project[project_id] = set()
+            session_keys_by_project[project_id].add(session_key)
+
+        if previous is not None:
+            previous.holders_owner.run(lambda: leave(id(previous)))
         if current is not None:
-            if id(current) not in session_keys_by_project:
-                session_keys_by_project[id(current)] = set()
-            session_keys_by_project[id(current)].add(session_key)
+            current.holders_owner.run(lambda: enter(id(current)))
 
     def _set_legacy_slot(self, project: Project | None) -> None:
         """
-        Binds the legacy slot to a project, or empties it. Must be called on the :attr:`_session_state` owner thread.
+        Binds the legacy slot to a project, or empties it. Must be called on the owner of the key None.
 
         :param project: the project the slot holds from now on, or None to empty it
         """
@@ -1725,7 +1754,7 @@ class SerenaAgent:
 
     def _set_session_cursor_manager(self, session_key: str | int, cursor_manager: "CursorManager | None") -> None:
         """
-        Sets a session's cursor manager, or drops it. Must be called on the :attr:`_session_state` owner thread.
+        Sets a session's cursor manager, or drops it. Must be called on the session's owner.
 
         :param session_key: the key of the session
         :param cursor_manager: the session's cursor manager from now on, or None to drop it
@@ -1743,7 +1772,7 @@ class SerenaAgent:
 
     def _drop_session_holders(self, session_key: str | int) -> Project | None:
         """
-        Empties a session's slot and drops its cursor manager. Must be called on the :attr:`_session_state` owner thread.
+        Empties a session's slot and drops its cursor manager. Must be called on the session's owner.
 
         :param session_key: the key of the session
         :return: the project the slot held, or None
@@ -1753,8 +1782,7 @@ class SerenaAgent:
 
     def _set_legacy_cursor_manager(self, cursor_manager: "CursorManager | None") -> None:
         """
-        Sets the cursor manager outside any session, or drops it. Must be called on the :attr:`_session_state` owner
-        thread.
+        Sets the cursor manager outside any session, or drops it. Must be called on the owner of the key None.
 
         :param cursor_manager: the cursor manager from now on, or None to drop it
         """
@@ -1775,18 +1803,18 @@ class SerenaAgent:
         :return: the call's hold, on the project the session holds, or on none if it holds none
         """
 
-        # the session's project read, the call published as in flight, and the hold counted in one change on the owner
-        # thread, so that no release decision falls between the read and the count; the call is published before the
+        # the session's project read, the call published as in flight, and the hold counted in one change on the session's
+        # owner, so that the session cannot leave the project between the read and the count; the call is published before the
         # check for a stop under way, which publishes the stop before its check for calls in flight (see
         # _LanguageServerIdleStop._stop), so that one of the two sees the other
         def pin() -> _CallHold:
             held_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
-            pinned = _CallHold(held_project)
+            pinned = _CallHold(held_project, session_key)
             self._projects_held_by_calls[id(pinned)] = pinned
             self._hold(held_project)
             return pinned
 
-        call_hold = self._session_state.run(pin)
+        call_hold = self._session_owner(session_key).run(pin)
 
         if call_hold.project is not None:
             self._language_server_idle_stop.wait_for_stop(call_hold.project)
@@ -1803,28 +1831,30 @@ class SerenaAgent:
         def unpin() -> None:
             self._projects_held_by_calls.pop(id(call_hold), None)
             project = call_hold.project
-            self._unhold(project)
             if project is None:
                 return
             self._language_server_idle_stop.record_use(project)
-            self._release_project_if_unheld_soon(project)
+            self._unhold(project)
+            project.holders_owner.post(lambda: self._release_project_if_unheld_soon(project))
 
-        self._session_state.post(unpin)
+        self._session_owner(call_hold.session_key).post(unpin)
 
-    def _post_release_decision(self, project: Project | None) -> None:
+    def _post_release_decision(self, project: Project | None, session_key: str | int | None) -> None:
         """
-        Posts the decision to stop the language servers of ``project`` if nothing holds it to the :attr:`_session_state`
-        owner thread, which takes it after every change to the holders posted before it, and returns without waiting.
+        Posts the decision to stop the language servers of ``project`` if nothing holds it to the project's holders owner
+        by way of the session's owner, so that it is taken after every change to the session's holders posted before it,
+        and returns without waiting.
 
         :param project: the project a holder stopped holding, or None
+        :param session_key: the key of the session whose holder stopped holding it, or None outside any session
         """
         if project is not None:
-            self._session_state.post(lambda: self._release_project_if_unheld_soon(project))
+            self._session_owner(session_key).post(lambda: project.holders_owner.post(lambda: self._release_project_if_unheld_soon(project)))
 
     def _release_project_if_unheld_soon(self, project: Project) -> None:
         """
         Queues the stop of the language servers of ``project`` on the project's own owner thread if nothing holds it,
-        without waiting (see :meth:`_stop_released_project`). Must be called on the :attr:`_session_state` owner thread.
+        without waiting (see :meth:`_stop_released_project`). Must be called on the project's holders owner.
         The stop is queued before any later take-up of the project is decided here, and the servers a take-up starts are
         queued after that decision (see :meth:`_start_language_backend_if_held`), so they start after the stop.
 
@@ -1837,7 +1867,7 @@ class SerenaAgent:
         """
         Queues the initialisation of the language backend of ``project`` on the project's own owner thread if anything
         holds the project, without waiting (see :meth:`_init_language_backend`). Must be called on the
-        :attr:`_session_state` owner thread. A session that switched away before this decision has released the project,
+        project's holders owner. A session that switched away before this decision has released the project,
         and starting its language servers would leave servers running that no session holds.
 
         :param project: the project an activation took up
@@ -1912,29 +1942,40 @@ class SerenaAgent:
         """
         calling_session_key = _SESSION_KEY_VAR.get(None)
 
-        def move() -> None:
-            # the sessions holding the replaced instance, with the modes and tools of the replacement
-            for session_key in list(self._session_keys_by_project.get(id(replaced_project), ())):
-                if session_key != calling_session_key:
-                    self._set_session_slot(session_key, replacement)
-                    active_modes = self._derive_active_modes(replacement, self._mode_overrides_of(session_key))
-                    self._active_modes_by_session[session_key] = active_modes
-                    self._active_tools_by_session[session_key] = self._derive_active_tools(active_modes, replacement)
+        def holding_sessions() -> set[str | int]:
+            replaced_id = id(replaced_project)
+            return {*self._session_keys_by_project.get(replaced_id, ()), *self._cursor_session_keys_by_project.get(replaced_id, ())}
 
+        def move_session(session_key: str | int) -> None:
+            # the session's slot, unless it is the calling context's own or left the replaced instance meanwhile, with
+            # the modes and tools of the replacement
+            if session_key != calling_session_key and self._active_projects_by_session.get(session_key) is replaced_project:
+                self._set_session_slot(session_key, replacement)
+                active_modes = self._derive_active_modes(replacement, self._mode_overrides_of(session_key))
+                self._active_modes_by_session[session_key] = active_modes
+                self._active_tools_by_session[session_key] = self._derive_active_tools(active_modes, replacement)
+
+            # the session's cursor manager built over the replaced instance
+            cursor_manager = self._cursor_managers_by_session.get(session_key)
+            if cursor_manager is not None and cursor_manager.project is replaced_project:
+                self._set_session_cursor_manager(session_key, None)
+
+        def move_legacy() -> None:
             # the legacy slot, unless it is the calling context's own
             if calling_session_key is not None and self._legacy_active_project is replaced_project:
                 self._set_legacy_slot(replacement)
                 self._active_modes = self._derive_active_modes(replacement, self._mode_overrides)
                 self._active_tools = self._derive_active_tools(self._active_modes, replacement)
 
-            # the cursor managers built over the replaced instance
-            for session_key in list(self._cursor_session_keys_by_project.get(id(replaced_project), ())):
-                self._set_session_cursor_manager(session_key, None)
+            # the cursor manager outside any session built over the replaced instance
             if self._legacy_cursor_manager is not None and self._legacy_cursor_manager.project is replaced_project:
                 self._set_legacy_cursor_manager(None)
 
-        self._session_state.run(move)
-        self._post_release_decision(replaced_project)
+        # the holders read on the project's owner, then each moved on its session's, so no project's owner waits on a session's
+        for session_key in replaced_project.holders_owner.run(holding_sessions):
+            self._session_owner(session_key).run(functools.partial(move_session, session_key))
+        self._session_owner(None).run(move_legacy)
+        self._post_release_decision(replaced_project, calling_session_key)
 
     @staticmethod
     def _executor_label(session_key: str | int) -> str:
@@ -1964,7 +2005,7 @@ class SerenaAgent:
         :param keep_durable_record: whether to keep the key's durable explicit-activation record, so a call that
             later arrives under the key restores its project; the default discards it
         """
-        evicted_project = self._session_state.run(lambda: self._drop_session_holders(session_key))
+        evicted_project = self._session_owner(session_key).run(lambda: self._drop_session_holders(session_key))
         self._active_modes_by_session.pop(session_key, None)
         self._active_tools_by_session.pop(session_key, None)
         self._mode_overrides_by_session.pop(session_key, None)
@@ -1982,7 +2023,7 @@ class SerenaAgent:
         executor = self._task_executors_by_session.pop(session_key, None)
         if executor is not None:
             executor.shutdown()
-        self._post_release_decision(evicted_project)
+        self._post_release_decision(evicted_project, session_key)
 
     def evict_forwarded_session(self, forwarded_session_id: str) -> list[str]:
         """
@@ -2085,7 +2126,7 @@ class SerenaAgent:
         the session's project, off the calling thread, if no other session holds
         that project.
         """
-        evicted_project = self._session_state.run(lambda: self._drop_session_holders(session_id))
+        evicted_project = self._session_owner(session_id).run(lambda: self._drop_session_holders(session_id))
         self._active_modes_by_session.pop(session_id, None)
         self._active_tools_by_session.pop(session_id, None)
         self._mode_overrides_by_session.pop(session_id, None)
@@ -2096,7 +2137,7 @@ class SerenaAgent:
         executor = self._task_executors_by_session.pop(session_id, None)
         if executor is not None:
             executor.shutdown()
-        self._post_release_decision(evicted_project)
+        self._post_release_decision(evicted_project, session_id)
         log.debug(f"Evicted pipe session state for session_id={session_id}")
 
     @property
@@ -2628,13 +2669,13 @@ class SerenaAgent:
         else:
             session_executor = self._task_executors_by_session.get(session_key)
             if session_executor is None:
-                session_executor = self._session_state.run(lambda: self._task_executor_of_session(session_key))
+                session_executor = self._session_owner(session_key).run(lambda: self._task_executor_of_session(session_key))
             executor = session_executor
         return executor.issue_task(task, name=name, logged=logged, timeout=timeout)
 
     def _task_executor_of_session(self, session_key: str | int) -> TaskExecutor:
         """
-        Must be called on the :attr:`_session_state` owner thread.
+        Must be called on the session's owner.
 
         :param session_key: the key of a session
         :return: the session's task executor, created if the session has none
@@ -2777,7 +2818,7 @@ class SerenaAgent:
         # otherwise the legacy slot. A previous implementation cleared a single agent-wide attribute here, which
         # under multi-session use wiped concurrent sessions' cursors whenever any session switched projects.
         if session_key is not None:
-            self._session_state.post(lambda: self._set_session_cursor_manager(session_key, None))
+            self._session_owner(session_key).post(lambda: self._set_session_cursor_manager(session_key, None))
             if record_explicit:
                 # remember the root THIS session explicitly activated so a later self-heal
                 # (Tool.apply_ex) restores exactly this project after a per-session slot loss,
@@ -2787,10 +2828,10 @@ class SerenaAgent:
                 # above and is the failure the in-memory record alone never covered.
                 self._explicit_project_root_store.set(session_key, project.project_root)
         else:
-            self._session_state.post(lambda: self._set_legacy_cursor_manager(None))
+            self._session_owner(None).post(lambda: self._set_legacy_cursor_manager(None))
         # this session no longer holds the previous project; stop its language servers unless another session does
         if previous_project is not project:
-            self._post_release_decision(previous_project)
+            self._post_release_decision(previous_project, session_key)
         project.set_agent(self)
 
         if update_active_modes:
@@ -2812,10 +2853,10 @@ class SerenaAgent:
             # this instance (pg://serena/session/project/instance/uniqueness)
             project.wait_for_replaced_project()
 
-            # the initialisation of the project's language backend, decided on the owner thread of the holders and done
+            # the initialisation of the project's language backend, decided on the owner thread of its holders and done
             # on the project's own owner thread, neither of which waits on the other; this task waits for it to end
             initialised = threading.Event()
-            self._session_state.post(lambda: self._start_language_backend_if_held(project, initialised))
+            project.holders_owner.post(lambda: self._start_language_backend_if_held(project, initialised))
             initialised.wait()
 
         # initialise the project's language backend in the background; readiness is signalled on the project's

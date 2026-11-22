@@ -4,16 +4,15 @@ and a project a launch already serves is not launched again.
 """
 
 import os
+import shlex
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from serena.jetbrains import launch_coordinator
-from solidlsp.util import supervise
-
-pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
 _BOUND = 1.0
 """the seconds within which every wait in these tests ends"""
@@ -21,8 +20,9 @@ _BOUND = 1.0
 
 class _Ide:
     """
-    A stand-in launch command: it logs its start, reports it on a FIFO, ends once released through another, and logs its
-    end. A project counts as served once a launch for it has ended.
+    A stand-in for the process of a launch command, run in the launching process, so that these tests measure the
+    coordination of the launches and no start of a supervisor: it logs its start, reports it on a FIFO, ends once
+    released through another, and logs its end. A project counts as served once a launch for it has ended.
     """
 
     def __init__(self, directory: Path) -> None:
@@ -32,10 +32,29 @@ class _Ide:
         os.mkfifo(self._started)
         os.mkfifo(self._release)
         self.command = str(directory / "ide")
-        Path(self.command).write_text(
-            f'#!/bin/sh\necho "start $1" >> {self.log}\necho "$1" > {self._started}\nread _ < {self._release}\necho "end $1" >> {self.log}\n'
-        )
-        os.chmod(self.command, 0o755)
+
+    def start(self, command: str | list[str], **options: Any) -> SimpleNamespace:
+        """
+        :param command: the launch command, ending in the project's root
+        :param options: the options of the process start, which the stand-in has no use for
+        :return: the launch's process, whose ``communicate`` returns once the launch has ended
+        """
+        project_root = (shlex.split(command) if isinstance(command, str) else command)[-1]
+        self._record(f"start {project_root}")
+
+        def communicate() -> tuple[bytes, bytes]:
+            with open(self._started, "w") as started:
+                started.write(f"{project_root}\n")
+            with open(self._release) as release:
+                release.readline()
+            self._record(f"end {project_root}")
+            return b"", b""
+
+        return SimpleNamespace(communicate=communicate, returncode=0)
+
+    def _record(self, line: str) -> None:
+        with open(self.log, "a") as launches:
+            launches.write(f"{line}\n")
 
     def lines(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -70,6 +89,7 @@ def test_a_process_launching_while_another_launches_waits_for_that_launch_and_la
 
     parent = os.getpid()
     monkeypatch.setattr(launch_coordinator, "find_plugin_server", find_plugin_server)
+    monkeypatch.setattr(launch_coordinator.supervise, "Popen", ide.start)
 
     # a second process, forked before any launch of this process is under way, launches once told to
     go_read, go_write = os.pipe()

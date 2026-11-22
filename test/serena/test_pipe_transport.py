@@ -32,6 +32,7 @@ from serena.daemon_pipe import CatalogProvider, FrameHandler, PipeListener
 from serena.pipe import _fetch_catalog_on, _handshake, _handshake_on, _parse_unix_url, _run_forwarder, run_pipe_client
 from serena.pipe_protocol import PipeCatalog, PipeEnvelope, PipeHandshake, PipeProtocolError
 from serena.project import Project
+from test.serena.session_owners import run_on_session_owners
 
 
 @pytest.fixture
@@ -1880,7 +1881,7 @@ class TestParallelSiblingWorkerIsolation:
         project_b = _pipe_project_stub("pipe-client-b-project")
         # seed the legacy slot with a recognisable sentinel; if it ever leaks the test fails
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel))
 
         observations_a: list[Project | None] = []
         observations_b: list[Project | None] = []
@@ -1935,7 +1936,7 @@ class TestParallelSiblingWorkerIsolation:
     ) -> None:
         """Stress: eight concurrent pipe siblings each see only their own project; sentinel never leaks."""
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel))
 
         # build N=8 sibling pipe sessions with distinct UUIDs and distinct projects
         n = 8
@@ -1986,7 +1987,7 @@ class TestParallelSiblingWorkerIsolation:
         slot rewritten to a fresh sentinel mid-run. Neither sentinel value ever leaks."""
         sentinel_v1 = _pipe_project_stub("legacy-sentinel-v1")
         sentinel_v2 = _pipe_project_stub("legacy-sentinel-v2")
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel_v1))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel_v1))
 
         n = 4
         siblings: list[tuple[str, Project, list[Project | None]]] = [
@@ -2017,7 +2018,7 @@ class TestParallelSiblingWorkerIsolation:
             t.start()
         ready.wait()
         # rewrite the legacy slot mid-flight; the IRONCLAD guard MUST keep this out of pipe siblings
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel_v2))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel_v2))
         for t in threads:
             t.join(timeout=15)
 
@@ -2143,7 +2144,7 @@ class TestConsistentResultsInParallelBatch:
         pipe_session_id = uuid.uuid4().hex
         client_project = _pipe_project_stub("one-pipe-client-project")
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel))
 
         # write-once: activate the project under the pipe session key (mirrors a single
         # ``activate_project`` call landing the project in ``_active_projects_by_session``
@@ -2203,7 +2204,7 @@ class TestConsistentResultsInParallelBatch:
         """Stress: eight parallel reads within one pipe session each see exactly the
         client's project; sentinel never leaks."""
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel))
 
         pipe_session_id = uuid.uuid4().hex
         client_project = _pipe_project_stub("one-pipe-client-project")
@@ -2402,7 +2403,7 @@ class TestConsistentResultsInParallelBatch:
         between sentinel values mid-flight. Neither sentinel ever surfaces in the batch."""
         sentinel_v1 = _pipe_project_stub("legacy-sentinel-v1")
         sentinel_v2 = _pipe_project_stub("legacy-sentinel-v2")
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel_v1))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel_v1))
 
         pipe_session_id = uuid.uuid4().hex
         client_project = _pipe_project_stub("one-pipe-client-project")
@@ -2443,7 +2444,7 @@ class TestConsistentResultsInParallelBatch:
         ready.wait()
         # rotate the legacy slot mid-flight; the IRONCLAD guard MUST keep both sentinels
         # out of the parallel-batch's view
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel_v2))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel_v2))
         for t in threads:
             t.join(timeout=15)
 
@@ -2498,10 +2499,10 @@ class TestPipeRestartResilience:
                 # seed both per-session dicts under the daemon-allocated session_id;
                 # mirrors the state Tool.apply_ex would leave behind once a real
                 # activate-project tool ran on the pipe
-                isolation_agent._session_state.run(
+                run_on_session_owners(isolation_agent,
                     lambda: isolation_agent._set_session_slot(session_id, _pipe_project_stub("project-before-kill"))
                 )
-                isolation_agent._session_state.run(
+                run_on_session_owners(isolation_agent,
                     lambda: isolation_agent._set_session_cursor_manager(session_id, MagicMock(name="cursor-manager-before-kill"))
                 )
 
@@ -2578,7 +2579,7 @@ class TestPipeRestartResilience:
         # seed the legacy slot with a recognisable sentinel; if it ever leaks the test fails
         # (mirrors T8's sentinel-seeding pattern in TestParallelSiblingWorkerIsolation)
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
-        isolation_agent._session_state.run(lambda: isolation_agent._set_legacy_slot(sentinel))
+        run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel))
 
         project_a = _pipe_project_stub("killed-pipe-project")
         project_b = _pipe_project_stub("post-kill-pipe-project")
@@ -2592,7 +2593,7 @@ class TestPipeRestartResilience:
             try:
                 # pipe A connects, seeds project_a under its session_id, then is killed
                 sid_a, _, writer_a = await _client_handshake(socket_path)
-                isolation_agent._session_state.run(lambda: isolation_agent._set_session_slot(sid_a, project_a))
+                run_on_session_owners(isolation_agent, lambda: isolation_agent._set_session_slot(sid_a, project_a))
                 await _drain_close(writer_a)
                 for _ in range(50):
                     if sid_a not in isolation_agent._active_projects_by_session:
@@ -2654,10 +2655,10 @@ class TestPipeRestartResilience:
                 for cycle in range(cycles):
                     # each cycle: open pipe, seed both per-session dicts, kill pipe, wait for eviction
                     sid, _, writer = await _client_handshake(socket_path)
-                    isolation_agent._session_state.run(
+                    run_on_session_owners(isolation_agent,
                         lambda: isolation_agent._set_session_slot(sid, _pipe_project_stub(f"cycle-{cycle}-project"))
                     )
-                    isolation_agent._session_state.run(
+                    run_on_session_owners(isolation_agent,
                         lambda: isolation_agent._set_session_cursor_manager(sid, MagicMock(name=f"cycle-{cycle}-cursor-manager"))
                     )
                     session_ids.append(sid)
@@ -2708,10 +2709,10 @@ class TestPipeRestartResilience:
 
                 async def open_seed_close(idx: int) -> str:
                     sid, _, writer = await _client_handshake(socket_path)
-                    isolation_agent._session_state.run(
+                    run_on_session_owners(isolation_agent,
                         lambda: isolation_agent._set_session_slot(sid, _pipe_project_stub(f"parallel-pipe-{idx}-project"))
                     )
-                    isolation_agent._session_state.run(
+                    run_on_session_owners(isolation_agent,
                         lambda: isolation_agent._set_session_cursor_manager(sid, MagicMock(name=f"parallel-pipe-{idx}-cursor-manager"))
                     )
                     await _drain_close(writer)
@@ -2849,10 +2850,10 @@ class TestProjectRootAsSessionId:
                 # connect, handshake under project_root, seed per-session state
                 session_id, _, writer = await _client_handshake(socket_path, project_root)
                 assert session_id == project_root
-                isolation_agent._session_state.run(
+                run_on_session_owners(isolation_agent,
                     lambda: isolation_agent._set_session_slot(session_id, _pipe_project_stub("project-survives-disconnect"))
                 )
-                isolation_agent._session_state.run(
+                run_on_session_owners(isolation_agent,
                     lambda: isolation_agent._set_session_cursor_manager(
                         session_id, MagicMock(name="cursor-manager-survives-disconnect")
                     )
@@ -2895,7 +2896,7 @@ class TestProjectRootAsSessionId:
             try:
                 # first pipe-client: handshake, set activation, exit
                 session_id_a, _, writer_a = await _client_handshake(socket_path, project_root)
-                isolation_agent._session_state.run(lambda: isolation_agent._set_session_slot(session_id_a, first_project_stub))
+                run_on_session_owners(isolation_agent, lambda: isolation_agent._set_session_slot(session_id_a, first_project_stub))
                 await _drain_close(writer_a)
 
                 # respawned pipe-client: same project_root → same session_id
@@ -2940,7 +2941,7 @@ class TestProjectRootAsSessionId:
             await listener.start(socket_path)
             try:
                 session_id_a, _, writer_a = await _client_handshake(socket_path, project_root)
-                isolation_agent._session_state.run(lambda: isolation_agent._set_session_slot(session_id_a, shared_stub))
+                run_on_session_owners(isolation_agent, lambda: isolation_agent._set_session_slot(session_id_a, shared_stub))
 
                 session_id_b, _, writer_b = await _client_handshake(socket_path, project_root)
                 # both clients see the same entry through the same key
@@ -2985,8 +2986,8 @@ class TestProjectRootAsSessionId:
                 assert session_id_b == project_root_b
                 assert session_id_a != session_id_b
 
-                isolation_agent._session_state.run(lambda: isolation_agent._set_session_slot(session_id_a, stub_a))
-                isolation_agent._session_state.run(lambda: isolation_agent._set_session_slot(session_id_b, stub_b))
+                run_on_session_owners(isolation_agent, lambda: isolation_agent._set_session_slot(session_id_a, stub_a))
+                run_on_session_owners(isolation_agent, lambda: isolation_agent._set_session_slot(session_id_b, stub_b))
 
                 # cross-check: each client's view of its OWN session is unaffected
                 # by the other client's writes

@@ -41,6 +41,7 @@ from serena.agent import _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR, SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
 from serena.util.session_project_roots import ExplicitProjectRootStore
+from solidlsp.util.serial_executor import SerialExecutor
 
 # --- test infrastructure --------------------------------------------------
 
@@ -673,6 +674,8 @@ class TestActiveProjectSelfHeal:
         def activate(session_key: str, project: Any, record_explicit: bool) -> None:
             def _inner() -> None:
                 _SESSION_KEY_VAR.set(session_key)
+                # the double has an owner that runs the changes to its holders
+                project.holders_owner = SerialExecutor("test-holders")
                 agent._activate_project(
                     project,
                     update_active_modes=False,
@@ -694,6 +697,7 @@ class TestActiveProjectSelfHeal:
         assert agent._explicit_project_roots_by_session.get("cc-session-record") == "/tmp/serena-recorded-root", (
             "a session-bound activation must record its explicit root for later self-heal"
         )
+        ExplicitProjectRootStore.flush()
         assert ExplicitProjectRootStore(store_path).get("cc-session-record") == "/tmp/serena-recorded-root", (
             "the same activation must reach the durable store, read back through a fresh instance"
         )
@@ -739,6 +743,8 @@ class TestExplicitRootSurvivesDaemonRestart:
 
         def _inner() -> None:
             _SESSION_KEY_VAR.set(session_key)
+            # the double has an owner that runs the changes to its holders
+            project.holders_owner = SerialExecutor("test-holders")
             agent._activate_project(
                 project,
                 update_active_modes=False,
@@ -772,6 +778,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         monkeypatch.setattr(agent, "issue_task", lambda *a, **kw: None)
         self._activate_as_session(agent, cc_session_id, self._project(explicit_root, "W"))
+        ExplicitProjectRootStore.flush()
 
         assert ExplicitProjectRootStore(store_path).get(cc_session_id) == explicit_root, (
             "the explicit activation must reach the disk; nothing downstream can survive a restart otherwise"
@@ -831,6 +838,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent.on_shutdown(timeout=0.5)
 
         assert agent._explicit_project_roots_by_session == {}
+        ExplicitProjectRootStore.flush()
         assert ExplicitProjectRootStore(store_path).get("cc-session-shutdown") == "/tmp/serena-kept", (
             "on_shutdown must not delete the durable record; doing so restores the pre-fix behaviour"
         )
@@ -844,6 +852,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent._explicit_project_root_store.set("cc-session-evict", "/tmp/serena-evicted")
 
         agent._evict_session_state("cc-session-evict")
+        ExplicitProjectRootStore.flush()
 
         assert ExplicitProjectRootStore(store_path).get("cc-session-evict") is None
 
@@ -853,6 +862,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent._explicit_project_root_store.set("/tmp/serena-pipe-root", "/tmp/serena-pipe-root")
 
         agent.evict_pipe_session("/tmp/serena-pipe-root")
+        ExplicitProjectRootStore.flush()
 
         assert ExplicitProjectRootStore(store_path).get("/tmp/serena-pipe-root") is None
 

@@ -12,7 +12,6 @@ import shutil
 import stat
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -37,7 +36,7 @@ from serena.constants import (
 )
 from serena.util.inspection import compute_language_server_support_composition
 from serena.util.text_utils import GlobMatcher
-from serena.util.yaml import YamlCommentNormalisation, load_yaml, normalise_yaml_comments, save_yaml, transfer_yaml_comments
+from serena.util.yaml import YamlCommentNormalisation, load_yaml, save_yaml, transfer_yaml_comments
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
 from solidlsp.util.serial_executor import SerialExecutor
 
@@ -45,6 +44,7 @@ from ..analytics import RegisteredTokenCountEstimator
 from ..language_backend import BuiltinLanguageBackend, LanguageBackend, LanguageBackendRegistry
 from ..util.cli_util import ask_yes_no
 from ..util.dataclass import get_dataclass_default
+from .config_records import ProjectRegistrations, SavedSetting, SavedSettings
 from .serena_paths import SerenaPaths
 
 if TYPE_CHECKING:
@@ -1182,12 +1182,6 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         """
         return list(self._by_name.get(name, {}).values())
 
-    def roots(self) -> set[str]:
-        """
-        :return: the resolved roots of the registered projects
-        """
-        return set(self._root_keys)
-
     def append(self, project: RegisteredProject) -> None:
         self.register(project)
 
@@ -1270,8 +1264,9 @@ class ProjectRegistry(Sequence[RegisteredProject]):
 @dataclass(kw_only=True)
 class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     """
-    Holds the Serena agent configuration, which is typically loaded from a YAML configuration file
-    (when instantiated via :method:`from_config_file`), which is updated when projects are added or removed.
+    Holds the Serena agent configuration, which is typically loaded from a YAML configuration file, written by the user,
+    and from the files Serena saves beside it (see :class:`ProjectRegistrations` and :class:`SavedSettings`)
+    when instantiated via :method:`from_config_file`.
     For testing purposes, it can also be instantiated directly with the desired parameters.
     """
 
@@ -1375,10 +1370,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     # *** fields that are NOT mapped to/from the configuration file ***
 
-    _loaded_commented_yaml: CommentedMap | None = None
     _config_file_path: str | None = None
     """
-    the path to the configuration file to which updates of the configuration shall be saved;
+    the path to the configuration file, beside which Serena saves what it changes of the configuration;
     if None, the configuration is not saved to disk
     """
 
@@ -1484,32 +1478,27 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             raise ValueError(f"Error loading Serena configuration from {config_file_path}: {e}") from e
 
         # create the configuration instance
-        instance = cls(_loaded_commented_yaml=loaded_commented_yaml, _config_file_path=config_file_path)
-        num_migrations = 0
+        instance = cls(_config_file_path=config_file_path)
+        home = Path(config_file_path).parent
+        saved = SavedSettings(home)
+        settings = saved.merged_into(loaded_commented_yaml)
+        cls._migrate_legacy_settings(loaded_commented_yaml, settings, saved)
 
-        def get_value_or_default(field_name: str) -> Any:
-            nonlocal num_migrations
-            if field_name not in loaded_commented_yaml:
-                num_migrations += 1
-            return loaded_commented_yaml.get(field_name, get_dataclass_default(SerenaConfig, field_name))
+        # generate a persistent authentication secret for explicitly unset settings
+        if not settings.get(SavedSetting.AUTH_SECRET.value):
+            settings[SavedSetting.AUTH_SECRET.value] = saved.save_if_unsaved(SavedSetting.AUTH_SECRET, str(uuid4()))
 
         # transfer regular fields that do not require type conversion
         for field_name in instance._iter_config_file_mapped_fields_without_type_conversion():
             assert hasattr(instance, field_name)
-            setattr(instance, field_name, get_value_or_default(field_name))
-
-        # generate a persistent authentication secret for explicitly unset settings
-        if not instance.auth_secret:
-            instance.auth_secret = str(uuid4())
-            num_migrations += 1
+            setattr(instance, field_name, settings.get(field_name, get_dataclass_default(SerenaConfig, field_name)))
 
         # read projects
         if "projects" not in loaded_commented_yaml:
             raise SerenaConfigError("`projects` key not found in Serena configuration. Please update your `serena_config.yml` file.")
-        instance._project_roots_on_file = cls._project_roots_of(loaded_commented_yaml)
+        registrations = ProjectRegistrations(home)
         instance.projects = []
-        for path in loaded_commented_yaml["projects"] or []:
-            path = Path(path).resolve()
+        for path in registrations.load(loaded_commented_yaml["projects"] or []):
             try:
                 path_exists = path.exists()
             except OSError as e:
@@ -1522,15 +1511,16 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                 path = cls._migrate_out_of_project_config_file(path)
                 if path is None:
                     continue
-                num_migrations += 1
+                # the migration moved the file the list names, so the project's root is registered in its place
+                registrations.register(path)
             try:
                 project_config = ProjectConfig.load(path, serena_config=instance)  # instance is sufficiently populated
             except Exception as e:
                 log.error(
                     "Failed to load project configuration for %s: %s. "
                     "This project will be skipped. Fix or delete its "
-                    ".serena/project.yml (or remove it from "
-                    "serena_config.yml) to re-enable it.",
+                    ".serena/project.yml (or remove the project "
+                    "from Serena's configuration) to re-enable it.",
                     path,
                     e,
                 )
@@ -1544,56 +1534,52 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         # determine language backend
         language_backend = get_dataclass_default(SerenaConfig, "language_backend")
-        if "language_backend" in loaded_commented_yaml:
-            backend_str = loaded_commented_yaml["language_backend"]
-            language_backend = LanguageBackendRegistry.get_instance().resolve(backend_str)
-        else:
-            # backward compatibility (migrate Boolean field "jetbrains")
-            if "jetbrains" in loaded_commented_yaml:
-                num_migrations += 1
-                if loaded_commented_yaml["jetbrains"]:
-                    language_backend = BuiltinLanguageBackend.JETBRAINS.get_instance()
-                del loaded_commented_yaml["jetbrains"]
+        if SavedSetting.LANGUAGE_BACKEND.value in settings:
+            language_backend = LanguageBackendRegistry.get_instance().resolve(settings[SavedSetting.LANGUAGE_BACKEND.value])
         instance.language_backend = language_backend
 
         # determine agent interface
         agent_interface: AgentInterface | None = get_dataclass_default(SerenaConfig, "agent_interface")
-        if "agent_interface" in loaded_commented_yaml:
-            agent_interface_value = loaded_commented_yaml["agent_interface"]
-            agent_interface = AgentInterface.from_str(agent_interface_value)
-        else:
-            num_migrations += 1
+        if SavedSetting.AGENT_INTERFACE.value in settings:
+            agent_interface = AgentInterface.from_str(settings[SavedSetting.AGENT_INTERFACE.value])
         instance.agent_interface = agent_interface
 
         # determine line ending
-        line_ending_value = loaded_commented_yaml.get("line_ending")
+        line_ending_value = settings.get("line_ending")
         if line_ending_value:
             instance.line_ending = LineEnding.from_str(line_ending_value)
         else:
-            num_migrations += 1
             instance.line_ending = get_dataclass_default(SerenaConfig, "line_ending")
 
-        # migrate deprecated "gui_log_level" field if necessary
-        if "gui_log_level" in loaded_commented_yaml:
-            num_migrations += 1
-            if "log_level" not in loaded_commented_yaml:
-                instance.log_level = loaded_commented_yaml["gui_log_level"]
-            del loaded_commented_yaml["gui_log_level"]
-
-        # migrate "edit_global_memories"
-        if "edit_global_memories" in loaded_commented_yaml:
-            num_migrations += 1
-            edit_global_memories = loaded_commented_yaml["edit_global_memories"]
-            if not edit_global_memories:
-                instance.read_only_memory_patterns.append("global/.*")
-            del loaded_commented_yaml["edit_global_memories"]
-
-        # re-save the configuration file if any migrations were performed
-        if num_migrations > 0:
-            log.info("Legacy configuration was migrated; re-saving configuration file")
-            instance._save()
-
         return instance
+
+    @classmethod
+    def _migrate_legacy_settings(cls, configured: CommentedMap, settings: dict[str, Any], saved: SavedSettings) -> None:
+        """
+        Saves the settings the configuration file's legacy keys stand for, each once: the file keeps those keys, and a
+        setting that has a saved value keeps it.
+
+        :param configured: the settings of the configuration file
+        :param settings: the settings in effect, which receive the migrated ones
+        :param saved: the saved settings
+        """
+
+        def migrate(setting: SavedSetting, value: Any) -> None:
+            settings[setting.value] = saved.save_if_unsaved(setting, value)
+
+        # the Boolean field "jetbrains"
+        if "jetbrains" in configured and SavedSetting.LANGUAGE_BACKEND.value not in settings:
+            builtin = BuiltinLanguageBackend.JETBRAINS if configured["jetbrains"] else BuiltinLanguageBackend.LSP
+            migrate(SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key())
+
+        # the field "gui_log_level"
+        if "gui_log_level" in configured and SavedSetting.LOG_LEVEL.value not in settings:
+            migrate(SavedSetting.LOG_LEVEL, configured["gui_log_level"])
+
+        # the field "edit_global_memories", false for read-only global memories
+        if "edit_global_memories" in configured and not configured["edit_global_memories"]:
+            patterns = configured.get(SavedSetting.READ_ONLY_MEMORY_PATTERNS.value) or []
+            migrate(SavedSetting.READ_ONLY_MEMORY_PATTERNS, [*patterns, "global/.*"])
 
     @classmethod
     def _migrate_out_of_project_config_file(cls, path: Path) -> Path | None:
@@ -1638,7 +1624,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         """
         config = cls.from_config_file()
         config.language_backend = builtin_language_backend.get_instance()
-        config._save()
+        if config.config_file_path is not None:
+            SavedSettings(Path(config.config_file_path).parent).save(SavedSetting.LANGUAGE_BACKEND, config.language_backend.get_key())
         return config
 
     def with_headless_mode_overrides(self) -> "SerenaConfig":
@@ -1701,20 +1688,25 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def add_registered_project(self, registered_project: RegisteredProject) -> RegisteredProject:
         """
-        Adds a registered project, persisting the updated project list.
+        Adds a registered project, persisting its registration.
 
         :param registered_project: the project to add
         :return: the project registered at the project's root: the given one, unless another was registered there before,
             in which case nothing is added
         """
-        registered = self.projects.register(registered_project)
-        if registered is registered_project:
-            self._persist_projects()
-        return registered
+
+        def add() -> RegisteredProject:
+            registered = self.projects.register(registered_project)
+            registrations = self._registrations()
+            if registered is registered_project and registrations is not None:
+                registrations.register(registered.project_root)
+            return registered
+
+        return _SerialWorker.run(add)
 
     def remove_registered_project(self, registered_project: RegisteredProject) -> None:
         """
-        Removes the given registered project, persisting the updated project list.
+        Removes the given registered project, persisting its removal.
         Only the registry entry is removed; the project's own files, including its project
         configuration file, are left untouched.
 
@@ -1724,8 +1716,15 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
-        self.projects.remove(registered_project)
-        self._persist_projects()
+
+        def remove() -> None:
+            self.projects.remove(registered_project)
+            registrations = self._registrations()
+            if registrations is not None:
+                registrations.unregister(registered_project.project_root)
+
+        # the registry and the file changed as one piece of the worker's work, so that both end with the same change
+        _SerialWorker.run(remove)
 
     def add_project_from_path(self, project_root: Path | str, asynchronous_autogen: bool = False) -> "Project":
         """
@@ -1811,8 +1810,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         candidates = self.projects.find_by_name(project_name)
         if not candidates:
             raise ValueError(f"Project '{project_name}' not found in Serena configuration; valid project names: {self.project_names}")
-        self.projects.remove(candidates[0])
-        self._persist_projects()
+        self.remove_registered_project(candidates[0])
 
     def is_dashboard_opened_on_launch(self) -> bool:
         """
@@ -1824,103 +1822,18 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def save_web_dashboard_open_on_launch(self, value: bool) -> None:
         """Save the dashboard launch preference without persisting transient configuration overrides."""
-        # persist against the latest disk configuration
+        # persist the preference alone, in its own file
         if self.config_file_path is not None:
-
-            def persist() -> None:
-                persisted = SerenaConfig.from_config_file()
-                persisted.web_dashboard_open_on_launch = value
-                persisted._save()
-
-            _SerialWorker.run(persist)
+            SavedSettings(Path(self.config_file_path).parent).save(SavedSetting.WEB_DASHBOARD_OPEN_ON_LAUNCH, value)
 
         # update the running configuration only after persistence succeeds
         self.web_dashboard_open_on_launch = value
 
-    def _persist_projects(self) -> None:
-        """Persist this instance's project-list changes without undoing concurrent edits.
-
-        Only the project list of the file is changed, from the roots of this instance's registry:
-        the file's other settings stay as they are on disk, and the roots that another process
-        registered or removed since this instance last wrote the file stay registered or removed.
-        No project configuration is read.
+    def _registrations(self) -> ProjectRegistrations | None:
         """
-        if self.config_file_path is None:
-            return
-
-        config_file_path = self.config_file_path
-
-        def persist() -> None:
-            # the file's other settings are kept as they are on disk, a missing file starting from the template
-            source = config_file_path if os.path.exists(config_file_path) else SERENA_CONFIG_TEMPLATE_FILE
-            self._write_with_project_roots(config_file_path, load_yaml(source))
-
-        _SerialWorker.run(persist)
-
-    def _save(self) -> None:
+        :return: the registration files beside the configuration file, None for a configuration without a file
         """
-        Saves the full configuration to the file from which it was loaded (if any)
-
-        NOTE: This method is private, because it is not usually safe to save a configuration instance used
-          at runtime, because it often contains transient overrides (e.g. specified through the CLI)
-          that should never be persisted back to the configuration file.
-        """
-        if self.config_file_path is None:
-            return
-
-        assert self._loaded_commented_yaml is not None, "Cannot save configuration without loaded YAML"
-
-        commented_yaml = deepcopy(self._loaded_commented_yaml)
-
-        # update fields with current values
-        for field_name in self._iter_config_file_mapped_fields_without_type_conversion():
-            commented_yaml[field_name] = getattr(self, field_name)
-
-        # convert language backend to string
-        commented_yaml["language_backend"] = self.language_backend.get_key()
-
-        # convert agent interface to string (None if not configured)
-        commented_yaml["agent_interface"] = self.agent_interface.value if self.agent_interface is not None else None
-
-        # convert line ending to string
-        commented_yaml["line_ending"] = self.line_ending.value
-
-        # transfer comments from the template file
-        # NOTE: The template file now uses leading comments, but we previously used trailing comments,
-        #       so we apply a conversion, which detects the old style and transforms it.
-        # For some keys, we force updates, because old comments are problematic/misleading.
-        normalise_yaml_comments(commented_yaml, YamlCommentNormalisation.LEADING_WITH_CONVERSION_FROM_TRAILING)
-        template_yaml = load_yaml(SERENA_CONFIG_TEMPLATE_FILE, comment_normalisation=YamlCommentNormalisation.LEADING)
-        transfer_yaml_comments(template_yaml, commented_yaml, YamlCommentNormalisation.LEADING, force_update_all=True)
-
-        # the project roots the file holds now, with this instance's own registrations and removals applied, read and
-        # replaced by the serial worker so that no other save of this process falls between the two
-        config_file_path = self.config_file_path
-        _SerialWorker.run(lambda: self._write_with_project_roots(config_file_path, commented_yaml))
-
-    def _write_with_project_roots(self, config_file_path: str, commented_yaml: CommentedMap) -> None:
-        """
-        Writes the given configuration to the configuration file, listing the project roots the file holds now with this
-        instance's own registrations and removals applied; applied by the serial worker, so that no other save of this
-        process falls between the read of the file and its replacement.
-
-        :param config_file_path: the configuration file
-        :param commented_yaml: the configuration to write, whose project list is replaced
-        """
-        on_file = self._project_roots_of(load_yaml(config_file_path)) if os.path.exists(config_file_path) else set()
-        own = self.projects.roots()
-        roots = (on_file | (own - self._project_roots_on_file)) - (self._project_roots_on_file - own)
-        commented_yaml["projects"] = sorted(roots)
-        save_yaml(config_file_path, commented_yaml)
-        self._project_roots_on_file = own
-
-    @staticmethod
-    def _project_roots_of(loaded_yaml: CommentedMap) -> set[str]:
-        """
-        :param loaded_yaml: the loaded contents of a configuration file.
-        :return: the resolved project roots it lists.
-        """
-        return {str(Path(root).resolve()) for root in loaded_yaml.get("projects") or []}
+        return None if self.config_file_path is None else ProjectRegistrations(Path(self.config_file_path).parent)
 
     @staticmethod
     def _resolve_serena_folder_location(template: str, placeholders: dict[str, str]) -> str:

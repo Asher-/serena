@@ -35,6 +35,7 @@ from serena.project import Project, UnconfiguredLanguageServersError
 from serena.tools.tools_base import Tool
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repo_path
+from test.serena.session_owners import run_on_session_owners
 from test.serena.test_session_project_binding import _HANG_GUARD_SECONDS, _Gate
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
 
@@ -326,7 +327,7 @@ class TestReloadStopsAnInstanceOnlyWhenNothingHoldsIt:
         sessions.activate(_SESSION_2, root)
         (old_manager,) = managers.await_managers(root, 1)
         held = sessions.held(_SESSION_2)
-        agent._session_state.run(lambda: agent._set_session_cursor_manager(_SESSION_2, MagicMock(project=held)))
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(_SESSION_2, MagicMock(project=held)))
 
         _change_project_yml(agent, root, initial_prompt="changed")
         sessions.activate(_SESSION_1, root)
@@ -655,8 +656,39 @@ class TestTheSingleSlotsCursorManagerHoldsItsInstance:
         sessions.activate(_SESSION_1, root)
         (manager,) = managers.await_managers(root, 1)
         held = sessions.held(_SESSION_1)
-        agent._session_state.run(lambda: agent._set_legacy_cursor_manager(MagicMock(project=held)))
+        run_on_session_owners(agent, lambda: agent._set_legacy_cursor_manager(MagicMock(project=held)))
 
         sessions.activate(_SESSION_1, other)
 
         assert not manager.stopped.is_set(), "the language servers of the instance the single slot's cursor manager holds were stopped"
+
+
+class TestARegistrationHasOneOwnerOfItsHolders:
+    """decision://serena/lock_removal/residue_rulings_207_208, the owners of a project's holders"""
+
+    def test_a_replacement_shares_its_owner_and_a_root_registered_again_gets_a_fresh_one(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        """
+        R is reloaded, then removed and registered again: the reload keeps the owner of R's holders, and the new
+        registration has an owner of its own.
+        """
+        root = _write_project(tmp_path / "R")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root)
+        first = sessions.held(_SESSION_1)
+        assert first is not None
+        _change_project_yml(agent, root, initial_prompt="changed")
+        sessions.activate(_SESSION_1, root)
+        replacement = sessions.held(_SESSION_1)
+        managers.await_managers(root, 2)
+        assert replacement is not None and replacement is not first
+        assert replacement.holders_owner is first.holders_owner
+
+        agent.serena_config.remove_project(replacement.project_name)
+        sessions.activate(_SESSION_2, root)
+        managers.await_managers(root, 3)
+
+        registered_again = sessions.held(_SESSION_2)
+        assert registered_again is not None
+        assert registered_again.holders_owner is not first.holders_owner
