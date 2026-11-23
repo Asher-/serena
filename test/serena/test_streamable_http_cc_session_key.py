@@ -27,6 +27,7 @@ synchronously on return regardless of whether the inner task succeeds.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import logging
 from collections.abc import Iterator
@@ -56,7 +57,7 @@ class _NoOpProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
     dispatch was bound to (the tier-2 contract: the X-Forwarded value as a
     ``str``, distinct per CC session). Absence of a finalizer on
     ``mcp_ctx.session`` stays observable via
-    :attr:`SerenaAgent._session_finalizers`.
+    :attr:`SerenaAgent._session_close_registrations`.
     """
 
     def __init__(self, agent: SerenaAgent) -> None:
@@ -204,14 +205,14 @@ class TestForwardedHeaderTier:
             assert isinstance(cc_session_id, str)
             # tier-2 does NOT register a weakref.finalize -- decoupling tier-2
             # from transport GC is the entire point.
-            assert cc_session_id not in agent._session_finalizers, (
+            assert cc_session_id not in agent._session_close_registrations, (
                 "tier-2 must not register a finalizer post idle-TTL landing; "
-                f"finalizers present: {list(agent._session_finalizers.keys())!r}"
+                f"finalizers present: {sorted(map(str, agent._session_close_registrations))!r}"
             )
             # the int-keyed legacy slot must NOT have been touched
-            assert not any(isinstance(k, int) for k in agent._session_finalizers), (
+            assert not any(isinstance(k, int) for k in agent._session_close_registrations), (
                 f"unexpected int-keyed finalizer registered alongside str key: "
-                f"{list(agent._session_finalizers.keys())!r}"
+                f"{sorted(map(str, agent._session_close_registrations))!r}"
             )
             # no missing-header warning was emitted
             assert agent._warned_missing_forwarded_session_keys == set()
@@ -239,7 +240,7 @@ class TestForwardedHeaderTier:
                 "fallback header probe via mcp_ctx.request.headers must bind the str session key; "
                 f"observed: {tool.observed_session_keys!r}"
             )
-            assert cc_session_id not in agent._session_finalizers, (
+            assert cc_session_id not in agent._session_close_registrations, (
                 "tier-2 must not register a transport-tied finalizer"
             )
             assert agent._warned_missing_forwarded_session_keys == set()
@@ -270,8 +271,8 @@ class TestForwardedHeaderTier:
             # apply_ex bound a distinct session key for each X-Forwarded value
             assert tool.observed_session_keys == [cc_a, cc_b]
             # and neither is registered as a transport-tied finalizer
-            assert cc_a not in agent._session_finalizers
-            assert cc_b not in agent._session_finalizers
+            assert cc_a not in agent._session_close_registrations
+            assert cc_b not in agent._session_close_registrations
         finally:
             _PIPE_SESSION_ID_VAR.reset(token)
 
@@ -296,8 +297,11 @@ class TestLegacyIdFallbackTier:
         token = _reset_pipe_var()
         try:
             shared_session = _FakeSession()
+            connection = Connection.__new__(Connection)
+            connection.exit_stack = contextlib.AsyncExitStack()
+            shared_session._connection = connection  # type: ignore[attr-defined]
             ctx = _make_mcp_ctx(forwarded_header=None, session=shared_session)
-            expected_key = id(shared_session)
+            expected_key = id(connection)
 
             with caplog.at_level(logging.WARNING, logger="serena.agent"):
                 tool.apply_ex(mcp_ctx=ctx, log_call=False)
@@ -309,8 +313,8 @@ class TestLegacyIdFallbackTier:
                 f"expected id({shared_session!r})={expected_key} in warned-key set; "
                 f"got {agent._warned_missing_forwarded_session_keys!r}"
             )
-            assert expected_key in agent._session_finalizers, (
-                "the id() session_key must have a finalizer registered just like any other tier"
+            assert expected_key in agent._session_close_registrations, (
+                "the id() session_key must have its eviction registered on the connection's close"
             )
 
             # exactly ONE warning emitted across the three calls
@@ -331,19 +335,20 @@ class TestLegacyIdFallbackTier:
         self, agent: SerenaAgent, tool: _NoOpProbeTool
     ) -> None:
         """The mcp 2.2.0 SDK builds a session per request around the client's connection: the calls of one MCP session reach one
-        session key, the connection's, with one finalizer on the connection, and not a key per request.
+        session key, the connection's, with its eviction registered once on the connection's close, and not a key per request.
         """
         token = _reset_pipe_var()
         try:
             connection = Connection.__new__(Connection)
+            connection.exit_stack = contextlib.AsyncExitStack()
             sessions = [_FakeSession(), _FakeSession()]
             for session in sessions:
                 session._connection = connection  # type: ignore[attr-defined]
                 tool.apply_ex(mcp_ctx=_make_mcp_ctx(forwarded_header=None, session=session), log_call=False)
 
             assert tool.observed_session_keys == [id(connection), id(connection)]
-            assert id(connection) in agent._session_finalizers
-            assert not any(id(session) in agent._session_finalizers for session in sessions)
+            assert id(connection) in agent._session_close_registrations
+            assert not any(id(session) in agent._session_close_registrations for session in sessions)
         finally:
             _PIPE_SESSION_ID_VAR.reset(token)
 
@@ -378,11 +383,11 @@ class TestPipeSessionIdPrecedence:
             # neither the header value nor the id() ended up as a session_key:
             # the pipe value won, and the pipe tier does NOT register an mcp_ctx
             # finalizer (eviction is socket-disconnect driven for the pipe path).
-            assert header_value not in agent._session_finalizers, (
+            assert header_value not in agent._session_close_registrations, (
                 f"header value should be ignored when pipe var is set; "
-                f"got finalizers keyed at: {list(agent._session_finalizers.keys())!r}"
+                f"got finalizers keyed at: {sorted(map(str, agent._session_close_registrations))!r}"
             )
-            assert id(ctx.session) not in agent._session_finalizers, (
+            assert id(ctx.session) not in agent._session_close_registrations, (
                 "pipe tier must NOT fall through to id(mcp_ctx.session) finalizer registration"
             )
             # and no missing-header warning was emitted -- the pipe is valid tier 1, not legacy

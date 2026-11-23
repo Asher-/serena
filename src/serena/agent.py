@@ -13,7 +13,6 @@ import subprocess
 import sys
 import threading
 import time
-import weakref
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
@@ -94,6 +93,8 @@ from solidlsp.util.serial_executor import SerialExecutor
 from solidlsp.util.subprocess_util import terminate_process_tree_with_kill_fallback
 
 if TYPE_CHECKING:
+    from mcp.server.connection import Connection
+
     from serena.cursor import CursorManager
     from serena.gui_log_viewer import GuiLogViewer
 
@@ -985,12 +986,9 @@ class SerenaAgent:
         # fallback cursor manager for non-MCP callers (CLI, dashboard, scripts, tests) with no session in scope;
         # get_cursor_manager writes here when _SESSION_KEY_VAR is unset.
         self._legacy_cursor_manager: "CursorManager | None" = None
-        # weakref-based finalizers for evicting per-session entries when the MCP session object is GC'd.
-        # Without this, _active_projects_by_session and _cursor_managers_by_session accumulate entries for
-        # every session that ever connected (leak), and id() reuse can let a future session inherit stale
-        # state at the same memory address. Registration happens lazily on the first tool call from a
-        # given session in Tool.apply_ex; the finalizer drops both per-session dict entries on GC.
-        self._session_finalizers: dict[str | int, weakref.finalize] = {}
+        # the transport-keyed sessions whose eviction is registered on their connection's close (see
+        # _register_session_close), so that registration happens once per session
+        self._session_close_registrations: set[str | int] = set()
         # one-time warning tracker for sessions that arrive without an
         # X-Forwarded-Mcp-Session-Id header (legacy direct-stdio path).
         self._warned_missing_forwarded_session_keys: set[str | int] = set()
@@ -1607,39 +1605,29 @@ class SerenaAgent:
         if _ACTIVE_PROJECT_VAR.get(_UNSET) is not _UNSET or session_key is not None:
             _ACTIVE_PROJECT_VAR.set(project)
 
-    def _register_session_finalizer(self, mcp_session: object, session_key: str | int) -> None:
-        """Lazily register a GC finalizer that drops this session's per-session entries.
-
-        Called from ``Tool.apply_ex`` on every tool dispatch; the guard dict makes registration
-        exactly-once per session. When the MCP session object is garbage-collected (its
-        ``streamable-http`` task ends and the transport drops its references), the finalizer posts
-        the eviction of ``session_key`` (see :meth:`_evict_session_state`) to the session's owner
-        without waiting, since a collection may run on any thread, owner threads included.
-
-        Without this, per-session entries accumulate for every session that ever connected, and
-        ``id()`` reuse lets a future session land on a dead session's key and inherit its state.
-
-        :param mcp_session: the object whose lifetime gates eviction: the client's connection of ``mcp_ctx.session``, or
-            ``mcp_ctx.session`` itself where it has none.
-        :param session_key: the per-session dict key (``id(mcp_session)``).
+    def _register_session_close(self, connection: "Connection", session_key: str | int) -> None:
         """
-        if session_key in self._session_finalizers:
+        Registers, once per session, the eviction of a transport-keyed session's per-session entries at its connection's
+        close: the MCP SDK unwinds the connection's ``exit_stack`` when the connection closes, and the eviction of
+        ``session_key`` (see :meth:`_evict_session_state`) is posted to the session's owner from there, without waiting,
+        since the close runs on the transport's event loop. Called from ``Tool.apply_ex`` on every tool dispatch.
+
+        Without this, per-session entries accumulate for every session that ever connected, and ``id()`` reuse lets a
+        later session land on a closed session's key and inherit its state; the close precedes any such reuse.
+
+        :param connection: the client's connection of ``mcp_ctx.session``
+        :param session_key: the per-session dict key (``id(connection)``)
+        """
+        if session_key in self._session_close_registrations:
             return
 
         owner = self._session_owner(session_key)
 
         def register() -> None:
-            if session_key in self._session_finalizers:
+            if session_key in self._session_close_registrations:
                 return
-            try:
-                finalizer = weakref.finalize(mcp_session, owner.post, functools.partial(self._evict_session_state, session_key))
-            except TypeError as e:
-                # weakref.finalize requires the target to support weak references; mock sessions
-                # using plain ``object()`` don't. Skip silently — eviction will not fire, but
-                # without a real session lifecycle there is nothing to evict against either.
-                log.debug(f"Could not register session finalizer for key {session_key}: {e}")
-                return
-            self._session_finalizers[session_key] = finalizer
+            connection.exit_stack.callback(owner.post, functools.partial(self._evict_session_state, session_key))
+            self._session_close_registrations.add(session_key)
 
         owner.run(register)
 
@@ -2021,8 +2009,8 @@ class SerenaAgent:
         """
         Pop ``session_key`` out of every per-session map so its entries cannot leak.
 
-        Called by the per-session weakref finalizer registered in
-        :meth:`_register_session_finalizer` (tier-3) and by any explicit eviction
+        Called at the close of the session's connection, registered in
+        :meth:`_register_session_close` (tier-3), and by any explicit eviction
         path that hands us a session key directly. Idempotent. Stops the language
         servers of the session's project, off the calling thread, if no other
         session holds that project.
@@ -2042,7 +2030,7 @@ class SerenaAgent:
         if not keep_durable_record:
             self._explicit_project_root_store.discard(session_key)
         self._warned_missing_forwarded_session_keys.discard(session_key)
-        self._session_finalizers.pop(session_key, None)
+        self._session_close_registrations.discard(session_key)
         # tear down the session's per-session executor so its worker thread does not idle in
         # ``time.sleep(0.1)`` for the rest of the daemon's lifetime; pending tasks have their
         # futures cancelled so any blocked caller raises CancelledError instead of hanging.
@@ -3198,11 +3186,8 @@ class SerenaAgent:
         self._legacy_cursor_manager = None
         self._session_keys_by_project.clear()
         self._cursor_session_keys_by_project.clear()
-        # detach any live GC finalizers so they don't fire later as no-ops once the agent has been
-        # torn down. ``finalize.detach()`` cancels the registration; ``clear()`` then drops the dict.
-        while self._session_finalizers:
-            _, finalizer = self._session_finalizers.popitem()
-            finalizer.detach()
+        # a connection closing after this posts its eviction to its session's ended owner, which runs nothing
+        self._session_close_registrations.clear()
         # every session's owner ends with the agent, after the work submitted to it before, and so do the tool statistics'
         for session_key in list(self._session_owners):
             self._end_session_owner(session_key)

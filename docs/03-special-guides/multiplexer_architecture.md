@@ -189,7 +189,7 @@ rotated between sibling workers" failure mode reported when running
 parallel sub-agents through Serena.
 
 The eviction path itself (`_evict_session_state`, registered by
-`_register_session_finalizer` in `agent.py`) is correct; the missing piece
+`_register_session_close` in `agent.py`) is correct; the missing piece
 is a **stable per-client identifier** that survives transport churn and
 multiplexer fan-out. The intended fix is to introduce a per-client `pipe`
 layer (see the design plan tracked under

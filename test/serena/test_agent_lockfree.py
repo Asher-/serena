@@ -1,6 +1,6 @@
 """
 Tests of the per-session state :class:`SerenaAgent` keeps for concurrent sessions: the projects the sessions hold, the
-finalizers that evict a session once it is gone, and the task executors that run each session's tasks.
+evictions registered on a session's connection close, and the task executors that run each session's tasks.
 
 Each test starts its sessions together behind a barrier, so their calls into the agent interleave; gates and joins carry
 a timeout that only bounds how long a broken implementation can hang a test.
@@ -8,6 +8,8 @@ a timeout that only bounds how long a broken implementation can hang a test.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import contextvars
 import logging
 import threading
@@ -399,23 +401,29 @@ class TestReleaseDecisionAtScale:
 
 
 class _Session:
-    """a stand-in for an MCP client's connection, whose lifetime bounds the session's per-session state"""
+    """a stand-in for an MCP client's connection, whose close ends the session's per-session state"""
+
+    def __init__(self) -> None:
+        self.exit_stack = contextlib.AsyncExitStack()
+
+    def close(self) -> None:
+        """unwinds the connection's teardown, as the SDK's driver does when the connection closes"""
+        asyncio.run(self.exit_stack.aclose())
 
 
-class TestConcurrentFinalizerRegistration:
-    def test_a_session_registered_from_many_calls_at_once_is_evicted_once_it_is_gone(self, agent: SerenaAgent, work_dir: Path) -> None:
+class TestConcurrentSessionCloseRegistration:
+    def test_a_session_registered_from_many_calls_at_once_is_evicted_once_it_closes(self, agent: SerenaAgent, work_dir: Path) -> None:
         project = _project(agent, work_dir / "project")
         manager = project.language_server_manager
         assert isinstance(manager, MagicMock)
         session = _Session()
-        session_key = "session-finalized"
+        session_key = "session-closed"
         _run_concurrently(
-            [lambda session=session: agent._register_session_finalizer(session, session_key) for _ in range(_SESSION_COUNT)]  # type: ignore[misc]
+            [lambda session=session: agent._register_session_close(session, session_key) for _ in range(_SESSION_COUNT)]  # type: ignore[misc]
         )
         _bind(agent, session_key, project)
 
-        # the last reference to the session goes, which runs its finalizer at once
-        del session
+        session.close()
 
         assert manager.stopped.wait(_GATE_TIMEOUT)
         assert _in_session(session_key, agent.get_active_project) is None
@@ -428,12 +436,12 @@ class TestConcurrentFinalizerRegistration:
         assert isinstance(first_manager, MagicMock)
         sessions = [_Session() for _ in range(_SESSION_COUNT)]
         _run_concurrently(
-            [lambda index=index: agent._register_session_finalizer(sessions[index], f"session-{index}") for index in range(_SESSION_COUNT)]
+            [lambda index=index: agent._register_session_close(sessions[index], f"session-{index}") for index in range(_SESSION_COUNT)]  # type: ignore[misc]
         )
         _bind_all(agent, {f"session-{index}": project for index, project in enumerate(projects)})
 
-        # the first session goes away, which runs its finalizer at once; every other session keeps its project
-        del sessions[0]
+        # the first session closes; every other session keeps its project
+        sessions[0].close()
 
         assert first_manager.stopped.wait(_GATE_TIMEOUT)
         for index, project in enumerate(projects[1:], start=1):

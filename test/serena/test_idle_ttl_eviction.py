@@ -27,6 +27,8 @@ Fix (per plan://Serena:serena/decouple-tier-2-eviction-from-transport-add-idle-t
 These tests verify that every constraint above holds.
 """
 
+import asyncio
+import contextlib
 import gc
 import threading
 from collections.abc import Iterator
@@ -69,6 +71,13 @@ class _FakeSession:
 
     def __init__(self) -> None:
         self.client_params = None
+
+
+class _FakeConnection:
+    """Minimal stand-in for the client's ``Connection``: the per-connection teardown its close unwinds."""
+
+    def __init__(self) -> None:
+        self.exit_stack = contextlib.AsyncExitStack()
 
 
 class _CaseInsensitiveHeaders(dict[str, str]):
@@ -160,9 +169,9 @@ class TestTier2SurvivesTransportGC:
         run_on_session_owners(agent, lambda: agent._set_session_slot(cc_session_id, project))
 
         # tier 2 must NOT have registered an mcp_ctx finalizer.
-        assert cc_session_id not in agent._session_finalizers, (
+        assert cc_session_id not in agent._session_close_registrations, (
             "tier-2 must not register a weakref.finalize; "
-            f"finalizers present: {list(agent._session_finalizers.keys())!r}"
+            f"finalizers present: {sorted(map(str, agent._session_close_registrations))!r}"
         )
 
         # simulate the transport-level mcp_ctx.session being collected.
@@ -189,33 +198,29 @@ class TestTier2SurvivesTransportGC:
 # ---------------------------------------------------------------------------
 
 
-class TestTier3GCEvictionStillWorks:
+class TestTier3CloseEvictionStillWorks:
     """Tier-3 (id() fallback for direct-stdio without the multiplexer)
-    KEEPS the existing weakref.finalize on ``mcp_ctx.session``. The fix
+    KEEPS its eviction at the close of the client's connection. The fix
     is tier-aware -- only tier-2's eviction-coupling is removed.
     """
 
-    def test_tier_3_id_fallback_still_evicts_on_gc(
+    def test_tier_3_id_fallback_still_evicts_on_connection_close(
         self, agent: SerenaAgent
     ) -> None:
-        # build a tier-3-style key path: id(mcp_session) as the session_key
-        mcp_session = _FakeSession()
-        session_key = id(mcp_session)
+        # build a tier-3-style key path: id(connection) as the session_key
+        connection = _FakeConnection()
+        session_key = id(connection)
         run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, MagicMock()))
-        agent._register_session_finalizer(mcp_session, session_key)
-        assert session_key in agent._session_finalizers, (
-            "tier-3 must continue to register a weakref.finalize"
+        agent._register_session_close(connection, session_key)  # type: ignore[arg-type]
+        assert session_key in agent._session_close_registrations, (
+            "tier-3 must continue to register its eviction"
         )
 
-        # drop the only reference and force a collection. The finalizer
-        # fires synchronously inside ``gc.collect()`` once the target is
-        # unreachable, which evicts the per-session entries.
-        del mcp_session
-        gc.collect()
-        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
+        asyncio.run(connection.exit_stack.aclose())
+        run_on_session_owners(agent, lambda: None)  # the eviction the close posted
 
         assert session_key not in agent._active_projects_by_session, (
-            "tier-3 weakref.finalize must still evict on mcp_ctx.session GC; "
+            "tier-3 must still evict at the connection's close; "
             "removing this would regress the working direct-stdio path"
         )
 

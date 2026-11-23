@@ -50,7 +50,7 @@ def agent() -> SerenaAgent:
     no active project, the dashboard and GUI log window are disabled, and the
     default tool registry is loaded. Per-session state lives on the agent
     instance, so a fresh fixture per test keeps assertions about
-    ``_active_projects_by_session`` and ``_session_finalizers`` independent.
+    ``_active_projects_by_session`` and ``_session_close_registrations`` independent.
     """
     config = SerenaConfig(gui_log_window=False, web_dashboard=False)
     return SerenaAgent(serena_config=config)
@@ -252,9 +252,9 @@ class TestApplyExSessionKeyDerivation:
         ctx.run(_call)
 
         # neither id(mock_session) nor anything else should appear; the pipe path
-        # leaves _session_finalizers untouched
-        assert id(mock_session) not in agent._session_finalizers
-        assert agent._session_finalizers == {}
+        # leaves _session_close_registrations untouched
+        assert id(mock_session) not in agent._session_close_registrations
+        assert agent._session_close_registrations == set()
 
 
 class TestSerenaCatalogProvider:
@@ -866,10 +866,9 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
     """T7: pipe-keyed per-session state survives per-request streamable-http task teardowns.
 
     The legacy streamable-http path keys per-session entries on
-    ``id(mcp_ctx.session)`` (an ``int``) and registers a
-    ``weakref.finalize`` on that ``Session``; when the per-request task
-    ends and the ``Session`` is garbage-collected, the finalizer fires and
-    pops the int_key from
+    the ``id()`` of the client's ``Connection`` (an ``int``) and registers
+    its eviction on that ``Connection``'s close; when the connection
+    closes, the eviction pops the int_key from
     :attr:`SerenaAgent._active_projects_by_session` and
     :attr:`SerenaAgent._cursor_managers_by_session` via
     :meth:`SerenaAgent._evict_session_state`.
@@ -882,9 +881,9 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
     of streamable-http per-request task teardown:
 
     1. an explicit ``_evict_session_state(int_key)`` call (the immediate
-       eviction the legacy path triggers from its weakref.finalize);
-    2. real garbage collection via ``weakref.finalize`` on a
-       session-like object whose only reference is dropped;
+       eviction the legacy path triggers from its connection's close);
+    2. the close of a connection-like object the eviction is registered
+       on;
     3. concurrent multi-int-keyed evictions arriving from many
        overlapping streamable-http requests on the same daemon;
     4. arbitrary real-time elapsed since the pipe handshake -- no
@@ -925,43 +924,34 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         assert agent._active_projects_by_session[pipe_session_id] is pipe_proj
         assert agent._cursor_managers_by_session[pipe_session_id] is pipe_cursor
 
-    def test_pipe_keyed_entries_survive_weakref_finalize_driven_eviction(
+    def test_pipe_keyed_entries_survive_connection_close_driven_eviction(
         self, agent: SerenaAgent
     ) -> None:
-        # the realistic streamable-http GC path: register weakref.finalize on
-        # a session-like object, drop its only reference, force gc.collect();
-        # the finalizer fires _evict_session_state(int_key) and the pipe-keyed
-        # str entries must be untouched
+        # the realistic streamable-http path: register the eviction on a
+        # connection-like object and close it; the close posts
+        # _evict_session_state(int_key) and the pipe-keyed str entries must be
+        # untouched
 
-        # class-level reference (not bare object()) so weakref.finalize can
-        # register on it; bare object() instances do not support weakrefs
-        class _SessionLike:
-            pass
+        class _ConnectionLike:
+            def __init__(self) -> None:
+                self.exit_stack = contextlib.AsyncExitStack()
 
-        pipe_session_id = "pipe-uuid-survive-gc"
+        pipe_session_id = "pipe-uuid-survive-close"
         pipe_proj = _project_sentinel()
         pipe_cursor = _project_sentinel()
         run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
         run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
 
-        mock_session = _SessionLike()
-        int_key = id(mock_session)
+        connection = _ConnectionLike()
+        int_key = id(connection)
         run_on_session_owners(agent, lambda: agent._set_session_slot(int_key, _project_sentinel()))  # type: ignore[arg-type]
         run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(int_key, _project_sentinel()))  # type: ignore[arg-type]
-        agent._register_session_finalizer(mock_session, int_key)
+        agent._register_session_close(connection, int_key)  # type: ignore[arg-type]
 
-        # drop the only reference and force GC; CPython usually fires
-        # weakref.finalize synchronously when refcount hits zero, but
-        # platform / GC-edge cases may delay it slightly
-        del mock_session
-        gc.collect()
-        run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
-        for _ in range(50):
-            if int_key not in agent._active_projects_by_session:
-                break
-            time.sleep(0.01)
+        asyncio.run(connection.exit_stack.aclose())
+        run_on_session_owners(agent, lambda: None)  # the eviction the close posted
 
-        # the streamable-http int entry has been GC-evicted (positive control)
+        # the streamable-http int entry has been evicted at the close (positive control)
         assert int_key not in agent._active_projects_by_session
         assert int_key not in agent._cursor_managers_by_session
         # the pipe str entry survives -- identity preserved
