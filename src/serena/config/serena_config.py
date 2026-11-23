@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Self, TypeVar
 from uuid import uuid4
 
-import yaml
 from ruamel.yaml.comments import CommentedMap
 from sensai.util import logging
 from sensai.util.logging import LogTime
@@ -31,7 +30,6 @@ from serena.constants import (
     PROJECT_TEMPLATE_FILE,
     REPO_ROOT,
     SERENA_CONFIG_TEMPLATE_FILE,
-    SERENA_FILE_ENCODING,
     SERENA_MANAGED_DIR_NAME,
 )
 from serena.util.inspection import compute_language_server_support_composition
@@ -326,6 +324,11 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
 
     # internal fields which are not mapped to/from the configuration file (must start with "_")
     _local_override_keys: list[str] = field(default_factory=list)
+    _legacy_migration: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    """
+    for a configuration read from a legacy project configuration file, the migration of that file, which the first save
+    performs, given the path the save writes to; None otherwise
+    """
 
     # class-level members
     SERENA_PROJECT_FILE = "project.yml"
@@ -746,6 +749,12 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         log.info("Saving updated project configuration to %s", config_path)
 
         def write() -> None:
+            # a configuration read from a legacy project configuration file moves that file into place first
+            migration = self._legacy_migration
+            if migration is not None:
+                migration(config_path)
+                self._legacy_migration = None
+
             # get the current configuration as a dictionary
             cur_dict = self._to_yaml_dict()
 
@@ -891,9 +900,30 @@ class RegisteredProject(ToStringMixin):
         self._registered_project_yml_state: tuple | None = None
         # the registries holding this project, which index it by name
         self._registries: list["ProjectRegistry"] = []
+        self._owner: SerialExecutor | None = None
+        """the owner of this registration, started once the project is elected at its root; None before"""
 
     def _tostring_exclude_private(self) -> bool:
         return True
+
+    @property
+    def owner(self) -> SerialExecutor | None:
+        """
+        :return: the owner thread of this registration, which applies the changes of its root's registration one at a time,
+            so that no root waits on another's; None for a project never registered
+        """
+        return self._owner
+
+    def _elected(self) -> SerialExecutor:
+        """
+        Starts the owner of this registration, unless it has one. Called by the registry that elected the project at its
+        root, before anything else can reach the project through that registry.
+
+        :return: the owner
+        """
+        if self._owner is None:
+            self._owner = SerialExecutor(f"Registration[{self.project_name}]")
+        return self._owner
 
     @property
     def project_config(self) -> "ProjectConfig":
@@ -1051,10 +1081,11 @@ class RegisteredProject(ToStringMixin):
         if self._slot is not expected or expected.is_building:
             return False
         self._slot = replacement
-        previous_name = expected.project_config.project_name
-        if replacement.project_config.project_name != previous_name:
-            for registry in self._registries:
-                registry._reindex_name(self, previous_name)
+        owner = self._owner
+        if owner is not None and replacement.project_config.project_name != expected.project_config.project_name:
+            # reindexed on the registration's owner, after any unregistration submitted before it; the owner's work never
+            # waits on the serial worker, so the worker may wait on it
+            owner.run(lambda: [registry._reindex_name(self) for registry in list(self._registries)])
         return True
 
 
@@ -1110,6 +1141,8 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         # the key under which each resolved root was registered
         self._root_keys: dict[str, tuple[int, int] | str] = {}
         self._by_name: dict[str, dict[str, RegisteredProject]] = {}
+        # the name under which each resolved root is indexed in _by_name
+        self._names: dict[str, str] = {}
         # the registrations under way, by the key of their root
         self._claims: dict[tuple[int, int] | str, _RegistrationClaim] = {}
         for project in projects:
@@ -1154,19 +1187,47 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         finally:
             del self._claims[key]
 
-    def register(self, project: RegisteredProject) -> RegisteredProject:
+    def register(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> RegisteredProject:
         """
+        Elects the project at its root, then indexes it and persists its registration on the owner of the registration,
+        so that a change of one root never waits on another's.
+
         :param project: the project to register
+        :param persist: the persistence of the registration, applied on the registration's owner together with the indexing
+            if the project is elected
         :return: the project registered at the project's root: the given one, unless another was registered there before
         """
-        return _SerialWorker.run(lambda: self._register(project))
+        key = self._root_key(project.project_root)
+        registered = self._by_root.setdefault(key, project)
+        if registered is not project:
+            return registered
 
-    def unregister(self, project: RegisteredProject) -> bool:
+        def index() -> None:
+            self._index(project, key)
+            if persist is not None:
+                persist()
+
+        project._elected().run(index)
+        return project
+
+    def unregister(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> bool:
         """
         :param project: the project to unregister
+        :param persist: the persistence of the removal, applied on the registration's owner together with the unregistration
+            if the project was registered
         :return: whether the project was registered
         """
-        return _SerialWorker.run(lambda: self._unregister(project))
+        owner = project.owner
+        if owner is None:
+            return False
+
+        def unregister() -> bool:
+            unregistered = self._unregister(project)
+            if unregistered and persist is not None:
+                persist()
+            return unregistered
+
+        return owner.run(unregister)
 
     def find_by_root(self, root: str | Path) -> RegisteredProject | None:
         """
@@ -1225,40 +1286,57 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         return stat_result.st_dev, stat_result.st_ino
 
     def _register(self, project: RegisteredProject) -> RegisteredProject:
-        root = str(project.project_root)
+        """
+        Registers a project of the initial ones, before the registry is reachable by any other thread.
+        """
         key = self._root_key(project.project_root)
-        registered = self._by_root.get(key)
-        if registered is not None:
+        registered = self._by_root.setdefault(key, project)
+        if registered is not project:
             return registered
-        self._by_root[key] = project
-        self._root_keys[root] = key
-        self._by_name.setdefault(project.project_name, {})[root] = project
-        project._registries.append(self)
+        project._elected()
+        self._index(project, key)
         return project
 
+    def _index(self, project: RegisteredProject, key: tuple[int, int] | str) -> None:
+        """
+        Indexes an elected project by root and name; applied on the project's registration owner.
+        """
+        root = str(project.project_root)
+        self._root_keys[root] = key
+        self._names[root] = project.project_name
+        self._by_name.setdefault(project.project_name, {})[root] = project
+        project._registries.append(self)
+
     def _unregister(self, project: RegisteredProject) -> bool:
+        """
+        Unregisters a project; applied on the project's registration owner.
+        """
         root = str(project.project_root)
         key = self._root_keys.get(root)
         if key is None or self._by_root.get(key) is not project:
             return False
         del self._by_root[key]
         del self._root_keys[root]
-        self._unindex_name(project, project.project_name)
+        self._unindex_name(project)
         project._registries.remove(self)
         return True
 
-    def _unindex_name(self, project: RegisteredProject, name: str) -> None:
-        namesakes = self._by_name.get(name, {})
-        namesakes.pop(str(project.project_root), None)
-        if not namesakes:
-            self._by_name.pop(name, None)
+    def _unindex_name(self, project: RegisteredProject) -> None:
+        root = str(project.project_root)
+        name = self._names.pop(root, None)
+        if name is not None:
+            # the name's entry stays when it empties: another root's owner may be adding a namesake to it meanwhile
+            self._by_name.get(name, {}).pop(root, None)
 
-    def _reindex_name(self, project: RegisteredProject, previous_name: str) -> None:
+    def _reindex_name(self, project: RegisteredProject) -> None:
         """
-        Indexes the given project under its current name in place of the given previous one; applied by the serial worker.
+        Indexes the given project under its current name in place of the one it was indexed under; applied on the
+        project's registration owner.
         """
-        self._unindex_name(project, previous_name)
-        self._by_name.setdefault(project.project_name, {})[str(project.project_root)] = project
+        self._unindex_name(project)
+        root = str(project.project_root)
+        self._names[root] = project.project_name
+        self._by_name.setdefault(project.project_name, {})[root] = project
 
 
 @dataclass(kw_only=True)
@@ -1369,6 +1447,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     """
 
     # *** fields that are NOT mapped to/from the configuration file ***
+
+    _project_registrations: ProjectRegistrations | None = field(default=None, compare=False, repr=False)
+    """the registrations the configuration was loaded from, which index the spellings of its listed entries"""
 
     _config_file_path: str | None = None
     """
@@ -1497,6 +1578,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         if "projects" not in loaded_commented_yaml:
             raise SerenaConfigError("`projects` key not found in Serena configuration. Please update your `serena_config.yml` file.")
         registrations = ProjectRegistrations(home)
+        instance._project_registrations = registrations
         instance.projects = []
         for path in registrations.load(loaded_commented_yaml["projects"] or []):
             try:
@@ -1508,11 +1590,12 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                 log.warning(f"Project path {path} does not exist or no associated project configuration file found, skipping.")
                 continue
             if path.is_file():
-                path = cls._migrate_out_of_project_config_file(path)
-                if path is None:
+                legacy = cls._read_legacy_project_config_file(path, registrations)
+                if legacy is None:
                     continue
-                # the migration moved the file the list names, so the project's root is registered in its place
-                registrations.register(path)
+                path, legacy_project_config = legacy
+                instance.projects.append(RegisteredProject(project_root=str(path), project_config=legacy_project_config))
+                continue
             try:
                 project_config = ProjectConfig.load(path, serena_config=instance)  # instance is sufficiently populated
             except Exception as e:
@@ -1582,28 +1665,37 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             migrate(SavedSetting.READ_ONLY_MEMORY_PATTERNS, [*patterns, "global/.*"])
 
     @classmethod
-    def _migrate_out_of_project_config_file(cls, path: Path) -> Path | None:
+    def _read_legacy_project_config_file(
+        cls, path: Path, registrations: ProjectRegistrations
+    ) -> "tuple[Path, ProjectConfig] | None":
         """
-        Migrates a legacy project configuration file (which is a YAML file containing the project root) to the
-        in-project configuration file (project.yml) inside the project root directory.
+        Reads a legacy project configuration file (a YAML file naming the project root) where it is, writing nothing. The
+        configuration read moves the file to the project's configuration file and registers the root on its first save.
 
         :param path: the path to the legacy project configuration file
-        :return: the project root path if the migration was successful, None otherwise.
+        :param registrations: the registrations the root is added to on the first save
+        :return: the resolved project root and its configuration, or None if the file cannot be read
         """
-        log.info(f"Found legacy project configuration file {path}, migrating to in-project configuration.")
+        log.info(f"Found legacy project configuration file {path}; its first save moves it to the in-project configuration.")
         try:
-            with open(path, encoding=SERENA_FILE_ENCODING) as f:
-                project_config_data = yaml.safe_load(f)
-            if "project_name" not in project_config_data:
-                project_name = path.stem
-                with open(path, "a", encoding=SERENA_FILE_ENCODING) as f:
-                    f.write(f"\nproject_name: {project_name}")
-            project_root = project_config_data["project_root"]
-            shutil.move(str(path), ProjectConfig.default_project_yml_path(project_root))
-            return Path(project_root).resolve()
+            data, _ = ProjectConfig._load_yaml_dict(str(path))
+            if "project_name" not in data:
+                data["project_name"] = path.stem
+            project_root = Path(data["project_root"]).resolve()
+            project_config = ProjectConfig._from_dict(data, local_override_keys=[])
         except Exception as e:
-            log.error(f"Error migrating configuration file: {e}")
+            log.error(f"Error reading legacy project configuration file {path}: {e}")
             return None
+
+        def migrate(project_yml_path: str) -> None:
+            # registered before the move: a migration ended between the two still finds the legacy file next time, while
+            # the registered root has no configuration file yet and is skipped
+            registrations.register(project_root)
+            os.makedirs(os.path.dirname(project_yml_path), exist_ok=True)
+            shutil.move(str(path), project_yml_path)
+
+        project_config._legacy_migration = migrate
+        return project_root, project_config
 
     def set_builtin_language_backend(self, backend: BuiltinLanguageBackend) -> None:
         """
@@ -1695,14 +1787,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             in which case nothing is added
         """
 
-        def add() -> RegisteredProject:
-            registered = self.projects.register(registered_project)
-            registrations = self._registrations()
-            if registered is registered_project and registrations is not None:
-                registrations.register(registered.project_root)
-            return registered
-
-        return _SerialWorker.run(add)
+        registrations = self._registrations()
+        persist = None if registrations is None else lambda: registrations.register(registered_project.project_root)
+        return self.projects.register(registered_project, persist)
 
     def remove_registered_project(self, registered_project: RegisteredProject) -> None:
         """
@@ -1717,14 +1804,11 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
 
-        def remove() -> None:
-            self.projects.remove(registered_project)
-            registrations = self._registrations()
-            if registrations is not None:
-                registrations.unregister(registered_project.project_root)
-
-        # the registry and the file changed as one piece of the worker's work, so that both end with the same change
-        _SerialWorker.run(remove)
+        registrations = self._registrations()
+        persist = None if registrations is None else lambda: registrations.unregister(registered_project.project_root)
+        # the registry and the file changed as one piece of the registration owner's work, so both end with the same change
+        if not self.projects.unregister(registered_project, persist):
+            raise ValueError(f"{registered_project} is not registered")
 
     def add_project_from_path(self, project_root: Path | str, asynchronous_autogen: bool = False) -> "Project":
         """
@@ -1833,7 +1917,11 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         """
         :return: the registration files beside the configuration file, None for a configuration without a file
         """
-        return None if self.config_file_path is None else ProjectRegistrations(Path(self.config_file_path).parent)
+        if self.config_file_path is None:
+            return None
+        if self._project_registrations is None:
+            self._project_registrations = ProjectRegistrations(Path(self.config_file_path).parent)
+        return self._project_registrations
 
     @staticmethod
     def _resolve_serena_folder_location(template: str, placeholders: dict[str, str]) -> str:

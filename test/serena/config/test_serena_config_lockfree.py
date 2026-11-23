@@ -19,6 +19,7 @@ from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
+from solidlsp.ls_config import LanguageServerId
 from test.serena.test_project_instance_reload import _ManagerFactory, _Sessions
 
 _LOOKUPS = 100
@@ -26,6 +27,8 @@ _SMALL_REGISTRY = 1
 _LARGE_REGISTRY = 250
 _SAVING_THREADS = 5
 _REGISTERING_THREADS = 8
+_WAIT = 5.0
+"""the seconds a test waits on an event or a thread before failing; a bound on a hang, never the ordering under test"""
 
 
 def _new_project_root(directory: Path) -> Path:
@@ -186,3 +189,61 @@ def test_activations_of_one_new_path_made_at_the_same_time_both_succeed_with_one
     assert errors == []
     assert len(held) == 2 and held[0] is not None and held[0] is held[1]
     assert [str(project.project_root) for project in agent.serena_config.projects] == [str(root)]
+
+
+def _registered_project(directory: Path) -> RegisteredProject:
+    """:return: a project, not yet registered, at a new root in the directory"""
+    return RegisteredProject(str(_new_project_root(directory)), _project_config(directory.name))
+
+
+def _project_config(name: str) -> ProjectConfig:
+    return ProjectConfig(project_name=name, language_servers=[LanguageServerId.PYTHON])
+
+
+def test_a_registration_waits_on_no_other_roots_persistence(work_dir: Path) -> None:
+    registry = ProjectRegistry()
+    one, other = _registered_project(work_dir / "one"), _registered_project(work_dir / "other")
+    persisting, release = threading.Event(), threading.Event()
+
+    def persist() -> None:
+        persisting.set()
+        release.wait(_WAIT)
+
+    first = threading.Thread(target=registry.register, args=(one, persist))
+    first.start()
+    try:
+        assert persisting.wait(_WAIT)
+
+        # while the first root's registration is still persisting
+        assert registry.register(other) is other
+        assert registry.find_by_name("other") == [other]
+    finally:
+        release.set()
+        first.join(_WAIT)
+    assert registry.find_by_name("one") == [one]
+
+
+def test_a_root_registered_twice_elects_the_first_project_and_persists_once(work_dir: Path) -> None:
+    registry = ProjectRegistry()
+    first = _registered_project(work_dir / "root")
+    second = RegisteredProject(str(first.project_root), _project_config("root"))
+    persisted: list[RegisteredProject] = []
+
+    assert registry.register(first, lambda: persisted.append(first)) is first
+    assert registry.register(second, lambda: persisted.append(second)) is first
+
+    assert persisted == [first]
+    assert second.owner is None
+
+
+def test_a_removal_persists_on_the_registration_owner_and_a_second_removal_finds_nothing(work_dir: Path) -> None:
+    registry = ProjectRegistry()
+    project = _registered_project(work_dir / "root")
+    registry.register(project)
+    persisted_on: list[str] = []
+
+    assert registry.unregister(project, lambda: persisted_on.append(threading.current_thread().name))
+    assert not registry.unregister(project, lambda: persisted_on.append("again"))
+
+    assert persisted_on == ["Registration[root]"]
+    assert registry.find_by_name("root") == []

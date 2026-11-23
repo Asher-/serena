@@ -16,7 +16,13 @@ from typing import Any
 import pytest
 
 from serena.config import config_records
-from serena.config.serena_config import AgentInterface, SerenaConfig, SerenaPaths
+from serena.config.serena_config import (
+    AgentInterface,
+    ProjectConfig,
+    ProjectConfigAutoGenerationMode,
+    SerenaConfig,
+    SerenaPaths,
+)
 from serena.language_backend import BuiltinLanguageBackend
 from serena.util import file_lifecycle
 from serena.util.yaml import load_yaml, save_yaml
@@ -218,6 +224,110 @@ def test_a_configuration_without_the_agent_interface_key_has_the_value_the_remov
     assert config.agent_interface is AgentInterface.from_str(saved_by_backfill)
     assert config.determine_agent_interface() is AgentInterface.from_str(saved_by_backfill)
     assert not (home / "settings" / "agent_interface.yml").exists()
+
+
+def _legacy_project_file(home: Path, work_dir: Path) -> tuple[Path, Path]:
+    """:return: a project root and the legacy project configuration file, beside the configuration file, that names it"""
+    root = _project(work_dir, "legacy")
+    legacy = home / "legacy.yml"
+    legacy.write_text(f"project_root: {root}\nlanguages:\n- python\n")
+    return root, legacy
+
+
+def _files(*directories: Path) -> dict[Path, bytes]:
+    """:return: the contents of each file under the directories, except the saved settings, which a load may create"""
+    return {
+        path: path.read_bytes()
+        for directory in directories
+        for path in directory.rglob("*")
+        if path.is_file() and "settings" not in path.relative_to(directory).parts
+    }
+
+
+def test_a_load_reads_a_legacy_project_file_where_it_is_and_writes_nothing(home: Path, work_dir: Path) -> None:
+    root, legacy = _legacy_project_file(home, work_dir)
+    _configure(home, f"projects:\n- {legacy}\n")
+    before = _files(home, root)
+
+    config = SerenaConfig.from_config_file()
+
+    assert [(project.project_root, project.project_name) for project in config.projects] == [(root, "legacy")]
+    assert _files(home, root) == before
+
+
+def test_the_first_save_of_a_legacy_project_moves_its_file_and_registers_its_root(home: Path, work_dir: Path) -> None:
+    root, legacy = _legacy_project_file(home, work_dir)
+    _configure(home, f"projects:\n- {legacy}\n")
+    config = SerenaConfig.from_config_file()
+    project = config.projects[0].get_project_instance(config)
+
+    project.save_config()
+
+    assert not legacy.exists()
+    assert Path(project.path_to_project_yml()).is_file()
+    assert _registered() == {str(root)}
+
+
+def _listed_under_two_spellings(home: Path, work_dir: Path) -> tuple[Path, Path]:
+    """
+    :return: a registered project's root and a symlink to it, the configuration file listing the project under both
+    """
+    root = _project(work_dir, "spelled")
+    SerenaConfig.from_config_file().add_project_from_path(root)
+    link = work_dir / "link"
+    link.symlink_to(root)
+    _configure(home, f"projects:\n- {root}\n- {link}\n")
+    return root, link
+
+
+def _remove(config: SerenaConfig, root: Path) -> None:
+    project = config.projects.find_by_root(root)
+    assert project is not None
+    config.remove_registered_project(project)
+
+
+def test_a_removal_holds_for_every_spelling_the_configuration_file_lists(home: Path, work_dir: Path) -> None:
+    root, _link = _listed_under_two_spellings(home, work_dir)
+    config = SerenaConfig.from_config_file()
+
+    _remove(config, root)
+
+    assert _registered() == set()
+
+
+def test_a_removal_holds_for_a_listed_symlink_retargeted_after_it(home: Path, work_dir: Path) -> None:
+    root, link = _listed_under_two_spellings(home, work_dir)
+    config = SerenaConfig.from_config_file()
+    other = _project(work_dir, "other")
+    ProjectConfig.load(other, serena_config=config, autogen=ProjectConfigAutoGenerationMode.SYNCHRONOUS)
+
+    _remove(config, root)
+    link.unlink()
+    link.symlink_to(other)
+
+    assert _registered() == set()
+
+
+def test_a_removal_holds_for_a_listed_symlink_deleted_after_the_load_and_made_again(home: Path, work_dir: Path) -> None:
+    # an entry whose target is missing when the configuration is read has no identity to index, so the deletion
+    # follows the read (ruling G)
+    root, link = _listed_under_two_spellings(home, work_dir)
+    config = SerenaConfig.from_config_file()
+    link.unlink()
+
+    _remove(config, root)
+    link.symlink_to(root)
+
+    assert _registered() == set()
+
+
+def test_a_project_removed_under_a_listed_spelling_and_registered_again_is_registered(home: Path, work_dir: Path) -> None:
+    root, _link = _listed_under_two_spellings(home, work_dir)
+    _remove(SerenaConfig.from_config_file(), root)
+
+    SerenaConfig.from_config_file().add_project_from_path(root)
+
+    assert _registered() == {str(root)}
 
 
 def test_a_configuration_with_no_file_saves_nothing(home: Path, work_dir: Path) -> None:

@@ -83,11 +83,14 @@ class ProjectRegistrations:
     """
     The projects registered in one Serena home, each by a file in ``projects/`` named by the SHA-256 of its resolved root
     and holding that root. A removal is recorded by the file of that name with the suffix ``.removed``, which also removes
-    a root that the ``projects`` list of the configuration file names. The directory is read only as a configuration is
-    loaded.
+    a root that the ``projects`` list of the configuration file names. A removal also records, for each spelling under
+    which the list named the removed root when the configuration was loaded, the file named by the SHA-256 of that
+    spelling with the suffix ``.literal.removed``, which removes the list's entries of that spelling whatever they resolve
+    to, and no registration. The directory is read only as a configuration is loaded.
     """
 
     _REMOVED_SUFFIX = ".removed"
+    _LITERAL_REMOVED_SUFFIX = ".literal.removed"
     _NAME = re.compile(r"[0-9a-f]{64}")
 
     def __init__(self, home: Path) -> None:
@@ -95,6 +98,8 @@ class ProjectRegistrations:
         :param home: the Serena home directory
         """
         self._directory = home / "projects"
+        self._spellings: dict[tuple[int, int], set[str]] = {}
+        """the spellings of the listed entries read by :meth:`load`, by the (st_dev, st_ino) of the directory each names"""
 
     def register(self, root: Path) -> None:
         """
@@ -110,20 +115,30 @@ class ProjectRegistrations:
         """
         name = self._name(root)
         self._removal(name).create(str(root))
+        identity = self._identity(str(root))
+        for spelling in self._spellings.get(identity, set()) if identity is not None else set():
+            self._literal_removal(spelling).create(spelling)
         self._file(name).remove()
 
     def load(self, listed: Iterable[str]) -> list[Path]:
         """
-        Reads the registered projects, writing nothing.
+        Reads the registered projects, writing nothing, and indexes the spelling of each listed entry under the identity
+        of the directory it names; an entry naming nothing has no identity and is not indexed.
 
         :param listed: the roots the configuration file lists
         :return: the resolved roots registered or listed, less those removed: the listed ones first, in their order
         """
         names = sorted(os.listdir(self._directory)) if self._directory.is_dir() else []
+        removed_spellings = {name.removesuffix(self._LITERAL_REMOVED_SUFFIX) for name in names if name.endswith(self._LITERAL_REMOVED_SUFFIX)}
 
         # the candidates, by name, then the registered ones among them
         roots: dict[str, Path] = {}
         for listed_root in listed:
+            identity = self._identity(listed_root)
+            if identity is not None:
+                self._spellings.setdefault(identity, set()).add(listed_root)
+            if self._spelling_name(listed_root) in removed_spellings:
+                continue
             resolved = Path(listed_root).resolve()
             roots.setdefault(self._name(resolved), resolved)
         for name in names:
@@ -132,12 +147,35 @@ class ProjectRegistrations:
                 if text:
                     roots[name] = Path(text)
 
-        removed = {name.removesuffix(self._REMOVED_SUFFIX) for name in names if name.endswith(self._REMOVED_SUFFIX)}
+        removed = {
+            name.removesuffix(self._REMOVED_SUFFIX)
+            for name in names
+            if name.endswith(self._REMOVED_SUFFIX) and not name.endswith(self._LITERAL_REMOVED_SUFFIX)
+        }
         return [root for name, root in roots.items() if name not in removed]
+
+    @staticmethod
+    def _identity(path: str) -> tuple[int, int] | None:
+        """
+        :param path: a path as written
+        :return: the (st_dev, st_ino) of what it names, or None where it names nothing
+        """
+        try:
+            status = os.stat(path)
+        except OSError:
+            return None
+        return status.st_dev, status.st_ino
 
     @staticmethod
     def _name(root: Path) -> str:
         return hashlib.sha256(str(root).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _spelling_name(spelling: str) -> str:
+        return hashlib.sha256(spelling.encode("utf-8")).hexdigest()
+
+    def _literal_removal(self, spelling: str) -> _RecordFile:
+        return _RecordFile(self._directory / f"{self._spelling_name(spelling)}{self._LITERAL_REMOVED_SUFFIX}")
 
     def _file(self, name: str) -> _RecordFile:
         return _RecordFile(self._directory / name)
