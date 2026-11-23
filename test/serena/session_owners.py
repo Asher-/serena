@@ -18,7 +18,7 @@ def run_on_session_owners(agent: SerenaAgent, work: Callable[[], T]) -> T:
     :return: what the work returned, run on an owner thread once every session's owner has run what was submitted to it
         before this call
     """
-    for owner in agent._session_owners:
+    for owner in list(agent._session_owners.values()):
         owner.run(lambda: None)
     return agent._session_owner(None).run(work)
 

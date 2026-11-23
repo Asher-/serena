@@ -256,7 +256,10 @@ class TestConcurrentSessionsHoldTheirProjects:
         # the owner thread held behind a gate while the call's pin and the replacement's move queue on it in the order
         # under test, each thread starting only once the one before it has queued its work
         queued = {"pin": threading.Event(), "move": threading.Event()}
-        agent._session_owners = tuple(_QueuedRuns(owner, queued) for owner in agent._session_owners)
+        # the owners of every key the pin and the move run on, started before they are wrapped
+        for session_key in {"session-calling", mover, None}:
+            agent._session_owner(session_key)
+        agent._session_owners = {key: _QueuedRuns(owner, queued) for key, owner in agent._session_owners.items()}  # type: ignore[misc]
         gate = threading.Event()
         agent._session_owner("session-calling").post(lambda: gate.wait(_GATE_TIMEOUT))
         call_holds: list[_CallHold] = []
@@ -481,3 +484,45 @@ class TestConcurrentTaskExecutors:
         last_executed_task = agent.get_last_executed_task()
         assert last_executed_task is not None
         assert last_executed_task.name.endswith("task-of-session-last")
+
+
+def _owner_thread(agent: SerenaAgent, session_key: str | None) -> threading.Thread:
+    """:return: the thread of the session's owner, started by this call if the session had none"""
+    return agent._session_owner(session_key).run(threading.current_thread)
+
+
+class TestSessionOwners:
+    """
+    Each session has an owner of its own, so no session waits on another's work; it ends at the session's eviction or at
+    shutdown, and a later use of the key starts a new one.
+    """
+
+    def test_two_sessions_have_owners_of_their_own(self, agent: SerenaAgent) -> None:
+        assert _owner_thread(agent, "session-one") is not _owner_thread(agent, "session-other")
+        assert _owner_thread(agent, "session-one") is _owner_thread(agent, "session-one")
+
+    @pytest.mark.parametrize("evict", ["forwarded", "claude", "pipe"])
+    def test_a_sessions_owner_ends_at_its_eviction_and_a_later_use_starts_a_new_one(self, agent: SerenaAgent, evict: str) -> None:
+        key = {"forwarded": "forwarded-id", "claude": "session/claude-id", "pipe": "/a/project/root"}[evict]
+        # the key enters a per-session map, which the forwarded and Claude evictions search
+        agent._active_modes_by_session[key] = []
+        ended = _owner_thread(agent, key)
+
+        {
+            "forwarded": lambda: agent.evict_forwarded_session("forwarded-id"),
+            "claude": lambda: agent.evict_claude_session("claude-id"),
+            "pipe": lambda: agent.evict_pipe_session(key),
+        }[evict]()
+
+        ended.join(_GATE_TIMEOUT)
+        assert not ended.is_alive()
+        assert _owner_thread(agent, key) is not ended
+
+    def test_every_sessions_owner_ends_at_shutdown(self, agent: SerenaAgent) -> None:
+        owners = [_owner_thread(agent, key) for key in ("session-one", "session-other", None)]
+
+        agent.on_shutdown(timeout=0.1)
+
+        for owner in owners:
+            owner.join(_GATE_TIMEOUT)
+        assert not any(owner.is_alive() for owner in owners)

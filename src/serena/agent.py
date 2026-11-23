@@ -895,8 +895,6 @@ class _ShutdownOnDescriptorExhaustion(DescriptorExhaustion.Responder):
 
 
 class SerenaAgent:
-    _SESSION_OWNERS = 16
-    """the number of owner threads the sessions are keyed to"""
 
     def __init__(
         self,
@@ -956,12 +954,14 @@ class SerenaAgent:
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
-        # two levels of owner threads. A session's owner, to which its key is keyed, changes that session's slot, cursor
-        # manager, call holds, finalizer and task executor; the legacy slot has the owner of the key None. A project's
-        # holders owner (Project.holders_owner) changes who holds the project and decides on its release, so a session
-        # taking a project up cannot interleave with its release. A session's owner may wait on a project's, never the
-        # other way round, and none waits on another of its own level
-        self._session_owners = tuple(SerialExecutor(f"SerenaAgentSessionState[{i}]") for i in range(self._SESSION_OWNERS))
+        # two levels of owner threads. A session's owner, one per session key, changes that session's slot, cursor
+        # manager, call holds, finalizer and task executor; the legacy slot has the owner of the key None. A session's
+        # owner starts at the session's first use and ends at its eviction (evict_forwarded_session,
+        # evict_claude_session, evict_pipe_session) or at shutdown. A project's holders owner (Project.holders_owner)
+        # changes who holds the project and decides on its release, so a session taking a project up cannot interleave
+        # with its release. A session's owner may wait on a project's, never the other way round, and none waits on
+        # another of its own level
+        self._session_owners: dict[str | int | None, SerialExecutor] = {}
         # the hold of each tool call in flight, one entry per call (see _pin_session_project_for_call); a call holds the
         # project its hold is on like a session's slot does, so no release stops that project's servers under it
         self._projects_held_by_calls: dict[int, _CallHold] = {}
@@ -1643,9 +1643,29 @@ class SerenaAgent:
     def _session_owner(self, session_key: str | int | None) -> SerialExecutor:
         """
         :param session_key: the key of a session, or None for the callers outside any session
-        :return: the owner thread the session is keyed to
+        :return: the session's owner thread, started at the session's first use
         """
-        return self._session_owners[hash(session_key) % len(self._session_owners)]
+        owner = self._session_owners.get(session_key)
+        if owner is not None:
+            return owner
+
+        # of the callers starting the session's owner at the same time, one is elected and every other one's ends at once
+        candidate = SerialExecutor(f"SerenaAgentSessionState[{session_key}]")
+        owner = self._session_owners.setdefault(session_key, candidate)
+        if owner is not candidate:
+            candidate.retire()
+        return owner
+
+    def _end_session_owner(self, session_key: str | int | None) -> None:
+        """
+        Ends the owner of an ended session, once it has run the work submitted to it before; a later use of the key
+        starts a new one.
+
+        :param session_key: the key of the session
+        """
+        owner = self._session_owners.pop(session_key, None)
+        if owner is not None:
+            owner.retire()
 
     def _is_project_held(self, project: Project) -> bool:
         """
@@ -2051,6 +2071,7 @@ class SerenaAgent:
         evicted = [key for key in candidate_keys if isinstance(key, str) and (key == forwarded_session_id or key.startswith(prefix))]
         for key in evicted:
             self._evict_session_state(key, keep_durable_record=True)
+            self._end_session_owner(key)
         return evicted
 
     def evict_claude_session(self, claude_session_id: str) -> list[str]:
@@ -2079,6 +2100,7 @@ class SerenaAgent:
         evicted = [key for key in candidate_keys if isinstance(key, str) and carrying.fullmatch(key)]
         for key in evicted:
             self._evict_session_state(key, keep_durable_record=True)
+            self._end_session_owner(key)
         return evicted
 
     def _warn_missing_forwarded_session_id_once(self, session_key: str | int) -> None:
@@ -2138,6 +2160,7 @@ class SerenaAgent:
         if executor is not None:
             executor.shutdown()
         self._post_release_decision(evicted_project, session_id)
+        self._end_session_owner(session_id)
         log.debug(f"Evicted pipe session state for session_id={session_id}")
 
     @property
@@ -3175,6 +3198,9 @@ class SerenaAgent:
         while self._session_finalizers:
             _, finalizer = self._session_finalizers.popitem()
             finalizer.detach()
+        # every session's owner ends with the agent, after the work submitted to it before
+        for session_key in list(self._session_owners):
+            self._end_session_owner(session_key)
 
     def shutdown(self) -> None:
         """

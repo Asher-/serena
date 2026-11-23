@@ -53,7 +53,7 @@ def agent() -> SerenaAgent:
     a._cursor_managers_by_session = {}
     a._legacy_cursor_manager = None
     a._session_finalizers = {}
-    a._session_owners = (SerialExecutor("test"),)
+    a._session_owners = {}
     a._language_server_idle_stop = MagicMock()
     a._holds_by_project = {}
     a._session_keys_by_project = {}
