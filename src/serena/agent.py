@@ -1737,6 +1737,9 @@ class SerenaAgent:
         :param project: the project the slot holds from now on, or None to empty it
         :return: the project the slot held before, or None
         """
+        if project is not None:
+            # an instance of no registration may not be held: refused before the slot changes, so the slot stays as it was
+            project.holders_owner  # noqa: B018
         if project is None:
             previous = self._active_projects_by_session.pop(session_key, None)
         else:
@@ -1788,8 +1791,9 @@ class SerenaAgent:
         :param project: the project the slot holds from now on, or None to empty it
         """
         previous = self._legacy_active_project
-        self._legacy_active_project = project
+        # held before the slot changes, so a hold refused to an instance of no registration leaves the slot as it was
         self._hold(project)
+        self._legacy_active_project = project
         self._unhold(previous)
 
     def _set_session_cursor_manager(self, session_key: str | int, cursor_manager: "CursorManager | None") -> None:

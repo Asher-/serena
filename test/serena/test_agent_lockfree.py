@@ -565,3 +565,33 @@ class TestSessionOwners:
         for worker in workers:
             worker.join(_GATE_TIMEOUT)
         assert not any(worker.is_alive() for worker in workers)
+
+    def test_a_hold_refused_to_a_project_of_no_registration_leaves_the_slot_as_it_was_and_shutdown_ends_every_owner(
+        self, agent: SerenaAgent, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "unregistered"
+        root.mkdir()
+        project_config = ProjectConfig(project_name=root.name, language_servers=[])
+        unregistered = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
+        owner = _owner_thread(agent, "session-one")
+
+        with pytest.raises(RuntimeError, match="belongs to no registration"):
+            agent._session_owner("session-one").run(lambda: agent._set_session_slot("session-one", unregistered))
+
+        assert "session-one" not in agent._active_projects_by_session
+        agent.on_shutdown(timeout=0.1)
+        owner.join(_GATE_TIMEOUT)
+        assert not owner.is_alive()
+
+    def test_a_legacy_hold_refused_to_a_project_of_no_registration_leaves_the_legacy_slot_as_it_was(
+        self, agent: SerenaAgent, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "unregistered"
+        root.mkdir()
+        project_config = ProjectConfig(project_name=root.name, language_servers=[])
+        unregistered = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
+
+        with pytest.raises(RuntimeError, match="belongs to no registration"):
+            agent._session_owner(None).run(lambda: agent._set_legacy_slot(unregistered))
+
+        assert agent._legacy_active_project is None
