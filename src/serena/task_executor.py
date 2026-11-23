@@ -358,8 +358,8 @@ class TaskExecutor:
 
         Per-session :class:`TaskExecutor` instances are shut down explicitly when their
         owning session is evicted (so their worker thread does not wait out its keepalive
-        window). The daemon-wide executor on :class:`SerenaAgent` does not normally need to
-        be shut down — its worker is a daemon thread and dies on process exit.
+        window). Every executor of a :class:`SerenaAgent`, the daemon-wide one included, is shut down
+        at the agent's shutdown.
         """
         self._shutdown_requested.set()
 

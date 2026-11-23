@@ -27,6 +27,7 @@ from serena.config.serena_config import ProjectConfig, ProjectHolds, ProjectRegi
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
+from serena.task_executor import TaskExecutor
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.util.serial_executor import SerialExecutor
@@ -66,15 +67,15 @@ def _bind_all(agent: SerenaAgent, projects_by_session: dict[str, Project]) -> No
     run_on_session_owners(agent, lambda: [agent._set_session_slot(key, project) for key, project in projects_by_session.items()])
 
 
-_bare_project_owners: list[SerialExecutor] = []
-"""the holders owners of the project doubles the running test built, which end with the test"""
+_test_ends: list[Callable[[], None]] = []
+"""the ends of the owners the running test's projects and registries started, run with the test in reverse order"""
 
 
 @pytest.fixture(autouse=True)
-def _end_bare_project_owners() -> Iterator[None]:
+def _end_test_owners() -> Iterator[None]:
     yield
-    while _bare_project_owners:
-        _bare_project_owners.pop().retire()
+    while _test_ends:
+        _test_ends.pop()()
 
 
 def _bare_project(name: str) -> Project:
@@ -88,7 +89,7 @@ def _bare_project(name: str) -> Project:
     project.project_root = f"/nonexistent/{name}"
     project.language_server_manager = None
     project.holders_owner = SerialExecutor(f"Holders[{name}]")
-    _bare_project_owners.append(project.holders_owner)
+    _test_ends.append(project.holders_owner.retire)
     project.holds = ProjectHolds()
     return project
 
@@ -98,7 +99,7 @@ def _project(agent: SerenaAgent, root: Path) -> Project:
     :param agent: the agent whose configuration the project shares
     :param root: the project root, created here
     :return: a project over ``root`` holding a language-server manager double, whose ``stopped`` event is set when it is
-        stopped, so the project never starts a language server
+        stopped, so the project never starts a language server; the project and its registry end with the test
     """
     root.mkdir()
     project_config = ProjectConfig(
@@ -106,7 +107,10 @@ def _project(agent: SerenaAgent, root: Path) -> Project:
     )
     project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
     # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
-    ProjectRegistry().register(RegisteredProject.from_project_instance(project))
+    registry = ProjectRegistry()
+    registry.register(RegisteredProject.from_project_instance(project))
+    _test_ends.append(registry.close)
+    _test_ends.append(lambda: project.shutdown(timeout=0.1))
     manager = MagicMock(spec=LanguageServerManager)
     manager.stopped = threading.Event()
     manager.close.side_effect = lambda *args, **kwargs: manager.stopped.set()
@@ -550,3 +554,14 @@ class TestSessionOwners:
         for owner in owners:
             owner.join(_GATE_TIMEOUT)
         assert not any(owner.is_alive() for owner in owners)
+
+    def test_every_task_executor_ends_at_shutdown(self, agent: SerenaAgent) -> None:
+        session_executor = agent._session_owner("session-one").run(lambda: agent._task_executor_of_session("session-one"))
+        # each executor's queue worker; the tasks it takes up run on threads of their own
+        workers = [executor._workers[TaskExecutor._WORKER_KEY] for executor in (agent._task_executor, session_executor)]
+
+        agent.on_shutdown(timeout=0.1)
+
+        for worker in workers:
+            worker.join(_GATE_TIMEOUT)
+        assert not any(worker.is_alive() for worker in workers)

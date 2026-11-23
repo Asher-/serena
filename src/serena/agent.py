@@ -3307,6 +3307,11 @@ class SerenaAgent:
         # every session's owner ends with the agent, after the work submitted to it before, and so do the tool statistics'
         for session_key in list(self._session_owners):
             self._end_session_owner(session_key)
+        # the task executors end once nothing submits to them any more: the daemon-wide one and every session's, whose map
+        # no ended owner changes; a task still queued is cancelled, the running one finishes
+        for executor in [self._task_executor, *self._task_executors_by_session.values()]:
+            executor.shutdown()
+        self._task_executors_by_session.clear()
         self._tool_usage_stats.close()
         # a configuration the agent loaded itself ends with it, and so do its registrations' owners
         if self._owns_serena_config:
