@@ -13,6 +13,7 @@ import logging
 import math
 import threading
 import time
+import urllib.request
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from serena.config.serena_config import (
     RegisteredProject,
     SerenaConfig,
 )
+from serena.dashboard.dashboard_api import SerenaDashboardAPI
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
 from serena.project import Project, ReadinessWaitListener
@@ -426,8 +428,8 @@ class TestActivationMessageDoesNotWaitForLsInit:
     def switching_agent(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[_SwitchingAgent]:
         """
         An inactive agent, constructed during setup and shut down during teardown, with a registered project to
-        activate first and fifty further registered projects to switch to in turn, each starting its servers in the
-        background.
+        activate first and fifty further registered projects to switch to in turn, each of whose activations runs a
+        scripted manager construction, which starts no server, in the background.
         """
         _ScriptedManagerConstruction().install(monkeypatch)
         agent, first = self._build_agent()
@@ -567,6 +569,28 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
         assert project.get_language_server_manager_or_raise() is manager
         assert not signal.waiting.is_set()
 
+    def test_read_after_a_failed_construction_notifies_no_listener(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _ScriptedManagerConstruction(error=RuntimeError("synthetic config failure")).install(monkeypatch)
+        project = self._build_project()
+        with pytest.raises(RuntimeError):
+            project.create_language_server_manager()
+        signal = _ReadinessWaitSignal()
+        project.add_readiness_wait_listener(signal)
+
+        with pytest.raises(Exception, match="could not be constructed at all"):
+            project.get_language_server_manager_or_raise()
+        assert not signal.waiting.is_set()
+
+    def test_read_before_any_construction_notifies_no_listener(self) -> None:
+        project = self._build_project()
+        project.serena_config.tool_timeout = 0.1
+        signal = _ReadinessWaitSignal()
+        project.add_readiness_wait_listener(signal)
+
+        with pytest.raises(Exception, match="could not be constructed at all"):
+            project.get_language_server_manager_or_raise()
+        assert not signal.waiting.is_set()
+
 
 class TestLanguageServerStatus:
     """
@@ -641,6 +665,39 @@ class TestLanguageServerStatus:
 
         assert list(agent.get_configured_lsp_languages()) == [LanguageServerId.PYTHON]
         assert "Tool timeout must be at least 10 seconds" in str(agent.get_unavailable_lsp_languages().get(LanguageServerId.PYTHON, ""))
+
+    @pytest.fixture
+    def dashboard_port(self, agent_whose_manager_construction_fails: _InactiveAgent) -> Iterator[int]:
+        """
+        The port of a dashboard over the agent whose manager construction fails, serving during the test and shut
+        down during teardown.
+        """
+        dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
+        thread, port = dashboard.run_in_thread()
+        yield port
+        dashboard.shutdown()
+        thread.join(timeout=5.0)
+
+    def test_dashboard_status_route_reports_each_configured_language_with_the_construction_failure(
+        self, agent_whose_manager_construction_fails: _InactiveAgent, dashboard_port: int
+    ) -> None:
+        agent, project = agent_whose_manager_construction_fails.agent, agent_whose_manager_construction_fails.project
+
+        agent.activate_project_from_path_or_name(project.project_name)
+        with pytest.raises(Exception, match="could not be constructed at all"):
+            agent.get_active_project_or_raise().get_language_server_manager_or_raise()
+        with urllib.request.urlopen(f"http://127.0.0.1:{dashboard_port}/get_language_server_status", timeout=5.0) as response:
+            payload = json.loads(response.read())
+
+        python = LanguageServerId.PYTHON.get_key()
+        assert payload["configured"] == [python]
+        assert payload["active"] == []
+        assert "Tool timeout must be at least 10 seconds" in payload["unavailable"].get(python, "")
+
+    def test_shutdown_of_a_dashboard_never_started_returns(self, agent_whose_manager_construction_fails: _InactiveAgent) -> None:
+        dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
+
+        dashboard.shutdown()
 
     def test_status_without_an_active_project_is_empty(self) -> None:
         config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)

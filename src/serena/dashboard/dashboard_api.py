@@ -14,6 +14,7 @@ from flask import Flask, Response, redirect, request, send_from_directory
 from pydantic import BaseModel
 from sensai.util import logging
 from sensai.util.pickle import dump_pickle
+from werkzeug.serving import BaseWSGIServer, make_server
 
 from serena.analytics import ToolUsageStats
 from serena.config.serena_config import SerenaConfig, SerenaPaths
@@ -234,6 +235,8 @@ class SerenaDashboardAPI:
         if trusted_hosts:
             self._app.config["TRUSTED_HOSTS"] = trusted_hosts
         self._tool_usage_stats = tool_usage_stats
+        # the server started by run_in_thread, if any
+        self._server: BaseWSGIServer | None = None
         self._loaded_news: dict[str, str] = {}
         self._news_ready = threading.Event()
         self._setup_routes()
@@ -891,8 +894,22 @@ class SerenaDashboardAPI:
         return port
 
     def run_in_thread(self) -> tuple[threading.Thread, int]:
+        """
+        Starts the dashboard on the first free port, serving on a new thread until :meth:`shutdown`.
+
+        :return: the serving thread and the port, which accepts connections once this method has returned
+        """
         port = self._find_first_free_port(self.BASE_PORT, self._host)
         log.info("Starting dashboard (listen_address=%s, port=%d)", self._host, port)
-        thread = threading.Thread(target=lambda: self.run(port=port), daemon=True)
+        self._server = make_server(self._host, port, self._app, threaded=True)
+        thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         thread.start()
         return thread, port
+
+    def shutdown(self) -> None:
+        """
+        Stops the dashboard started by :meth:`run_in_thread` and releases its port; its serving thread then ends.
+        """
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
