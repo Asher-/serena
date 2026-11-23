@@ -1,0 +1,69 @@
+"""
+The end of a project instance's owner of its language server manager work (decision://serena/lock_removal/owner_end_events,
+item 5): it ends at the instance's shutdown, or when the instance replacing it drops it once its language servers have
+stopped; never at a removal and never by collection.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from pathlib import Path
+
+from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.language_backend import BuiltinLanguageBackend
+from serena.project import Project
+from solidlsp.ls_config import LanguageServerId
+
+_BOUND = 1.0
+"""the seconds within which every wait in these tests ends"""
+
+
+def _project(root: Path, replaced_project: Project | None = None) -> Project:
+    root.mkdir(exist_ok=True)
+    project_config = ProjectConfig(
+        project_name=root.name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
+    )
+    serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
+    return Project(project_root=str(root), project_config=project_config, serena_config=serena_config, replaced_project=replaced_project)
+
+
+def _owner_thread(project: Project) -> threading.Thread:
+    """:return: the thread of the project's owner of its language server manager work, whose end is under test"""
+    return project.serialize_language_server_manager_work(threading.current_thread)
+
+
+def test_the_work_owner_ends_at_the_projects_shutdown(tmp_path: Path) -> None:
+    project = _project(tmp_path / "p")
+    owner = _owner_thread(project)
+
+    project.shutdown(timeout=0.1)
+
+    owner.join(_BOUND)
+    assert not owner.is_alive()
+
+
+def test_a_replaced_instances_work_owner_ends_when_its_replacement_drops_it_and_the_replacement_keeps_its_own(
+    tmp_path: Path,
+) -> None:
+    replaced = _project(tmp_path / "p")
+    replaced_owner = _owner_thread(replaced)
+    replacement = _project(tmp_path / "p", replaced_project=replaced)
+    replaced.mark_language_servers_stopped()
+
+    replacement.wait_for_replaced_project()
+
+    replaced_owner.join(_BOUND)
+    assert not replaced_owner.is_alive()
+    assert replacement.serialize_language_server_manager_work(lambda: "ran") == "ran"
+
+
+def test_an_unheld_instance_whose_servers_stopped_keeps_its_work_owner(tmp_path: Path) -> None:
+    # a project nothing holds any longer stops its servers, and a later session takes it up again on the same instance
+    project = _project(tmp_path / "p")
+    owner = _owner_thread(project)
+
+    project.mark_language_servers_stopped()
+
+    assert owner.is_alive()
+    assert project.serialize_language_server_manager_work(lambda: "ran") == "ran"

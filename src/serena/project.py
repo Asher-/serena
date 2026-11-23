@@ -980,9 +980,11 @@ class Project(ToStringMixin):
             log.info(f"Waiting for the language servers of the replaced instance of {self.project_root} to stop ...")
 
             # the replaced instances, back to the last one that started language servers; each stops its own, and one
-            # still waiting for the instance it replaces never started any
+            # still waiting for the instance it replaces never started any. Each is dropped once its servers have
+            # stopped, and its owner of language server manager work ends with it
             while replaced_project is not None:
                 replaced_project._language_servers_stopped.wait()
+                replaced_project._language_server_manager_work.retire()
                 replaced_project = replaced_project._replaced_project
 
             self._replaced_project = None
@@ -1167,3 +1169,5 @@ class Project(ToStringMixin):
             self.language_server_manager = None
         # trigger additional backend-specific shutdown
         self.language_backend.shutdown_active_project(self, timeout=timeout)
+        # the owner of the language server manager work ends with the instance, after the work submitted before
+        self._language_server_manager_work.retire()
