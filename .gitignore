@@ -266,6 +266,11 @@ tmp/
 /src/solidlsp/structural/backends/go_bridge/serena-go-bridge
 /src/solidlsp/structural/backends/go_bridge/.build.lock
 
+# Structural bridge publication: the claim, its holders' signals and the ready marker beside each built product
+/src/solidlsp/structural/backends/*_bridge/.*.build
+/src/solidlsp/structural/backends/*_bridge/.*.build.*.held
+/src/solidlsp/structural/backends/*_bridge/.*.ready
+
 # OCaml
 /test/resources/repos/ocaml/test_repo/_build
 

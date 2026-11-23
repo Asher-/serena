@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
-from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
+from solidlsp.structural.bridge_build import PackageBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -423,7 +423,7 @@ def _bridge_entry_path() -> Path:
 def _install_dependencies_if_needed() -> None:
     """Install node_modules the first time the bridge is used."""
     command = ["npm", "install", "--omit=dev", "--no-audit", "--no-fund"]
-    builder = PackageCopyBuilder("typescript", _BRIDGE_PACKAGE_DIR, Path("node_modules"), command, frozenset({"node_modules"}))
+    builder = PackageBuilder("typescript", _BRIDGE_PACKAGE_DIR, command)
     PublishedArtifact(_BRIDGE_NODE_MODULES, builder).ensure()
 
 

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
-from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
+from solidlsp.structural.bridge_build import PackageBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -427,9 +427,7 @@ def _bridge_binary_path() -> Path:
 
 def _build_bridge_if_needed() -> Path:
     """Build the Swift bridge if its binary is absent; return the path."""
-    builder = PackageCopyBuilder(
-        "swift", _BRIDGE_PACKAGE_DIR, _BRIDGE_BINARY_RELATIVE, ["swift", "build", "-c", "release"], frozenset({".build"})
-    )
+    builder = PackageBuilder("swift", _BRIDGE_PACKAGE_DIR, ["swift", "build", "-c", "release"])
     return PublishedArtifact(_bridge_binary_path(), builder).ensure()
 
 

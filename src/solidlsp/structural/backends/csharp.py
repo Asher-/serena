@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
-from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
+from solidlsp.structural.bridge_build import PackageBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -437,7 +437,7 @@ def _build_bridge_if_needed() -> Path:
     dll is published with the build output directory holding it, which it needs to run.
     """
     command = [_dotnet_binary(), "build", "--configuration", "Release", "--nologo"]
-    builder = PackageCopyBuilder("csharp", _BRIDGE_PACKAGE_DIR, _BRIDGE_DLL_RELATIVE.parent, command, frozenset({"bin", "obj"}))
+    builder = PackageBuilder("csharp", _BRIDGE_PACKAGE_DIR, command)
     dll = _bridge_dll_path()
     PublishedArtifact(dll.parent, builder).ensure()
     return dll

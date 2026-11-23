@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
-from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
+from solidlsp.structural.bridge_build import PackageBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -401,7 +401,7 @@ def _build_bridge_if_needed() -> Path:
 
     ``mvn package`` resolves the dependencies (javaparser-core, gson) via Maven Central.
     """
-    builder = PackageCopyBuilder("java", _BRIDGE_PACKAGE_DIR, _BRIDGE_JAR_RELATIVE, ["mvn", "-q", "-B", "package"], frozenset({"target"}))
+    builder = PackageBuilder("java", _BRIDGE_PACKAGE_DIR, ["mvn", "-q", "-B", "package"])
     return PublishedArtifact(_bridge_jar_path(), builder).ensure()
 
 

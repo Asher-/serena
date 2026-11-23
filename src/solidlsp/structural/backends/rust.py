@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.structural.base import StructuralLanguage
-from solidlsp.structural.bridge_build import PackageCopyBuilder, PublishedArtifact
+from solidlsp.structural.bridge_build import PackageBuilder, PublishedArtifact
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.structural.errors import (
     DeclarationError,
@@ -389,9 +389,7 @@ def _build_bridge_if_needed() -> Path:
 
     ``cargo build --release`` resolves the dependencies (``syn``, ``proc-macro2``, ``serde_json``) via crates.io.
     """
-    builder = PackageCopyBuilder(
-        "rust", _BRIDGE_PACKAGE_DIR, _BRIDGE_BINARY_RELATIVE, ["cargo", "build", "--release"], frozenset({"target"})
-    )
+    builder = PackageBuilder("rust", _BRIDGE_PACKAGE_DIR, ["cargo", "build", "--release"])
     return PublishedArtifact(_bridge_binary_path(), builder).ensure()
 
 

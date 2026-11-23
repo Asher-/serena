@@ -29,13 +29,11 @@ class _CountingBuilder(ArtifactBuilder):
         self._identity = identity
         self._directory = directory
 
-    def build(self, staging: Path) -> Path:
+    def build(self, path: Path) -> None:
         self._builds.append(self._identity)
-        product = staging / "product"
-        content_file = product / "content" if self._directory else product
+        content_file = path / "content" if self._directory else path
         content_file.parent.mkdir(parents=True, exist_ok=True)
         content_file.write_text(f"build {self._identity}\n")
-        return product
 
 
 @pytest.mark.parametrize("directory", [False, True], ids=["file", "directory"])
@@ -58,13 +56,22 @@ def test_concurrent_first_uses_in_one_process_run_one_build_and_all_get_its_prod
 
 def test_a_use_finding_the_product_published_uses_it_without_building(tmp_path: Path) -> None:
     published = tmp_path / "product"
-    published.write_text("published\n")
+    PublishedArtifact(published, _CountingBuilder([], 0, directory=False)).ensure()
 
     class _UnexpectedBuilder(ArtifactBuilder):
-        def build(self, staging: Path) -> Path:
+        def build(self, path: Path) -> None:
             raise AssertionError("built although the product was published")
 
-    assert PublishedArtifact(published, _UnexpectedBuilder()).ensure().read_text() == "published\n"
+    assert PublishedArtifact(published, _UnexpectedBuilder()).ensure().read_text() == "build 0\n"
+
+
+def test_a_product_left_by_a_build_that_did_not_complete_is_built_again(tmp_path: Path) -> None:
+    published = tmp_path / "product"
+    published.write_text("partial\n")
+    builds: list[int] = []
+
+    assert PublishedArtifact(published, _CountingBuilder(builds, 1, directory=False)).ensure().read_text() == "build 1\n"
+    assert builds == [1]
 
 
 class _HeldBuilder(ArtifactBuilder):
@@ -74,12 +81,10 @@ class _HeldBuilder(ArtifactBuilder):
         self._started = started
         self._release = release
 
-    def build(self, staging: Path) -> Path:
+    def build(self, path: Path) -> None:
         os.write(self._started, f"{os.getpid()}\n".encode())
         os.read(self._release, 1)
-        product = staging / "product"
-        product.write_text(f"build {os.getpid()}\n")
-        return product
+        path.write_text(f"build {os.getpid()}\n")
 
 
 class _ColdStart:

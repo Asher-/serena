@@ -279,14 +279,13 @@ def _bridge_binary_path() -> Path:
 
 
 class _GoBuilder(ToolchainBuilder):
-    """``go build`` of the Go bridge, run in its package directory and writing the binary into the private staging directory."""
+    """``go build`` of the Go bridge, run in its package directory and writing the binary at the published path."""
 
     def __init__(self) -> None:
         super().__init__("go")
 
-    def build(self, staging: Path) -> Path:
-        binary = staging / _BRIDGE_BINARY_RELATIVE.name
-        return self._run(["go", "build", "-o", str(binary), "."], _BRIDGE_PACKAGE_DIR, binary)
+    def build(self, path: Path) -> None:
+        self._run(["go", "build", "-o", str(path), "."], _BRIDGE_PACKAGE_DIR, path)
 
 
 def _build_bridge_if_needed() -> Path:
