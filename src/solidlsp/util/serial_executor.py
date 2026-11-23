@@ -6,7 +6,6 @@ import contextvars
 import logging
 import queue
 import threading
-import weakref
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -24,8 +23,9 @@ class SerialExecutor:
     A single owner thread that runs submitted work one piece at a time, in submission order. Work submitted from the
     owner thread itself runs at once, so a piece of work may submit further work without waiting on itself. A piece of
     work whose end lies on another thread holds back the work submitted after it until that thread resumes the executor
-    (see :meth:`hold`), so the owner thread never waits on it. The owner thread ends once the executor is retired (see
-    :meth:`retire`) or garbage-collected; work submitted after that fails at once with :class:`SerialExecutor.Ended`.
+    (see :meth:`hold`), so the owner thread never waits on it. The owner thread ends only once the executor is retired
+    (see :meth:`retire`), never by collection, so every owner retires it at its own end; work submitted after that fails
+    at once with :class:`SerialExecutor.Ended`.
     """
 
     class Ended(RuntimeError):
@@ -84,7 +84,6 @@ class SerialExecutor:
         self._exit = SerialExecutor._Exit()
         self._thread = threading.Thread(target=self._serve, args=(self._queue, self._holding, self._exit), name=name, daemon=True)
         self._thread.start()
-        weakref.finalize(self, self._queue.put, None)
 
     def is_owner_thread(self) -> bool:
         """

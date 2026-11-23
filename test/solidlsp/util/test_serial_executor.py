@@ -287,3 +287,20 @@ class TestSlotChanges:
         assert all(pair[0].split(":")[1] == pair[1].split(":")[1] and pair[0].startswith("started") for pair in pairs)
         assert len(trace) == 2 * callers
         assert not owner.result(_WAIT).is_alive()
+
+
+def test_an_executor_nothing_references_ends_only_at_its_retire() -> None:
+    # owner_end_events: collection is no end event (considered-harmful://global/maintenance/collection)
+    import gc
+
+    executor = SerialExecutor("unreferenced")
+    owner = executor.run(threading.current_thread)
+    work_queue = executor._queue  # the retire's own channel, kept to end the thread after the check
+
+    del executor
+    gc.collect()
+
+    assert owner.is_alive()
+    work_queue.put(None)
+    owner.join(1.0)
+    assert not owner.is_alive()
