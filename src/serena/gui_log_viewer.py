@@ -55,6 +55,7 @@ class GuiLogViewer:
         self.width = width
         self.height = height
         self.message_queue = queue.Queue()
+        self._dashboard_url_queue: queue.Queue[str] = queue.Queue()
         self.running = False
         self.log_thread = None
         self.menubar: tk.Menu | None = None
@@ -101,6 +102,15 @@ class GuiLogViewer:
 
         """
         self.tool_names = tool_names
+
+    def post_dashboard_url(self, url: str) -> None:
+        """
+        Hands the dashboard URL to the viewer from any thread.
+        The viewer's own thread adds the dashboard menu for it.
+
+        :param url: the URL at which the dashboard is served
+        """
+        self._dashboard_url_queue.put(url)
 
     def set_dashboard_url(self, url: str) -> None:
         def copy_url():
@@ -149,6 +159,10 @@ class GuiLogViewer:
     def _process_queue(self):
         """Process messages from the queue and update the text widget."""
         try:
+            # dashboard URLs posted from other threads
+            while not self._dashboard_url_queue.empty():
+                self.set_dashboard_url(self._dashboard_url_queue.get_nowait())
+
             while not self.message_queue.empty():
                 message = self.message_queue.get_nowait()
 

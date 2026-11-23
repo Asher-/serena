@@ -28,7 +28,7 @@ from serena.config.serena_config import (
     RegisteredProject,
     SerenaConfig,
 )
-from serena.dashboard.dashboard_api import SerenaDashboardAPI
+from serena.dashboard.dashboard_api import DashboardServingListener, SerenaDashboardAPI
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
 from serena.project import Project, ReadinessWaitListener
@@ -317,6 +317,26 @@ class _ScriptedManagerConstruction:
         if self._error is not None:
             raise self._error
         return self._manager
+
+
+class _DashboardServingSignal(DashboardServingListener):
+    """
+    A dashboard serving listener that records the outcome of the bind and sets :attr:`served` or :attr:`failed`.
+    """
+
+    def __init__(self) -> None:
+        self.served = threading.Event()
+        self.failed = threading.Event()
+        self.port: int | None = None
+        self.error: Exception | None = None
+
+    def on_serving(self, port: int) -> None:
+        self.port = port
+        self.served.set()
+
+    def on_failed(self, error: Exception) -> None:
+        self.error = error
+        self.failed.set()
 
 
 class _ReadinessWaitSignal(ReadinessWaitListener):
@@ -673,9 +693,12 @@ class TestLanguageServerStatus:
         down during teardown.
         """
         dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
-        thread, port = dashboard.run_in_thread()
-        assert dashboard.wait_until_serving(timeout=5.0), "the dashboard was not bound"
-        yield port
+        serving = _DashboardServingSignal()
+        thread = dashboard.run_in_thread(serving)
+        assert serving.served.wait(timeout=5.0), f"the dashboard was not bound: {serving.error}"
+        assert serving.port is not None
+        assert dashboard.wait_until_serving(timeout=0.0)
+        yield serving.port
         dashboard.shutdown()
         thread.join(timeout=5.0)
 
@@ -704,6 +727,22 @@ class TestLanguageServerStatus:
         dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
 
         assert not dashboard.wait_until_serving(timeout=0.0)
+
+    def test_a_dashboard_whose_bind_fails_reports_the_failure_and_does_not_serve(
+        self, agent_whose_manager_construction_fails: _InactiveAgent
+    ) -> None:
+        # 203.0.113.1 (TEST-NET-3) is assigned to no local interface, so every bind to it fails
+        dashboard = SerenaDashboardAPI(
+            memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent, host="203.0.113.1"
+        )
+        serving = _DashboardServingSignal()
+
+        dashboard.run_in_thread(serving)
+
+        assert serving.failed.wait(timeout=5.0), "the failed bind was not reported"
+        assert not serving.served.is_set()
+        assert not dashboard.wait_until_serving(timeout=0.0)
+        dashboard.shutdown()
 
     def test_status_without_an_active_project_is_empty(self) -> None:
         config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
@@ -758,3 +797,67 @@ class TestLanguageServerStatus:
         unavailable = project.get_unavailable_languages()
 
         assert {language: str(cause) for language, cause in unavailable.items()} == {LanguageServerId.SCALA: "metals crashed"}
+
+
+class TestAgentDashboard:
+    """
+    The web dashboard a real agent starts on construction, as observed through the agent's dashboard URL and its log.
+    """
+
+    _DEADLINE_SECONDS = 5.0
+
+    @staticmethod
+    def _agent(listen_address: str) -> SerenaAgent:
+        """
+        :param listen_address: the address the agent's dashboard is to listen on
+        :return: an agent with no project and no GUI log window, whose dashboard opens nothing on launch
+        """
+        config = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=True,
+            web_dashboard_open_on_launch=False,
+            web_dashboard_interface="browser",
+            web_dashboard_listen_address=listen_address,
+            log_level=logging.ERROR,
+            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+        )
+        return SerenaAgent(project=None, serena_config=config)
+
+    def test_an_agent_whose_dashboard_binds_reports_a_url_that_is_served(self) -> None:
+        agent = self._agent("127.0.0.1")
+        try:
+            # the URL is reported once the serving thread has bound the port
+            deadline = time.monotonic() + self._DEADLINE_SECONDS
+            while (url := agent.get_dashboard_url()) is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert url is not None, "the agent reported no dashboard URL"
+
+            with urllib.request.urlopen(url, timeout=self._DEADLINE_SECONDS) as response:
+                assert response.status == 200
+        finally:
+            agent.on_shutdown(timeout=5)
+
+    def test_an_agent_whose_dashboard_cannot_bind_logs_the_failure_and_reports_no_url(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.ERROR):
+            # 203.0.113.1 (TEST-NET-3) is assigned to no local interface, so every bind to it fails
+            agent = self._agent("203.0.113.1")
+            try:
+                # the failure is logged once the serving thread's bind attempt has ended
+                deadline = time.monotonic() + self._DEADLINE_SECONDS
+                while not self._dashboard_failure_logged(caplog) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert self._dashboard_failure_logged(caplog), "the failed bind was not logged"
+
+                assert agent.get_dashboard_url() is None
+            finally:
+                agent.on_shutdown(timeout=5)
+
+    @staticmethod
+    def _dashboard_failure_logged(caplog: pytest.LogCaptureFixture) -> bool:
+        """
+        :param caplog: the captured log
+        :return: whether an error record says the web dashboard could not be started
+        """
+        return any(
+            record.levelno == logging.ERROR and "web dashboard could not be started" in record.getMessage() for record in caplog.records
+        )

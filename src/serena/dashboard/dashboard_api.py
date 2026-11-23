@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import errno
 import json
 import os
 import pickle
@@ -7,6 +8,7 @@ import socket
 import threading
 import urllib.error
 import urllib.request
+from abc import ABC, abstractmethod
 from html import escape
 from typing import TYPE_CHECKING, Any, Self
 
@@ -211,6 +213,29 @@ class ReadNews:
         """
         self._read_ids.add(identifier)
         self._save()
+
+
+class DashboardServingListener(ABC):
+    """
+    A listener for the outcome of binding the server of a dashboard started by
+    :meth:`SerenaDashboardAPI.run_in_thread`, notified on the serving thread.
+    """
+
+    @abstractmethod
+    def on_serving(self, port: int) -> None:
+        """
+        Notifies the listener that the server is bound and accepts connections.
+
+        :param port: the port the server is bound to
+        """
+
+    @abstractmethod
+    def on_failed(self, error: Exception) -> None:
+        """
+        Notifies the listener that no port could be bound, so the dashboard does not serve.
+
+        :param error: the error that prevented the bind
+        """
 
 
 class SerenaDashboardAPI:
@@ -869,43 +894,58 @@ class SerenaDashboardAPI:
         # remove_language is already thread-safe
         self._agent.remove_language_server(language)
 
-    @staticmethod
-    def _find_first_free_port(start_port: int, host: str) -> int:
-        port = start_port
-        while port <= 65535:
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                    sock.bind((host, port))
-                    return port
-            except OSError:
-                port += 1
-
-        raise RuntimeError(f"No free ports found starting from {start_port}")
-
-    def run_in_thread(self) -> tuple[threading.Thread, int]:
+    def run_in_thread(self, listener: "DashboardServingListener") -> threading.Thread:
         """
-        Starts the dashboard on the first free port: a new thread binds the server and serves until :meth:`shutdown`.
+        Starts the dashboard: a new thread binds the server to the first free port from :attr:`BASE_PORT` on, reports
+        the outcome to the listener, and serves until :meth:`shutdown`. The caller's thread binds nothing.
 
-        :return: the serving thread and the port, which accepts connections once :meth:`wait_until_serving` has
-            returned True
+        :param listener: the listener notified, on the serving thread, of the bound port or of the failure to bind
+        :return: the serving thread
         """
-        port = self._find_first_free_port(self.BASE_PORT, self._host)
-        log.info("Starting dashboard (listen_address=%s, port=%d)", self._host, port)
-        self._serving_thread = threading.Thread(target=self._serve, args=(port,), daemon=True)
-        self._serving_thread.start()
-        return self._serving_thread, port
+        thread = threading.Thread(target=self._serve, args=(listener,), daemon=True)
+        thread.start()
+        self._serving_thread = thread
+        return thread
 
-    def _serve(self, port: int) -> None:
+    def _serve(self, listener: "DashboardServingListener") -> None:
         """
-        Binds the server to the port and serves until :meth:`shutdown`, signalling the end of the bind attempt.
+        Binds the server to the first free port, signals the end of the bind attempt, reports its outcome to the
+        listener and, once bound, serves until :meth:`shutdown`.
 
-        :param port: the port to bind
+        :param listener: the listener notified of the bound port or of the failure to bind
         """
         try:
-            self._server = make_server(self._host, port, self._app, threaded=True)
-        finally:
+            server = self._bind_first_free_port()
+        except Exception as e:
             self._bind_attempted.set()
-        self._server.serve_forever()
+            listener.on_failed(e)
+            return
+        self._server = server
+        self._bind_attempted.set()
+        log.info("Dashboard serving (listen_address=%s, port=%d)", self._host, server.port)
+        listener.on_serving(server.port)
+        server.serve_forever()
+
+    def _bind_first_free_port(self) -> BaseWSGIServer:
+        """
+        :return: a server bound to the first port from :attr:`BASE_PORT` on that is not in use
+        """
+        port = self.BASE_PORT
+        while port <= 65535:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind((self._host, port))
+            except OSError as e:
+                sock.close()
+                if e.errno != errno.EADDRINUSE:
+                    raise
+                port += 1
+                continue
+            # the server takes over a duplicate of the bound socket's descriptor, so werkzeug binds nothing itself
+            with sock:
+                sock.listen()
+                return make_server(self._host, port, self._app, threaded=True, fd=sock.fileno())
+        raise RuntimeError(f"No free ports found starting from {self.BASE_PORT}")
 
     def wait_until_serving(self, timeout: float | None = None) -> bool:
         """

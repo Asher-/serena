@@ -44,7 +44,7 @@ from serena.config.serena_config import (
     SerenaPaths,
     ToolInclusionDefinition,
 )
-from serena.dashboard.dashboard_api import SerenaDashboardAPI
+from serena.dashboard.dashboard_api import DashboardServingListener, SerenaDashboardAPI
 from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
@@ -853,6 +853,22 @@ class _ShutdownOnDescriptorExhaustion(DescriptorExhaustion.Responder):
         self._agent.shutdown()
 
 
+class _AgentDashboardServingListener(DashboardServingListener):
+    """
+    The agent's dashboard serving listener: once the dashboard serves, it starts the agent's dashboard manager and
+    posts the dashboard URL to the GUI log viewer, if any; a failed bind is logged.
+    """
+
+    def __init__(self, agent: "SerenaAgent") -> None:
+        self._agent = agent
+
+    def on_serving(self, port: int) -> None:
+        self._agent.start_dashboard_manager(port)
+
+    def on_failed(self, error: Exception) -> None:
+        log.error("Serena web dashboard could not be started: %s", error)
+
+
 class SerenaAgent:
     def __init__(
         self,
@@ -1123,18 +1139,7 @@ class SerenaAgent:
         # This should be the last thing to happen in the initialization since the dashboard
         # may access various parts of the agent
         if dashboard_api:
-            dashboard_thread, port = dashboard_api.run_in_thread()
-            self._dashboard_manager = DashboardManager(
-                port,
-                self.serena_config.web_dashboard_listen_address,
-                self.serena_config.is_dashboard_opened_on_launch(),
-                self._active_project,
-                mode_str=self.serena_config.web_dashboard_interface,
-            )
-            log.info("Serena web dashboard started at %s", self._dashboard_manager.url)
-            # inform the GUI window (if any)
-            if self._gui_log_viewer is not None:
-                self._gui_log_viewer.set_dashboard_url(self._dashboard_manager.url)
+            dashboard_api.run_in_thread(_AgentDashboardServingListener(self))
 
         DescriptorExhaustion.install(self._descriptor_exhaustion_responder)
 
@@ -1423,6 +1428,24 @@ class SerenaAgent:
         output_str = str(tool_result)
         log.debug(f"Recording tool usage for tool '{tool_name}'")
         self._tool_usage_stats.record_tool_usage(tool_name, input_str, output_str)
+
+    def start_dashboard_manager(self, port: int) -> None:
+        """
+        Starts the dashboard frontend manager for the dashboard serving on the port and posts the dashboard URL to the
+        GUI log viewer, if any, which applies it on its own thread.
+
+        :param port: the port the dashboard serves on
+        """
+        self._dashboard_manager = DashboardManager(
+            port,
+            self.serena_config.web_dashboard_listen_address,
+            self.serena_config.is_dashboard_opened_on_launch(),
+            self._active_project,
+            mode_str=self.serena_config.web_dashboard_interface,
+        )
+        log.info("Serena web dashboard started at %s", self._dashboard_manager.url)
+        if self._gui_log_viewer is not None:
+            self._gui_log_viewer.post_dashboard_url(self._dashboard_manager.url)
 
     def get_dashboard_url(self) -> str | None:
         """
