@@ -15,6 +15,7 @@ import pytest
 
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 from solidlsp.util.serial_executor import SerialExecutor
+from test.owner_leak_guard import fail_on_owners_left_alive
 
 _WAIT = 1.0
 """the seconds a test waits on an event or a future before failing; a bound on a hang, never the ordering under test"""
@@ -304,3 +305,32 @@ def test_an_executor_nothing_references_ends_only_at_its_retire() -> None:
     work_queue.put(None)
     owner.join(1.0)
     assert not owner.is_alive()
+
+
+def test_an_executor_is_unretired_from_its_construction_until_its_retire() -> None:
+    executor = SerialExecutor("unretired")
+    assert executor in SerialExecutor.unretired()
+
+    executor.retire()
+
+    assert executor not in SerialExecutor.unretired()
+
+
+def test_a_process_lived_executor_is_never_counted_unretired() -> None:
+    executor = SerialExecutor("process-lived", process_lived=True)
+    try:
+        assert executor not in SerialExecutor.unretired()
+    finally:
+        executor.retire()
+
+
+def test_the_owner_leak_guard_fails_on_an_owner_a_test_left_alive_and_passes_on_one_it_ended() -> None:
+    before = SerialExecutor.unretired()
+    leaked = SerialExecutor("leaked-owner")
+    try:
+        with pytest.raises(pytest.fail.Exception, match=r"leaked-owner"):
+            fail_on_owners_left_alive(before)
+    finally:
+        leaked.retire()
+
+    fail_on_owners_left_alive(before)

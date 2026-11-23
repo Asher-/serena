@@ -75,15 +75,37 @@ class SerialExecutor:
             self.retired = False
             """whether the owner thread has taken the retirement from its queue"""
 
-    def __init__(self, name: str) -> None:
+    _unretired: "set[SerialExecutor]" = set()
+    """the executors constructed and not yet retired, but for the process-lived ones; see :meth:`unretired`"""
+
+    def __init__(self, name: str, process_lived: bool = False) -> None:
         """
         :param name: the name of the owner thread
+        :param process_lived: whether the owner thread lives as long as the process by design, so that no end of anything
+            else retires it; such an executor is never counted unretired
         """
         self._queue: queue.SimpleQueue[SerialExecutor._Work | SerialExecutor._Resumption | None] = queue.SimpleQueue()
         self._holding = SerialExecutor._Holding()
         self._exit = SerialExecutor._Exit()
         self._thread = threading.Thread(target=self._serve, args=(self._queue, self._holding, self._exit), name=name, daemon=True)
         self._thread.start()
+        if not process_lived:
+            SerialExecutor._unretired.add(self)
+
+    @classmethod
+    def unretired(cls) -> "frozenset[SerialExecutor]":
+        """
+        :return: the executors constructed and not yet retired, but for the process-lived ones, as they stand at the call;
+            an executor leaves them at its retire, before its owner thread has ended
+        """
+        return frozenset(cls._unretired)
+
+    @property
+    def name(self) -> str:
+        """
+        :return: the name of the owner thread
+        """
+        return self._thread.name
 
     def is_owner_thread(self) -> bool:
         """
@@ -97,6 +119,7 @@ class SerialExecutor:
         back by a hold in effect and the work ending that hold; work submitted after this call, or racing it, fails at
         once with :class:`SerialExecutor.Ended`.
         """
+        SerialExecutor._unretired.discard(self)
         self._queue.put(None)
 
     @staticmethod

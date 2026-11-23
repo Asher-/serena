@@ -267,7 +267,7 @@ class _SerialWorker:
 
     @classmethod
     def _renew(cls) -> None:
-        cls._current = SerialExecutor("serena-config-worker")
+        cls._current = SerialExecutor("serena-config-worker", process_lived=True)
 
 
 def post_config_file_change(change: Callable[[], Any]) -> None:

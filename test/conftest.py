@@ -23,9 +23,11 @@ from serena.util.file_system import GitignoreParser
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.util.serial_executor import SerialExecutor
 
 from .fixture_repositories import FixtureRepositories
 from .language_server_installation import TestLanguageServerInstallation
+from .owner_leak_guard import fail_on_owners_left_alive
 from .solidlsp.clojure import is_clojure_cli_available
 from .solidlsp.elixir import EXPERT_UNAVAILABLE
 from .solidlsp.erlang import ERLANG_UNAVAILABLE
@@ -766,3 +768,15 @@ def find_identifier_pos(
                     return line_idx, match.start() + column_offset
                 current_index += 1
     return None
+
+
+@pytest.fixture(autouse=True)
+def _owner_threads_end_with_their_test() -> Iterator[None]:
+    """
+    Fails a test that leaves an owner thread it started unretired (decision://serena/lock_removal/owner_thread_leak_fixture).
+    It runs before and after every other function-scoped fixture of the test, so an owner a fixture ends at its teardown
+    counts as ended; owners of wider-scoped fixtures were started before it read the record.
+    """
+    before = SerialExecutor.unretired()
+    yield
+    fail_on_owners_left_alive(before)
