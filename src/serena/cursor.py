@@ -511,6 +511,13 @@ class CursorManager:
         """:return: the project this manager is bound to (read-only)."""
         return self._project
 
+    def close(self) -> None:
+        """
+        Ends the manager: closes its structural backends, stopping their bridge processes. Called once the agent no
+        longer keeps the manager and no tool call holds it.
+        """
+        self._structural_registry.close()
+
     @property
     def _retriever(self) -> LanguageServerSymbolRetriever:
         return LanguageServerSymbolRetriever(self._project)

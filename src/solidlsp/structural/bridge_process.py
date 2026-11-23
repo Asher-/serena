@@ -114,23 +114,6 @@ class StructuralBridge:
             return
         self._serial.retire()
 
-    def close_soon(self) -> None:
-        """
-        Submits the stop of the bridge and the end of its thread without waiting for them, for a caller such as a
-        garbage-collection finalizer, which may run on any thread and must not wait on another.
-        """
-        if sys.is_finalizing():
-            self._close()
-            return
-        self._serial.post(self._close)
-        self._serial.retire()
-
-    def __del__(self) -> None:
-        try:
-            self.close_soon()
-        except Exception:
-            pass
-
     def _exchange(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
         process = self._ensure_started()
         try:

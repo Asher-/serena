@@ -80,9 +80,11 @@ class StructuralBackendRegistry:
                 raise ValueError(f"extension must start with '.': {ext!r}")
             self._language_by_extension[ext.lower()] = language_key
 
-        # store the factory; any previously cached instance for this language is dropped
+        # store the factory; any previously cached instance for this language is dropped, and closed with it
         self._factories[language_key] = factory
-        self._instances.pop(language_key, None)
+        replaced = self._instances.pop(language_key, None)
+        if replaced is not None:
+            _close_backend(replaced)
 
     def for_language(self, language: str) -> "StructuralLanguage | None":
         """Return the backend registered for ``language``, or ``None`` if unsupported.
@@ -164,12 +166,29 @@ class StructuralBackendRegistry:
         """
         return self.for_relative_path(relative_path) or self.default_backend_for_unknown_extension(relative_path)
 
+    def close(self) -> None:
+        """Close every backend this registry made, for an owner that discards the registry.
+
+        A backend running a bridge process stops it here; one with no ``close`` is left as it is. The registry makes no
+        backend after the close that a later lookup does not make anew, and a second close closes none again.
+        """
+        while self._instances:
+            _, instance = self._instances.popitem()
+            _close_backend(instance)
+
     def registered_languages(self) -> frozenset[str]:
         """Return the set of normalized language keys currently registered.
 
         :return: immutable snapshot of registered language keys.
         """
         return frozenset(self._factories)
+
+
+def _close_backend(backend: "StructuralLanguage") -> None:
+    """:param backend: a backend a registry made, closed if it has a ``close`` (the bridge-backed backends do)."""
+    close = getattr(backend, "close", None)
+    if close is not None:
+        close()
 
 
 def _python_backend_factory() -> "StructuralLanguage":

@@ -161,6 +161,9 @@ class _CallHold:
         """
         self.project = project
         self.session_key = session_key
+        self.cursor_managers: list["CursorManager"] = []
+        """the cursor managers the call uses, each held by the call until it ends (see SerenaAgent.get_cursor_manager);
+        changed on the session's owner"""
 
 
 class _LanguageServerIdleStop:
@@ -986,6 +989,11 @@ class SerenaAgent:
         # fallback cursor manager for non-MCP callers (CLI, dashboard, scripts, tests) with no session in scope;
         # get_cursor_manager writes here when _SESSION_KEY_VAR is unset.
         self._legacy_cursor_manager: "CursorManager | None" = None
+        # the tool calls in flight holding each cursor manager, by the manager's identity, and the managers the agent
+        # dropped while calls held them, which close as the last of those calls ends; each entry is changed on the owner of
+        # the session the manager serves (see get_cursor_manager and _drop_cursor_manager)
+        self._cursor_manager_call_holds: dict[int, int] = {}
+        self._dropped_cursor_managers: dict[int, "CursorManager"] = {}
         # the transport-keyed sessions whose eviction is registered on their connection's close (see
         # _register_session_close), so that registration happens once per session
         self._session_close_registrations: set[str | int] = set()
@@ -1413,12 +1421,17 @@ class SerenaAgent:
             )
 
         project = self.get_active_project_or_raise()
+        call_hold = _CALL_HOLD_VAR.get()
         existing: CursorManager | None
         if session_key is not None:
             existing = self._cursor_managers_by_session.get(session_key)
         else:
             # Non-MCP path (CLI/dashboard/tests). _MCP_CALL_IN_FLIGHT is False here by the guard above.
             existing = self._legacy_cursor_manager
+
+        def hold(cursor_manager: CursorManager) -> None:
+            if call_hold is not None:
+                self._hold_cursor_manager_for_call(call_hold, cursor_manager)
 
         # rebuild when absent, or when bound to another instance (the caller switched projects, or the call runs on an
         # instance a project.yml reload replaced)
@@ -1427,14 +1440,26 @@ class SerenaAgent:
             new_mgr = CursorManager(project)
 
             def store() -> None:
+                kept = True
                 if session_key is not None:
                     if self._active_projects_by_session.get(session_key) is project:
                         self._set_session_cursor_manager(session_key, new_mgr)
+                    else:
+                        kept = False
                 elif self._legacy_active_project is project:
                     self._set_legacy_cursor_manager(new_mgr)
+                else:
+                    kept = False
+                hold(new_mgr)
+                if not kept and call_hold is not None:
+                    # a manager the agent does not keep, which its call alone uses and which closes as the call ends;
+                    # outside a call, its caller closes it
+                    self._drop_cursor_manager(session_key, new_mgr)
 
             self._session_owner(session_key).run(store)
             return new_mgr
+        if call_hold is not None:
+            self._session_owner(session_key).run(lambda: hold(existing))
         return existing
 
     def get_log_inspection_instructions(self) -> str:
@@ -1783,6 +1808,69 @@ class SerenaAgent:
         self._index_session(self._cursor_session_keys_by_project, session_key, previous_project, current_project)
         self._hold(current_project)
         self._unhold(previous_project)
+        if previous is not None and previous is not cursor_manager:
+            self._drop_cursor_manager(session_key, previous)
+
+    def _hold_cursor_manager_for_call(self, call_hold: _CallHold, cursor_manager: "CursorManager") -> None:
+        """
+        Makes a tool call hold the cursor manager it uses until the call ends (see :meth:`_unpin_project_for_call`), so a
+        drop of the manager meanwhile closes it only after the call. Must be called on the owner of the call's session.
+
+        :param call_hold: the call's hold
+        :param cursor_manager: the manager the call uses
+        """
+        if cursor_manager not in call_hold.cursor_managers:
+            call_hold.cursor_managers.append(cursor_manager)
+            key = id(cursor_manager)
+            self._cursor_manager_call_holds[key] = self._cursor_manager_call_holds.get(key, 0) + 1
+
+    def _drop_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager") -> None:
+        """
+        Records that the agent no longer keeps a cursor manager, which closes now if no tool call holds it, and otherwise
+        as the last call holding it ends. Must be called on the owner of the session the manager serves.
+
+        :param session_key: the key of the session the manager serves, or None outside any session
+        :param cursor_manager: the manager
+        """
+        if self._cursor_manager_call_holds.get(id(cursor_manager), 0) > 0:
+            self._dropped_cursor_managers[id(cursor_manager)] = cursor_manager
+        else:
+            self._close_cursor_manager(session_key, cursor_manager)
+
+    def _release_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager") -> None:
+        """
+        Ends one tool call's hold of a cursor manager, and closes the manager if the agent dropped it and this was the
+        last call holding it. Must be called on the owner of the session the manager serves.
+
+        :param session_key: the key of the session the manager serves, or None outside any session
+        :param cursor_manager: the manager
+        """
+        key = id(cursor_manager)
+        holds = self._cursor_manager_call_holds.get(key, 0) - 1
+        if holds > 0:
+            self._cursor_manager_call_holds[key] = holds
+            return
+        self._cursor_manager_call_holds.pop(key, None)
+        if self._dropped_cursor_managers.pop(key, None) is not None:
+            self._close_cursor_manager(session_key, cursor_manager)
+
+    @staticmethod
+    def _close_cursor_manager(session_key: str | int | None, cursor_manager: "CursorManager") -> None:
+        """
+        Closes a cursor manager the agent no longer keeps and no tool call holds, on a thread of its own, since the close
+        stops bridge processes; nothing uses the manager any longer, so nothing waits for the close.
+
+        :param session_key: the key of the session the manager served, or None outside any session
+        :param cursor_manager: the manager
+        """
+
+        def close() -> None:
+            try:
+                cursor_manager.close()
+            except Exception as e:
+                log.warning(f"Error closing a cursor manager of session {session_key!r}: {e}", exc_info=e)
+
+        threading.Thread(target=close, name=f"CloseCursorManager[{session_key}]", daemon=True).start()
 
     def _drop_session_holders(self, session_key: str | int) -> Project | None:
         """
@@ -1804,6 +1892,8 @@ class SerenaAgent:
         self._legacy_cursor_manager = cursor_manager
         self._hold(cursor_manager.project if cursor_manager is not None else None)
         self._unhold(previous.project if previous is not None else None)
+        if previous is not None and previous is not cursor_manager:
+            self._drop_cursor_manager(None, previous)
 
     def _pin_session_project_for_call(self, session_key: str | int | None) -> _CallHold:
         """
@@ -1844,6 +1934,9 @@ class SerenaAgent:
 
         def unpin() -> None:
             self._projects_held_by_calls.pop(id(call_hold), None)
+            # the cursor managers the call used, each closed here if the agent dropped it while the call ran
+            for cursor_manager in call_hold.cursor_managers:
+                self._release_cursor_manager(call_hold.session_key, cursor_manager)
             project = call_hold.project
             if project is None:
                 return
@@ -3181,7 +3274,12 @@ class SerenaAgent:
         # record exists to survive. Clearing it here would restore the pre-fix behaviour where a
         # restarted daemon cannot tell a session that chose a project from one that never did.
         self._legacy_active_project = None
-        # the cursor managers reference the projects we just shut down; drop them so they cannot be re-used
+        # the cursor managers reference the projects we just shut down; drop them so they cannot be re-used, each closing
+        # now or as the last call holding it ends
+        for session_key, cursor_manager in list(self._cursor_managers_by_session.items()):
+            self._drop_cursor_manager(session_key, cursor_manager)
+        if self._legacy_cursor_manager is not None:
+            self._drop_cursor_manager(None, self._legacy_cursor_manager)
         self._cursor_managers_by_session.clear()
         self._legacy_cursor_manager = None
         self._session_keys_by_project.clear()

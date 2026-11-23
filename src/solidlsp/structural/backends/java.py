@@ -605,14 +605,6 @@ class JavaStructuralLanguage(StructuralLanguage):
             self._bridge.close()
             self._bridge = None
 
-    def __del__(self) -> None:
-        # the bridge stopped without waiting: a finalizer may run on any thread, and must not wait on another
-        try:
-            if self._bridge is not None:
-                self._bridge.close_soon()
-        except Exception:
-            pass
-
     # ---- parse / serialize -------------------------------------------------
 
     def parse(self, source: str) -> _JavaTree:
