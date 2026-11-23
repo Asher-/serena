@@ -1723,7 +1723,11 @@ class SolidLanguageServer(ABC):
             if fb.close_if_unreferenced():
                 del self.open_file_buffers[fb.uri]
 
-        self._open_files.run(release)
+        try:
+            self._open_files.run(release)
+        except SerialExecutor.Ended:
+            # the registry ended at the server's stop, having ended and unregistered the buffer (see stop)
+            pass
 
     def retain_open_file(self, relative_file_path: str) -> str:
         """
@@ -3781,8 +3785,14 @@ class SolidLanguageServer(ABC):
             log.warning(f"Exception while shutting down language server: {e}")
         finally:
             self.server_started = False
-            # a buffer still held at the stop ends here, as its server has; its holder's release finds it unregistered
-            self._open_files.run(self._end_open_file_buffers)
+            # a buffer still held at the stop ends here, as its server has; its holder's release finds it unregistered.
+            # The registry ends with its buffers; a stop after one that ended it finds nothing left to end
+            try:
+                self._open_files.run(self._end_open_file_buffers)
+            except SerialExecutor.Ended:
+                pass
+            else:
+                self._open_files.retire()
 
     def _end_open_file_buffers(self) -> None:
         """

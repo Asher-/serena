@@ -101,6 +101,19 @@ def test_a_buffer_still_held_at_its_servers_stop_ends_there_and_its_holders_rele
     notify.did_close_text_document.assert_not_called()
 
 
+def test_the_registry_of_open_files_ends_at_its_servers_stop_and_a_second_stop_does_not_raise(tmp_path: Path) -> None:
+    # owner_end_events_and_registry_rulings: the registry of open files ends at its server's stop, never by collection
+    language_server = _language_server(tmp_path, MagicMock())
+    owner = language_server._open_files.run(threading.current_thread)  # the registry's owner, whose end is under test
+
+    language_server.stop()
+
+    owner.join(_BOUND)
+    assert not owner.is_alive()
+    # a failed start stops its server, and the manager's stop_all stops it again
+    language_server.stop()
+
+
 def test_a_document_closed_by_its_last_holder_is_opened_again_after_the_close(tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
     events: list[str] = []
