@@ -3294,6 +3294,11 @@ class SerenaAgent:
 
         for project in projects:
             log.info(f"Shutting down active project '{project.project_name}' ...")
+            # a start of its language servers already queued, or in progress, ends first, so the shutdown stops what it started
+            try:
+                project.serialize_language_server_manager_work(lambda: None)
+            except SerialExecutor.Ended:
+                pass
             project.shutdown(timeout=timeout)
 
         # every slot and cursor manager leaves the project it holds, on its session's owner, so the registrations' holds
