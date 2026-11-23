@@ -16,11 +16,12 @@ from typing import TypeVar
 import pytest
 
 from serena.agent import _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.project import Project
 from serena.tools.config_tools import OpenDashboardTool
 from serena.tools.file_tools import CreateTextFileTool
+from test.serena.ends import end_with_test
 from test.serena.test_session_project_binding import _HANG_GUARD_SECONDS
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
 
@@ -80,7 +81,21 @@ def _project(root: Path, name: str, read_only: bool = False, excluded_tools: lis
         initial_prompt="",
         encoding="utf-8",
     )
-    return Project(project_root=str(root), project_config=config, serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    return _registered(
+        Project(project_root=str(root), project_config=config, serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    )
+
+
+def _registered(project: Project) -> Project:
+    """
+    :return: the project, registered in a registry of its own, which persists nothing, since an instance of no registration
+        may not be held; the project and the registry end with the test
+    """
+    registry = ProjectRegistry()
+    registry.register(RegisteredProject.from_project_instance(project))
+    end_with_test(registry.close)
+    end_with_test(lambda: project.shutdown(timeout=0.1))
+    return project
 
 
 def _write_project_yml(root: Path, name: str, read_only: bool) -> Path:
@@ -101,9 +116,12 @@ def _write_project_yml(root: Path, name: str, read_only: bool) -> Path:
 @pytest.fixture
 def agent() -> Iterator[SerenaAgent]:
     """A minimal agent holding no project."""
-    serena_agent = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    serena_agent = SerenaAgent(serena_config=serena_config)
     yield serena_agent
     serena_agent.on_shutdown(timeout=0.5)
+    # the agent was given its configuration, so the registry its activations registered in closes after its shutdown
+    serena_config.projects.close()
 
 
 @pytest.fixture(autouse=True)
@@ -242,7 +260,7 @@ class TestActiveToolsOutsideTheExposedSet:
         root = tmp_path / "including"
         root.mkdir()
         config = ProjectConfig(project_name="including", language_servers=[], included_optional_tools=[unexposed])
-        project = Project(project_root=str(root), project_config=config, serena_config=agent.serena_config)
+        project = _registered(Project(project_root=str(root), project_config=config, serena_config=agent.serena_config))
         sessions = _Sessions(agent)
 
         with caplog.at_level(logging.WARNING, logger="serena.agent"):
