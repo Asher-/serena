@@ -13,6 +13,7 @@ from serena.config.serena_config import ProjectConfig, ProjectRegistry, Register
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repo_path, language_tests_enabled
+from test.serena.ends import run_test_ends
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -119,3 +120,10 @@ def load_project() -> Iterator[Callable[[Path], Project]]:
     yield load
     for project in loaded:
         project.shutdown(timeout=0.1)
+
+
+@pytest.fixture(autouse=True)
+def _run_test_ends() -> Iterator[None]:
+    """Runs the ends the test registered with :func:`test.serena.ends.end_with_test` as it ends."""
+    yield
+    run_test_ends()

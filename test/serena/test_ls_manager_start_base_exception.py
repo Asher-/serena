@@ -7,6 +7,7 @@ import pytest
 
 from serena.ls_manager import LanguageServerManager, LanguageUnavailableError
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import manager_closed_with_test
 
 
 class _StartAborted(BaseException):
@@ -44,7 +45,7 @@ class _AbortingFactory:
 def test_a_start_raising_a_base_exception_reports_the_language_unavailable_and_stops_the_server() -> None:
     factory = _AbortingFactory()
 
-    manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)  # type: ignore[arg-type]
+    manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))  # type: ignore[arg-type]
 
     assert isinstance(manager.get_unavailable_languages()[LanguageServerId.PYTHON], _StartAborted)
     assert [server.stopped for server in factory.created] == [True]
@@ -52,7 +53,7 @@ def test_a_start_raising_a_base_exception_reports_the_language_unavailable_and_s
 
 def test_a_restart_whose_start_raises_a_base_exception_reports_the_language_unavailable_and_stops_the_server() -> None:
     factory = _AbortingFactory()
-    manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)  # type: ignore[arg-type]
+    manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))  # type: ignore[arg-type]
 
     with pytest.raises(LanguageUnavailableError) as raised:
         manager.restart_language_server(LanguageServerId.PYTHON)

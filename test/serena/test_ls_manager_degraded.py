@@ -34,6 +34,7 @@ from serena.tools.config_tools import GetLanguageServerStatusTool
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repos_dir
+from test.serena.ends import end_with_test, manager_closed_with_test
 
 
 class _ScriptedLanguageServerFactory(LanguageServerFactory):
@@ -78,7 +79,9 @@ class TestDegradedStartup:
         # one language fails, one succeeds: the manager must come up with the working language only
         factory = _ScriptedLanguageServerFactory(failures={LanguageServerId.SCALA: RuntimeError("metals crashed")})
 
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
+        )
 
         assert manager.get_active_language_server_ids() == [LanguageServerId.PYTHON]
         assert manager.is_language_available(LanguageServerId.PYTHON)
@@ -96,7 +99,9 @@ class TestDegradedStartup:
         python_failure = RuntimeError("pyright missing")
         factory = _ScriptedLanguageServerFactory(failures={LanguageServerId.SCALA: scala_failure, LanguageServerId.PYTHON: python_failure})
 
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
+        )
 
         assert manager.get_active_language_server_ids() == []
         assert manager.get_unavailable_languages().keys() == {LanguageServerId.PYTHON, LanguageServerId.SCALA}
@@ -111,7 +116,9 @@ class TestDegradedStartup:
         # baseline: when every requested language starts, nothing is recorded as unavailable
         factory = _ScriptedLanguageServerFactory()
 
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        )
 
         assert manager.get_active_language_server_ids() == [LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT]
         assert manager.get_unavailable_languages() == {}
@@ -120,7 +127,9 @@ class TestDegradedStartup:
         # python runs and go failed: a go file is not answered by the python server
         go_failure = RuntimeError("gopls missing")
         factory = _ScriptedLanguageServerFactory(failures={LanguageServerId.GO: go_failure})
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.GO], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.GO], factory, project=None)
+        )
 
         with pytest.raises(LanguageUnavailableError) as exc_info:
             manager.get_language_server("cmd/main.go")
@@ -145,22 +154,28 @@ class TestFileRouting:
     def test_file_is_answered_by_the_running_server_that_serves_it(self) -> None:
         python = _server_serving(LanguageServerId.PYTHON, ".py")
         typescript = _server_serving(LanguageServerId.TYPESCRIPT, ".ts")
-        manager = LanguageServerManager({LanguageServerId.PYTHON: python, LanguageServerId.TYPESCRIPT: typescript})
+        manager = manager_closed_with_test(
+            LanguageServerManager({LanguageServerId.PYTHON: python, LanguageServerId.TYPESCRIPT: typescript})
+        )
 
         assert manager.get_language_server("web/app.ts") is typescript
 
     def test_directory_is_refused_when_several_servers_run(self, tmp_path: Path) -> None:
         python = _server_serving(LanguageServerId.PYTHON, ".py")
         typescript = _server_serving(LanguageServerId.TYPESCRIPT, ".ts")
-        manager = LanguageServerManager({LanguageServerId.PYTHON: python, LanguageServerId.TYPESCRIPT: typescript})
+        manager = manager_closed_with_test(
+            LanguageServerManager({LanguageServerId.PYTHON: python, LanguageServerId.TYPESCRIPT: typescript})
+        )
 
         with pytest.raises(ValueError):
             manager.get_language_server(str(tmp_path))
 
     def test_file_of_no_unavailable_language_is_answered_by_the_running_server(self) -> None:
         python = _server_serving(LanguageServerId.PYTHON, ".py")
-        manager = LanguageServerManager(
-            {LanguageServerId.PYTHON: python}, unavailable_languages={LanguageServerId.GO: RuntimeError("gopls missing")}
+        manager = manager_closed_with_test(
+            LanguageServerManager(
+                {LanguageServerId.PYTHON: python}, unavailable_languages={LanguageServerId.GO: RuntimeError("gopls missing")}
+            )
         )
 
         assert manager.get_language_server("pkg/module.py") is python
@@ -168,14 +183,16 @@ class TestFileRouting:
     def test_file_a_running_server_serves_is_answered_even_if_an_unavailable_language_claims_it(self) -> None:
         # vue also claims .ts files; its server is down, typescript's runs and serves them
         typescript = _server_serving(LanguageServerId.TYPESCRIPT, ".ts")
-        manager = LanguageServerManager(
-            {LanguageServerId.TYPESCRIPT: typescript}, unavailable_languages={LanguageServerId.VUE: RuntimeError("vue server missing")}
+        manager = manager_closed_with_test(
+            LanguageServerManager(
+                {LanguageServerId.TYPESCRIPT: typescript}, unavailable_languages={LanguageServerId.VUE: RuntimeError("vue server missing")}
+            )
         )
 
         assert manager.get_language_server("web/app.ts") is typescript
 
     def test_manager_with_no_language_raises(self) -> None:
-        manager = LanguageServerManager({})
+        manager = manager_closed_with_test(LanguageServerManager({}))
 
         with pytest.raises(LanguageUnavailableError):
             manager.get_language_server("pkg/module.py")
@@ -188,7 +205,9 @@ class TestRestartRecoversUnavailableLanguage:
         # initial start fails for Scala; after the underlying fault is cleared, a restart must succeed
         # and move Scala from unavailable to available without affecting Python
         factory = _ScriptedLanguageServerFactory(failures={LanguageServerId.SCALA: RuntimeError("metals crashed")})
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
+        )
         assert not manager.is_language_available(LanguageServerId.SCALA)
 
         factory.clear_failure(LanguageServerId.SCALA)
@@ -204,7 +223,7 @@ class TestRestartRecoversUnavailableLanguage:
         # restart of a still-broken language re-records the unavailability with the new failure cause
         first_failure = RuntimeError("metals crashed")
         factory = _ScriptedLanguageServerFactory(failures={LanguageServerId.SCALA: first_failure})
-        manager = LanguageServerManager.from_languages([LanguageServerId.SCALA], factory, project=None)
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.SCALA], factory, project=None))
 
         # swap the scripted failure for a different exception so we can distinguish the two
         second_failure = RuntimeError("metals still broken")
@@ -222,7 +241,7 @@ class TestRestartRecoversUnavailableLanguage:
         # a language that was never requested is neither running nor tracked as unavailable;
         # restart must refuse rather than silently trying to add it
         factory = _ScriptedLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
 
         with pytest.raises(ValueError, match="cannot restart"):
             manager.restart_language_server(LanguageServerId.SCALA)
@@ -265,6 +284,8 @@ class TestActivationMessageWaitsForLsInit:
             create_manager, project
         )
         config.projects = [RegisteredProject.from_project_instance(project)]
+        # the agents are given the configuration, so its registry closes with the test
+        end_with_test(lambda: config.projects.close())
 
         # constructing with project=None keeps the agent inactive so the test can drive
         # activation explicitly and observe the message produced by that specific call
@@ -482,6 +503,8 @@ class TestLanguageServerStatus:
             serena_config=config,
         )
         config.projects = [RegisteredProject.from_project_instance(project)]
+        # the agents are given the configuration, so its registry closes with the test
+        end_with_test(lambda: config.projects.close())
         return SerenaAgent(project=None, serena_config=config), project
 
     def test_status_reports_each_configured_language_with_the_construction_failure(self) -> None:
@@ -543,7 +566,7 @@ class TestLanguageServerStatus:
             log_level=logging.ERROR,
             language_backend=BuiltinLanguageBackend.LSP.get_instance(),
         )
-        return Project(
+        project = Project(
             project_root=self._PYTHON_REPO,
             project_config=ProjectConfig(
                 project_name="status_test",
@@ -552,12 +575,14 @@ class TestLanguageServerStatus:
             ),
             serena_config=config,
         )
+        end_with_test(lambda: project.shutdown(timeout=0.1))
+        return project
 
     def test_project_reports_the_start_failures_of_its_manager(self) -> None:
         project = self._project([LanguageServerId.PYTHON, LanguageServerId.SCALA])
         factory = _ScriptedLanguageServerFactory(failures={LanguageServerId.SCALA: RuntimeError("metals crashed")})
-        project.language_server_manager = LanguageServerManager.from_languages(
-            [LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None
+        project.language_server_manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
         )
 
         unavailable = project.get_unavailable_languages()
@@ -568,8 +593,8 @@ class TestLanguageServerStatus:
         # python runs and scala failed under the previous manager; a forced reconstruction then fails
         project = self._project([LanguageServerId.PYTHON, LanguageServerId.SCALA])
         factory = _ScriptedLanguageServerFactory(failures={LanguageServerId.SCALA: RuntimeError("metals crashed")})
-        project.language_server_manager = LanguageServerManager.from_languages(
-            [LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None
+        project.language_server_manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.SCALA], factory, project=None)
         )
         project.serena_config.tool_timeout = 5
         with pytest.raises(ValueError):

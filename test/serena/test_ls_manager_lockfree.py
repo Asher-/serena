@@ -25,6 +25,7 @@ from serena.project import Project
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
+from test.serena.ends import end_with_test, manager_closed_with_test
 
 _GATE_TIMEOUT = 5.0
 """the seconds a test waits on a gate before failing; a bound on a hang, never the ordering under test"""
@@ -91,7 +92,7 @@ class TestConcurrentRestartsOfOneLanguage:
     def test_concurrent_restarts_never_overlap_and_stop_every_server_but_the_held_one(self) -> None:
         # a manager holding a running Python server
         factory = _RecordingLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
         factory.start_trace.clear()
         results: list[SolidLanguageServer] = []
 
@@ -111,7 +112,7 @@ class TestConcurrentRestartsOfOneLanguage:
     def test_concurrent_callers_finding_the_server_not_running_share_one_replacement(self) -> None:
         # a manager whose Python server reports not running
         factory = _RecordingLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
         stale = factory.created[0]
         stale.is_running.return_value = False
         results: list[SolidLanguageServer] = []
@@ -167,6 +168,7 @@ class TestConcurrentFreshnessChecks:
         server.is_ignored_path.return_value = False
         manager = SimpleNamespace(iter_language_servers=lambda: iter([server]))
         notifier = LanguageServerFileChangeNotifier(project, manager)  # type: ignore[arg-type]
+        end_with_test(notifier.close)
 
         # one file changes, one is deleted and one is created; then many callers check freshness at the same time,
         # all walking the files before any of them compares
@@ -198,6 +200,7 @@ class TestFreshnessBaseline:
         server.is_ignored_path.return_value = False
         manager = SimpleNamespace(iter_language_servers=lambda: iter([server]))
         notifier = LanguageServerFileChangeNotifier(project, manager, initial_poll=False)  # type: ignore[arg-type]
+        end_with_test(notifier.close)
 
         # the first check finds no baseline to compare against
         assert notifier.poll_and_notify() == 0
@@ -230,7 +233,7 @@ class TestFreshnessCheckOverAProjectTree:
         server.ls_id = LanguageServerId.PYTHON
         server.server = MagicMock()
         server.is_ignored_path.return_value = False
-        manager = LanguageServerManager({LanguageServerId.PYTHON: server}, project=project)
+        manager = manager_closed_with_test(LanguageServerManager({LanguageServerId.PYTHON: server}, project=project))
 
         # one file is edited later, one is deleted and one is created
         kept = tmp_path / "kept.py"
@@ -257,6 +260,7 @@ class TestSerialExecutor:
 
     def test_concurrently_submitted_work_never_overlaps(self) -> None:
         executor = SerialExecutor("test")
+        end_with_test(executor.retire)
         trace: list[str] = []
 
         def work() -> None:
@@ -270,11 +274,13 @@ class TestSerialExecutor:
 
     def test_work_submitting_work_runs_it_at_once(self) -> None:
         executor = SerialExecutor("test")
+        end_with_test(executor.retire)
 
         assert executor.run(lambda: executor.run(lambda: 42) + 1) == 43
 
     def test_failure_of_work_is_raised_to_its_submitter_and_later_work_still_runs(self) -> None:
         executor = SerialExecutor("test")
+        end_with_test(executor.retire)
         failure = RuntimeError("work failed")
 
         def failing() -> None:

@@ -16,6 +16,7 @@ import pytest
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import manager_closed_with_test
 
 _GATE_TIMEOUT = 10.0
 """the seconds a test waits on a gate before failing; a bound on a hang, never the ordering under test"""
@@ -67,7 +68,7 @@ def _python_manager(factory: _GatedLanguageServerFactory) -> LanguageServerManag
     :param factory: the factory double the manager creates its servers with
     :return: a manager holding one running Python server, ``factory.created[0]``
     """
-    manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)
+    manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
     assert factory.created and manager.get_active_language_server_ids() == [LanguageServerId.PYTHON]
     return manager
 
@@ -188,7 +189,7 @@ class TestRestartStopsReplacedServer:
             def __setitem__(self, key: object, value: object) -> None:
                 raise failure
 
-        manager = LanguageServerManager(_RefusingMapping({LanguageServerId.PYTHON: held}), factory)
+        manager = manager_closed_with_test(LanguageServerManager(_RefusingMapping({LanguageServerId.PYTHON: held}), factory))
 
         with pytest.raises(RuntimeError) as raised:
             manager.restart_language_server(LanguageServerId.PYTHON)
@@ -204,7 +205,9 @@ class TestSlotsChangeIndependently:
     def test_a_restart_held_in_one_language_s_start_holds_no_restart_of_another_language(self) -> None:
         # a restart of Python holds in its replacement's start
         factory = _GatedLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        )
         factory.hold_starts(LanguageServerId.PYTHON)
         python_restart = threading.Thread(target=manager.restart_language_server, args=(LanguageServerId.PYTHON,), daemon=True)
         python_restart.start()
@@ -236,7 +239,7 @@ class TestSlotChangedDuringRestart:
         # a manager over a mapping the test keeps, whose next server start is held
         factory = _GatedLanguageServerFactory()
         servers = {LanguageServerId.PYTHON: factory.create_language_server(LanguageServerId.PYTHON)}
-        manager = LanguageServerManager(servers, factory)
+        manager = manager_closed_with_test(LanguageServerManager(servers, factory))
         other = factory.create_language_server(LanguageServerId.PYTHON)
         factory.hold_starts()
         results: list[SolidLanguageServer] = []
@@ -260,7 +263,7 @@ class TestSlotChangedDuringRestart:
         # a manager over a mapping the test keeps, whose next server start is held
         factory = _GatedLanguageServerFactory()
         servers = {LanguageServerId.PYTHON: factory.create_language_server(LanguageServerId.PYTHON)}
-        manager = LanguageServerManager(servers, factory)
+        manager = manager_closed_with_test(LanguageServerManager(servers, factory))
         factory.hold_starts()
         errors: list[BaseException] = []
 
@@ -308,7 +311,7 @@ class TestCloseEndsTheOwners:
         server = factory.create_language_server(LanguageServerId.PYTHON)
         project = MagicMock()
         project.gather_source_files.return_value = []
-        manager = LanguageServerManager({LanguageServerId.PYTHON: server}, factory, project=project)
+        manager = manager_closed_with_test(LanguageServerManager({LanguageServerId.PYTHON: server}, factory, project=project))
         manager.restart_language_server(LanguageServerId.PYTHON)  # a slot change, which starts the slot's owner
         slot_owner = manager._slot_owner(LanguageServerId.PYTHON).run(threading.current_thread)
         notifier = manager._file_change_notifier
@@ -345,7 +348,9 @@ class TestStopAllStartsNoServer:
     def test_stop_all_whose_first_stop_raises_stops_every_other_server_and_raises(self) -> None:
         # the first held server's stop raises
         factory = _GatedLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        )
         first, second = factory.created
         failure = OSError(24, "Too many open files")
         first.stop.side_effect = failure
@@ -360,7 +365,9 @@ class TestStopAllStartsNoServer:
     def test_stop_all_saving_caches_saves_the_running_server_s_cache_and_not_the_stopped_one_s(self) -> None:
         # one held server runs, the other reports not running
         factory = _GatedLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        )
         running, stopped = factory.created
         stopped.is_running.return_value = False
 
@@ -390,7 +397,9 @@ class TestStopAllStartsNoServer:
     def test_stop_all_whose_cache_save_and_later_stop_raise_raises_the_stop_failure(self) -> None:
         # the first held server's cache save raises, and the second server's stop raises
         factory = _GatedLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        )
         first, second = factory.created
         first.save_cache.side_effect = OSError(24, "Too many open files")
         stop_failure = RuntimeError("stop failed")
@@ -509,7 +518,9 @@ class TestIterationDuringSlotChange:
     def test_removing_a_language_while_iterating_the_servers_raises_nothing(self) -> None:
         # a manager holding running Python and TypeScript servers
         factory = _GatedLanguageServerFactory()
-        manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        manager = manager_closed_with_test(
+            LanguageServerManager.from_languages([LanguageServerId.PYTHON, LanguageServerId.TYPESCRIPT], factory, project=None)
+        )
 
         # each server is visited, and TypeScript is removed during the first visit
         visited = []
