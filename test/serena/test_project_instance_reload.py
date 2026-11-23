@@ -236,6 +236,8 @@ def agent() -> Iterator[SerenaAgent]:
         if instance is not None and instance._replaced_project is not None:
             instance._replaced_project.mark_language_servers_stopped()
     serena_agent.on_shutdown(timeout=0.1)
+    # the agent was given its configuration, so the registry its activations registered in closes after its shutdown
+    serena_agent.serena_config.projects.close()
 
 
 @pytest.fixture

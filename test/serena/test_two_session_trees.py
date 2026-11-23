@@ -13,6 +13,7 @@ from serena.agent import _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR, SerenaAgent
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.project import Project
 from serena.tools.file_tools import ListDirTool, SearchForPatternTool
+from test.serena.ends import registered_with_test
 
 T = TypeVar("T")
 
@@ -37,7 +38,9 @@ def _project(root: Path, name: str, marker: str) -> Project:
     root.mkdir(parents=True)
     (root / f"{marker}.txt").write_text(f"{marker}\n", encoding="utf-8")
     config = ProjectConfig(project_name=name, language_servers=[], ignored_paths=[], ignore_all_files_in_gitignore=True, encoding="utf-8")
-    return Project(project_root=str(root), project_config=config, serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    return registered_with_test(
+        Project(project_root=str(root), project_config=config, serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    )
 
 
 @pytest.fixture
