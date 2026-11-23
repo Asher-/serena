@@ -10,6 +10,7 @@ from click.testing import CliRunner
 from serena.cli import ProjectCommands
 from serena.config.serena_config import SerenaConfig
 from serena.constants import SERENA_MANAGED_DIR_NAME
+from test.serena.ends import config_closed_with_test
 
 
 class TestProjectRemove:
@@ -44,7 +45,7 @@ class TestProjectRemove:
         self.master_config_path.write_text("projects:\n" + "".join(f"  - {p}\n" for p in project_paths))
 
     def _registered_roots(self) -> set[Path]:
-        config = SerenaConfig.from_config_file(generate_if_missing=False)
+        config = config_closed_with_test(SerenaConfig.from_config_file(generate_if_missing=False))
         return {Path(project.project_root) for project in config.projects}
 
     def test_remove_by_name_unregisters_only_that_project(self):

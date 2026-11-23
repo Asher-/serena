@@ -20,6 +20,7 @@ from serena.config.serena_config import ProjectConfig, ProjectRegistry, Register
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import config_closed_with_test
 from test.serena.test_project_instance_reload import _ManagerFactory, _Sessions
 
 _LOOKUPS = 100
@@ -127,7 +128,7 @@ def test_saves_made_at_the_same_time_each_reach_the_configuration_file(work_dir:
     home = work_dir / "home"
     home.mkdir()
     monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(home))
-    configs = [SerenaConfig.from_config_file() for _ in range(_SAVING_THREADS)]
+    configs = [config_closed_with_test(SerenaConfig.from_config_file()) for _ in range(_SAVING_THREADS)]
     roots = []
     for i in range(_SAVING_THREADS):
         root = work_dir / f"saved_{i}"
@@ -151,14 +152,14 @@ def test_saves_made_at_the_same_time_each_reach_the_configuration_file(work_dir:
         thread.join(timeout=30)
 
     assert errors == []
-    assert set(SerenaConfig.from_config_file().project_paths) == {str(root.resolve()) for root in roots}
+    assert set(config_closed_with_test(SerenaConfig.from_config_file()).project_paths) == {str(root.resolve()) for root in roots}
 
 
 def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = work_dir / "home"
     home.mkdir()
     monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(home))
-    config = SerenaConfig.from_config_file()
+    config = config_closed_with_test(SerenaConfig.from_config_file())
     root = _new_project_root(work_dir / "fresh")
 
     registered, errors = _run_at_once([lambda: config.get_or_register_project_from_path(root)] * _REGISTERING_THREADS)
@@ -167,14 +168,16 @@ def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(wo
     assert len(registered) == _REGISTERING_THREADS
     assert all(project is registered[0] for project in registered)
     assert [str(project.project_root) for project in config.projects] == [str(root)]
-    assert SerenaConfig.from_config_file().project_paths == [str(root)]
+    assert config_closed_with_test(SerenaConfig.from_config_file()).project_paths == [str(root)]
 
 
 def test_activations_of_one_new_path_made_at_the_same_time_both_succeed_with_one_project(
     work_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(_ManagerFactory().build))
-    agent = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    agent = SerenaAgent(
+        serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    )
     agent.record_tool_usage = lambda *args, **kwargs: None  # type: ignore[method-assign]
     root = _new_project_root(work_dir / "fresh")
     sessions = _Sessions(agent)

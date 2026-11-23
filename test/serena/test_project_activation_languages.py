@@ -12,12 +12,13 @@ from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
 from serena.project import Project, UnconfiguredLanguageServersError
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repo_path
+from test.serena.ends import config_closed_with_test
 
 _PROJECT_NAME = "unconfigured"
 
 
 def _project(repo_language: LanguageServerId, language_servers: list[LanguageServerId], backend: LanguageBackend) -> Project:
-    config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR, language_backend=backend)
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR, language_backend=backend))
     project = Project(
         project_root=str(get_repo_path(repo_language)),
         project_config=ProjectConfig(project_name=_PROJECT_NAME, language_servers=language_servers),

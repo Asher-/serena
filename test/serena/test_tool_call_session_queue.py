@@ -35,6 +35,7 @@ from serena.tools.cursor_tools import CursorFindTool
 from serena.tools.file_tools import StatTool
 from serena.tools.tools_base import Tool, ToolCallError, ToolMarkerDoesNotRequireActiveProject
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import config_closed_with_test, end_with_test
 from test.serena.session_owners import run_on_session_owners
 from test.serena.test_language_server_retention import _CountingLanguageServerFactory
 
@@ -280,7 +281,7 @@ class _IssueSignal:
 @pytest.fixture
 def agent(monkeypatch: pytest.MonkeyPatch) -> Iterator[SerenaAgent]:
     """A minimal agent with no active project, whose tool-usage recording is disabled."""
-    a = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    a = SerenaAgent(serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False)))
     monkeypatch.setattr(a, "record_tool_usage", lambda *args, **kwargs: None)
     yield a
     a.on_shutdown(timeout=0.5)
@@ -312,7 +313,9 @@ def _project(root: Path, agent: SerenaAgent) -> Project:
         serena_config=agent.serena_config,
     )
     # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
-    ProjectRegistry().register(RegisteredProject.from_project_instance(project))
+    registry = ProjectRegistry()
+    registry.register(RegisteredProject.from_project_instance(project))
+    end_with_test(registry.close)
     return project
 
 

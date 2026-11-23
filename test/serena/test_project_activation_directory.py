@@ -23,6 +23,7 @@ from serena.agent import SerenaAgent
 from serena.config.serena_config import RegisteredProject, SerenaConfig, SerenaPaths
 from serena.tools.config_tools import ActivateProjectTool
 from serena.tools.cursor_tools import CursorGrepTool, CursorOverviewTool, CursorStartTool
+from test.serena.ends import config_closed_with_test
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
 
 BECAUSE = "to check which project tree this cursor tool reads after an activation"
@@ -79,7 +80,7 @@ def agent(serena_home: Path) -> Iterator[SerenaAgent]:
     """
     An agent with no registered project and no active project.
     """
-    config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
     config.projects = []
     serena_agent = SerenaAgent(project=None, serena_config=config)
     try:

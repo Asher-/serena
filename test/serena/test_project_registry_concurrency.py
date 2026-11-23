@@ -12,6 +12,7 @@ from serena.config.serena_config import (
     SerenaPaths,
 )
 from serena.project import Project
+from test.serena.ends import config_closed_with_test
 
 _THREAD_COUNT = 8
 
@@ -27,7 +28,9 @@ def project_root(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _config() -> SerenaConfig:
-    return SerenaConfig(gui_log_window=False, web_dashboard=False, project_serena_folder_location=DEFAULT_PROJECT_SERENA_FOLDER_LOCATION)
+    return config_closed_with_test(
+        SerenaConfig(gui_log_window=False, web_dashboard=False, project_serena_folder_location=DEFAULT_PROJECT_SERENA_FOLDER_LOCATION)
+    )
 
 
 def _call_at_once(call: Callable[[], Project]) -> tuple[list[Project], list[BaseException]]:
@@ -80,7 +83,7 @@ def test_concurrent_registrations_of_one_directory_register_it_once(project_root
 
 
 def test_concurrent_additions_and_removals_of_distinct_projects_leave_the_registry_empty(project_root: Path) -> None:
-    config = SerenaConfig.from_config_file()
+    config = config_closed_with_test(SerenaConfig.from_config_file())
     registered_projects = []
     for i in range(_THREAD_COUNT):
         root = project_root.parent / f"project_{i}"
@@ -109,4 +112,4 @@ def test_concurrent_additions_and_removals_of_distinct_projects_leave_the_regist
 
     assert errors == []
     assert config.projects == []
-    assert SerenaConfig.from_config_file().projects == []
+    assert config_closed_with_test(SerenaConfig.from_config_file()).projects == []

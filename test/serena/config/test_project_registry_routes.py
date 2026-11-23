@@ -9,6 +9,7 @@ import pytest
 
 from serena.config import serena_config
 from serena.config.serena_config import ProjectRegistry, RegisteredProject, _ProjectInstanceSlot, _SerialWorker
+from test.serena.ends import end_with_test
 
 
 def _project(root: Path) -> RegisteredProject:
@@ -49,6 +50,7 @@ def awaiting(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
 class TestProjectRegistryGetOrRegister:
     def test_the_configuration_worker_is_refused(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
+        end_with_test(registry.close)
 
         with pytest.raises(RuntimeError):
             _SerialWorker.run(lambda: registry.get_or_register(tmp_path, lambda: registry.register(_project(tmp_path))))
@@ -56,11 +58,13 @@ class TestProjectRegistryGetOrRegister:
     def test_a_registered_root_returns_its_project_without_registering(self, tmp_path: Path) -> None:
         project = _project(tmp_path)
         registry = ProjectRegistry([project])
+        end_with_test(registry.close)
 
         assert registry.get_or_register(tmp_path, lambda: pytest.fail("registered again")) is project
 
     def test_the_claimant_registers_the_project(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
+        end_with_test(registry.close)
         project = _project(tmp_path)
 
         assert registry.get_or_register(tmp_path, lambda: registry.register(project)) is project
@@ -73,6 +77,7 @@ class TestProjectRegistryGetOrRegister:
         but this test uses.
         """
         registry = ProjectRegistry()
+        end_with_test(registry.close)
         project = _project(tmp_path)
         original_init = serena_config._RegistrationClaim.__init__
 
@@ -89,6 +94,7 @@ class TestProjectRegistryGetOrRegister:
         self, tmp_path: Path, awaiting: threading.Event
     ) -> None:
         registry = ProjectRegistry()
+        end_with_test(registry.close)
         project = _project(tmp_path)
         registering, release = threading.Event(), threading.Event()
 
@@ -110,6 +116,7 @@ class TestProjectRegistryGetOrRegister:
         self, tmp_path: Path, awaiting: threading.Event
     ) -> None:
         registry = ProjectRegistry()
+        end_with_test(registry.close)
         failing, release = threading.Event(), threading.Event()
         error = OSError("project.yml unreadable")
 

@@ -34,6 +34,7 @@ from serena.project import Project
 from serena.tools import Tool
 from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import end_with_test
 
 _GATE_TIMEOUT = 10.0
 """the seconds a test waits on a bridge process's exit before failing; a bound on a hang, never the ordering under test"""
@@ -70,9 +71,12 @@ _INITIALIZE = {
 
 @pytest.fixture
 def agent() -> Iterator[SerenaAgent]:
-    a = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
+    a = SerenaAgent(serena_config=serena_config)
     yield a
     a.on_shutdown(timeout=0.1)
+    # the agent was given its configuration, so its registry closes after the agent's shutdown
+    serena_config.projects.close()
 
 
 @pytest.fixture
@@ -90,8 +94,12 @@ def make_go_project(agent: SerenaAgent, work_dir: Path) -> Callable[[str], Proje
             project_name=name, language_servers=[LanguageServerId.GO], language_backend=BuiltinLanguageBackend.LSP.get_instance()
         )
         project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
-        # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
-        ProjectRegistry().register(RegisteredProject.from_project_instance(project))
+        # registered in a registry of its own, which persists nothing: an instance of no registration may not be held; the
+        # project and the registry end with the test
+        registry = ProjectRegistry()
+        registry.register(RegisteredProject.from_project_instance(project))
+        end_with_test(registry.close)
+        end_with_test(lambda: project.shutdown(timeout=0.1))
         manager = MagicMock(spec=LanguageServerManager)
         manager.stopped = threading.Event()
         manager.close.side_effect = lambda *args, **kwargs: manager.stopped.set()

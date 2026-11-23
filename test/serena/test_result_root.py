@@ -40,6 +40,7 @@ from serena.tools.file_tools import CreateTextFileTool
 from serena.tools.tools_base import SUCCESS_RESULT, Tool, ToolMarkerCanEdit
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import language_tests_enabled
+from test.serena.ends import config_closed_with_test
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
 
 _SESSION = "cc-session-result-root"
@@ -168,7 +169,7 @@ def session(work_dir: Path) -> Iterator[_Session]:
     if not language_tests_enabled(LanguageServerId.PYTHON):
         pytest.skip("Python tests not enabled")
 
-    config = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False))
     first, second = _project_at(work_dir / "first", config), _project_at(work_dir / "second", config)
     config.projects = [RegisteredProject.from_project_instance(project) for project in (first, second)]
     agent = SerenaAgent(serena_config=config)
