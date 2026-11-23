@@ -26,6 +26,7 @@ from serena.ls_manager import LanguageServerFactory, LanguageServerManager
 from serena.project import Project
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import end_with_test
 from test.serena.session_owners import await_release_decisions
 
 _GATE_TIMEOUT = 10.0
@@ -59,7 +60,10 @@ def _held_project(agent: SerenaAgent, root: Path) -> _HeldProject:
     )
     project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
     # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
-    ProjectRegistry().register(RegisteredProject.from_project_instance(project))
+    registry = ProjectRegistry()
+    registry.register(RegisteredProject.from_project_instance(project))
+    end_with_test(registry.close)
+    end_with_test(lambda: project.shutdown(timeout=0.1))
     manager = MagicMock(spec=LanguageServerManager)
     manager.stopped = threading.Event()
     manager.close.side_effect = lambda *args, **kwargs: manager.stopped.set()
