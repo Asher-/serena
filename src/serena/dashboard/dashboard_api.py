@@ -235,8 +235,10 @@ class SerenaDashboardAPI:
         if trusted_hosts:
             self._app.config["TRUSTED_HOSTS"] = trusted_hosts
         self._tool_usage_stats = tool_usage_stats
-        # the server started by run_in_thread, if any
+        # the server bound by the thread run_in_thread starts, that thread, and the end of its bind attempt
         self._server: BaseWSGIServer | None = None
+        self._serving_thread: threading.Thread | None = None
+        self._bind_attempted = threading.Event()
         self._loaded_news: dict[str, str] = {}
         self._news_ready = threading.Event()
         self._setup_routes()
@@ -880,36 +882,47 @@ class SerenaDashboardAPI:
 
         raise RuntimeError(f"No free ports found starting from {start_port}")
 
-    def run(self, port: int) -> int:
-        """
-        Runs the dashboard on the given host and port and returns the port number.
-        """
-        # patch flask.cli.show_server to avoid printing the server info
-        from flask import cli
-
-        # ty cannot model reassigning a third-party module's function attribute (it rejects any
-        # replacement, even one with an identical signature), so the monkeypatch is suppressed here
-        cli.show_server_banner = lambda *args, **kwargs: None  # ty: ignore[invalid-assignment]
-        self._app.run(host=self._host, port=port, debug=False, use_reloader=False, threaded=True)
-        return port
-
     def run_in_thread(self) -> tuple[threading.Thread, int]:
         """
-        Starts the dashboard on the first free port, serving on a new thread until :meth:`shutdown`.
+        Starts the dashboard on the first free port: a new thread binds the server and serves until :meth:`shutdown`.
 
-        :return: the serving thread and the port, which accepts connections once this method has returned
+        :return: the serving thread and the port, which accepts connections once :meth:`wait_until_serving` has
+            returned True
         """
         port = self._find_first_free_port(self.BASE_PORT, self._host)
         log.info("Starting dashboard (listen_address=%s, port=%d)", self._host, port)
-        self._server = make_server(self._host, port, self._app, threaded=True)
-        thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        thread.start()
-        return thread, port
+        self._serving_thread = threading.Thread(target=self._serve, args=(port,), daemon=True)
+        self._serving_thread.start()
+        return self._serving_thread, port
+
+    def _serve(self, port: int) -> None:
+        """
+        Binds the server to the port and serves until :meth:`shutdown`, signalling the end of the bind attempt.
+
+        :param port: the port to bind
+        """
+        try:
+            self._server = make_server(self._host, port, self._app, threaded=True)
+        finally:
+            self._bind_attempted.set()
+        self._server.serve_forever()
+
+    def wait_until_serving(self, timeout: float | None = None) -> bool:
+        """
+        :param timeout: the longest time to wait for the server started by :meth:`run_in_thread` to be bound, in
+            seconds; None to wait without bound
+        :return: whether the server accepts connections; False if it was not bound within the timeout
+        """
+        return self._bind_attempted.wait(timeout) and self._server is not None
 
     def shutdown(self) -> None:
         """
-        Stops the dashboard started by :meth:`run_in_thread` and releases its port; its serving thread then ends.
+        Stops the dashboard started by :meth:`run_in_thread` once its bind attempt has ended, and releases its port; its
+        serving thread then ends. A dashboard never started is left as it is.
         """
+        if self._serving_thread is None:
+            return
+        self._bind_attempted.wait()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

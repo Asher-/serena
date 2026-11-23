@@ -674,6 +674,7 @@ class TestLanguageServerStatus:
         """
         dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
         thread, port = dashboard.run_in_thread()
+        assert dashboard.wait_until_serving(timeout=5.0), "the dashboard was not bound"
         yield port
         dashboard.shutdown()
         thread.join(timeout=5.0)
@@ -698,6 +699,11 @@ class TestLanguageServerStatus:
         dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
 
         dashboard.shutdown()
+
+    def test_a_dashboard_never_started_is_not_serving(self, agent_whose_manager_construction_fails: _InactiveAgent) -> None:
+        dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
+
+        assert not dashboard.wait_until_serving(timeout=0.0)
 
     def test_status_without_an_active_project_is_empty(self) -> None:
         config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
