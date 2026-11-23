@@ -21,6 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -177,7 +178,7 @@ class _ActivatingProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
         :return: a fixed marker, once the language server manager is ready
         """
         self.agent._activate_project(self._project, update_active_modes=False, update_active_tools=False, record_explicit=False)
-        self._project._lsm_ready_event.wait()
+        self._project.get_language_server_manager_or_raise()
         return "language server ready"
 
 
@@ -456,7 +457,7 @@ def test_an_activation_within_a_session_call_does_not_queue_language_server_star
     call that waits for it, and the call would be answered with a timeout.
     """
     project = _project(tmp_path, agent)
-    monkeypatch.setattr(project, "create_language_server_manager", project._lsm_ready_event.set)
+    monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(lambda *args: MagicMock(spec=LanguageServerManager)))
     activating = _activated(_ActivatingProbeTool(agent, project), monkeypatch)
 
     agent.serena_config.tool_timeout = 10.0
@@ -476,14 +477,14 @@ def test_an_activation_outside_any_session_queues_language_server_startup_on_the
     project = _project(tmp_path, agent)
     started_on: list[str] = []
 
-    def create_language_server_manager() -> None:
+    def from_languages(*args: Any) -> LanguageServerManager:
         started_on.append(threading.current_thread().name)
-        project._lsm_ready_event.set()
+        return MagicMock(spec=LanguageServerManager)
 
-    monkeypatch.setattr(project, "create_language_server_manager", create_language_server_manager)
+    monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(from_languages))
 
     agent._activate_project(project, update_active_modes=False, update_active_tools=False, record_explicit=False)
-    project._lsm_ready_event.wait()
+    project.get_language_server_manager_or_raise()
 
     assert len(started_on) == 1 and started_on[0].endswith(":init_project_services"), started_on
 

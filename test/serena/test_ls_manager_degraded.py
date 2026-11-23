@@ -8,14 +8,13 @@ an unavailable language receive a typed :class:`LanguageUnavailableError`.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import math
 import threading
 import time
-import types
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -231,9 +230,9 @@ class TestRestartRecoversUnavailableLanguage:
 
 
 @dataclass
-class _HeldStartAgent:
+class _InactiveAgent:
     """
-    An inactive agent and the registered project it is to activate, whose language-server start is held.
+    An inactive agent and the registered project it is to activate.
     """
 
     agent: SerenaAgent
@@ -251,6 +250,70 @@ class _SwitchingAgent:
     projects: list[Project]
 
 
+def _fake_manager(
+    active: list[LanguageServerId] | None = None,
+    unavailable: dict[LanguageServerId, Exception] | None = None,
+) -> LanguageServerManager:
+    """
+    :param active: the languages the manager reports as running
+    :param unavailable: the languages the manager reports as failed, with their causes
+    :return: a mock manager reporting the given languages
+    """
+    manager = MagicMock(spec=LanguageServerManager)
+    manager.get_active_language_server_ids.return_value = list(active or [])
+    manager.get_unavailable_languages.return_value = dict(unavailable or {})
+    manager.stop_all.return_value = None
+    return manager
+
+
+class _ScriptedManagerConstruction:
+    """
+    A scripted :meth:`LanguageServerManager.from_languages`, installed for the duration of a test, so that
+    :meth:`Project.create_language_server_manager` runs in full but starts no language servers.
+    """
+
+    def __init__(
+        self,
+        manager: LanguageServerManager | None = None,
+        error: Exception | None = None,
+        held: bool = False,
+    ) -> None:
+        """
+        :param manager: the manager each construction returns; a manager reporting no languages if None
+        :param error: the error each construction raises instead of returning, if any
+        :param held: whether each construction waits for :meth:`release` before it completes
+        """
+        self.entered = threading.Event()
+        self._released = threading.Event()
+        if not held:
+            self._released.set()
+        self._manager = manager if manager is not None else _fake_manager()
+        self._error = error
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """
+        :param monkeypatch: the test's monkeypatch, which restores the real construction at teardown
+        """
+        monkeypatch.setattr(LanguageServerManager, "from_languages", self.from_languages)
+
+    def release(self) -> None:
+        """
+        Lets every held construction complete.
+        """
+        self._released.set()
+
+    def from_languages(self, languages: list[LanguageServerId], factory: LanguageServerFactory, project: Project) -> LanguageServerManager:
+        """
+        Signals :attr:`entered`, waits for :meth:`release` if held, then returns the scripted manager or raises the
+        scripted error.
+        """
+        self.entered.set()
+        self._released.wait(timeout=5.0)
+        if self._error is not None:
+            raise self._error
+        return self._manager
+
+
 class TestActivationMessageDoesNotWaitForLsInit:
     """
     Covers the activation message while the backgrounded language-server-manager init task runs: the message reports
@@ -260,11 +323,11 @@ class TestActivationMessageDoesNotWaitForLsInit:
 
     _PYTHON_REPO = str(get_repos_dir("python") / "test_repo")
 
-    def _build_agent(
-        self,
-        create_manager: Callable[[Project], LanguageServerManager],
-    ) -> tuple[SerenaAgent, Project]:
-        # construct a project whose LS manager creation we can script from the test
+    def _build_agent(self) -> tuple[SerenaAgent, Project]:
+        """
+        :return: an inactive agent and a registered project configured for python and scala, so that the test can
+            drive the activation and observe the message produced by that specific call
+        """
         config = SerenaConfig(
             gui_log_window=False,
             web_dashboard=False,
@@ -280,87 +343,57 @@ class TestActivationMessageDoesNotWaitForLsInit:
             ),
             serena_config=config,
         )
-        # patch the project's LS manager factory before activation so the backgrounded
-        # init task runs our scripted body instead of spawning real language servers
-        project.create_language_server_manager = types.MethodType(  # type: ignore[method-assign]
-            create_manager, project
-        )
         config.projects = [RegisteredProject.from_project_instance(project)]
-
-        # constructing with project=None keeps the agent inactive so the test can drive
-        # activation explicitly and observe the message produced by that specific call
         agent = SerenaAgent(project=None, serena_config=config)
         return agent, project
 
-    def test_activation_message_surfaces_per_language_failure_after_init_completes(self) -> None:
-        # scripted LS manager creation: install a fake manager whose get_unavailable_languages mimics the Metals-crash case
-        def create_manager(project: Project) -> LanguageServerManager:
-            fake_manager = MagicMock(spec=LanguageServerManager)
-            fake_manager.get_active_language_server_ids.return_value = [LanguageServerId.PYTHON]
-            fake_manager.get_unavailable_languages.return_value = {
-                LanguageServerId.SCALA: RuntimeError("metals crashed"),
-            }
-            fake_manager.stop_all.return_value = None
-            project.language_server_manager = fake_manager
-            # create_language_server_manager sets the readiness event in its finally, and the monkey-patched
-            # replacement does the same: this test waits on it, as only tool-call read paths do in production
-            project._lsm_ready_event.set()
-            return fake_manager
-
-        # _activate_project is called directly rather than going through
-        # activate_project_from_path_or_name so that reload_if_changed does not
-        # replace our custom project instance (whose create_language_server_manager
-        # is monkey-patched) with a fresh one rebuilt from the on-disk project.yml
-        agent, project = self._build_agent(create_manager)
-        try:
-            agent._activate_project(project)
-            assert project._lsm_ready_event.wait(timeout=5), "the language server manager never became ready"
-            msg = agent.get_project_activation_message(agent.get_calling_session_id())
-
-            assert "Active language servers: python" in msg
-            assert "Language servers that failed to start" in msg
-            assert "scala: metals crashed" in msg
-        finally:
-            agent.on_shutdown(timeout=5)
-
     @pytest.fixture
-    def held_start_agent(self) -> Iterator[_HeldStartAgent]:
+    def inactive_agent(self) -> Iterator[_InactiveAgent]:
         """
-        An inactive agent, constructed during setup and shut down during teardown, with a project whose scripted
-        server start blocks on a gate that teardown releases.
+        An inactive agent, constructed during setup and shut down during teardown, with a registered project.
         """
-        init_gate = threading.Event()
-
-        def create_manager(project: Project) -> LanguageServerManager:
-            init_gate.wait(timeout=5.0)
-            fake_manager = MagicMock(spec=LanguageServerManager)
-            fake_manager.get_active_language_server_ids.return_value = []
-            fake_manager.get_unavailable_languages.return_value = {}
-            fake_manager.stop_all.return_value = None
-            project.language_server_manager = fake_manager
-            # mirror the new contract: create_language_server_manager sets the readiness
-            # event in its finally — the monkey-patched replacement must do the same so
-            # read-path waiters in Project.get_language_server_manager_or_raise unblock
-            project._lsm_ready_event.set()
-            return fake_manager
-
-        agent, project = self._build_agent(create_manager)
-        yield _HeldStartAgent(agent=agent, project=project)
-
-        # release the gate so the executor thread can finish before on_shutdown
-        init_gate.set()
+        agent, project = self._build_agent()
+        yield _InactiveAgent(agent=agent, project=project)
         agent.on_shutdown(timeout=5)
 
-    def test_activation_returns_the_starting_statement_while_server_start_is_held(self, held_start_agent: _HeldStartAgent) -> None:
-        # the scripted factory blocks on a gate released only after the test has returned: an activation that waited
-        # for the servers could not return while the gate is held.
-        # _activate_project is called directly for the same reason as the companion
-        # test: to keep our custom project instance (with the gated create_language_server_manager)
+    def test_activation_message_surfaces_per_language_failure_after_init_completes(
+        self, monkeypatch: pytest.MonkeyPatch, inactive_agent: _InactiveAgent
+    ) -> None:
+        manager = _fake_manager(active=[LanguageServerId.PYTHON], unavailable={LanguageServerId.SCALA: RuntimeError("metals crashed")})
+        _ScriptedManagerConstruction(manager=manager).install(monkeypatch)
+
+        # _activate_project is called directly rather than going through activate_project_from_path_or_name so that
+        # reload_if_changed does not replace the test's project instance with one rebuilt from the on-disk project.yml
+        agent, project = inactive_agent.agent, inactive_agent.project
+        agent._activate_project(project)
+        assert project.get_language_server_manager_or_raise() is manager
+        msg = agent.get_project_activation_message(agent.get_calling_session_id())
+
+        assert "Active language servers: python" in msg
+        assert "Language servers that failed to start" in msg
+        assert "scala: metals crashed" in msg
+
+    @pytest.fixture
+    def held_start_agent(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[_InactiveAgent]:
+        """
+        An inactive agent, constructed during setup and shut down during teardown, with a project whose scripted
+        server start is held until teardown releases it.
+        """
+        construction = _ScriptedManagerConstruction(held=True)
+        construction.install(monkeypatch)
+        agent, project = self._build_agent()
+        yield _InactiveAgent(agent=agent, project=project)
+
+        construction.release()
+        agent.on_shutdown(timeout=5)
+
+    def test_activation_returns_the_starting_statement_while_server_start_is_held(self, held_start_agent: _InactiveAgent) -> None:
+        # the scripted server start is held until after the test has returned: an activation that waited for the
+        # servers could not return while it is held
         agent, project = held_start_agent.agent, held_start_agent.project
         agent._activate_project(project)
         msg = agent.get_project_activation_message(agent.get_calling_session_id())
 
-        assert not project._lsm_ready_event.is_set()
         assert "Language servers (python, scala) are starting" in msg
 
     def test_activation_statement_names_no_starting_servers_when_none_are_configured(self) -> None:
@@ -377,27 +410,17 @@ class TestActivationMessageDoesNotWaitForLsInit:
         assert statement == "Programming languages: none. No language servers are configured for this project.\n"
 
     @pytest.fixture
-    def switching_agent(self) -> Iterator[_SwitchingAgent]:
+    def switching_agent(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[_SwitchingAgent]:
         """
         An inactive agent, constructed during setup and shut down during teardown, with a project to activate first
         and fifty further projects to switch to in turn, each starting its servers in the background.
         """
-
-        def create_manager(project: Project) -> LanguageServerManager:
-            fake_manager = MagicMock(spec=LanguageServerManager)
-            fake_manager.get_active_language_server_ids.return_value = []
-            fake_manager.get_unavailable_languages.return_value = {}
-            project.language_server_manager = fake_manager
-            project._lsm_ready_event.set()
-            return fake_manager
-
-        agent, first = self._build_agent(create_manager)
+        _ScriptedManagerConstruction().install(monkeypatch)
+        agent, first = self._build_agent()
         projects = [
             Project(project_root=first.project_root, project_config=first.project_config, serena_config=first.serena_config)
             for _ in range(50)
         ]
-        for project in projects:
-            project.create_language_server_manager = types.MethodType(create_manager, project)  # type: ignore[method-assign]
         yield _SwitchingAgent(agent=agent, first=first, projects=projects)
         agent.on_shutdown(timeout=5)
 
@@ -418,49 +441,26 @@ class TestActivationMessageDoesNotWaitForLsInit:
         assert p95 <= 0.02, f"p95 activation CPU time {p95 * 1000:.2f}ms over {len(durations)} activations"
 
 
-class _ReadinessEventReleasingConstructionOnWait(threading.Event):
-    """
-    A readiness event that releases the held construction when the read path enters its wait, so that the
-    construction can complete only once a reader waits for it.
-    """
-
-    def __init__(self, construction_gate: threading.Event) -> None:
-        """
-        :param construction_gate: the event the scripted construction is held on
-        """
-        super().__init__()
-        self._construction_gate = construction_gate
-
-    def wait(self, timeout: float | None = None) -> bool:
-        self._construction_gate.set()
-        return super().wait(timeout)
-
-
 class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
     """
     Covers the race between a tool call's read path (:meth:`Project.get_language_server_manager_or_raise`)
-    and the backgrounded language-server-manager construction. The read path must block on
-    the project's readiness event so an in-flight construction is not surfaced as the
-    misleading "could not be constructed at all" exception.
+    and the backgrounded language-server-manager construction. The read path must wait for an in-flight
+    construction so that it is not surfaced as the misleading "could not be constructed at all" exception.
     """
 
     _PYTHON_REPO = str(get_repos_dir("python") / "test_repo")
 
-    def _build_project(
-        self,
-        create_manager: Callable[[Project], LanguageServerManager],
-        tool_timeout: float = 30.0,
-    ) -> Project:
-        # construct a project whose LS manager creation we can script from the test;
-        # tool_timeout drives the read-path wait budget (see Project.get_language_server_manager_or_raise)
+    def _build_project(self) -> Project:
+        """
+        :return: a project configured for python, whose read path waits at most the default tool timeout
+        """
         config = SerenaConfig(
             gui_log_window=False,
             web_dashboard=False,
             log_level=logging.ERROR,
             language_backend=BuiltinLanguageBackend.LSP.get_instance(),
-            tool_timeout=tool_timeout,
         )
-        project = Project(
+        return Project(
             project_root=self._PYTHON_REPO,
             project_config=ProjectConfig(
                 project_name="readiness_test",
@@ -469,106 +469,65 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
             ),
             serena_config=config,
         )
-        project.create_language_server_manager = types.MethodType(  # type: ignore[method-assign]
-            create_manager, project
-        )
-        return project
 
-    def test_read_path_blocks_until_in_flight_construction_completes(self) -> None:
-        # scripted construction installs the fake manager only once the read path waits; a
-        # read-path call issued while construction is still in flight must wait for the
-        # readiness event rather than raising the scary "could not be constructed at all"
-        # message
-        construction_entered = threading.Event()
-        construction_gate = threading.Event()
+    def test_read_path_blocks_until_in_flight_construction_completes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # a read issued while the construction is held must return the manager that construction builds rather than
+        # raising the "could not be constructed at all" message
+        manager = _fake_manager()
+        construction = _ScriptedManagerConstruction(manager=manager, held=True)
+        construction.install(monkeypatch)
+        project = self._build_project()
 
-        def create_manager(project: Project) -> LanguageServerManager:
-            construction_entered.set()
-            construction_gate.wait(timeout=5.0)
-            fake_manager = MagicMock(spec=LanguageServerManager)
-            project.language_server_manager = fake_manager
-            project._lsm_ready_event.set()
-            return fake_manager
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            built = pool.submit(project.create_language_server_manager)
+            assert construction.entered.wait(timeout=5.0), "construction never started"
+            read = pool.submit(project.get_language_server_manager_or_raise)
+            construction.release()
 
-        project = self._build_project(create_manager)
-        project._lsm_ready_event = _ReadinessEventReleasingConstructionOnWait(construction_gate)
+            assert read.result(timeout=5.0) is manager
+            assert built.result(timeout=5.0) is manager
 
-        # kick construction in a background thread so the read path on the main thread can
-        # observe the transient None slot before the readiness event sets
-        bg = threading.Thread(target=project.create_language_server_manager, daemon=True)
-        bg.start()
-        try:
-            assert construction_entered.wait(timeout=5.0), "construction never started"
-            manager = project.get_language_server_manager_or_raise()
-        finally:
-            construction_gate.set()
-            bg.join(timeout=5.0)
-        assert manager is project.language_server_manager
-        assert manager is not None
-
-    def test_read_path_surfaces_init_error_after_construction_fails(self) -> None:
-        # scripted construction raises only once the read path waits; the read path must wait for
-        # the readiness signal then surface the captured init error in the raised message
-        # rather than the bare "construction not attempted" text
+    def test_read_path_surfaces_init_error_after_construction_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # a read issued while the failing construction is held must surface the construction's error once it fails
         synthetic_error_text = "synthetic config failure"
-        construction_entered = threading.Event()
-        construction_gate = threading.Event()
+        construction = _ScriptedManagerConstruction(error=RuntimeError(synthetic_error_text), held=True)
+        construction.install(monkeypatch)
+        project = self._build_project()
 
-        def create_manager(project: Project) -> LanguageServerManager:
-            construction_entered.set()
-            construction_gate.wait(timeout=5.0)
-            err = RuntimeError(synthetic_error_text)
-            project._language_server_manager_init_error = err
-            project._lsm_ready_event.set()
-            raise err
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            built = pool.submit(project.create_language_server_manager)
+            assert construction.entered.wait(timeout=5.0), "construction never started"
+            read = pool.submit(project.get_language_server_manager_or_raise)
+            construction.release()
 
-        project = self._build_project(create_manager)
-        project._lsm_ready_event = _ReadinessEventReleasingConstructionOnWait(construction_gate)
-
-        def call_construction() -> None:
-            # swallow the synthetic failure so the executor thread does not log a noisy
-            # uncaught exception; the captured error remains on the project for the
-            # read-path assertion below
-            with contextlib.suppress(RuntimeError):
-                project.create_language_server_manager()
-
-        bg = threading.Thread(target=call_construction, daemon=True)
-        bg.start()
-        try:
-            assert construction_entered.wait(timeout=5.0), "construction never started"
             with pytest.raises(Exception) as exc_info:
-                project.get_language_server_manager_or_raise()
-        finally:
-            construction_gate.set()
-            bg.join(timeout=5.0)
+                read.result(timeout=5.0)
+            with pytest.raises(RuntimeError, match=synthetic_error_text):
+                built.result(timeout=5.0)
+
         assert synthetic_error_text in str(exc_info.value)
         assert "could not be constructed at all" in str(exc_info.value)
 
-    def test_read_path_times_out_when_construction_never_completes(self) -> None:
-        # construction blocks on a gate that the test only releases at cleanup, so the
-        # read path's bounded wait must expire and the original scary error must be raised.
-        # tool_timeout is set just above the wait's resolution so the test does not hang
-        init_gate = threading.Event()
+    def test_read_path_times_out_when_construction_never_completes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # the construction is held until cleanup, so the read path's wait, bounded by the tool timeout, must expire
+        # and raise the "could not be constructed at all" message
+        construction = _ScriptedManagerConstruction(held=True)
+        construction.install(monkeypatch)
+        project = self._build_project()
 
-        def create_manager(project: Project) -> LanguageServerManager:
-            init_gate.wait(timeout=5.0)
-            return MagicMock(spec=LanguageServerManager)
-
-        # set the wait budget directly on the SerenaConfig instance (the
-        # tool_timeout >= 10 validation in create_language_server_manager does not run
-        # here because create_manager is monkey-patched)
-        project = self._build_project(create_manager)
-        project.serena_config.tool_timeout = 0.1
-
-        bg = threading.Thread(target=create_manager, args=(project,), daemon=True)
-        bg.start()
-        try:
-            with pytest.raises(Exception) as exc_info:
-                project.get_language_server_manager_or_raise()
-            assert "could not be constructed at all" in str(exc_info.value)
-        finally:
-            init_gate.set()
-            bg.join(timeout=5.0)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            built = pool.submit(project.create_language_server_manager)
+            try:
+                assert construction.entered.wait(timeout=5.0), "construction never started"
+                # the construction has already validated the tool timeout, so a budget below its minimum applies to
+                # the read path alone
+                project.serena_config.tool_timeout = 0.1
+                with pytest.raises(Exception) as exc_info:
+                    project.get_language_server_manager_or_raise()
+                assert "could not be constructed at all" in str(exc_info.value)
+            finally:
+                construction.release()
+                built.result(timeout=5.0)
 
 
 class TestLanguageServerStatus:
@@ -579,8 +538,12 @@ class TestLanguageServerStatus:
 
     _PYTHON_REPO = str(get_repos_dir("python") / "test_repo")
 
-    def _agent_whose_manager_construction_fails(self) -> tuple[SerenaAgent, Project]:
-        # a tool timeout below the minimum makes the manager's construction fail before any server starts
+    @pytest.fixture
+    def agent_whose_manager_construction_fails(self) -> Iterator[_InactiveAgent]:
+        """
+        An inactive agent, constructed during setup and shut down during teardown, with a registered project whose
+        tool timeout below the minimum makes the manager's construction fail before any server starts.
+        """
         config = SerenaConfig(
             gui_log_window=False,
             web_dashboard=False,
@@ -598,45 +561,47 @@ class TestLanguageServerStatus:
             serena_config=config,
         )
         config.projects = [RegisteredProject.from_project_instance(project)]
-        return SerenaAgent(project=None, serena_config=config), project
+        agent = SerenaAgent(project=None, serena_config=config)
+        yield _InactiveAgent(agent=agent, project=project)
+        agent.on_shutdown(timeout=5)
 
-    def test_status_reports_each_configured_language_with_the_construction_failure(self) -> None:
-        agent, project = self._agent_whose_manager_construction_fails()
+    def test_status_reports_each_configured_language_with_the_construction_failure(
+        self, agent_whose_manager_construction_fails: _InactiveAgent
+    ) -> None:
+        agent, project = agent_whose_manager_construction_fails.agent, agent_whose_manager_construction_fails.project
 
-        try:
-            agent._activate_project(project)
-            assert project._lsm_ready_event.wait(timeout=5), "the manager's construction never finished"
-            payload = json.loads(GetLanguageServerStatusTool(agent=agent).apply())
-        finally:
-            agent.on_shutdown(timeout=5)
+        agent._activate_project(project)
+        with pytest.raises(Exception, match="could not be constructed at all"):
+            project.get_language_server_manager_or_raise()
+        payload = json.loads(GetLanguageServerStatusTool(agent=agent).apply())
 
         python = LanguageServerId.PYTHON.get_key()
         assert payload["configured"] == [python]
         assert payload["active"] == []
         assert "Tool timeout must be at least 10 seconds" in payload["unavailable"].get(python, "")
 
-    def test_activation_statement_reports_each_configured_language_with_the_construction_failure(self) -> None:
-        agent, project = self._agent_whose_manager_construction_fails()
+    def test_activation_statement_reports_each_configured_language_with_the_construction_failure(
+        self, agent_whose_manager_construction_fails: _InactiveAgent
+    ) -> None:
+        agent, project = agent_whose_manager_construction_fails.agent, agent_whose_manager_construction_fails.project
 
-        try:
-            agent._activate_project(project)
-            assert project._lsm_ready_event.wait(timeout=5), "the manager's construction never finished"
-            message = agent.get_project_activation_message(agent.get_calling_session_id())
-        finally:
-            agent.on_shutdown(timeout=5)
+        agent._activate_project(project)
+        with pytest.raises(Exception, match="could not be constructed at all"):
+            project.get_language_server_manager_or_raise()
+        message = agent.get_project_activation_message(agent.get_calling_session_id())
 
         assert f"{LanguageServerId.PYTHON.get_key()}: Tool timeout must be at least 10 seconds" in message
 
-    def test_dashboard_status_reports_each_configured_language_with_the_construction_failure(self) -> None:
-        agent, project = self._agent_whose_manager_construction_fails()
+    def test_dashboard_status_reports_each_configured_language_with_the_construction_failure(
+        self, agent_whose_manager_construction_fails: _InactiveAgent
+    ) -> None:
+        agent, project = agent_whose_manager_construction_fails.agent, agent_whose_manager_construction_fails.project
 
-        try:
-            agent._activate_project(project)
-            assert project._lsm_ready_event.wait(timeout=5), "the manager's construction never finished"
-            dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent)
-            response = dashboard._get_language_server_status()
-        finally:
-            agent.on_shutdown(timeout=5)
+        agent._activate_project(project)
+        with pytest.raises(Exception, match="could not be constructed at all"):
+            project.get_language_server_manager_or_raise()
+        dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent)
+        response = dashboard._get_language_server_status()
 
         python = LanguageServerId.PYTHON.get_key()
         assert response.configured == [python]
