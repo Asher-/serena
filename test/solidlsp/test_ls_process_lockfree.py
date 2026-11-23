@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from solidlsp.ls_config import LanguageServerId
-from solidlsp.ls_process import TCPConnectionInfo, TCPLanguageServer
+from solidlsp.ls_process import LanguageServerTerminatedException, TCPConnectionInfo, TCPLanguageServer
 
 
 class _ReversingPeer:
@@ -113,3 +113,29 @@ def test_notifications_sent_alongside_concurrent_requests_reach_the_server_intac
 
     assert results == [{"n": n} for n in range(_REQUEST_COUNT)]
     assert sorted(note["params"]["n"] for note in peer.notifications) == list(range(_REQUEST_COUNT))
+
+
+def test_stop_ends_the_owner_and_a_request_after_it_fails_at_once(peer: _ReversingPeer) -> None:
+    # owner_end_events_and_registry_rulings: the owner ends at the server's stop; a request the ended owner does not
+    # send fails at once instead of awaiting a response, here with no request timeout to end the wait
+    client = TCPLanguageServer(TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO)
+    client.start()
+    owner = client._owner.run(threading.current_thread)  # the owner, whose end is under test
+
+    client.stop()
+
+    owner.join(1.0)
+    assert not owner.is_alive()
+    failures: list[BaseException] = []
+
+    def request() -> None:
+        try:
+            client.send_request("test/echo", {"n": 0})
+        except BaseException as e:
+            failures.append(e)
+
+    requester = threading.Thread(target=request, daemon=True)
+    requester.start()
+    requester.join(1.0)
+    assert not requester.is_alive(), "a request after the stop awaited a response"
+    assert len(failures) == 1 and isinstance(failures[0].__cause__, LanguageServerTerminatedException)

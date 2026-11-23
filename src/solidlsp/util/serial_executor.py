@@ -241,18 +241,22 @@ class SerialExecutor:
         self._submit(SerialExecutor._Work(item, future.set_exception))
         return future.result()
 
-    def post(self, work: Callable[[], None]) -> None:
+    def post(self, work: Callable[[], None], on_ended: Callable[["SerialExecutor.Ended"], None] | None = None) -> None:
         """
         Queues the work to run on the owner thread, after every piece submitted before it, in the context variables of the
         caller, and returns without waiting for it. An exception the work raises is logged on the owner thread, and reported
         when it is descriptor exhaustion. Work posted once the executor is retired is not run, which is logged.
 
         :param work: the work to run
+        :param on_ended: called with the failure instead of the work, when the work is not run because the executor was
+            retired
         """
         name = self._thread.name
 
         def ended(failure: SerialExecutor.Ended) -> None:
             log.warning(f"Work posted to {name} is not run: {failure}")
+            if on_ended is not None:
+                on_ended(failure)
 
         context = contextvars.copy_context()
 

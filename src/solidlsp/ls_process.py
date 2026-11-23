@@ -391,7 +391,12 @@ class LanguageServerInterface(ABC):
             self._on_request_numbered(request_id)
             self._send_payload(make_request(method, request_id, params))
 
-        self._owner.post(send)
+        def not_sent(failure: SerialExecutor.Ended) -> None:
+            # the owner ended with the server's stop: the request fails at once rather than awaiting a response
+            if self._pending_requests.pop(request_id, None) is not None:
+                request.on_error(LanguageServerTerminatedException(f"Language server stopped before {method} was sent: {failure}", self.ls_id))
+
+        self._owner.post(send, not_sent)
 
         log.debug("Waiting for response to request %s with params:\n%s", method, params)
         result = request.get_result(timeout=self._request_timeout)
@@ -671,6 +676,8 @@ class StdioLanguageServer(LanguageServerInterface):
             if self._states is not None and self._state is not None:
                 self._states.remove(self._state)
             self._state = None
+            # the owner ends with the server, once the readers that post to it have read the server's end
+            self._owner.retire()
 
     def _stop(self, timeout: float) -> None:
         if self._process is None:
@@ -962,6 +969,13 @@ class TCPLanguageServer(LanguageServerInterface):
 
     def is_running(self) -> bool:
         return self._sock is not None
+
+    def stop(self, timeout: float = 5.0) -> None:
+        try:
+            super().stop(timeout)
+        finally:
+            # the owner ends with the connection; what the reader posts after it is logged and not run
+            self._owner.retire()
 
     def _start(self) -> None:
         deadline = time.monotonic() + self._connection_info.connection_timeout
