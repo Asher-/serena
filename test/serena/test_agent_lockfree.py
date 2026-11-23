@@ -595,3 +595,49 @@ class TestSessionOwners:
             agent._session_owner(None).run(lambda: agent._set_legacy_slot(unregistered))
 
         assert agent._legacy_active_project is None
+
+
+class _ClosingCursorManager:
+    """A cursor manager double whose close retires its bridge's owner only after a while, as stopping a bridge takes."""
+
+    def __init__(self, project: Project, bridge: SerialExecutor) -> None:
+        self.project = project
+        self._bridge = bridge
+
+    def close(self) -> None:
+        time.sleep(0.2)
+        self._bridge.retire()
+
+
+def _bridge_owner(name: str) -> SerialExecutor:
+    """:return: a started owner standing in for a bridge's, which only its cursor manager's close retires"""
+    bridge = SerialExecutor(name)
+    bridge.run(lambda: None)
+    return bridge
+
+
+def _unretired(name: str) -> bool:
+    return any(thread.name == name for thread in SerialExecutor.unretired())
+
+
+class TestCursorManagerCloses:
+    """decision://serena/lock_removal/cursor_manager_close_is_awaitable"""
+
+    def test_shutdown_waits_for_the_close_of_every_cursor_manager_it_drops(self, agent: SerenaAgent) -> None:
+        manager = _ClosingCursorManager(_bare_project("p"), _bridge_owner("bridge-of-shutdown"))
+        agent._session_owner("session-one").run(lambda: agent._set_session_cursor_manager("session-one", manager))  # type: ignore[arg-type]
+
+        agent.on_shutdown(timeout=_GATE_TIMEOUT)
+
+        assert not _unretired("bridge-of-shutdown")
+
+    def test_an_evicted_sessions_close_completes_with_its_bridge_owner_retired(self, agent: SerenaAgent) -> None:
+        manager = _ClosingCursorManager(_bare_project("p"), _bridge_owner("bridge-of-eviction"))
+        agent._session_owner("session-one").run(lambda: agent._set_session_cursor_manager("session-one", manager))  # type: ignore[arg-type]
+
+        agent.evict_pipe_session("session-one")
+        close = agent.cursor_manager_close("session-one")
+
+        assert close is not None
+        close.result(timeout=_GATE_TIMEOUT)
+        assert not _unretired("bridge-of-eviction")

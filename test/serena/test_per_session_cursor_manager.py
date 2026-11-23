@@ -56,6 +56,7 @@ def agent() -> Iterator[SerenaAgent]:
     a._legacy_cursor_manager = None
     a._cursor_manager_call_holds = {}
     a._dropped_cursor_managers = {}
+    a._cursor_manager_closes = {}
     a._session_close_registrations = set()
     a._session_owners = {}
     a._language_server_idle_stop = MagicMock()

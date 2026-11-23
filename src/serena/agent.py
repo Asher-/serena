@@ -994,6 +994,8 @@ class SerenaAgent:
         # the session the manager serves (see get_cursor_manager and _drop_cursor_manager)
         self._cursor_manager_call_holds: dict[int, int] = {}
         self._dropped_cursor_managers: dict[int, "CursorManager"] = {}
+        # the close of the cursor manager each session dropped last, completed once the close has ended
+        self._cursor_manager_closes: dict[str | int | None, Future[None]] = {}
         # the transport-keyed sessions whose eviction is registered on their connection's close (see
         # _register_session_close), so that registration happens once per session
         self._session_close_registrations: set[str | int] = set()
@@ -1830,18 +1832,20 @@ class SerenaAgent:
             key = id(cursor_manager)
             self._cursor_manager_call_holds[key] = self._cursor_manager_call_holds.get(key, 0) + 1
 
-    def _drop_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager") -> None:
+    def _drop_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager") -> "Future[None] | None":
         """
         Records that the agent no longer keeps a cursor manager, which closes now if no tool call holds it, and otherwise
         as the last call holding it ends. Must be called on the owner of the session the manager serves.
 
         :param session_key: the key of the session the manager serves, or None outside any session
+        :return: the close, if it began now; None if a tool call still holds the manager
         :param cursor_manager: the manager
         """
         if self._cursor_manager_call_holds.get(id(cursor_manager), 0) > 0:
             self._dropped_cursor_managers[id(cursor_manager)] = cursor_manager
         else:
-            self._close_cursor_manager(session_key, cursor_manager)
+            return self._close_cursor_manager(session_key, cursor_manager)
+        return None
 
     def _release_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager") -> None:
         """
@@ -1860,23 +1864,38 @@ class SerenaAgent:
         if self._dropped_cursor_managers.pop(key, None) is not None:
             self._close_cursor_manager(session_key, cursor_manager)
 
-    @staticmethod
-    def _close_cursor_manager(session_key: str | int | None, cursor_manager: "CursorManager") -> None:
+    def _close_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager") -> "Future[None]":
         """
         Closes a cursor manager the agent no longer keeps and no tool call holds, on a thread of its own, since the close
-        stops bridge processes; nothing uses the manager any longer, so nothing waits for the close.
+        stops bridge processes; the session waits on nothing, and the close is recorded as the session's last (see
+        :meth:`cursor_manager_close`).
 
         :param session_key: the key of the session the manager served, or None outside any session
         :param cursor_manager: the manager
+        :return: the close, completed once the manager has closed and its bridges' owners have ended, or with what the
+            close raised
         """
+        closed: Future[None] = Future()
+        self._cursor_manager_closes[session_key] = closed
 
         def close() -> None:
             try:
                 cursor_manager.close()
             except Exception as e:
                 log.warning(f"Error closing a cursor manager of session {session_key!r}: {e}", exc_info=e)
+                closed.set_exception(e)
+            else:
+                closed.set_result(None)
 
         threading.Thread(target=close, name=f"CloseCursorManager[{session_key}]", daemon=True).start()
+        return closed
+
+    def cursor_manager_close(self, session_key: str | int | None) -> "Future[None] | None":
+        """
+        :param session_key: the key of a session, or None outside any session
+        :return: the close of the cursor manager the session dropped last, or None if none of its managers began to close
+        """
+        return self._cursor_manager_closes.get(session_key)
 
     def _drop_session_holders(self, session_key: str | int) -> Project | None:
         """
@@ -3302,6 +3321,15 @@ class SerenaAgent:
             self._drop_cursor_manager(session_key, cursor_manager)
         if self._legacy_cursor_manager is not None:
             self._drop_cursor_manager(None, self._legacy_cursor_manager)
+        # the shutdown waits on every close begun, and reports the failures once it has waited on all of them
+        failures: list[BaseException] = []
+        for close in list(self._cursor_manager_closes.values()):
+            try:
+                close.result(timeout=timeout)
+            except BaseException as failure:
+                failures.append(failure)
+        for failure in failures:
+            log.error(f"A cursor manager did not close at shutdown: {failure!r}")
         self._cursor_managers_by_session.clear()
         self._legacy_cursor_manager = None
         self._session_keys_by_project.clear()
