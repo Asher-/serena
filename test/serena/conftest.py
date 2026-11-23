@@ -104,3 +104,18 @@ def new_registry() -> Iterator[Callable[[Iterable[RegisteredProject]], ProjectRe
     yield make
     for registry in made:
         registry.close()
+
+
+@pytest.fixture
+def load_project() -> Iterator[Callable[[Path], Project]]:
+    """:return: a loader of the project at a root, with a configuration of its own; each project shuts down with the test"""
+    loaded: list[Project] = []
+
+    def load(root: Path) -> Project:
+        project = Project.load(str(root), serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+        loaded.append(project)
+        return project
+
+    yield load
+    for project in loaded:
+        project.shutdown(timeout=0.1)

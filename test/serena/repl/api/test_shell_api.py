@@ -3,21 +3,21 @@ Tests for the shell facade API.
 """
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from serena.config.serena_config import SerenaConfig
 from serena.project import Project
 from serena.repl.api.shell_api import ShellApi
 from serena.repl.facade import ApiScope, Facade
 
 
 @pytest.fixture
-def api(tmp_path: Path) -> ShellApi:
+def api(tmp_path: Path, load_project: Callable[[Path], Project]) -> ShellApi:
     (tmp_path / "sub").mkdir()
-    project = Project.load(str(tmp_path), serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    project = load_project(tmp_path)
     agent = MagicMock()
     agent.get_active_project_or_raise.return_value = project
     agent.serena_config.default_max_tool_answer_chars = 10000

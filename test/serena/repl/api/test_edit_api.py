@@ -3,7 +3,7 @@ Tests for the editing facade API (backend-independent parts, without a language 
 """
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -12,7 +12,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.code_editor import CodeEditor
-from serena.config.serena_config import SerenaConfig
 from serena.project import Project
 from serena.repl.api.edit_api import SUCCESS_RESULT, EditApi, ReplacementPreview
 from serena.repl.facade import ApiScope, Facade
@@ -21,10 +20,10 @@ from solidlsp.ls_utils import TextUtils
 
 
 @pytest.fixture
-def project(tmp_path: Path) -> Project:
+def project(tmp_path: Path, load_project: Callable[[Path], Project]) -> Project:
     (tmp_path / "a.py").write_text("x = foo(1)\ny = foo(2)\n", encoding="utf-8")
     (tmp_path / "b.py").write_text("z = foo(3)\n", encoding="utf-8")
-    return Project.load(str(tmp_path), serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    return load_project(tmp_path)
 
 
 @pytest.fixture
@@ -121,9 +120,9 @@ class _LineEditingCodeEditor(CodeEditor[Any]):
 
 
 @pytest.fixture
-def line_editing_api(tmp_path: Path) -> tuple[EditApi, _LineEditingCodeEditor]:
+def line_editing_api(tmp_path: Path, load_project: Callable[[Path], Project]) -> tuple[EditApi, _LineEditingCodeEditor]:
     (tmp_path / "a.py").write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
-    project = Project.load(str(tmp_path), serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    project = load_project(tmp_path)
     editor = _LineEditingCodeEditor(project)
     agent = MagicMock()
     agent.get_active_project_or_raise.return_value = project

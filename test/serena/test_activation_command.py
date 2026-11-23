@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,16 @@ import pytest
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
+
+_projects: list[Project] = []
+"""the projects the running test made, which shut down with it"""
+
+
+@pytest.fixture(autouse=True)
+def _shut_down_projects() -> Iterator[None]:
+    yield
+    while _projects:
+        _projects.pop().shutdown(timeout=0.1)
 
 
 def _make_project(
@@ -29,11 +40,13 @@ def _make_project(
         activation_command=activation_command,
         activation_command_timeout=activation_command_timeout,
     )
-    return Project(
+    project = Project(
         project_root=str(project_root),
         project_config=project_config,
         serena_config=serena_config,
     )
+    _projects.append(project)
+    return project
 
 
 class TestRunActivationCommand:

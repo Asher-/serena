@@ -505,7 +505,8 @@ TYPESCRIPT_LANGUAGE_BACKENDS = [LanguageServerId.TYPESCRIPT, LanguageServerId.TY
 @contextmanager
 def agent_for_project_context(ls_id: LanguageServerId, repo_root_override: str | None = None) -> Iterator[SerenaAgent]:
     project_root = str(get_repo_path(ls_id)) if repo_root_override is None else repo_root_override
-    agent = SerenaAgent(project=project_root, serena_config=create_default_serena_config())
+    serena_config = create_default_serena_config()
+    agent = SerenaAgent(project=project_root, serena_config=serena_config)
 
     # wait for agent to be ready
     agent.execute_task(lambda: None)
@@ -514,6 +515,8 @@ def agent_for_project_context(ls_id: LanguageServerId, repo_root_override: str |
         yield agent
     finally:
         agent.on_shutdown()
+        # the agent was given its configuration, so its registry ends here, with the context that made it
+        serena_config.projects.close()
 
 
 is_macos = platform.system() == "Darwin"

@@ -48,6 +48,8 @@ def markdown_project(tmp_path: Path) -> Iterator[tuple[SerenaAgent, Path]]:
         yield agent, tmp_path
     finally:
         agent.on_shutdown(timeout=5)
+        # the agent was given its configuration, so its registry ends with the fixture that made it
+        config.projects.close()
 
 
 def _apply(agent: SerenaAgent, tool_class: type, **kwargs: object) -> str:

@@ -3,13 +3,13 @@ Tests for the file system facade API.
 """
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from serena.agent import SerenaAgent
-from serena.config.serena_config import SerenaConfig
 from serena.project import Project
 from serena.repl.api.fs_api import FsApi
 from serena.repl.facade import ApiScope, Facade
@@ -17,12 +17,12 @@ from serena.tools import FindFileTool
 
 
 @pytest.fixture
-def project(tmp_path: Path) -> Project:
+def project(tmp_path: Path, load_project: Callable[[Path], Project]) -> Project:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("x = foo(1)\ny = foo(2)\nz = 3\n", encoding="utf-8")
     (tmp_path / "src" / "b.txt").write_text("foo in text\n", encoding="utf-8")
     (tmp_path / "README.md").write_text("# readme\n", encoding="utf-8")
-    return Project.load(str(tmp_path), serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    return load_project(tmp_path)
 
 
 @pytest.fixture

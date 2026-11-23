@@ -73,3 +73,5 @@ def test_explicit_symbol_paths_respect_project_trust(tmp_path: Path, outside_roo
             assert "linked_target" in overview.represent()
     finally:
         agent.on_shutdown()
+        # the agent was given its configuration, so the registry ends with the test that made it
+        config.projects.close()
