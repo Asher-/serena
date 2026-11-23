@@ -862,8 +862,12 @@ class DashboardManager:
             self._dashboard_viewer_process.terminate()
             self._dashboard_viewer_process = None
 
-        if self._tray_manager_work is not None:
-            self._tray_manager_work.run(lambda: SerenaDashboardTrayManager.unregister_instance(port=self._port))
+        tray_manager_work = self._tray_manager_work
+        if tray_manager_work is not None:
+            tray_manager_work.run(lambda: SerenaDashboardTrayManager.unregister_instance(port=self._port))
+            # the exchanges end with the unregistration: a later update finds no owner and exchanges nothing
+            self._tray_manager_work = None
+            tray_manager_work.retire()
 
     def update_active_project(self, active_project: Project | None) -> None:
         """
