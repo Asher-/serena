@@ -198,6 +198,8 @@ class _Owner:
         """the calls of this owner the instance answers, each with the event set when it is answered."""
         self.released: dict[str, int] = {}
         """the calls of this owner the instance still answers after it closed the journal, each with its signal's write end."""
+        self.closed = False
+        """whether the instance closed the journal; once it has, the owner ends with the last call it still answers."""
 
         self._executor = SerialExecutor(name)
 
@@ -207,6 +209,14 @@ class _Owner:
         :return: its outcome, once the owner thread has run it.
         """
         return self._executor.run(run)
+
+    def end_if_done(self) -> None:
+        """
+        Ends the owner thread, after the change now running, once the journal is closed and the owner answers no call any
+        longer; a change asked for after that fails with :class:`SerialExecutor.Ended`. Runs on the owner thread.
+        """
+        if self.closed and not self.released:
+            self._executor.retire()
 
 
 class CallJournal:
@@ -250,7 +260,8 @@ class CallJournal:
     def close(self) -> None:
         """
         Ends this instance's tenancy, after which another instance may open the journal. A call this instance still
-        answers is answered as before, and a ``resume`` of it in the next instance waits for that answer.
+        answers is answered as before, and a ``resume`` of it in the next instance waits for that answer. Each owner ends
+        with the last call it still answers, or at once if it answers none.
         """
         # the signals of the calls still answered, each owner giving them to its own calls
         for owner in self._owners:
@@ -363,11 +374,13 @@ class CallJournal:
         if writer is not None:
             os.close(writer)
             self._signal(call_id).unlink(missing_ok=True)
+        owner.end_if_done()
 
     def _release(self, owner: _Owner) -> None:
         """
         Gives each call of an owner this instance still answers a signal that a ``resume`` of it in the next instance
-        waits on.
+        waits on, and records the close: the owner ends at once if it answers no call, and otherwise with the answer of
+        the last of them.
 
         :param owner: the owner of the calls.
         """
@@ -380,6 +393,8 @@ class CallJournal:
                 owner.released[call_id] = os.open(signal, os.O_WRONLY | os.O_NONBLOCK)
             finally:
                 os.close(reader)
+        owner.closed = True
+        owner.end_if_done()
 
     def resume(self, call_id: str) -> CallResult:
         """

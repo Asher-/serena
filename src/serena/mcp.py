@@ -276,6 +276,8 @@ class SerenaMCPFactory:
         self.project = project
         self.agent: SerenaAgent | None = None
         self.memory_log_handler = memory_log_handler
+        self._call_journal: CallJournal | None = None
+        """the journal of a listening server's calls, closed at the process's exit"""
 
     @staticmethod
     def _sanitize_for_openai_tools(schema: dict) -> dict:
@@ -516,6 +518,7 @@ class SerenaMCPFactory:
         # (pg://brain/daemon/restart/readoption) and journals its calls
         else:
             journal = CallJournal()
+            self._call_journal = journal
             assert self.agent is not None
             self.agent.adopt_processes(journal)
             mcp = _JournaledFastMCP(journal, **settings)
@@ -558,9 +561,11 @@ class SerenaMCPFactory:
                 log.info("MCP session closed")
 
     def _on_process_exit(self) -> None:
-        """Tear down the agent at process exit (atexit handler)."""
+        """Tear down the agent at process exit (atexit handler), then close the call journal, whose owners end with it."""
         if self.agent is not None:
             self.agent.on_shutdown()
+        if self._call_journal is not None:
+            self._call_journal.close()
 
     def _get_initial_instructions(self) -> str:
         assert self.agent is not None

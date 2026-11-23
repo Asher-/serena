@@ -5,8 +5,10 @@ layout before it whole by its known path, and retires an answered entry (task://
 
 import ast
 import json
+import threading
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 from starlette.testclient import TestClient
@@ -14,6 +16,9 @@ from starlette.testclient import TestClient
 from serena import call_journal
 from serena.call_journal import CallJournal, CallJournalLayer, CallResult, NoCallError
 from solidlsp.util import supervise
+
+_BOUND = 1.0
+"""the seconds within which every wait in these tests ends"""
 
 
 @pytest.fixture(autouse=True)
@@ -78,6 +83,45 @@ def test_retire_removes_an_answered_entry_and_leaves_an_unanswered_one() -> None
             journal.retire("open")
     finally:
         journal.close()
+
+
+def _owner_thread(journal: CallJournal, call_id: str) -> threading.Thread:
+    """:return: the thread of the owner the call is keyed to, whose end is under test"""
+    return journal._owner(call_id)._executor.run(threading.current_thread)
+
+
+def test_a_call_answered_after_the_close_is_answered_and_then_its_owner_ends() -> None:
+    # decision://serena/lock_removal/owner_end_events, item 1
+    journal = CallJournal()
+    assert journal.receive("late", "t", {})
+    late_owner = _owner_thread(journal, "late")
+    idle_owners = [owner._executor.run(threading.current_thread) for owner in journal._owners if owner is not journal._owner("late")]
+
+    journal.close()
+
+    for idle in idle_owners:
+        idle.join(_BOUND)
+        assert not idle.is_alive(), "an owner with no call still answered did not end at the close"
+    assert late_owner.is_alive()
+
+    journal.finish("late", CallResult("late answer", False))
+
+    late_owner.join(_BOUND)
+    assert not late_owner.is_alive()
+    assert json.loads((_owner() / "entry" / "late.json").read_text())["result"]["text"] == "late answer"
+
+
+def test_the_daemons_exit_closes_its_call_journal() -> None:
+    from serena.mcp import SerenaMCPFactory
+
+    factory = object.__new__(SerenaMCPFactory)
+    factory.agent = None
+    journal = MagicMock(spec=CallJournal)
+    factory._call_journal = journal
+
+    factory._on_process_exit()
+
+    journal.close.assert_called_once_with()
 
 
 def test_the_journal_lists_no_directory() -> None:
