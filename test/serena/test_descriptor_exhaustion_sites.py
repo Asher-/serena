@@ -2,6 +2,7 @@
 Descriptor exhaustion the daemon meets outside a tool's body ends the daemon through its agent's shutdown.
 """
 
+import contextlib
 import errno
 import io
 import json
@@ -15,7 +16,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -39,6 +40,7 @@ from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_process import StdioLanguageServer, TCPConnectionInfo, TCPLanguageServer
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.util import supervise
+from test.serena.ends import end_with_test
 
 
 @dataclass
@@ -122,6 +124,8 @@ def test_a_call_the_journal_finishes_with_no_descriptor_left_ends_the_daemon(end
 
     with _descriptors_exhausted(), pytest.raises(OSError) as raised:
         journal.finish("call-1", CallResult("found"))
+    # answered once descriptors are back, so the owner the call is keyed to ends with the close
+    journal.finish("call-1", CallResult("found"))
     journal.close()
 
     assert raised.value.errno == errno.EMFILE
@@ -169,10 +173,12 @@ def test_a_record_entered_with_no_descriptor_left_ends_the_daemon(ending: _Endin
 
 def test_a_language_server_stderr_reader_failing_for_want_of_descriptors_ends_the_daemon(ending: _Ending) -> None:
     """A language server's stderr reader that fails for want of file descriptors ends the daemon."""
-    server = StdioLanguageServer(
-        process_launch_info=MagicMock(),
-        ls_id=LanguageServerId.CPP,
-        determine_log_level=lambda _line: logging.WARNING,
+    server = _stopped_with_test(
+        StdioLanguageServer(
+            process_launch_info=MagicMock(),
+            ls_id=LanguageServerId.CPP,
+            determine_log_level=lambda _line: logging.WARNING,
+        )
     )
     process = MagicMock()
     process.stderr = io.BytesIO(b"")
@@ -210,16 +216,42 @@ def _trace_failing_for_want_of_descriptors(*_arguments: Any) -> None:
         raise RuntimeError("the trace could not be written") from e
 
 
+def _bridge() -> StructuralBridge:
+    """:return: a Go bridge over a command that is not one, closed as the test ends, which ends its owner"""
+    bridge = StructuralBridge([sys.executable], "go")
+    end_with_test(bridge.close)
+    return bridge
+
+
+_Server = TypeVar("_Server", StdioLanguageServer, TCPLanguageServer)
+
+
+def _stopped_with_test(server: _Server) -> _Server:
+    """
+    :return: the server, stopped as the test ends, which ends its owner; the stop of a server that runs no process may
+        fail, and the owner ends even then
+    """
+
+    def stop() -> None:
+        with contextlib.suppress(Exception):
+            server.stop()
+
+    end_with_test(stop)
+    return server
+
+
 def _stdio_server(logger: Callable[[str, str, Any], None] | None = None) -> StdioLanguageServer:
     """
     :param logger: the trace of the server's messages.
     :return: a stdio language server that runs no process.
     """
-    return StdioLanguageServer(
-        process_launch_info=MagicMock(),
-        ls_id=LanguageServerId.CPP,
-        determine_log_level=lambda _line: logging.WARNING,
-        logger=logger,
+    return _stopped_with_test(
+        StdioLanguageServer(
+            process_launch_info=MagicMock(),
+            ls_id=LanguageServerId.CPP,
+            determine_log_level=lambda _line: logging.WARNING,
+            logger=logger,
+        )
     )
 
 
@@ -229,7 +261,7 @@ def _tcp_server(reader: MagicMock, logger: Callable[[str, str, Any], None] | Non
     :param logger: the trace of the server's messages.
     :return: a TCP language server connected through a stand-in socket.
     """
-    server = TCPLanguageServer(TCPConnectionInfo(), LanguageServerId.CPP, lambda _line: logging.WARNING, logger)
+    server = _stopped_with_test(TCPLanguageServer(TCPConnectionInfo(), LanguageServerId.CPP, lambda _line: logging.WARNING, logger))
     server._sock = MagicMock()
     server._file = reader
     return server
@@ -472,7 +504,7 @@ def test_a_structural_overview_whose_bridge_fails_to_start_for_want_of_descripto
     project.project_root = str(tmp_path)
     project.read_file.return_value = "package main\n"
     backend = MagicMock()
-    backend.walk_nodes.side_effect = lambda _tree: StructuralBridge([sys.executable], "go").call("walk_symbols")
+    backend.walk_nodes.side_effect = lambda _tree: _bridge().call("walk_symbols")
     registry = MagicMock()
     registry.structural_backend_for.return_value = backend
 
@@ -487,7 +519,7 @@ def test_a_cursor_whose_re_anchor_after_an_edit_fails_for_want_of_descriptors_en
     """A cursor whose re-anchor after a landed edit starts a structural bridge that cannot start for want of descriptors ends the daemon."""
     _supervisor_failing_for_want_of_descriptors(tmp_path, monkeypatch)
     manager = MagicMock()
-    manager.reanchor_cursor.side_effect = lambda *_arguments, **_keywords: StructuralBridge([sys.executable], "go").call("walk_symbols")
+    manager.reanchor_cursor.side_effect = lambda *_arguments, **_keywords: _bridge().call("walk_symbols")
 
     reply = _reply_after_landed_edit(manager, "c1", "applied")
 
@@ -499,7 +531,7 @@ def test_an_adopted_bridge_whose_answer_cannot_be_read_for_want_of_descriptors_e
     ending: _Ending, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An adopted bridge whose answer cannot be read for want of file descriptors is not synchronized, and the daemon is ended."""
-    bridge = StructuralBridge([sys.executable], "go")
+    bridge = _bridge()
     monkeypatch.setattr(bridge, "_receive", _exhausted)
     monkeypatch.setattr(bridge, "_send", lambda *_arguments: None)
 
@@ -575,7 +607,7 @@ def test_a_cursor_whose_re_anchor_after_a_rename_fails_for_want_of_descriptors_e
     manager = MagicMock()
     manager.get_lsp_cursor.return_value.current_symbol.get_name_path.return_value = "Greeter/greet"
     manager.get_lsp_cursor.return_value.current_location.relative_path = "main.go"
-    manager.reanchor_cursor.side_effect = lambda *_arguments, **_keywords: StructuralBridge([sys.executable], "go").call("walk_symbols")
+    manager.reanchor_cursor.side_effect = lambda *_arguments, **_keywords: _bridge().call("walk_symbols")
     agent = MagicMock()
     agent.get_cursor_manager.return_value = manager
     editor = MagicMock()
