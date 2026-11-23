@@ -99,12 +99,20 @@ class StructuralBridge:
         return self._serial.run(lambda: self._exchange(op, payload))
 
     def close(self) -> None:
-        """Stops the bridge. Idempotent. Nothing here runs when a signal ends serena, so a restart stops no bridge."""
+        """
+        Stops the bridge and ends its owner thread; a closed bridge is not used again. Idempotent. Nothing here runs when
+        a signal ends serena, so a restart stops no bridge.
+        """
         # the interpreter's finalization runs no daemon thread, and leaves the bridge to no other caller
         if sys.is_finalizing():
             self._close()
-        else:
+            return
+        try:
             self._serial.run(self._close)
+        except SerialExecutor.Ended:
+            # closed before
+            return
+        self._serial.retire()
 
     def close_soon(self) -> None:
         """

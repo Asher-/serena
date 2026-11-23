@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -145,6 +146,18 @@ def _await_end(pid: int) -> None:
     while _running(pid):
         assert time.monotonic() < deadline, f"process {pid} is still running"
         time.sleep(0.01)
+
+
+def test_close_ends_the_bridges_owner_thread_and_a_second_close_does_nothing(command: list[str]) -> None:
+    # owner_end_events_and_registry_rulings: StructuralBridge.close retires its serial owner
+    bridge = StructuralBridge(command, "stand-in")
+    owner = bridge._serial.run(threading.current_thread)  # the bridge's private owner, whose end is under test
+
+    bridge.close()
+    bridge.close()
+
+    owner.join(5.0)
+    assert not owner.is_alive()
 
 
 def test_a_call_is_answered_and_its_bridge_is_started_once(command: list[str]) -> None:
