@@ -996,6 +996,8 @@ class SerenaAgent:
         self._dropped_cursor_managers: dict[int, "CursorManager"] = {}
         # the close of the cursor manager each session dropped last, completed once the close has ended
         self._cursor_manager_closes: dict[str | int | None, Future[None]] = {}
+        # the projects whose language backend the agent began to start, by instance; each shuts down with the agent
+        self._projects_started: dict[int, Project] = {}
         # the transport-keyed sessions whose eviction is registered on their connection's close (see
         # _register_session_close), so that registration happens once per session
         self._session_close_registrations: set[str | int] = set()
@@ -2006,6 +2008,7 @@ class SerenaAgent:
         :param initialised: set once the initialisation has ended, or at once if nothing holds the project
         """
         if self._is_project_held(project):
+            self._projects_started[id(project)] = project
             project.post_language_server_manager_work(lambda: self._init_language_backend(project, initialised))
         else:
             initialised.set()
@@ -3339,6 +3342,19 @@ class SerenaAgent:
         # every session's owner ends with the agent, after the work submitted to it before, and so do the tool statistics'
         for session_key in list(self._session_owners):
             self._end_session_owner(session_key)
+        # every project the agent started servers for and no slot held shuts down too, once the release decisions and
+        # stops already posted for it have run
+        shut_down = {id(project) for project in projects}
+        for project in list(self._projects_started.values()):
+            if id(project) in shut_down:
+                continue
+            for flush in (project.holders_owner.run, project.serialize_language_server_manager_work):
+                try:
+                    flush(lambda: None)
+                except SerialExecutor.Ended:
+                    pass
+            project.shutdown(timeout=timeout)
+        self._projects_started.clear()
         # the task executors end once nothing submits to them any more: the daemon-wide one and every session's, whose map
         # no ended owner changes; a task still queued is cancelled, the running one finishes
         for executor in [self._task_executor, *self._task_executors_by_session.values()]:
