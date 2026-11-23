@@ -129,7 +129,9 @@ class Project(ToStringMixin):
         # set once this instance's language servers have been stopped for want of any holder (see
         # mark_language_servers_stopped), cleared when it creates a language server manager
         self._language_servers_stopped = threading.Event()
-        self._language_server_manager_work = SerialExecutor(f"LanguageServerManagerWork[{project_config.project_name}]")
+        self._language_server_manager_work = SerialExecutor(
+            f"LanguageServerManagerWork[{project_config.project_name}]", starts_on_first_work=True
+        )
         # the registration owns the owner of the holders of all its instances and their holds; an unregistered instance
         # starts no owner
         self._registration = registration

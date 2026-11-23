@@ -635,7 +635,7 @@ class LanguageServerFileChangeNotifier:
         self._project = project
         self._language_server_manager = language_server_manager
         self._freshness_last_seen_mtimes: dict[str, float] | None = None
-        self._baseline_exchanges = SerialExecutor("FileChangeBaselineExchanges")
+        self._baseline_exchanges = SerialExecutor("FileChangeBaselineExchanges", starts_on_first_work=True)
 
         if initial_poll:
             # the baseline of the first poll, set directly, since no other thread can reach the notifier yet

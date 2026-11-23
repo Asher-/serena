@@ -42,9 +42,32 @@ def responder() -> Iterator[_CountingResponder]:
     DescriptorExhaustion.uninstall(installed)
 
 
+_executors: list[SerialExecutor] = []
+"""the executors the running test made, each retired with it"""
+
+
+@pytest.fixture(autouse=True)
+def _retire_executors() -> Iterator[None]:
+    yield
+    while _executors:
+        _executors.pop().retire()
+
+
+def _executor(name: str) -> SerialExecutor:
+    """:return: a new executor, retired with the test"""
+    executor = SerialExecutor(name)
+    _executors.append(executor)
+    return executor
+
+
+def _unretired_named(name: str) -> bool:
+    """:return: whether an owner thread of the name is unretired"""
+    return any(thread.name == name for thread in SerialExecutor.unretired())
+
+
 class TestRun:
     def test_work_submitted_from_another_thread_returns_its_value_in_the_submitters_context(self) -> None:
-        executor = SerialExecutor("test-run")
+        executor = _executor("test-run")
         _submitter.set("caller")
 
         assert executor.run(lambda: (_submitter.get(), threading.current_thread().name)) == ("caller", "test-run")
@@ -52,7 +75,7 @@ class TestRun:
 
 class TestPost:
     def test_posted_work_runs_on_the_owner_thread_in_the_posters_context(self) -> None:
-        executor = SerialExecutor("test-post")
+        executor = _executor("test-post")
         _submitter.set("poster")
         ran: Future[tuple[str, str]] = Future()
 
@@ -63,7 +86,7 @@ class TestPost:
     def test_a_failure_of_posted_work_is_logged_and_reported_as_descriptor_exhaustion_and_later_work_still_runs(
         self, responder: _CountingResponder, caplog: pytest.LogCaptureFixture
     ) -> None:
-        executor = SerialExecutor("test-post-failure")
+        executor = _executor("test-post-failure")
 
         def exhausted() -> None:
             raise OSError(errno.EMFILE, "Too many open files")
@@ -161,7 +184,7 @@ def _outcome_of(submission: Callable[[], object]) -> "Future[object]":
 
 class TestHoldWhile:
     def test_work_submitted_during_a_phase_runs_after_the_phase_hands_its_result_on(self) -> None:
-        executor = SerialExecutor("test-hold")
+        executor = _executor("test-hold")
         release = threading.Event()
         order: list[str] = []
         later_ran: Future[None] = Future()
@@ -181,7 +204,7 @@ class TestHoldWhile:
         assert order == ["then:started:None", "later"]
 
     def test_a_phase_that_raises_hands_its_failure_on(self) -> None:
-        executor = SerialExecutor("test-hold-failure")
+        executor = _executor("test-hold-failure")
         failure = RuntimeError("phase failed")
         outcome: Future[tuple[object, BaseException | None]] = Future()
 
@@ -193,13 +216,13 @@ class TestHoldWhile:
         assert outcome.result(_WAIT) == (None, failure)
 
     def test_a_hold_begun_off_the_owner_thread_is_refused(self) -> None:
-        executor = SerialExecutor("test-hold-refused")
+        executor = _executor("test-hold-refused")
 
         with pytest.raises(RuntimeError, match="Only work running on test-hold-refused may hold it"):
             executor.hold_while("test-phase", lambda: None, lambda result, error: None)
 
     def test_a_failure_of_the_work_ending_a_hold_is_logged_and_the_held_work_still_runs(self, caplog: pytest.LogCaptureFixture) -> None:
-        executor = SerialExecutor("test-hold-then-failure")
+        executor = _executor("test-hold-then-failure")
         release = threading.Event()
         later_ran: Future[str] = Future()
 
@@ -215,7 +238,7 @@ class TestHoldWhile:
         assert any("Error in work resuming test-hold-then-failure" in record.getMessage() for record in caplog.records)
 
     def test_work_ending_a_hold_may_hold_again_and_the_held_work_waits_for_the_second_phase(self) -> None:
-        executor = SerialExecutor("test-hold-again")
+        executor = _executor("test-hold-again")
         release = threading.Event()
         order: list[str] = []
         later_ran: Future[None] = Future()
@@ -307,19 +330,20 @@ def test_an_executor_nothing_references_ends_only_at_its_retire() -> None:
     assert not owner.is_alive()
 
 
-def test_an_executor_is_unretired_from_its_construction_until_its_retire() -> None:
+def test_an_executor_is_unretired_from_its_start_until_its_retire() -> None:
     executor = SerialExecutor("unretired")
-    assert executor in SerialExecutor.unretired()
+    assert _unretired_named("unretired")
 
     executor.retire()
 
-    assert executor not in SerialExecutor.unretired()
+    assert not _unretired_named("unretired")
 
 
 def test_a_process_lived_executor_is_never_counted_unretired() -> None:
     executor = SerialExecutor("process-lived", process_lived=True)
     try:
-        assert executor not in SerialExecutor.unretired()
+        executor.run(lambda: None)
+        assert not _unretired_named("process-lived")
     finally:
         executor.retire()
 
@@ -334,3 +358,51 @@ def test_the_owner_leak_guard_fails_on_an_owner_a_test_left_alive_and_passes_on_
         leaked.retire()
 
     fail_on_owners_left_alive(before)
+
+
+def _threads_named(name: str) -> list[threading.Thread]:
+    return [thread for thread in threading.enumerate() if thread.name == name]
+
+
+def test_an_executor_started_on_first_work_has_no_thread_until_work_is_submitted() -> None:
+    executor = SerialExecutor("first-work-idle", starts_on_first_work=True)
+
+    assert _threads_named("first-work-idle") == []
+    assert not _unretired_named("first-work-idle")
+
+    executor.retire()
+
+
+def test_concurrent_first_submits_to_an_executor_started_on_first_work_start_exactly_one_thread() -> None:
+    executor = SerialExecutor("first-work-raced", starts_on_first_work=True)
+    submitters = 8
+    barrier = threading.Barrier(submitters)
+    owners: list[threading.Thread] = []
+
+    def submit() -> None:
+        barrier.wait(_WAIT)
+        owners.append(executor.run(threading.current_thread))
+
+    threads = [threading.Thread(target=submit) for _ in range(submitters)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(_WAIT)
+    try:
+        assert len(owners) == submitters
+        assert len(set(owners)) == 1
+        assert len(_threads_named("first-work-raced")) == 1
+    finally:
+        executor.retire()
+
+
+def test_retiring_an_executor_whose_first_work_never_came_starts_nothing_and_fails_later_work() -> None:
+    executor = SerialExecutor("first-work-never", starts_on_first_work=True)
+
+    executor.retire()
+
+    assert _threads_named("first-work-never") == []
+    assert not _unretired_named("first-work-never")
+    with pytest.raises(SerialExecutor.Ended):
+        executor.run(lambda: None)
+    assert _threads_named("first-work-never") == []

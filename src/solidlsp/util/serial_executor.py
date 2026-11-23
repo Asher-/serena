@@ -75,30 +75,53 @@ class SerialExecutor:
             self.retired = False
             """whether the owner thread has taken the retirement from its queue"""
 
-    _unretired: "set[SerialExecutor]" = set()
-    """the executors constructed and not yet retired, but for the process-lived ones; see :meth:`unretired`"""
+    _unretired: "set[threading.Thread]" = set()
+    """the owner threads started and not yet retired, but for the process-lived ones; see :meth:`unretired`. It holds the
+    threads rather than the executors, so it keeps no executor from being collected"""
 
-    def __init__(self, name: str, process_lived: bool = False) -> None:
+    _NEVER_STARTED = object()
+    """the outcome of the owner thread's election when the executor was retired before any work came"""
+
+    def __init__(self, name: str, process_lived: bool = False, starts_on_first_work: bool = False) -> None:
         """
         :param name: the name of the owner thread
         :param process_lived: whether the owner thread lives as long as the process by design, so that no end of anything
             else retires it; such an executor is never counted unretired
+        :param starts_on_first_work: whether the owner thread starts only when the first work is submitted, rather than
+            now; of submitters racing to start it, one is elected, and a retire that comes first starts nothing
         """
         self._queue: queue.SimpleQueue[SerialExecutor._Work | SerialExecutor._Resumption | None] = queue.SimpleQueue()
         self._holding = SerialExecutor._Holding()
         self._exit = SerialExecutor._Exit()
         self._thread = threading.Thread(target=self._serve, args=(self._queue, self._holding, self._exit), name=name, daemon=True)
-        self._thread.start()
-        if not process_lived:
-            SerialExecutor._unretired.add(self)
+        self._process_lived = process_lived
+        # the outcome of the owner thread's election, decided once: the token of the submitter that started it, or
+        # _NEVER_STARTED if the executor was retired first
+        self._start: dict[str, object] = {}
+        if not starts_on_first_work:
+            self._start_owner()
+
+    def _start_owner(self) -> bool:
+        """
+        Starts the owner thread unless it was started already or the executor was retired before it started.
+
+        :return: False if the executor was retired before its owner thread started, True otherwise
+        """
+        token = object()
+        elected = self._start.setdefault("owner", token)
+        if elected is token:
+            if not self._process_lived:
+                SerialExecutor._unretired.add(self._thread)
+            self._thread.start()
+        return elected is not SerialExecutor._NEVER_STARTED
 
     @classmethod
-    def unretired(cls) -> "frozenset[SerialExecutor]":
+    def unretired(cls) -> "frozenset[threading.Thread]":
         """
-        :return: the executors constructed and not yet retired, but for the process-lived ones, as they stand at the call;
-            an executor leaves them at its retire, before its owner thread has ended
+        :return: the owner threads started, still alive and not yet retired, but for the process-lived ones, as they stand
+            at the call; a thread leaves them at its executor's retire, before it has ended
         """
-        return frozenset(cls._unretired)
+        return frozenset(thread for thread in frozenset(cls._unretired) if thread.is_alive())
 
     @property
     def name(self) -> str:
@@ -119,7 +142,12 @@ class SerialExecutor:
         back by a hold in effect and the work ending that hold; work submitted after this call, or racing it, fails at
         once with :class:`SerialExecutor.Ended`.
         """
-        SerialExecutor._unretired.discard(self)
+        SerialExecutor._unretired.discard(self._thread)
+        if self._start.setdefault("owner", SerialExecutor._NEVER_STARTED) is SerialExecutor._NEVER_STARTED:
+            # no work ever came, so no owner thread exists to end; the work submitted from now on fails at once
+            self._exit.begun = True
+            SerialExecutor._fail_queued(self._queue)
+            return
         self._queue.put(None)
 
     @staticmethod
@@ -183,7 +211,7 @@ class SerialExecutor:
         :param work: the work to queue to the owner thread; it fails at once if the owner thread has begun to end
         """
         self._queue.put(work)
-        if self._exit.begun:
+        if not self._start_owner() or self._exit.begun:
             SerialExecutor._fail_queued(self._queue)
 
     def hold_while(self, name: str, phase: Callable[[], T], then: Callable[[T | None, BaseException | None], None]) -> None:
