@@ -243,6 +243,9 @@ class _SingleLanguageServerManager:
     def stop_all(self, save_cache: bool = False, timeout: float = 2.0) -> None:
         pass
 
+    def close(self, save_cache: bool = False, timeout: float = 2.0) -> None:
+        pass
+
 
 @dataclass
 class _IssueSignal:
