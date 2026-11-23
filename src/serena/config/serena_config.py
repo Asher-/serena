@@ -229,6 +229,10 @@ class _SerialWorker:
     the write of another. The files themselves are replaced atomically, so that another process reads either the old
     text or the new one. A process forked from this one gets an executor of its own (see :meth:`_renew`), since it
     holds none of this process's threads.
+
+    The executor lives as long as the process and is never retired: every agent of the process shares it, so no agent's
+    end is its end, and a change submitted at any point of the process's life is applied
+    (decision://serena/lock_removal/owner_end_events, item 2).
     """
 
     _current: SerialExecutor
