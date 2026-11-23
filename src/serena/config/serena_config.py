@@ -1289,6 +1289,7 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         :param project: the project to unregister
         :param persist: the persistence of the removal, applied on the registration's owner together with the unregistration
             if the project was registered
+            The removal from the last registry the project belongs to ends its registration's owner once nothing holds it.
         :return: whether the project was registered
         """
         owner = project.owner
@@ -1299,9 +1300,19 @@ class ProjectRegistry(Sequence[RegisteredProject]):
             unregistered = self._unregister(project)
             if unregistered and persist is not None:
                 persist()
+            if unregistered and not project._registries:
+                # the removal from its last registry is the registration's last operation once nothing holds it; with
+                # holders, the last unhold releases the project and ends the owner (see SerenaAgent._unhold)
+                project.holds.removed = True
+                if project.holds.is_empty():
+                    owner.retire()
             return unregistered
 
-        return owner.run(unregister)
+        try:
+            return owner.run(unregister)
+        except SerialExecutor.Ended:
+            # its removal ended the owner, so the project is registered nowhere
+            return False
 
     def close(self) -> None:
         """
@@ -1908,13 +1919,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         def persist() -> None:
             if registrations is not None:
                 registrations.unregister(registered_project.project_root)
-            # the removal is the registration's last operation once nothing holds it; with holders, the last unhold
-            # releases the project and ends the owner (see SerenaAgent._unhold)
-            registered_project.holds.removed = True
-            if registered_project.holds.is_empty():
-                owner = registered_project.owner
-                assert owner is not None
-                owner.retire()
 
         # the registry, the file and the holds changed as one piece of the registration owner's work, so all end with the
         # same change

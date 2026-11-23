@@ -1007,16 +1007,20 @@ class ProjectCommands(AutoRegisteringGroup):
     @click.argument("project", type=PROJECT_TYPE)
     def remove(project: str) -> None:
         serena_config = SerenaConfig.from_config_file()
-        registered_project_names = serena_config.project_names
         try:
-            registered_project = serena_config.get_registered_project(project)
-        except ValueError as e:
-            # raised when the name is ambiguous; the message names the candidate locations
-            raise click.ClickException(str(e))
-        if registered_project is None:
-            raise click.ClickException(f"No registered project found for '{project}'; registered project names: {registered_project_names}")
-        serena_config.remove_registered_project(registered_project)
-        click.echo(f"Removed project '{registered_project.project_name}' ({registered_project.project_root}) from the project registry.")
+            registered_project_names = serena_config.project_names
+            try:
+                registered_project = serena_config.get_registered_project(project)
+            except ValueError as e:
+                # raised when the name is ambiguous; the message names the candidate locations
+                raise click.ClickException(str(e))
+            if registered_project is None:
+                raise click.ClickException(f"No registered project found for '{project}'; registered project names: {registered_project_names}")
+            serena_config.remove_registered_project(registered_project)
+            click.echo(f"Removed project '{registered_project.project_name}' ({registered_project.project_root}) from the project registry.")
+        finally:
+            # the command discards the configuration it loaded, so its registrations' owners end with it
+            serena_config.projects.close()
 
     @staticmethod
     @click.command(
