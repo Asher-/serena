@@ -3,13 +3,13 @@
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import pytest
 
 from serena.agent import SerenaAgent
-from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig, SerenaPaths
+from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repo_path, language_tests_enabled
@@ -89,3 +89,18 @@ def python_serena_agent() -> Iterator[SerenaAgent]:
     agent.execute_task(lambda: None)
     yield agent
     agent.on_shutdown(timeout=5)
+
+
+@pytest.fixture
+def new_registry() -> Iterator[Callable[[Iterable[RegisteredProject]], ProjectRegistry]]:
+    """:return: a maker of project registries, each closed with the test, so that its registrations' owners end"""
+    made: list[ProjectRegistry] = []
+
+    def make(projects: Iterable[RegisteredProject] = ()) -> ProjectRegistry:
+        registry = ProjectRegistry(projects)
+        made.append(registry)
+        return registry
+
+    yield make
+    for registry in made:
+        registry.close()

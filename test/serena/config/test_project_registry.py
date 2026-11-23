@@ -3,6 +3,7 @@ Looking up the projects of a Serena configuration's registry by the directory th
 """
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject
@@ -13,9 +14,9 @@ def _registered(root: Path) -> RegisteredProject:
     return RegisteredProject(project_root=str(root), project_config=ProjectConfig(project_name=root.name, language_servers=[]))
 
 
-def test_a_path_naming_a_registered_root_finds_its_project(tmp_path: Path) -> None:
+def test_a_path_naming_a_registered_root_finds_its_project(tmp_path: Path, new_registry: Callable[[list[RegisteredProject]], ProjectRegistry]) -> None:
     project = _registered(tmp_path / "alpha")
-    registry = ProjectRegistry([project])
+    registry = new_registry([project])
     (tmp_path / "link").symlink_to(tmp_path / "alpha")
 
     assert registry.find_by_root(tmp_path / "alpha") is project
@@ -23,8 +24,8 @@ def test_a_path_naming_a_registered_root_finds_its_project(tmp_path: Path) -> No
     assert registry.find_by_root(tmp_path / "beta" / ".." / "alpha") is project
 
 
-def test_a_path_naming_no_registered_root_finds_nothing(tmp_path: Path) -> None:
-    registry = ProjectRegistry([_registered(tmp_path / "alpha")])
+def test_a_path_naming_no_registered_root_finds_nothing(tmp_path: Path, new_registry: Callable[[list[RegisteredProject]], ProjectRegistry]) -> None:
+    registry = new_registry([_registered(tmp_path / "alpha")])
     (tmp_path / "beta").mkdir()
 
     assert registry.find_by_root(tmp_path / "beta") is None
@@ -48,7 +49,7 @@ def _fastest_lookup(registry: ProjectRegistry, project: RegisteredProject) -> fl
     return fastest
 
 
-def test_a_lookup_takes_as_long_among_hundreds_of_projects_as_among_one(tmp_path: Path) -> None:
+def test_a_lookup_takes_as_long_among_hundreds_of_projects_as_among_one(tmp_path: Path, new_registry: Callable[[list[RegisteredProject]], ProjectRegistry]) -> None:
     """
     The shortest of many lookups is compared, so that a stalled file-system call in one of them does not decide the
     outcome; a lookup that went through the registered projects one by one would take about 256 times as long. The
@@ -57,7 +58,7 @@ def test_a_lookup_takes_as_long_among_hundreds_of_projects_as_among_one(tmp_path
     alone = _unborn(tmp_path / "alone")
     many = [_unborn(tmp_path / f"p{i}") for i in range(256)]
 
-    one = _fastest_lookup(ProjectRegistry([alone]), alone)
-    hundreds = _fastest_lookup(ProjectRegistry(many), many[128])
+    one = _fastest_lookup(new_registry([alone]), alone)
+    hundreds = _fastest_lookup(new_registry(many), many[128])
 
     assert hundreds < 4 * one + 0.0001
