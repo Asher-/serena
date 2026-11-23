@@ -1834,11 +1834,14 @@ async def _make_memory_stream_pair() -> tuple[asyncio.StreamReader, asyncio.Stre
 
 
 @pytest.fixture
-def isolation_agent() -> SerenaAgent:
+def isolation_agent() -> Iterator[SerenaAgent]:
     """Build a minimal :class:`SerenaAgent` with no active project, used for isolation tests that
-    simulate parallel pipe siblings sharing a single daemon agent."""
+    simulate parallel pipe siblings sharing a single daemon agent; it shuts down, and its registry closes, with the test."""
     config = SerenaConfig(gui_log_window=False, web_dashboard=False)
-    return SerenaAgent(serena_config=config)
+    agent = SerenaAgent(serena_config=config)
+    yield agent
+    agent.on_shutdown(timeout=0.1)
+    config.projects.close()
 
 
 def _pipe_project_stub(name: str) -> Project:

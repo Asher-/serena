@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Iterator
 from unittest.mock import MagicMock
 
 import pytest
@@ -34,10 +35,14 @@ class _FakeConnection:
 
 
 @pytest.fixture
-def agent() -> SerenaAgent:
+def agent() -> Iterator[SerenaAgent]:
     """Build a minimal :class:`SerenaAgent` with no active project."""
     config = SerenaConfig(gui_log_window=False, web_dashboard=False)
-    return SerenaAgent(serena_config=config)
+    agent = SerenaAgent(serena_config=config)
+    yield agent
+    # the agent was given its configuration, so the registry closes after the agent's shutdown
+    agent.on_shutdown(timeout=0.1)
+    config.projects.close()
 
 
 def _project_stub(name: str) -> Project:

@@ -24,6 +24,7 @@ import contextvars
 import gc
 import json
 import time
+from collections.abc import Iterator
 from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
@@ -43,7 +44,7 @@ from test.serena.session_owners import run_on_session_owners
 
 
 @pytest.fixture
-def agent() -> SerenaAgent:
+def agent() -> Iterator[SerenaAgent]:
     """Build a minimal :class:`SerenaAgent` for daemon-side dispatch tests.
 
     Mirrors the fixture in ``test_per_session_active_project.py``: the agent has
@@ -53,7 +54,11 @@ def agent() -> SerenaAgent:
     ``_active_projects_by_session`` and ``_session_close_registrations`` independent.
     """
     config = SerenaConfig(gui_log_window=False, web_dashboard=False)
-    return SerenaAgent(serena_config=config)
+    agent = SerenaAgent(serena_config=config)
+    yield agent
+    # the agent was given its configuration, so the registry closes after the agent's shutdown
+    agent.on_shutdown(timeout=0.1)
+    config.projects.close()
 
 
 class _SessionKeyCapturingTool(Tool, ToolMarkerDoesNotRequireActiveProject):
@@ -712,8 +717,8 @@ class TestSerenaMCPFactoryPipeListener:
     """
 
     def test_build_pipe_listener_returns_pipe_listener(self, agent: SerenaAgent) -> None:
-        from serena.mcp import build_pipe_listener
         from serena.daemon_pipe import PipeListener
+        from serena.mcp import build_pipe_listener
 
         listener = build_pipe_listener(agent)
         try:

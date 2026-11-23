@@ -20,6 +20,7 @@ simulate two MCP sessions by setting ``_SESSION_KEY_VAR`` on independent
 
 import contextvars
 import threading
+from collections.abc import Iterator
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,10 +32,14 @@ from test.serena.session_owners import run_on_session_owners
 
 
 @pytest.fixture
-def agent() -> SerenaAgent:
+def agent() -> Iterator[SerenaAgent]:
     """Build a minimal :class:`SerenaAgent` with no active project for routing tests."""
     config = SerenaConfig(gui_log_window=False, web_dashboard=False)
-    return SerenaAgent(serena_config=config)
+    agent = SerenaAgent(serena_config=config)
+    yield agent
+    # the agent was given its configuration, so the registry closes after the agent's shutdown
+    agent.on_shutdown(timeout=0.1)
+    config.projects.close()
 
 
 def _project_stub(name: str) -> Project:
