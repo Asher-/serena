@@ -29,7 +29,7 @@ from serena.config.serena_config import (
 )
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
-from serena.project import Project
+from serena.project import Project, ReadinessWaitListener
 from serena.tools.config_tools import GetLanguageServerStatusTool
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
@@ -317,32 +317,16 @@ class _ScriptedManagerConstruction:
         return self._manager
 
 
-class _ToolTimeoutObservingConfig(SerenaConfig):
+class _ReadinessWaitSignal(ReadinessWaitListener):
     """
-    A Serena configuration for python projects that signals :attr:`tool_timeout_read` on each read of
-    :attr:`tool_timeout`.
+    A readiness-wait listener that sets :attr:`waiting` once a caller begins waiting for the manager to become ready.
     """
 
     def __init__(self) -> None:
-        self.tool_timeout_read = threading.Event()
-        super().__init__(
-            gui_log_window=False,
-            web_dashboard=False,
-            log_level=logging.ERROR,
-            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
-        )
+        self.waiting = threading.Event()
 
-    @property  # type: ignore[override]
-    def tool_timeout(self) -> float:
-        """
-        The tool timeout; each read sets :attr:`tool_timeout_read`.
-        """
-        self.tool_timeout_read.set()
-        return self.tool_timeout_value
-
-    @tool_timeout.setter
-    def tool_timeout(self, value: float) -> None:
-        self.tool_timeout_value = value
+    def on_readiness_wait(self, project: Project) -> None:
+        self.waiting.set()
 
 
 class TestActivationMessageDoesNotWaitForLsInit:
@@ -490,11 +474,16 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
 
     _PYTHON_REPO = str(get_repos_dir("python") / "test_repo")
 
-    def _build_project(self, config: SerenaConfig) -> Project:
+    def _build_project(self) -> Project:
         """
-        :param config: the Serena configuration whose tool timeout bounds the read path's wait
-        :return: a project configured for python
+        :return: a project configured for python, whose read path waits at most the default tool timeout
         """
+        config = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=False,
+            log_level=logging.ERROR,
+            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+        )
         return Project(
             project_root=self._PYTHON_REPO,
             project_config=ProjectConfig(
@@ -506,41 +495,39 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
         )
 
     def test_read_path_blocks_until_in_flight_construction_completes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # a read issued while the construction is held must return the manager that construction builds rather than
+        # a read waiting while the construction is held must return the manager that construction builds rather than
         # raising the "could not be constructed at all" message
         manager = _fake_manager()
         construction = _ScriptedManagerConstruction(manager=manager, held=True)
         construction.install(monkeypatch)
-        config = _ToolTimeoutObservingConfig()
-        project = self._build_project(config)
+        project = self._build_project()
+        signal = _ReadinessWaitSignal()
+        project.add_readiness_wait_listener(signal)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             built = pool.submit(project.create_language_server_manager)
             assert construction.entered.wait(timeout=5.0), "construction never started"
-            config.tool_timeout_read.clear()
             read = pool.submit(project.get_language_server_manager_or_raise)
-            # the read path reads the tool timeout only to bound its wait for the in-flight construction
-            assert config.tool_timeout_read.wait(timeout=5.0), "the read did not wait for the held construction"
+            assert signal.waiting.wait(timeout=5.0), "the read did not wait for the held construction"
             construction.release()
 
             assert read.result(timeout=5.0) is manager
             assert built.result(timeout=5.0) is manager
 
     def test_read_path_surfaces_init_error_after_construction_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # a read issued while the failing construction is held must surface the construction's error once it fails
+        # a read waiting while the failing construction is held must surface the construction's error once it fails
         synthetic_error_text = "synthetic config failure"
         construction = _ScriptedManagerConstruction(error=RuntimeError(synthetic_error_text), held=True)
         construction.install(monkeypatch)
-        config = _ToolTimeoutObservingConfig()
-        project = self._build_project(config)
+        project = self._build_project()
+        signal = _ReadinessWaitSignal()
+        project.add_readiness_wait_listener(signal)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             built = pool.submit(project.create_language_server_manager)
             assert construction.entered.wait(timeout=5.0), "construction never started"
-            config.tool_timeout_read.clear()
             read = pool.submit(project.get_language_server_manager_or_raise)
-            # the read path reads the tool timeout only to bound its wait for the in-flight construction
-            assert config.tool_timeout_read.wait(timeout=5.0), "the read did not wait for the held construction"
+            assert signal.waiting.wait(timeout=5.0), "the read did not wait for the held construction"
             construction.release()
 
             with pytest.raises(Exception) as exc_info:
@@ -556,14 +543,12 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
         # and raise the "could not be constructed at all" message
         construction = _ScriptedManagerConstruction(held=True)
         construction.install(monkeypatch)
-        project = self._build_project(_ToolTimeoutObservingConfig())
+        project = self._build_project()
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             built = pool.submit(project.create_language_server_manager)
             try:
                 assert construction.entered.wait(timeout=5.0), "construction never started"
-                # the construction has already validated the tool timeout, so a budget below its minimum applies to
-                # the read path alone
                 project.serena_config.tool_timeout = 0.1
                 with pytest.raises(Exception) as exc_info:
                     project.get_language_server_manager_or_raise()
@@ -571,6 +556,16 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
             finally:
                 construction.release()
                 built.result(timeout=5.0)
+
+    def test_read_path_returns_a_ready_manager_without_waiting(self) -> None:
+        manager = _fake_manager()
+        project = self._build_project()
+        project.language_server_manager = manager
+        signal = _ReadinessWaitSignal()
+        project.add_readiness_wait_listener(signal)
+
+        assert project.get_language_server_manager_or_raise() is manager
+        assert not signal.waiting.is_set()
 
 
 class TestLanguageServerStatus:

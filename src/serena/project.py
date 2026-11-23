@@ -3,6 +3,7 @@
 import logging
 import os
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -57,6 +58,20 @@ def merge_ls_specific_settings(global_settings: dict, project_settings: dict) ->
     return merged_settings
 
 
+class ReadinessWaitListener(ABC):
+    """
+    A listener for the start of a wait for a project's language server manager to become ready.
+    """
+
+    @abstractmethod
+    def on_readiness_wait(self, project: "Project") -> None:
+        """
+        Notifies the listener, on the waiting thread, that a caller is about to wait for the manager to become ready.
+
+        :param project: the project whose manager is waited for
+        """
+
+
 class Project(ToStringMixin):
     def __init__(
         self,
@@ -104,6 +119,7 @@ class Project(ToStringMixin):
         # lives on Project (not SerenaAgent) so multi-session daemons share one event
         # per project across all activating sessions.
         self._lsm_ready_event = threading.Event()
+        self._readiness_wait_listeners: list[ReadinessWaitListener] = []
         # the instance of the same root this instance replaces, dropped once its language servers have stopped; until
         # then this instance creates no language server manager, so that two instances of one root never both run
         # language servers over its tree (pg://serena/session/project/instance/uniqueness)
@@ -840,6 +856,8 @@ class Project(ToStringMixin):
         if self.language_server_manager is None:
             tool_timeout = self.serena_config.tool_timeout
             wait_timeout = None if (tool_timeout is None or tool_timeout < 0) else tool_timeout
+            for listener in tuple(self._readiness_wait_listeners):
+                listener.on_readiness_wait(self)
             self._lsm_ready_event.wait(timeout=wait_timeout)
 
         # this error path fires only when the entire manager could not be constructed, which is distinct from
@@ -862,6 +880,15 @@ class Project(ToStringMixin):
             )
             raise Exception(msg.build())
         return self.language_server_manager
+
+    def add_readiness_wait_listener(self, listener: ReadinessWaitListener) -> None:
+        """
+        Registers a listener that is notified each time :meth:`get_language_server_manager_or_raise` begins waiting
+        for the language server manager to become ready.
+
+        :param listener: the listener to notify
+        """
+        self._readiness_wait_listeners.append(listener)
 
     def add_language_server(self, ls_id: LanguageServerIdLike) -> None:
         """
