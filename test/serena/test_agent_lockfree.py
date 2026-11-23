@@ -66,16 +66,29 @@ def _bind_all(agent: SerenaAgent, projects_by_session: dict[str, Project]) -> No
     run_on_session_owners(agent, lambda: [agent._set_session_slot(key, project) for key, project in projects_by_session.items()])
 
 
+_bare_project_owners: list[SerialExecutor] = []
+"""the holders owners of the project doubles the running test built, which end with the test"""
+
+
+@pytest.fixture(autouse=True)
+def _end_bare_project_owners() -> Iterator[None]:
+    yield
+    while _bare_project_owners:
+        _bare_project_owners.pop().retire()
+
+
 def _bare_project(name: str) -> Project:
     """
     :param name: the project's name
-    :return: a project double, built without touching the disk, for a project a test binds but never releases
+    :return: a project double, built without touching the disk, for a project a test binds but never releases; its
+        holders owner ends with the test
     """
     project = MagicMock(spec=Project)
     project.project_name = name
     project.project_root = f"/nonexistent/{name}"
     project.language_server_manager = None
     project.holders_owner = SerialExecutor(f"Holders[{name}]")
+    _bare_project_owners.append(project.holders_owner)
     project.holds = ProjectHolds()
     return project
 
