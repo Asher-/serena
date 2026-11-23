@@ -11,6 +11,7 @@ import pytest
 
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
+from test.serena.ends import agent_shut_down_with_test
 
 
 class _FinalizingHandler(logging.Handler):
@@ -29,7 +30,8 @@ class _FinalizingHandler(logging.Handler):
 
 
 def _agent() -> SerenaAgent:
-    return SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
+    """:return: an agent, shut down as the test ends: a finalization the test drives need not end every owner"""
+    return agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
 
 
 def test_an_agent_finalized_on_a_thread_holding_a_logging_handler_lock_returns() -> None:

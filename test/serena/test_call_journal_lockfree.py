@@ -63,6 +63,8 @@ def test_a_call_id_received_on_many_threads_at_once_is_recorded_once() -> None:
     _at_once(_THREADS, lambda i: recorded.append(journal.receive("call-1", "the_tool", {"i": i})))
 
     assert recorded.count(True) == 1
+    # the call is answered, so the owner it is keyed to ends with the close
+    journal.finish("call-1", CallResult("answered"))
     journal.close()
 
 

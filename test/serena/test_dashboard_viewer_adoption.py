@@ -26,6 +26,7 @@ from serena.call_journal import CallJournal
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
+from test.serena.ends import end_with_test
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -167,7 +168,9 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
     instance.wait()
 
     _manager(agent)._start_dashboard_viewer(minimized=True)
-    watchers = SerenaAgent.adopt_processes(agent, CallJournal())
+    journal = CallJournal()
+    end_with_test(journal.close)
+    watchers = SerenaAgent.adopt_processes(agent, journal)
 
     process = _manager(agent).viewer_process
     assert process is not None and process.pid == first

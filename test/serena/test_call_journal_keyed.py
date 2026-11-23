@@ -165,6 +165,8 @@ def test_brain_retire_over_the_listener_retires_an_answered_call_and_refuses_an_
         refused = _retire(client, "open")
         assert refused["error"]["code"] == -32000
         assert (_owner() / "entry" / "open.json").exists()
+        # the open call is answered, so the owner it is keyed to ends with the close
+        journal.finish("open", CallResult("answer", False))
     finally:
         journal.close()
 

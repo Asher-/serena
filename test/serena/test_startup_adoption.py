@@ -27,6 +27,7 @@ from serena.util.shell import SHELL_COMMAND_KIND, execute_shell_command
 from solidlsp.ls_survival import LANGUAGE_SERVER_KIND
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
+from test.serena.ends import end_with_test
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -75,6 +76,13 @@ def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
             subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
 
 
+def _journal() -> CallJournal:
+    """:return: a journal opened in this process, closed as the test ends, so that its owners end"""
+    journal = CallJournal()
+    end_with_test(journal.close)
+    return journal
+
+
 def _await(condition: object, what: str) -> None:
     deadline = time.monotonic() + _DEADLINE_SECONDS
     while not condition():  # type: ignore[operator]
@@ -109,7 +117,7 @@ def test_a_shell_command_running_at_the_kill_has_its_real_outcome_delivered_to_r
     marker = scratch / "go"
     _first_instance_killed_while(root, "shell-1", "shell", f"while [ ! -e {marker} ]; do sleep 0.01; done; echo out; echo err >&2; exit 3")
 
-    journal = CallJournal()
+    journal = _journal()
     watchers = _adoption(journal).adopt()
     resumed: list[CallResult] = []
     resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-1")))
@@ -130,7 +138,7 @@ def test_a_shell_command_that_ended_while_no_instance_ran_has_its_outcome_delive
     marker.touch()
     _await(lambda: all(record.outcome().ended for record in _records(root)), "the command did not end")
 
-    journal = CallJournal()
+    journal = _journal()
     watchers = _adoption(journal).adopt()
 
     assert watchers == []
@@ -148,7 +156,7 @@ def test_a_shell_command_whose_output_cannot_be_read_has_its_call_answered_with_
     [record] = _records(root)
     Path(record.stdout).chmod(0)
 
-    journal = CallJournal()
+    journal = _journal()
     watchers = _adoption(journal).adopt()
     answer = journal.resume("shell-4")
 
@@ -165,7 +173,7 @@ def test_a_record_whose_call_already_holds_an_answer_is_adopted_and_the_journal_
     marker = scratch / "go"
     _first_instance_killed_while(root, call_id, how, f"while [ ! -e {marker} ]; do sleep 0.01; done; echo out")
 
-    journal = CallJournal()
+    journal = _journal()
     journal.finish(call_id, CallResult("the answer its caller read"))
     watchers = _adoption(journal).adopt()
     marker.touch()
@@ -184,7 +192,7 @@ def test_a_call_whose_process_names_no_continuation_is_answered_with_the_restart
     marker = scratch / "go"
     _first_instance_killed_while(root, "inline-1", "inline", f"while [ ! -e {marker} ]; do sleep 0.01; done")
 
-    journal = CallJournal()
+    journal = _journal()
     watchers = _adoption(journal).adopt()
     answer = journal.resume("inline-1")
     assert [record.outcome().ended for record in _records(root)] == [False]
@@ -199,7 +207,7 @@ def test_a_call_whose_process_names_no_continuation_is_answered_with_the_restart
 def test_a_process_a_live_instance_started_is_left_to_it(root: Path) -> None:
     process = supervise.Popen(["/bin/sleep", "300"], keep=True)
 
-    watchers = _adoption(CallJournal()).adopt()
+    watchers = _adoption(_journal()).adopt()
 
     assert watchers == []
     assert process.poll() is None
@@ -231,7 +239,7 @@ def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root:
     instance.wait()
     pid = json.loads(_records(root)[0].path.read_text())["pid"]
 
-    _adoption(CallJournal()).adopt()
+    _adoption(_journal()).adopt()
 
     assert _records(root) == []
     assert not supervise.start_time(pid)

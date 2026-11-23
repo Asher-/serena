@@ -5,6 +5,7 @@ import pytest
 from serena.config.serena_config import SerenaConfig
 from serena.mcp import SerenaMCPFactory
 from serena.tools.tools_base import ToolRegistry
+from test.serena.ends import agent_shut_down_with_test
 
 
 @pytest.mark.parametrize("context", ("chatgpt", "codex", "oaicompat-agent"))
@@ -18,7 +19,7 @@ def test_all_tool_parameters_have_type(context):
     cfg.included_optional_tools = tuple(registry.get_tool_names_optional())
     factory = SerenaMCPFactory(transport="stdio", context=context)
     # Initialize the agent so that the tools are available
-    factory.agent = factory._create_serena_agent(cfg)
+    factory.agent = agent_shut_down_with_test(factory._create_serena_agent(cfg))
     tools = list(factory._iter_tools())
 
     for tool in tools:
