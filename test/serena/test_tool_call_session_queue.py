@@ -26,7 +26,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig
 from serena.ls_manager import LanguageServerManager
 from serena.mcp import SerenaMCPFactory
 from serena.project import Project
@@ -177,7 +177,9 @@ class _ActivatingProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
 
         :return: a fixed marker, once the language server manager is ready
         """
-        self.agent._activate_project(self._project, update_active_modes=False, update_active_tools=False, record_explicit=False)
+        self.agent.activate_project_from_path_or_name(
+            self._project.project_name, update_active_modes=False, update_active_tools=False, record_explicit=False
+        )
         self._project.get_language_server_manager_or_raise()
         return "language server ready"
 
@@ -307,6 +309,18 @@ def _project(root: Path, agent: SerenaAgent) -> Project:
         project_config=ProjectConfig(project_name=root.name, language_servers=[LanguageServerId.PYTHON]),
         serena_config=agent.serena_config,
     )
+
+
+def _registered_project(root: Path, agent: SerenaAgent) -> Project:
+    """
+    :param root: the project root
+    :param agent: the agent with whose configuration the project is registered under its name
+    :return: a project over the root, with no language server manager started, which an activation by its name
+        activates
+    """
+    project = _project(root, agent)
+    agent.serena_config.projects = [*agent.serena_config.projects, RegisteredProject.from_project_instance(project)]
+    return project
 
 
 def _bind_project(agent: SerenaAgent, session_id: str, root: Path) -> Project:
@@ -456,7 +470,7 @@ def test_an_activation_within_a_session_call_does_not_queue_language_server_star
     the manager is answered before its deadline. Queued on the session's own queue, the start would wait for the very
     call that waits for it, and the call would be answered with a timeout.
     """
-    project = _project(tmp_path, agent)
+    project = _registered_project(tmp_path, agent)
     monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(lambda *args: MagicMock(spec=LanguageServerManager)))
     activating = _activated(_ActivatingProbeTool(agent, project), monkeypatch)
 
@@ -474,7 +488,7 @@ def test_an_activation_outside_any_session_queues_language_server_startup_on_the
     language server manager as a task of the daemon-wide queue; only an activation inside a call of a session starts it
     on a thread of its own. The name of the thread the start runs on tells the two apart.
     """
-    project = _project(tmp_path, agent)
+    project = _registered_project(tmp_path, agent)
     started_on: list[str] = []
 
     def from_languages(*args: Any) -> LanguageServerManager:
@@ -483,7 +497,9 @@ def test_an_activation_outside_any_session_queues_language_server_startup_on_the
 
     monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(from_languages))
 
-    agent._activate_project(project, update_active_modes=False, update_active_tools=False, record_explicit=False)
+    agent.activate_project_from_path_or_name(
+        project.project_name, update_active_modes=False, update_active_tools=False, record_explicit=False
+    )
     project.get_language_server_manager_or_raise()
 
     assert len(started_on) == 1 and started_on[0].endswith(":init_project_services"), started_on

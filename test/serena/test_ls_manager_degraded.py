@@ -27,7 +27,6 @@ from serena.config.serena_config import (
     RegisteredProject,
     SerenaConfig,
 )
-from serena.dashboard.dashboard_api import SerenaDashboardAPI
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
 from serena.project import Project
@@ -65,6 +64,10 @@ class _ScriptedLanguageServerFactory(LanguageServerFactory):
     def clear_failure(self, language: LanguageServerId) -> None:
         """Allows a test to flip a previously-failing language to healthy before a restart."""
         self._failures.pop(language, None)
+
+    def set_failure(self, language: LanguageServerId, failure: Exception) -> None:
+        """Makes each later creation of the language's server raise the given failure."""
+        self._failures[language] = failure
 
 
 @pytest.fixture
@@ -209,7 +212,7 @@ class TestRestartRecoversUnavailableLanguage:
 
         # swap the scripted failure for a different exception so we can distinguish the two
         second_failure = RuntimeError("metals still broken")
-        factory._failures[LanguageServerId.SCALA] = second_failure
+        factory.set_failure(LanguageServerId.SCALA, second_failure)
 
         with pytest.raises(LanguageUnavailableError) as exc_info:
             manager.restart_language_server(LanguageServerId.SCALA)
@@ -314,6 +317,34 @@ class _ScriptedManagerConstruction:
         return self._manager
 
 
+class _ToolTimeoutObservingConfig(SerenaConfig):
+    """
+    A Serena configuration for python projects that signals :attr:`tool_timeout_read` on each read of
+    :attr:`tool_timeout`.
+    """
+
+    def __init__(self) -> None:
+        self.tool_timeout_read = threading.Event()
+        super().__init__(
+            gui_log_window=False,
+            web_dashboard=False,
+            log_level=logging.ERROR,
+            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+        )
+
+    @property  # type: ignore[override]
+    def tool_timeout(self) -> float:
+        """
+        The tool timeout; each read sets :attr:`tool_timeout_read`.
+        """
+        self.tool_timeout_read.set()
+        return self.tool_timeout_value
+
+    @tool_timeout.setter
+    def tool_timeout(self, value: float) -> None:
+        self.tool_timeout_value = value
+
+
 class TestActivationMessageDoesNotWaitForLsInit:
     """
     Covers the activation message while the backgrounded language-server-manager init task runs: the message reports
@@ -362,11 +393,9 @@ class TestActivationMessageDoesNotWaitForLsInit:
         manager = _fake_manager(active=[LanguageServerId.PYTHON], unavailable={LanguageServerId.SCALA: RuntimeError("metals crashed")})
         _ScriptedManagerConstruction(manager=manager).install(monkeypatch)
 
-        # _activate_project is called directly rather than going through activate_project_from_path_or_name so that
-        # reload_if_changed does not replace the test's project instance with one rebuilt from the on-disk project.yml
         agent, project = inactive_agent.agent, inactive_agent.project
-        agent._activate_project(project)
-        assert project.get_language_server_manager_or_raise() is manager
+        agent.activate_project_from_path_or_name(project.project_name)
+        assert agent.get_active_project_or_raise().get_language_server_manager_or_raise() is manager
         msg = agent.get_project_activation_message(agent.get_calling_session_id())
 
         assert "Active language servers: python" in msg
@@ -391,7 +420,7 @@ class TestActivationMessageDoesNotWaitForLsInit:
         # the scripted server start is held until after the test has returned: an activation that waited for the
         # servers could not return while it is held
         agent, project = held_start_agent.agent, held_start_agent.project
-        agent._activate_project(project)
+        agent.activate_project_from_path_or_name(project.project_name)
         msg = agent.get_project_activation_message(agent.get_calling_session_id())
 
         assert "Language servers (python, scala) are starting" in msg
@@ -412,15 +441,26 @@ class TestActivationMessageDoesNotWaitForLsInit:
     @pytest.fixture
     def switching_agent(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[_SwitchingAgent]:
         """
-        An inactive agent, constructed during setup and shut down during teardown, with a project to activate first
-        and fifty further projects to switch to in turn, each starting its servers in the background.
+        An inactive agent, constructed during setup and shut down during teardown, with a registered project to
+        activate first and fifty further registered projects to switch to in turn, each starting its servers in the
+        background.
         """
         _ScriptedManagerConstruction().install(monkeypatch)
         agent, first = self._build_agent()
         projects = [
-            Project(project_root=first.project_root, project_config=first.project_config, serena_config=first.serena_config)
-            for _ in range(50)
+            Project(
+                project_root=first.project_root,
+                project_config=ProjectConfig(
+                    project_name=f"switch_test_{index}",
+                    language_servers=first.project_config.language_servers,
+                    language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+                ),
+                serena_config=first.serena_config,
+            )
+            for index in range(50)
         ]
+        config = first.serena_config
+        config.projects = [*config.projects, *(RegisteredProject.from_project_instance(project) for project in projects)]
         yield _SwitchingAgent(agent=agent, first=first, projects=projects)
         agent.on_shutdown(timeout=5)
 
@@ -429,10 +469,10 @@ class TestActivationMessageDoesNotWaitForLsInit:
         # outside this code (symptom://serena/agent/activation/duration), which this test does not measure
         agent = switching_agent.agent
         durations: list[float] = []
-        agent._activate_project(switching_agent.first)
+        agent.activate_project_from_path_or_name(switching_agent.first.project_name)
         for project in switching_agent.projects:
             started = time.thread_time()
-            agent._activate_project(project)
+            agent.activate_project_from_path_or_name(project.project_name)
             agent.get_project_activation_message(agent.get_calling_session_id())
             durations.append(time.thread_time() - started)
 
@@ -450,16 +490,11 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
 
     _PYTHON_REPO = str(get_repos_dir("python") / "test_repo")
 
-    def _build_project(self) -> Project:
+    def _build_project(self, config: SerenaConfig) -> Project:
         """
-        :return: a project configured for python, whose read path waits at most the default tool timeout
+        :param config: the Serena configuration whose tool timeout bounds the read path's wait
+        :return: a project configured for python
         """
-        config = SerenaConfig(
-            gui_log_window=False,
-            web_dashboard=False,
-            log_level=logging.ERROR,
-            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
-        )
         return Project(
             project_root=self._PYTHON_REPO,
             project_config=ProjectConfig(
@@ -476,12 +511,16 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
         manager = _fake_manager()
         construction = _ScriptedManagerConstruction(manager=manager, held=True)
         construction.install(monkeypatch)
-        project = self._build_project()
+        config = _ToolTimeoutObservingConfig()
+        project = self._build_project(config)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             built = pool.submit(project.create_language_server_manager)
             assert construction.entered.wait(timeout=5.0), "construction never started"
+            config.tool_timeout_read.clear()
             read = pool.submit(project.get_language_server_manager_or_raise)
+            # the read path reads the tool timeout only to bound its wait for the in-flight construction
+            assert config.tool_timeout_read.wait(timeout=5.0), "the read did not wait for the held construction"
             construction.release()
 
             assert read.result(timeout=5.0) is manager
@@ -492,12 +531,16 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
         synthetic_error_text = "synthetic config failure"
         construction = _ScriptedManagerConstruction(error=RuntimeError(synthetic_error_text), held=True)
         construction.install(monkeypatch)
-        project = self._build_project()
+        config = _ToolTimeoutObservingConfig()
+        project = self._build_project(config)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             built = pool.submit(project.create_language_server_manager)
             assert construction.entered.wait(timeout=5.0), "construction never started"
+            config.tool_timeout_read.clear()
             read = pool.submit(project.get_language_server_manager_or_raise)
+            # the read path reads the tool timeout only to bound its wait for the in-flight construction
+            assert config.tool_timeout_read.wait(timeout=5.0), "the read did not wait for the held construction"
             construction.release()
 
             with pytest.raises(Exception) as exc_info:
@@ -513,7 +556,7 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
         # and raise the "could not be constructed at all" message
         construction = _ScriptedManagerConstruction(held=True)
         construction.install(monkeypatch)
-        project = self._build_project()
+        project = self._build_project(_ToolTimeoutObservingConfig())
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             built = pool.submit(project.create_language_server_manager)
@@ -570,9 +613,9 @@ class TestLanguageServerStatus:
     ) -> None:
         agent, project = agent_whose_manager_construction_fails.agent, agent_whose_manager_construction_fails.project
 
-        agent._activate_project(project)
+        agent.activate_project_from_path_or_name(project.project_name)
         with pytest.raises(Exception, match="could not be constructed at all"):
-            project.get_language_server_manager_or_raise()
+            agent.get_active_project_or_raise().get_language_server_manager_or_raise()
         payload = json.loads(GetLanguageServerStatusTool(agent=agent).apply())
 
         python = LanguageServerId.PYTHON.get_key()
@@ -585,27 +628,24 @@ class TestLanguageServerStatus:
     ) -> None:
         agent, project = agent_whose_manager_construction_fails.agent, agent_whose_manager_construction_fails.project
 
-        agent._activate_project(project)
+        agent.activate_project_from_path_or_name(project.project_name)
         with pytest.raises(Exception, match="could not be constructed at all"):
-            project.get_language_server_manager_or_raise()
+            agent.get_active_project_or_raise().get_language_server_manager_or_raise()
         message = agent.get_project_activation_message(agent.get_calling_session_id())
 
         assert f"{LanguageServerId.PYTHON.get_key()}: Tool timeout must be at least 10 seconds" in message
 
-    def test_dashboard_status_reports_each_configured_language_with_the_construction_failure(
+    def test_agent_reports_each_configured_language_with_the_construction_failure(
         self, agent_whose_manager_construction_fails: _InactiveAgent
     ) -> None:
         agent, project = agent_whose_manager_construction_fails.agent, agent_whose_manager_construction_fails.project
 
-        agent._activate_project(project)
+        agent.activate_project_from_path_or_name(project.project_name)
         with pytest.raises(Exception, match="could not be constructed at all"):
-            project.get_language_server_manager_or_raise()
-        dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent)
-        response = dashboard._get_language_server_status()
+            agent.get_active_project_or_raise().get_language_server_manager_or_raise()
 
-        python = LanguageServerId.PYTHON.get_key()
-        assert response.configured == [python]
-        assert "Tool timeout must be at least 10 seconds" in response.unavailable.get(python, "")
+        assert list(agent.get_configured_lsp_languages()) == [LanguageServerId.PYTHON]
+        assert "Tool timeout must be at least 10 seconds" in str(agent.get_unavailable_lsp_languages().get(LanguageServerId.PYTHON, ""))
 
     def test_status_without_an_active_project_is_empty(self) -> None:
         config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
