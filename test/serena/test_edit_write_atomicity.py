@@ -18,6 +18,7 @@ from serena.util.file_lifecycle import AtomicFileWriter, WritePrecondition
 from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repo_path, project_with_ls_context
+from test.serena.ends import end_with_test
 from test.serena.test_cursor_container_edit import _make_manager_via_subclass
 
 PYTHON_EDITED_FILE = os.path.join("test_repo", "variables.py")
@@ -276,9 +277,9 @@ def _unopened_buffer(path: Path, language_server: _RecordingLanguageServer) -> L
     """
     :param path: the file the buffer holds.
     :param language_server: the language server the buffer belongs to.
-    :return: a buffer over ``path`` that the language server has not opened.
+    :return: a buffer over ``path`` that the language server has not opened; it ends with the test
     """
-    return LSPFileBuffer(
+    buffer = LSPFileBuffer(
         abs_path=path,
         uri=path.as_uri(),
         encoding="utf-8",
@@ -288,6 +289,8 @@ def _unopened_buffer(path: Path, language_server: _RecordingLanguageServer) -> L
         language_server=language_server,
         open_in_ls=False,
     )
+    end_with_test(buffer.end)
+    return buffer
 
 
 class TestFileBufferReload:

@@ -18,6 +18,7 @@ from serena.task_executor import TaskExecutor
 from serena.util.text_utils import search_files, search_text
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.util.serial_executor import SerialExecutor
+from test.serena.ends import end_with_test
 
 LIVENESS_BOUND_SECONDS = 30.0
 """how long a test gives a thread before it opens the gate that thread may be blocked behind; no assertion reads a duration"""
@@ -117,6 +118,7 @@ def test_open_file_whose_body_raises_leaves_no_buffer(tmp_path) -> None:
     server.open_file_buffers = {}
     server._encoding = "utf-8"
     server._open_files = SerialExecutor("test-open-files")
+    end_with_test(server._open_files.retire)
     _write(tmp_path, "a.py", "x = 1\n")
 
     class BodyFailure(Exception):
