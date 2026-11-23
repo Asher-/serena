@@ -62,7 +62,7 @@ def _held_project(agent: SerenaAgent, root: Path) -> _HeldProject:
     ProjectRegistry().register(RegisteredProject.from_project_instance(project))
     manager = MagicMock(spec=LanguageServerManager)
     manager.stopped = threading.Event()
-    manager.stop_all.side_effect = lambda *args, **kwargs: manager.stopped.set()
+    manager.close.side_effect = lambda *args, **kwargs: manager.stopped.set()
     project.language_server_manager = manager
     return _HeldProject(project, manager)
 
@@ -109,8 +109,8 @@ class TestActivationStopsAProjectNoSessionHolds:
 
         # A's manager was stopped; B, held by both sessions, was not
         assert project_a.manager.stopped.wait(timeout=_GATE_TIMEOUT), "A's manager was never stopped"
-        project_a.manager.stop_all.assert_called_once()
-        project_b.manager.stop_all.assert_not_called()
+        project_a.manager.close.assert_called_once()
+        project_b.manager.close.assert_not_called()
 
     def test_project_still_held_by_another_session_is_not_stopped(
         self, agent: SerenaAgent, project_a: _HeldProject, project_b: _HeldProject
@@ -121,12 +121,12 @@ class TestActivationStopsAProjectNoSessionHolds:
         # session 1 moves to B while session 2 still holds A: A's manager is not stopped
         _activate(agent, "session-1", project_b)
         _await_release_decisions(agent, project_a)
-        project_a.manager.stop_all.assert_not_called()
+        project_a.manager.close.assert_not_called()
 
         # session 2, now the only session holding A, moves to B: A's manager is stopped
         _activate(agent, "session-2", project_b)
         assert project_a.manager.stopped.wait(timeout=_GATE_TIMEOUT), "A's manager was never stopped"
-        project_a.manager.stop_all.assert_called_once()
+        project_a.manager.close.assert_called_once()
 
 
 class TestEvictionStopsAProjectNoSessionHolds:
@@ -139,7 +139,7 @@ class TestEvictionStopsAProjectNoSessionHolds:
         getattr(agent, evict)("session-1")
 
         assert project_a.manager.stopped.wait(timeout=_GATE_TIMEOUT), "A's manager was never stopped"
-        project_a.manager.stop_all.assert_called_once()
+        project_a.manager.close.assert_called_once()
 
     def test_eviction_of_a_pipe_session_shuts_down_its_executor(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
         _activate(agent, "session-1", project_a)
@@ -163,7 +163,7 @@ class TestReleaseOfAProject:
         agent._post_release_decision(None, "session-1")
 
         _await_release_decisions(agent, project_a)
-        project_a.manager.stop_all.assert_not_called()
+        project_a.manager.close.assert_not_called()
         assert project_a.project.language_server_manager is project_a.manager
 
     def test_releasing_a_project_a_session_holds_leaves_it_running(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
@@ -172,14 +172,14 @@ class TestReleaseOfAProject:
         agent._post_release_decision(project_a.project, "session-1")
 
         _await_release_decisions(agent, project_a)
-        project_a.manager.stop_all.assert_not_called()
+        project_a.manager.close.assert_not_called()
         assert project_a.project.language_server_manager is project_a.manager
 
     def test_releasing_a_project_no_session_holds_stops_and_detaches_its_manager(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
         agent._post_release_decision(project_a.project, "session-1")
 
         _await_release_decisions(agent, project_a)
-        project_a.manager.stop_all.assert_called_once()
+        project_a.manager.close.assert_called_once()
         assert project_a.project.language_server_manager is None
 
 

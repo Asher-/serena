@@ -833,7 +833,7 @@ class Project(ToStringMixin):
             log.info("Stopping previous language server manager (post-swap) ...")
             self._language_server_manager_work.hold_while(
                 f"StopLanguageServerManager[{self.project_name}]",
-                previous_manager.stop_all,
+                previous_manager.close,
                 lambda result, stop_error: self._end_language_server_manager_creation(created, new_manager, stop_error),
             )
 
@@ -1163,7 +1163,7 @@ class Project(ToStringMixin):
         """
         # clean up internal resources
         if self.language_server_manager is not None:
-            self.language_server_manager.stop_all(save_cache=True, timeout=timeout)
+            self.language_server_manager.close(save_cache=True, timeout=timeout)
             self.language_server_manager = None
         # trigger additional backend-specific shutdown
         self.language_backend.shutdown_active_project(self, timeout=timeout)

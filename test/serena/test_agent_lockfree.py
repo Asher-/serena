@@ -96,7 +96,7 @@ def _project(agent: SerenaAgent, root: Path) -> Project:
     ProjectRegistry().register(RegisteredProject.from_project_instance(project))
     manager = MagicMock(spec=LanguageServerManager)
     manager.stopped = threading.Event()
-    manager.stop_all.side_effect = lambda *args, **kwargs: manager.stopped.set()
+    manager.close.side_effect = lambda *args, **kwargs: manager.stopped.set()
     project.language_server_manager = manager
     return project
 
@@ -202,14 +202,14 @@ class TestConcurrentSessionsHoldTheirProjects:
         _run_concurrently([lambda index=index: _activate(agent, f"session-{index}", other) for index in range(_SESSION_COUNT - 1)])
         assert isinstance(shared_manager, MagicMock)
         await_release_decisions(agent, shared)
-        shared_manager.stop_all.assert_not_called()
+        shared_manager.close.assert_not_called()
 
         # the last session leaves it: it is stopped, once, and the project the sessions moved to is not
         _activate(agent, f"session-{_SESSION_COUNT - 1}", other)
         assert shared_manager.stopped.wait(_GATE_TIMEOUT)
-        shared_manager.stop_all.assert_called_once()
+        shared_manager.close.assert_called_once()
         assert isinstance(other_manager, MagicMock)
-        other_manager.stop_all.assert_not_called()
+        other_manager.close.assert_not_called()
 
     def test_a_project_a_tool_call_holds_is_not_stopped_when_its_session_leaves_it(self, agent: SerenaAgent, work_dir: Path) -> None:
         held = _project(agent, work_dir / "held")
@@ -222,11 +222,11 @@ class TestConcurrentSessionsHoldTheirProjects:
         # the session moves away while its calls run on the held project, and the calls end at once
         _activate(agent, "session-calling", other)
         await_release_decisions(agent, held)
-        held_manager.stop_all.assert_not_called()
+        held_manager.close.assert_not_called()
         _run_concurrently([lambda call_hold=call_hold: agent._unpin_project_for_call(call_hold) for call_hold in call_holds])
 
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
-        held_manager.stop_all.assert_called_once()
+        held_manager.close.assert_called_once()
 
     def test_a_call_that_takes_a_project_up_keeps_it_running_through_a_release_decided_right_after(
         self, agent: SerenaAgent, work_dir: Path
@@ -241,11 +241,11 @@ class TestConcurrentSessionsHoldTheirProjects:
         call_hold = agent._pin_session_project_for_call("session-calling")
         _activate(agent, "session-calling", other)
         await_release_decisions(agent, held)
-        held_manager.stop_all.assert_not_called()
+        held_manager.close.assert_not_called()
 
         agent._unpin_project_for_call(call_hold)
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
-        held_manager.stop_all.assert_called_once()
+        held_manager.close.assert_called_once()
 
     @pytest.mark.parametrize("mover", [None, "session-moving"], ids=["moved_outside_any_session", "moved_by_another_session"])
     @pytest.mark.parametrize("pin_first", [True, False], ids=["pin_then_move", "move_then_pin"])
@@ -292,7 +292,7 @@ class TestConcurrentSessionsHoldTheirProjects:
             # the project the call took up runs for as long as the call holds it, and stops once the call ends
             assert call_hold.project is replaced
             await_release_decisions(agent, replaced)
-            replaced_manager.stop_all.assert_not_called()
+            replaced_manager.close.assert_not_called()
             agent._unpin_project_for_call(call_hold)
             assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
         else:
@@ -300,7 +300,7 @@ class TestConcurrentSessionsHoldTheirProjects:
             assert call_hold.project is replacement
             assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
             agent._unpin_project_for_call(call_hold)
-        replaced_manager.stop_all.assert_called_once()
+        replaced_manager.close.assert_called_once()
 
     def test_a_session_that_activates_a_project_gets_it_as_its_active_project_at_once(self, agent: SerenaAgent, work_dir: Path) -> None:
         projects = [_project(agent, work_dir / f"project_{index}") for index in range(3)]
@@ -328,12 +328,12 @@ class TestCallHolds:
         agent._active_project = None
         _await_posted_work(agent)
         held.serialize_language_server_manager_work(lambda: None)
-        held_manager.stop_all.assert_not_called()
+        held_manager.close.assert_not_called()
 
         # the call ends: the project nothing holds any longer is stopped
         agent._unpin_project_for_call(call_hold)
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
-        held_manager.stop_all.assert_called_once()
+        held_manager.close.assert_called_once()
 
     def test_a_call_of_a_session_holding_no_project_holds_none_and_ends_without_a_release(self, agent: SerenaAgent, work_dir: Path) -> None:
         bystander = _project(agent, work_dir / "bystander")
@@ -350,7 +350,7 @@ class TestCallHolds:
         # the project another session holds is still that session's and still running
         assert _in_session("session-bystander", agent.get_active_project) is bystander
         bystander.serialize_language_server_manager_work(lambda: None)
-        bystander_manager.stop_all.assert_not_called()
+        bystander_manager.close.assert_not_called()
 
 
 class TestReleaseDecisionAtScale:
@@ -373,11 +373,11 @@ class TestReleaseDecisionAtScale:
         for call_hold in call_holds[:-1]:
             agent._unpin_project_for_call(call_hold)
         _await_posted_work(agent)
-        held_manager.stop_all.assert_not_called()
+        held_manager.close.assert_not_called()
 
         agent._unpin_project_for_call(call_holds[-1])
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
-        held_manager.stop_all.assert_called_once()
+        held_manager.close.assert_called_once()
 
     def test_among_hundreds_of_sessions_a_replacement_moves_exactly_the_holders_of_the_replaced_instance(
         self, agent: SerenaAgent, work_dir: Path
@@ -397,7 +397,7 @@ class TestReleaseDecisionAtScale:
         for index, other in enumerate(others):
             assert _in_session(f"session-{index}", agent.get_active_project) is other
         assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
-        replaced_manager.stop_all.assert_called_once()
+        replaced_manager.close.assert_called_once()
 
 
 class _Session:
@@ -427,7 +427,7 @@ class TestConcurrentSessionCloseRegistration:
 
         assert manager.stopped.wait(_GATE_TIMEOUT)
         assert _in_session(session_key, agent.get_active_project) is None
-        manager.stop_all.assert_called_once()
+        manager.close.assert_called_once()
 
     def test_each_of_many_sessions_registered_at_once_is_evicted_alone(self, agent: SerenaAgent, work_dir: Path) -> None:
         # the first session's project, which its eviction stops, and a project of its own for every other session

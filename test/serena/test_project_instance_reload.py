@@ -85,7 +85,7 @@ class _ManagerFactory:
             running = [m for m in self._managers if m.project_root == factory.project_root and not m.stopped.is_set()]
             stopped = threading.Event()
             manager = MagicMock(spec=LanguageServerManager)
-            manager.stop_all.side_effect = lambda *args, **kwargs: stopped.set()
+            manager.close.side_effect = lambda *args, **kwargs: stopped.set()
             self._managers.append(
                 _StandInManager(factory.project_root, manager, stopped, overlapped=bool(running), position=self._log_length)
             )

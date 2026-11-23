@@ -286,6 +286,46 @@ class TestSlotChangedDuringRestart:
         factory.created[1].stop.assert_called_once()
 
 
+class TestCloseEndsTheOwners:
+    """verifies decision://serena/lock_removal/manager_close_ends_slot_owners: stop_all leaves the manager usable, and close
+    stops its servers and ends the owner of each slot's changes and of the file-change baseline."""
+
+    def test_an_idle_stop_leaves_the_manager_usable_and_its_next_use_replaces_the_stopped_server(self) -> None:
+        factory = _GatedLanguageServerFactory()
+        manager = _python_manager(factory)
+        held = factory.created[0]
+        manager.restart_language_server(LanguageServerId.PYTHON)  # a slot change, which starts the slot's owner
+        replacement = factory.created[1]
+
+        manager.stop_all()
+        replacement.is_running.return_value = False
+
+        assert manager.get_language_server("a.py") is factory.created[2]
+        held.stop.assert_called()
+
+    def test_close_stops_the_servers_and_ends_the_slot_and_baseline_owners(self) -> None:
+        factory = _GatedLanguageServerFactory()
+        server = factory.create_language_server(LanguageServerId.PYTHON)
+        project = MagicMock()
+        project.gather_source_files.return_value = []
+        manager = LanguageServerManager({LanguageServerId.PYTHON: server}, factory, project=project)
+        manager.restart_language_server(LanguageServerId.PYTHON)  # a slot change, which starts the slot's owner
+        slot_owner = manager._slot_owner(LanguageServerId.PYTHON).run(threading.current_thread)
+        notifier = manager._file_change_notifier
+        assert notifier is not None
+        baseline_owner = notifier._baseline_exchanges.run(threading.current_thread)
+
+        manager.close()
+
+        slot_owner.join(_GATE_TIMEOUT)
+        baseline_owner.join(_GATE_TIMEOUT)
+        assert not slot_owner.is_alive()
+        assert not baseline_owner.is_alive()
+        factory.created[1].stop.assert_called_once()
+        # a second close stops nothing again and raises nothing
+        manager.close()
+
+
 class TestStopAllStartsNoServer:
     """verifies that stopping a manager, or saving its caches, starts no server and stops every server it holds."""
 

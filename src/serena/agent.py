@@ -1937,7 +1937,7 @@ class SerenaAgent:
 
         # the servers stopped on a thread of their own, holding back the project's later work until they have
         project.hold_language_server_manager_work_while(
-            f"StopLanguageServers[{project.project_name}]", lambda: manager.stop_all(save_cache=True, timeout=timeout), stopped
+            f"StopLanguageServers[{project.project_name}]", lambda: manager.close(save_cache=True, timeout=timeout), stopped
         )
 
     def _move_holders_onto_replacement(self, replaced_project: Project, replacement: Project) -> None:

@@ -92,7 +92,7 @@ def make_go_project(agent: SerenaAgent, work_dir: Path) -> Callable[[str], Proje
         project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
         manager = MagicMock(spec=LanguageServerManager)
         manager.stopped = threading.Event()
-        manager.stop_all.side_effect = lambda *args, **kwargs: manager.stopped.set()
+        manager.close.side_effect = lambda *args, **kwargs: manager.stopped.set()
         project.language_server_manager = manager
         return project
 
@@ -278,7 +278,7 @@ class TestSessionEndRoute:
         assert _LIVE_KEY in agent._cursor_managers_by_session
         assert agent._active_projects_by_session[_LIVE_KEY] is live_project
         assert all(psutil.pid_exists(pid) for pid in live_bridges)
-        live_manager.stop_all.assert_not_called()
+        live_manager.close.assert_not_called()
 
     @pytest.mark.parametrize(
         "body",
@@ -464,7 +464,7 @@ class TestSessionEndRouteForAClaudeSession:
             assert agent._active_projects_by_session[key] is project
         assert all(psutil.pid_exists(pid) for pid in kept_bridges)
         for manager in kept_managers:
-            manager.stop_all.assert_not_called()
+            manager.close.assert_not_called()
 
     def test_a_call_under_an_evicted_key_is_answered_from_its_recorded_project(
         self,

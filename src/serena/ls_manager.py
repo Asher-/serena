@@ -126,6 +126,8 @@ class LanguageServerManager:
         self._unavailable_languages: dict[LanguageServerIdLike, BaseException] = dict(unavailable_languages or {})
         self._slot_owners: dict[LanguageServerIdLike, SerialExecutor] = {}
         """the owner thread of each language's slot changes (see :meth:`_slot_owner`)"""
+        self._closed = False
+        """whether :meth:`close` has begun; set once, before it takes the slot owners"""
 
     @property
     def _default_language_server(self) -> SolidLanguageServer:
@@ -242,6 +244,11 @@ class LanguageServerManager:
             owner = self._slot_owners.setdefault(ls_id, candidate)
             if owner is not candidate:
                 candidate.retire()
+            # an owner elected after close took the owners ends here: close marks itself before it takes them
+            if self._closed:
+                if self._slot_owners.pop(ls_id, None) is owner:
+                    owner.retire()
+                raise SerialExecutor.Ended("the language server manager is closed")
         return owner
 
     def _await_slot_change(self, ls_id: LanguageServerIdLike, begin: "Callable[[Future[T]], None]") -> T:
@@ -569,6 +576,29 @@ class LanguageServerManager:
         if failure is not None:
             raise failure
 
+    def close(self, save_cache: bool = False, timeout: float = 2.0) -> None:
+        """
+        Ends the manager, for a caller that discards it: stops every server (see :meth:`stop_all`), then ends the owner of
+        each slot's changes and the owner of the file-change baseline, each after the work submitted to it before. A slot
+        change racing the close fails with :class:`SerialExecutor.Ended`. A manager whose servers are stopped to be used
+        again is stopped with :meth:`stop_all` instead. A second close stops nothing again.
+
+        :param save_cache: whether to save the cache of each running server before stopping it
+        :param timeout: timeout for shutdown of each language server
+        """
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.stop_all(save_cache=save_cache, timeout=timeout)
+        finally:
+            for ls_id in list(self._slot_owners):
+                owner = self._slot_owners.pop(ls_id, None)
+                if owner is not None:
+                    owner.retire()
+            if self._file_change_notifier is not None:
+                self._file_change_notifier.close()
+
     def save_all_caches(self) -> None:
         """
         Saves the caches of all running managed language servers, and starts none.
@@ -611,6 +641,13 @@ class LanguageServerFileChangeNotifier:
             # the baseline of the first poll, set directly, since no other thread can reach the notifier yet
             with LogTime("Initialising file change notifier (polling for baseline)"):
                 self._freshness_last_seen_mtimes = self._current_mtimes()
+
+    def close(self) -> None:
+        """
+        Ends the owner of the baseline exchanges, after the exchanges submitted before; a poll racing the close fails with
+        :class:`SerialExecutor.Ended`. Called by :meth:`LanguageServerManager.close`.
+        """
+        self._baseline_exchanges.retire()
 
     def _current_mtimes(self) -> dict[str, float]:
         """
