@@ -214,6 +214,13 @@ class LSPFileBuffer:
         self._document.retire()
         return True
 
+    def end(self) -> None:
+        """
+        Ends the buffer of a server that has stopped, sending nothing to it; work submitted to the buffer after this fails
+        with :class:`SerialExecutor.Ended`. Must be called by the language server's registry of open files.
+        """
+        self._document.retire()
+
     def _close_in_ls(self) -> None:
         if self._is_open_in_ls:
             self._is_open_in_ls = False
@@ -1710,7 +1717,10 @@ class SolidLanguageServer(ABC):
 
         def release() -> None:
             fb.ref_count -= 1
-            if fb.close_if_unreferenced() and self.open_file_buffers.get(fb.uri) is fb:
+            if self.open_file_buffers.get(fb.uri) is not fb:
+                # ended at the server's stop (see stop)
+                return
+            if fb.close_if_unreferenced():
                 del self.open_file_buffers[fb.uri]
 
         self._open_files.run(release)
@@ -3771,6 +3781,17 @@ class SolidLanguageServer(ABC):
             log.warning(f"Exception while shutting down language server: {e}")
         finally:
             self.server_started = False
+            # a buffer still held at the stop ends here, as its server has; its holder's release finds it unregistered
+            self._open_files.run(self._end_open_file_buffers)
+
+    def _end_open_file_buffers(self) -> None:
+        """
+        Ends every buffer still registered, whose server has stopped, and unregisters it; runs on the registry of open
+        files.
+        """
+        for fb in list(self.open_file_buffers.values()):
+            fb.end()
+        self.open_file_buffers.clear()
 
     @property
     def language_server(self) -> Self:

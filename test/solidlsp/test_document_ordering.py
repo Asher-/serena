@@ -84,6 +84,23 @@ def test_a_document_whose_open_is_held_up_holds_up_no_other_document(tmp_path: P
     assert opened[-1] == a_uri
 
 
+def test_a_buffer_still_held_at_its_servers_stop_ends_there_and_its_holders_release_does_nothing(tmp_path: Path) -> None:
+    # owner_end_events_and_registry_rulings: a buffer still held at its server's stop is retired there
+    (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
+    notify = MagicMock()
+    language_server = _language_server(tmp_path, notify)
+
+    with language_server.open_file("a.py") as buffer:
+        owner = buffer._document.run(threading.current_thread)  # the buffer's private owner, whose end is under test
+        language_server.stop()
+
+        owner.join(_BOUND)
+        assert not owner.is_alive()
+        assert language_server.open_file_buffers == {}
+
+    notify.did_close_text_document.assert_not_called()
+
+
 def test_a_document_closed_by_its_last_holder_is_opened_again_after_the_close(tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
     events: list[str] = []
