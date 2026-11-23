@@ -43,6 +43,8 @@ T = TypeVar("T")
 
 _SESSION_1 = "cc-session-1"
 _SESSION_2 = "cc-session-2"
+_GATE_TIMEOUT = 5.0
+"""the seconds a test waits on an event or a thread before failing; a bound on a hang, never the ordering under test"""
 
 _EDITING_TOOL = "create_text_file"
 """a tool a read_only project excludes"""
@@ -663,8 +665,78 @@ class TestTheSingleSlotsCursorManagerHoldsItsInstance:
         assert not manager.stopped.is_set(), "the language servers of the instance the single slot's cursor manager holds were stopped"
 
 
+class TestARemovalIsTheRegistrationsLastOperation:
+    """
+    decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises, premise A: a removal with no holder ends
+    the registration's owner; with holders it refuses new holds, and the last unhold releases the project and then ends
+    the owner. The removal and the last unhold run on that owner, in either order.
+    """
+
+    @pytest.mark.parametrize("removal_first", [True, False], ids=["removal_then_last_unhold", "last_unhold_then_removal"])
+    def test_a_removed_project_is_released_and_its_owner_ends_once_its_last_holder_leaves(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path, removal_first: bool
+    ) -> None:
+        root_r, root_p = _write_project(tmp_path / "R"), _write_project(tmp_path / "P")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root_r)
+        (manager,) = managers.await_managers(root_r, 1)
+        held = sessions.held(_SESSION_1)
+        assert held is not None
+        owner = held.holders_owner.run(threading.current_thread)
+
+        def remove() -> None:
+            agent.serena_config.remove_project(held.project_name)
+
+        if removal_first:
+            remove()
+            assert owner.is_alive(), "the owner of a removed project ended while a session still held it"
+            assert not manager.stopped.is_set(), "a removal stopped the servers of a project a session still held"
+            sessions.activate(_SESSION_1, root_p)
+        else:
+            sessions.activate(_SESSION_1, root_p)
+            remove()
+
+        assert manager.stopped.wait(_GATE_TIMEOUT), "the removed project was not released once its last holder left"
+        owner.join(_GATE_TIMEOUT)
+        assert not owner.is_alive(), "the owner of a removed project outlived its last holder"
+
+    def test_a_removed_project_still_held_takes_no_new_hold(self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path) -> None:
+        root = _write_project(tmp_path / "R")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root)
+        managers.await_managers(root, 1)
+        held = sessions.held(_SESSION_1)
+        assert held is not None
+
+        agent.serena_config.remove_project(held.project_name)
+
+        # the agent's private hold, which every holder takes, is refused
+        with pytest.raises(RuntimeError, match="removed from Serena's configuration"):
+            agent._hold(held)
+
+
 class TestARegistrationHasOneOwnerOfItsHolders:
     """decision://serena/lock_removal/residue_rulings_207_208, the owners of a project's holders"""
+
+    def test_a_held_replacement_does_not_block_the_stop_of_the_instance_it_replaced(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        """
+        decision://serena/lock_removal/e_registration_owns_per_instance_holds: the holds are counted per instance, so the
+        replaced instance is released once nothing holds it, though the session holds the replacement of the same
+        registration, and the replacement's manager, which waits on that release, is built.
+        """
+        root = _write_project(tmp_path / "R")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root)
+        (replaced_manager,) = managers.await_managers(root, 1)
+
+        _change_project_yml(agent, root, initial_prompt="changed")
+        sessions.activate(_SESSION_1, root)
+
+        replacement_manager = managers.await_managers(root, 2)[1]
+        assert replaced_manager.stopped.is_set(), "the replaced instance kept running while only its replacement was held"
+        assert not replacement_manager.stopped.is_set()
 
     def test_a_replacement_shares_its_owner_and_a_root_registered_again_gets_a_fresh_one(
         self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path

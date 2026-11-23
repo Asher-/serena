@@ -38,7 +38,7 @@ import pytest
 from mcp.server.connection import Connection
 
 from serena.agent import _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import SerenaConfig
+from serena.config.serena_config import ProjectHolds, SerenaConfig
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.util.serial_executor import SerialExecutor
@@ -676,6 +676,7 @@ class TestActiveProjectSelfHeal:
                 _SESSION_KEY_VAR.set(session_key)
                 # the double has an owner that runs the changes to its holders
                 project.holders_owner = SerialExecutor("test-holders")
+                project.holds = ProjectHolds()
                 agent._activate_project(
                     project,
                     update_active_modes=False,
@@ -745,6 +746,7 @@ class TestExplicitRootSurvivesDaemonRestart:
             _SESSION_KEY_VAR.set(session_key)
             # the double has an owner that runs the changes to its holders
             project.holders_owner = SerialExecutor("test-holders")
+            project.holds = ProjectHolds()
             agent._activate_project(
                 project,
                 update_active_modes=False,

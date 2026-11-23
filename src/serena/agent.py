@@ -965,12 +965,11 @@ class SerenaAgent:
         # the hold of each tool call in flight, one entry per call (see _pin_session_project_for_call); a call holds the
         # project its hold is on like a session's slot does, so no release stops that project's servers under it
         self._projects_held_by_calls: dict[int, _CallHold] = {}
-        # the number of holders of each held project instance, keyed by the instance's identity: the session slots, the
-        # legacy slot, the cursor managers and the call holds on it; an instance nothing holds has no entry. An entry is
-        # changed only on the project's holders owner, through the methods that change a holder
-        self._holds_by_project: dict[int, int] = {}
-        # the keys of the sessions whose slot holds each project instance, and of those whose cursor manager is built over
-        # it, keyed by the instance's identity; changed alongside _holds_by_project
+        # the holders of each project instance (the session slots, the legacy slot, the cursor managers and the call holds
+        # on it) are counted in its registration's holds (Project.holds), changed only on the project's holders owner,
+        # through the methods that change a holder.
+        # The keys of the sessions whose slot holds each project instance, and of those whose cursor manager is built over
+        # it, keyed by the instance's identity; changed alongside the holds
         self._session_keys_by_project: dict[int, set[str | int]] = {}
         self._cursor_session_keys_by_project: dict[int, set[str | int]] = {}
         self._active_project = None  # routed through the _active_project property to the per-session map or legacy slot
@@ -1675,25 +1674,23 @@ class SerenaAgent:
         :return: whether any session's slot or cursor manager, the legacy slot or cursor manager, or a tool call in
             flight holds this project instance
         """
-        return id(project) in self._holds_by_project
+        return project.holds.holds(project)
 
     def _hold(self, project: Project | None) -> None:
         """
-        Counts one more holder of a project on the project's holders owner, waiting for it.
+        Counts one more holder of a project instance in its registration's holds, on the registration's owner, waiting for
+        it.
 
         :param project: the project a holder took, or None
         """
         if project is None:
             return
-
-        def count() -> None:
-            self._holds_by_project[id(project)] = self._holds_by_project.get(id(project), 0) + 1
-
-        project.holders_owner.run(count)
+        project.holders_owner.run(lambda: project.holds.hold(project))
 
     def _unhold(self, project: Project | None) -> None:
         """
-        Counts one holder fewer of a project on the project's holders owner, waiting for it.
+        Counts one holder fewer of a project instance in its registration's holds, on the registration's owner, waiting
+        for it.
 
         :param project: the project a holder left, or None
         """
@@ -1701,12 +1698,15 @@ class SerenaAgent:
             return
 
         def count() -> None:
-            remaining = self._holds_by_project.get(id(project), 0) - 1
-            if remaining > 0:
-                self._holds_by_project[id(project)] = remaining
-            else:
-                self._holds_by_project.pop(id(project), None)
+            holds = project.holds
+            if not holds.unhold(project):
                 self._language_server_idle_stop.forget(project)
+            if holds.removed and holds.is_empty():
+                # the last holder of a removed registration left: the project is released and its owner ends after the
+                # release decisions submitted to it before; a decision submitted after finds the owner ended, with
+                # nothing left to decide
+                self._release_project_if_unheld_soon(project)
+                project.holders_owner.retire()
 
         project.holders_owner.run(count)
 
@@ -1723,9 +1723,10 @@ class SerenaAgent:
         else:
             previous = self._active_projects_by_session.get(session_key)
             self._active_projects_by_session[session_key] = project
+        # indexed before the unhold, whose last unhold of a removed registration ends the owner the index is changed on
+        self._index_session(self._session_keys_by_project, session_key, previous, project)
         self._hold(project)
         self._unhold(previous)
-        self._index_session(self._session_keys_by_project, session_key, previous, project)
         return previous
 
     @staticmethod
@@ -1786,9 +1787,10 @@ class SerenaAgent:
             self._cursor_managers_by_session[session_key] = cursor_manager
         current_project = cursor_manager.project if cursor_manager is not None else None
         previous_project = previous.project if previous is not None else None
+        # indexed before the unhold, whose last unhold of a removed registration ends the owner the index is changed on
+        self._index_session(self._cursor_session_keys_by_project, session_key, previous_project, current_project)
         self._hold(current_project)
         self._unhold(previous_project)
-        self._index_session(self._cursor_session_keys_by_project, session_key, previous_project, current_project)
 
     def _drop_session_holders(self, session_key: str | int) -> Project | None:
         """
@@ -3190,7 +3192,6 @@ class SerenaAgent:
         # the cursor managers reference the projects we just shut down; drop them so they cannot be re-used
         self._cursor_managers_by_session.clear()
         self._legacy_cursor_manager = None
-        self._holds_by_project.clear()
         self._session_keys_by_project.clear()
         self._cursor_session_keys_by_project.clear()
         # detach any live GC finalizers so they don't fire later as no-ops once the agent has been

@@ -878,6 +878,53 @@ class _ProjectInstanceSlot:
         return True
 
 
+class ProjectHolds:
+    """
+    The holds on the instances of one registration, counted per instance (decision://serena/lock_removal/e_registration_owns_per_instance_holds):
+    an instance nothing holds is released though another instance of the registration is held. Changed on the
+    registration's owner alone.
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[int, int] = {}
+        self.removed = False
+        """whether the registration was removed: it takes no new hold, and its owner ends once nothing holds it"""
+
+    def hold(self, instance: object) -> None:
+        """
+        :param instance: an instance of the registration one more holder took
+        :raises RuntimeError: if the registration was removed
+        """
+        if self.removed:
+            raise RuntimeError("The project was removed from Serena's configuration; activate it again to register it anew")
+        self._counts[id(instance)] = self._counts.get(id(instance), 0) + 1
+
+    def unhold(self, instance: object) -> bool:
+        """
+        :param instance: an instance of the registration a holder left
+        :return: whether anything still holds the instance
+        """
+        remaining = self._counts.get(id(instance), 0) - 1
+        if remaining > 0:
+            self._counts[id(instance)] = remaining
+            return True
+        self._counts.pop(id(instance), None)
+        return False
+
+    def holds(self, instance: object) -> bool:
+        """
+        :param instance: an instance of the registration
+        :return: whether anything holds the instance
+        """
+        return id(instance) in self._counts
+
+    def is_empty(self) -> bool:
+        """
+        :return: whether nothing holds any instance of the registration
+        """
+        return not self._counts
+
+
 class RegisteredProject(ToStringMixin):
     def __init__(
         self,
@@ -902,6 +949,11 @@ class RegisteredProject(ToStringMixin):
         self._registries: list["ProjectRegistry"] = []
         self._owner: SerialExecutor | None = None
         """the owner of this registration, started once the project is elected at its root; None before"""
+        self.holds = ProjectHolds()
+        """the holds on the instances of this registration, changed on its owner"""
+        if project_instance is not None:
+            # an instance built before its registration belongs to it from now on
+            project_instance.attach_registration(self)
 
     def _tostring_exclude_private(self) -> bool:
         return True
@@ -1001,6 +1053,7 @@ class RegisteredProject(ToStringMixin):
                     project_config=project_config,
                     serena_config=serena_config,
                     replaced_project=replaced,
+                    registration=self,
                 )
 
         slot = self._slot
@@ -1805,8 +1858,20 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         """
 
         registrations = self._registrations()
-        persist = None if registrations is None else lambda: registrations.unregister(registered_project.project_root)
-        # the registry and the file changed as one piece of the registration owner's work, so both end with the same change
+
+        def persist() -> None:
+            if registrations is not None:
+                registrations.unregister(registered_project.project_root)
+            # the removal is the registration's last operation once nothing holds it; with holders, the last unhold
+            # releases the project and ends the owner (see SerenaAgent._unhold)
+            registered_project.holds.removed = True
+            if registered_project.holds.is_empty():
+                owner = registered_project.owner
+                assert owner is not None
+                owner.retire()
+
+        # the registry, the file and the holds changed as one piece of the registration owner's work, so all end with the
+        # same change
         if not self.projects.unregister(registered_project, persist):
             raise ValueError(f"{registered_project} is not registered")
 

@@ -26,7 +26,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.ls_manager import LanguageServerManager
 from serena.mcp import SerenaMCPFactory
 from serena.project import Project
@@ -303,11 +303,14 @@ def _project(root: Path, agent: SerenaAgent) -> Project:
     :param agent: the agent whose configuration the project uses
     :return: a project over the root, with no language server manager started
     """
-    return Project(
+    project = Project(
         project_root=str(root),
         project_config=ProjectConfig(project_name=root.name, language_servers=[LanguageServerId.PYTHON]),
         serena_config=agent.serena_config,
     )
+    # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
+    ProjectRegistry().register(RegisteredProject.from_project_instance(project))
+    return project
 
 
 def _bind_project(agent: SerenaAgent, session_id: str, root: Path) -> Project:

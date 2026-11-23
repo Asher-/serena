@@ -17,7 +17,7 @@ import psutil
 import pytest
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.cursor import StructuralCursorState
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
@@ -49,6 +49,8 @@ def go_project(agent: SerenaAgent, tmp_path: Path) -> Project:
         project_name="go_bridge_test", language_servers=[LanguageServerId.GO], language_backend=BuiltinLanguageBackend.LSP.get_instance()
     )
     project = Project(project_root=str(tmp_path), project_config=project_config, serena_config=agent.serena_config)
+    # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
+    ProjectRegistry().register(RegisteredProject.from_project_instance(project))
     project.language_server_manager = MagicMock(spec=LanguageServerManager)
     return project
 

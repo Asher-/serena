@@ -36,6 +36,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
+from serena.config.serena_config import ProjectHolds
 from serena.cursor import CursorManager
 from serena.project import Project
 from solidlsp.util.serial_executor import SerialExecutor
@@ -55,7 +56,6 @@ def agent() -> SerenaAgent:
     a._session_finalizers = {}
     a._session_owners = {}
     a._language_server_idle_stop = MagicMock()
-    a._holds_by_project = {}
     a._session_keys_by_project = {}
     a._cursor_session_keys_by_project = {}
     return a
@@ -67,6 +67,7 @@ def _project_stub(project_root: str) -> Project:
     project.project_root = project_root
     project.project_name = project_root.rsplit("/", 1)[-1]
     project.holders_owner = SerialExecutor("test-holders")
+    project.holds = ProjectHolds()
     # ``get_cursor_manager`` calls this before constructing the manager; return a truthy stand-in
     project.get_language_server_manager_or_raise.return_value = MagicMock()
     return project

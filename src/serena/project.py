@@ -15,6 +15,8 @@ from sensai.util.string import TextBuilder, ToStringMixin
 from serena.config.serena_config import (
     ProjectConfig,
     ProjectConfigAutoGenerationMode,
+    ProjectHolds,
+    RegisteredProject,
     SerenaConfig,
 )
 from serena.language_backend import LanguageBackend
@@ -79,6 +81,7 @@ class Project(ToStringMixin):
         serena_config: SerenaConfig,
         is_newly_created: bool = False,
         replaced_project: Optional["Project"] = None,
+        registration: Optional["RegisteredProject"] = None,
     ):
         """
         :param project_root: path to the project's root folder; it is assumed to be fully resolved
@@ -88,6 +91,8 @@ class Project(ToStringMixin):
         :param replaced_project: the instance of the same root that this instance replaces after a change to the project
             configuration, if any; this instance creates no language server manager until that one has stopped its
             language servers
+        :param registration: the registration this instance is built for, which owns its holders; None for an
+            instance of no registration, which nothing may hold
         """
         assert serena_config is not None
         self.project_root = project_root
@@ -125,10 +130,9 @@ class Project(ToStringMixin):
         # mark_language_servers_stopped), cleared when it creates a language server manager
         self._language_servers_stopped = threading.Event()
         self._language_server_manager_work = SerialExecutor(f"LanguageServerManagerWork[{project_config.project_name}]")
-        # handed from each instance to the one replacing it, so that one registration of a root has one such owner
-        self._holders_owner: SerialExecutor = (
-            replaced_project.holders_owner if replaced_project is not None else SerialExecutor(f"Holders[{project_config.project_name}]")
-        )
+        # the registration owns the owner of the holders of all its instances and their holds; an unregistered instance
+        # starts no owner
+        self._registration = registration
         self.is_newly_created = is_newly_created
         self._agent: Optional["SerenaAgent"] = None
 
@@ -1002,11 +1006,36 @@ class Project(ToStringMixin):
     @property
     def holders_owner(self) -> SerialExecutor:
         """
-        :return: the owner thread of what holds the instances of this project's registration: one for every instance of
-            the registered root, another once the root is registered anew, ended once the last of those instances has
-            been garbage-collected. Work on it waits on no session's owner.
+        :return: the owner thread of what holds the instances of this project's registration, which the registration
+            owns: one for every instance of the registered root, another once the root is registered anew. Work on it
+            waits on no session's owner.
+        :raises RuntimeError: for an instance of no registration, which nothing may hold
         """
-        return self._holders_owner
+        owner = self._registration.owner if self._registration is not None else None
+        if owner is None:
+            raise RuntimeError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
+        return owner
+
+    def attach_registration(self, registration: "RegisteredProject") -> None:
+        """
+        Makes an instance built before its registration belong to that registration; an instance that belongs to one
+        already keeps it.
+
+        :param registration: the registration built from this instance
+        """
+        if self._registration is None:
+            self._registration = registration
+
+    @property
+    def holds(self) -> "ProjectHolds":
+        """
+        :return: the holds on the instances of this project's registration, counted per instance; changed on
+            :attr:`holders_owner`
+        :raises RuntimeError: for an instance of no registration, which nothing may hold
+        """
+        if self._registration is None:
+            raise RuntimeError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
+        return self._registration.holds
 
     def get_language_server_manager_status(self) -> str:
         """

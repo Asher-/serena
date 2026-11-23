@@ -20,7 +20,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager
 from serena.project import Project
@@ -58,6 +58,8 @@ def _held_project(agent: SerenaAgent, root: Path) -> _HeldProject:
         project_name=root.name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
     )
     project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
+    # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
+    ProjectRegistry().register(RegisteredProject.from_project_instance(project))
     manager = MagicMock(spec=LanguageServerManager)
     manager.stopped = threading.Event()
     manager.stop_all.side_effect = lambda *args, **kwargs: manager.stopped.set()
