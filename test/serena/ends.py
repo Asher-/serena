@@ -11,6 +11,7 @@ from serena.ls_manager import LanguageServerManager
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
+    from serena.config.serena_config import SerenaConfig
 
 _ends: list[Callable[[], None]] = []
 """the ends the running test registered, run in reverse order of registration"""
@@ -51,3 +52,12 @@ def agent_shut_down_with_test(agent: "SerenaAgent") -> "SerenaAgent":
     end_with_test(lambda: agent.serena_config.projects.close())
     end_with_test(lambda: agent.on_shutdown(timeout=0.1))
     return agent
+
+
+def config_closed_with_test(config: "SerenaConfig") -> "SerenaConfig":
+    """
+    :param config: a configuration the running test loaded or built
+    :return: the configuration, whose registry closes as the test ends
+    """
+    end_with_test(lambda: config.projects.close())
+    return config

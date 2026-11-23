@@ -26,6 +26,7 @@ from serena.config.serena_config import (
 from serena.language_backend import BuiltinLanguageBackend
 from serena.util import file_lifecycle
 from serena.util.yaml import load_yaml, save_yaml
+from test.serena.ends import config_closed_with_test
 
 
 @pytest.fixture(autouse=True)
@@ -34,6 +35,11 @@ def home(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory.mkdir()
     monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(directory))
     return directory
+
+
+def _loaded() -> SerenaConfig:
+    """:return: the configuration loaded from the configuration file, whose registry closes with the test"""
+    return config_closed_with_test(SerenaConfig.from_config_file())
 
 
 def _project(work_dir: Path, name: str) -> Path:
@@ -52,7 +58,7 @@ def _configure(home: Path, text: str) -> Path:
 
 def _registered() -> set[str]:
     """:return: the roots a newly started process finds registered"""
-    return set(SerenaConfig.from_config_file().project_paths)
+    return set(_loaded().project_paths)
 
 
 def test_a_dump_that_raises_leaves_the_file_as_it_was(work_dir: Path) -> None:
@@ -95,8 +101,8 @@ def test_a_save_replaces_the_whole_file_at_once(work_dir: Path, monkeypatch: pyt
 
 
 def test_two_instances_that_each_register_a_project_keep_both(work_dir: Path) -> None:
-    first = SerenaConfig.from_config_file()
-    second = SerenaConfig.from_config_file()
+    first = _loaded()
+    second = _loaded()
     one, other = _project(work_dir, "one"), _project(work_dir, "other")
 
     first.add_project_from_path(one)
@@ -107,9 +113,9 @@ def test_two_instances_that_each_register_a_project_keep_both(work_dir: Path) ->
 
 def test_a_removal_by_one_instance_is_not_undone_by_a_later_save_of_another(work_dir: Path) -> None:
     gone, kept = _project(work_dir, "gone"), _project(work_dir, "kept")
-    SerenaConfig.from_config_file().add_project_from_path(gone)
-    remover = SerenaConfig.from_config_file()
-    bystander = SerenaConfig.from_config_file()
+    _loaded().add_project_from_path(gone)
+    remover = _loaded()
+    bystander = _loaded()
 
     remover.remove_project(remover.projects[0].project_name)
     bystander.add_project_from_path(kept)
@@ -119,7 +125,7 @@ def test_a_removal_by_one_instance_is_not_undone_by_a_later_save_of_another(work
 
 
 def test_a_project_removed_and_registered_again_is_registered(work_dir: Path) -> None:
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
     root = _project(work_dir, "one")
 
     config.add_project_from_path(root)
@@ -132,15 +138,15 @@ def test_a_project_removed_and_registered_again_is_registered(work_dir: Path) ->
 
 def test_a_project_the_configuration_file_lists_stays_removed_until_registered_again(home: Path, work_dir: Path) -> None:
     root = _project(work_dir, "listed")
-    SerenaConfig.from_config_file().add_project_from_path(root)
+    _loaded().add_project_from_path(root)
     path = _configure(home, f"projects:\n- {root}\n")
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
 
     config.remove_project(config.projects[0].project_name)
 
     assert path.read_text() == f"projects:\n- {root}\n"
     assert _registered() == set()
-    SerenaConfig.from_config_file().add_project_from_path(root)
+    _loaded().add_project_from_path(root)
     assert _registered() == {str(root)}
 
 
@@ -148,12 +154,12 @@ def test_saving_leaves_the_configuration_file_as_the_user_wrote_it(home: Path, w
     text = "# mine\nprojects: []\ntool_timeout: 42  # seconds\njetbrains: false\n"
     path = _configure(home, text)
 
-    config = SerenaConfig.init(BuiltinLanguageBackend.JETBRAINS)
+    config = config_closed_with_test(SerenaConfig.init(BuiltinLanguageBackend.JETBRAINS))
     config.add_project_from_path(_project(work_dir, "one"))
     config.save_web_dashboard_open_on_launch(True)
 
     assert path.read_text() == text
-    reloaded = SerenaConfig.from_config_file()
+    reloaded = _loaded()
     assert reloaded.language_backend.get_key() == BuiltinLanguageBackend.JETBRAINS.get_instance().get_key()
     assert reloaded.web_dashboard_open_on_launch is True
     assert reloaded.tool_timeout == 42
@@ -162,9 +168,9 @@ def test_saving_leaves_the_configuration_file_as_the_user_wrote_it(home: Path, w
 def test_a_saved_setting_takes_precedence_over_the_configuration_file(home: Path) -> None:
     _configure(home, "projects: []\nweb_dashboard_open_on_launch: true\n")
 
-    SerenaConfig.from_config_file().save_web_dashboard_open_on_launch(False)
+    _loaded().save_web_dashboard_open_on_launch(False)
 
-    assert SerenaConfig.from_config_file().web_dashboard_open_on_launch is False
+    assert _loaded().web_dashboard_open_on_launch is False
 
 
 @pytest.mark.parametrize(
@@ -179,37 +185,37 @@ def test_a_legacy_key_is_migrated_once_and_a_later_edit_of_it_does_not_override_
     home: Path, legacy: str, edited: str, setting: str, expected: object
 ) -> None:
     _configure(home, f"projects: []\n{legacy}\n")
-    assert getattr(SerenaConfig.from_config_file(), setting) == expected
+    assert getattr(_loaded(), setting) == expected
     saved = home / "settings" / f"{setting}.yml"
     written = saved.stat().st_ino
 
-    assert getattr(SerenaConfig.from_config_file(), setting) == expected
+    assert getattr(_loaded(), setting) == expected
     assert saved.stat().st_ino == written
 
     _configure(home, f"projects: []\n{edited}\n")
-    assert getattr(SerenaConfig.from_config_file(), setting) == expected
+    assert getattr(_loaded(), setting) == expected
 
 
 def test_the_legacy_jetbrains_key_is_migrated_once(home: Path) -> None:
     jetbrains = BuiltinLanguageBackend.JETBRAINS.get_instance().get_key()
     _configure(home, "projects: []\njetbrains: true\n")
-    assert SerenaConfig.from_config_file().language_backend.get_key() == jetbrains
+    assert _loaded().language_backend.get_key() == jetbrains
 
     _configure(home, "projects: []\njetbrains: false\n")
 
-    assert SerenaConfig.from_config_file().language_backend.get_key() == jetbrains
+    assert _loaded().language_backend.get_key() == jetbrains
 
 
 def test_a_generated_secret_is_private_and_yields_to_one_the_user_configures(home: Path) -> None:
     _configure(home, "projects: []\n")
-    generated = SerenaConfig.from_config_file().auth_secret
+    generated = _loaded().auth_secret
 
     # compared outside the assert, whose report would print both secrets
-    is_kept = SerenaConfig.from_config_file().auth_secret == generated
+    is_kept = _loaded().auth_secret == generated
     assert is_kept, "a later load got another secret than the one generated"
     assert stat.S_IMODE((home / "settings" / "auth_secret.yml").stat().st_mode) == 0o600
     _configure(home, "projects: []\nauth_secret: mine\n")
-    is_configured = SerenaConfig.from_config_file().auth_secret == "mine"
+    is_configured = _loaded().auth_secret == "mine"
     assert is_configured, "a load got another secret than the one the user configured"
 
 
@@ -219,7 +225,7 @@ def test_a_configuration_without_the_agent_interface_key_has_the_value_the_remov
     saved_by_backfill = "tools"
     _configure(home, "projects: []\n")
 
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
 
     assert config.agent_interface is AgentInterface.from_str(saved_by_backfill)
     assert config.determine_agent_interface() is AgentInterface.from_str(saved_by_backfill)
@@ -249,7 +255,7 @@ def test_a_load_reads_a_legacy_project_file_where_it_is_and_writes_nothing(home:
     _configure(home, f"projects:\n- {legacy}\n")
     before = _files(home, root)
 
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
 
     assert [(project.project_root, project.project_name) for project in config.projects] == [(root, "legacy")]
     assert _files(home, root) == before
@@ -258,7 +264,7 @@ def test_a_load_reads_a_legacy_project_file_where_it_is_and_writes_nothing(home:
 def test_the_first_save_of_a_legacy_project_moves_its_file_and_registers_its_root(home: Path, work_dir: Path) -> None:
     root, legacy = _legacy_project_file(home, work_dir)
     _configure(home, f"projects:\n- {legacy}\n")
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
     project = config.projects[0].get_project_instance(config)
 
     project.save_config()
@@ -273,7 +279,7 @@ def _listed_under_two_spellings(home: Path, work_dir: Path) -> tuple[Path, Path]
     :return: a registered project's root and a symlink to it, the configuration file listing the project under both
     """
     root = _project(work_dir, "spelled")
-    SerenaConfig.from_config_file().add_project_from_path(root)
+    _loaded().add_project_from_path(root)
     link = work_dir / "link"
     link.symlink_to(root)
     _configure(home, f"projects:\n- {root}\n- {link}\n")
@@ -288,7 +294,7 @@ def _remove(config: SerenaConfig, root: Path) -> None:
 
 def test_a_removal_holds_for_every_spelling_the_configuration_file_lists(home: Path, work_dir: Path) -> None:
     root, _link = _listed_under_two_spellings(home, work_dir)
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
 
     _remove(config, root)
 
@@ -297,7 +303,7 @@ def test_a_removal_holds_for_every_spelling_the_configuration_file_lists(home: P
 
 def test_a_removal_holds_for_a_listed_symlink_retargeted_after_it(home: Path, work_dir: Path) -> None:
     root, link = _listed_under_two_spellings(home, work_dir)
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
     other = _project(work_dir, "other")
     ProjectConfig.load(other, serena_config=config, autogen=ProjectConfigAutoGenerationMode.SYNCHRONOUS)
 
@@ -312,7 +318,7 @@ def test_a_removal_holds_for_a_listed_symlink_deleted_after_the_load_and_made_ag
     # an entry whose target is missing when the configuration is read has no identity to index, so the deletion
     # follows the read (ruling G)
     root, link = _listed_under_two_spellings(home, work_dir)
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
     link.unlink()
 
     _remove(config, root)
@@ -323,16 +329,16 @@ def test_a_removal_holds_for_a_listed_symlink_deleted_after_the_load_and_made_ag
 
 def test_a_project_removed_under_a_listed_spelling_and_registered_again_is_registered(home: Path, work_dir: Path) -> None:
     root, _link = _listed_under_two_spellings(home, work_dir)
-    _remove(SerenaConfig.from_config_file(), root)
+    _remove(_loaded(), root)
 
-    SerenaConfig.from_config_file().add_project_from_path(root)
+    _loaded().add_project_from_path(root)
 
     assert _registered() == {str(root)}
 
 
 def test_a_configuration_with_no_file_saves_nothing(home: Path, work_dir: Path) -> None:
     root = _project(work_dir, "one")
-    config = SerenaConfig()
+    config = config_closed_with_test(SerenaConfig())
 
     config.save_web_dashboard_open_on_launch(False)
     config.add_project_from_path(root)
@@ -342,7 +348,7 @@ def test_a_configuration_with_no_file_saves_nothing(home: Path, work_dir: Path) 
 
 
 def test_a_registration_does_not_need_the_configuration_file(home: Path, work_dir: Path) -> None:
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
     (home / SerenaConfig.CONFIG_FILE).unlink()
     root = _project(work_dir, "one")
 
@@ -355,7 +361,7 @@ def test_a_load_refuses_a_file_it_cannot_read_and_leaves_it_as_it_was(home: Path
     path = _configure(home, "projects: [unterminated\n")
 
     with pytest.raises(ValueError, match="Error loading Serena configuration"):
-        SerenaConfig.from_config_file()
+        _loaded()
 
     assert path.read_text() == "projects: [unterminated\n"
 
@@ -406,10 +412,10 @@ def test_a_load_that_a_removal_overtakes_reads_the_project_as_removed(
     home: Path, work_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gone, kept = _project(work_dir, "gone"), _project(work_dir, "kept")
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
     config.add_project_from_path(gone)
     config.add_project_from_path(kept)
-    remover = SerenaConfig.from_config_file()
+    remover = _loaded()
     listdir = os.listdir
 
     def overtaken(path: Any) -> list[str]:
@@ -447,7 +453,7 @@ def test_a_register_killed_between_its_two_steps_leaves_the_project_removed_and_
     home: Path, work_dir: Path
 ) -> None:
     root = _project(work_dir, "one")
-    config = SerenaConfig.from_config_file()
+    config = _loaded()
     config.add_project_from_path(root)
     config.remove_project(config.projects[0].project_name)
     name = hashlib.sha256(str(root).encode()).hexdigest()
@@ -459,5 +465,5 @@ def test_a_register_killed_between_its_two_steps_leaves_the_project_removed_and_
     assert (home / "projects" / name).exists()
     assert (home / "projects" / f"{name}.removed").exists()
     assert _registered() == set()
-    SerenaConfig.from_config_file().add_project_from_path(root)
+    _loaded().add_project_from_path(root)
     assert _registered() == {str(root)}
