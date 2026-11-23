@@ -24,6 +24,24 @@ from serena.mcp import _JournaledFastMCP
 from solidlsp.util import supervise
 
 
+_journals: list[CallJournal] = []
+"""the journals the running test opened, each closed with the test unless the test closed it"""
+
+
+def _journal() -> CallJournal:
+    """:return: a journal opened in this process, closed with the test, so that its owners end"""
+    journal = CallJournal()
+    _journals.append(journal)
+    return journal
+
+
+@pytest.fixture(autouse=True)
+def _close_journals() -> Iterator[None]:
+    yield
+    while _journals:
+        _journals.pop().close()
+
+
 @pytest.fixture(autouse=True)
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv(supervise.ROOT_ENV, str(tmp_path))
@@ -89,7 +107,7 @@ class _Holder:
         def hold() -> None:
             os.close(ready_read)
             os.close(self._go)
-            journal = CallJournal()
+            journal = _journal()
             if mode == "release":
                 journal.receive("held", "the_tool", {})
                 journal.close()
@@ -126,7 +144,7 @@ def _ended_instance(calls: dict[str, str | None]) -> None:
     """
 
     def run() -> None:
-        journal = CallJournal()
+        journal = _journal()
         for call_id, answer in calls.items():
             journal.receive(call_id, "the_tool", {})
             if answer is not None:
@@ -138,12 +156,12 @@ def _ended_instance(calls: dict[str, str | None]) -> None:
 def test_a_finished_call_is_answered_with_its_result_by_the_next_instance() -> None:
     _ended_instance({"call-1": "found"})
 
-    assert CallJournal().resume("call-1") == CallResult("found")
+    assert _journal().resume("call-1") == CallResult("found")
 
 
 def test_a_call_that_holds_an_answer_keeps_it_when_a_process_of_the_call_finishes_it_again() -> None:
     _ended_instance({"call-1": "the answer its caller read"})
-    journal = CallJournal()
+    journal = _journal()
     journal.claim("call-1")
 
     journal.finish("call-1", CallResult("the process's outcome", True))
@@ -152,7 +170,7 @@ def test_a_call_that_holds_an_answer_keeps_it_when_a_process_of_the_call_finishe
 
 
 def test_a_call_in_flight_in_this_instance_is_answered_when_it_finishes() -> None:
-    journal = CallJournal()
+    journal = _journal()
     journal.receive("call-1", "find_symbol", {})
     resume = _Resume(journal, "call-1")
     resume.start()
@@ -167,7 +185,7 @@ def test_a_call_in_flight_in_this_instance_is_answered_when_it_finishes() -> Non
 def test_a_call_lost_with_its_instance_is_answered_with_the_restart_and_the_same_answer_again() -> None:
     _ended_instance({"call-1": None})
 
-    next_instance = CallJournal()
+    next_instance = _journal()
     lost = next_instance.resume("call-1")
 
     assert lost.is_error
@@ -178,11 +196,11 @@ def test_a_call_lost_with_its_instance_is_answered_with_the_restart_and_the_same
 @pytest.mark.parametrize("call_id", ["absent", "../absent", ""])
 def test_a_call_the_journal_does_not_hold_is_refused(call_id: str) -> None:
     with pytest.raises(NoCallError):
-        CallJournal().resume(call_id)
+        _journal().resume(call_id)
 
 
 def test_a_received_call_id_is_not_recorded_again_and_its_entry_is_kept() -> None:
-    journal = CallJournal()
+    journal = _journal()
 
     assert journal.receive("call-1", "find_symbol", {"name": "x"}) is True
     assert journal.receive("call-1", "other_tool", {}) is False
@@ -194,7 +212,7 @@ def test_a_received_call_id_is_not_recorded_again_and_its_entry_is_kept() -> Non
 
 def test_a_call_an_instance_claims_is_answered_once_that_instance_finishes_it() -> None:
     _ended_instance({"call-1": None})
-    journal = CallJournal()
+    journal = _journal()
 
     journal.claim("call-1")
     resume = _Resume(journal, "call-1")
@@ -211,7 +229,7 @@ def test_an_instance_is_refused_the_journal_while_another_live_instance_holds_it
     try:
         refused: Exception | None = None
         try:
-            CallJournal()
+            _journal()
         except Exception as e:
             refused = e
         assert refused is not None, "the journal opened while another live instance held it"
@@ -219,13 +237,13 @@ def test_an_instance_is_refused_the_journal_while_another_live_instance_holds_it
     finally:
         holder.kill()
 
-    CallJournal().close()
+    _journal().close()
 
 
 def test_resume_of_a_call_another_live_instance_received_waits_for_its_answer() -> None:
     holder = _Holder("release")
     try:
-        journal = CallJournal()
+        journal = _journal()
         resume = _Resume(journal, "held")
         resume.start()
         _await_wait(resume)
@@ -254,7 +272,7 @@ class _Listener:
 
 
 def _layer(listener: _Listener) -> TestClient:
-    layer: Any = CallJournalLayer(listener, CallJournal(), "/mcp")
+    layer: Any = CallJournalLayer(listener, _journal(), "/mcp")
     return TestClient(layer)
 
 
@@ -412,7 +430,7 @@ def _text(answer: dict[str, Any]) -> CallResult:
 
 def test_a_journaled_call_is_answered_and_its_answer_journaled(tools: _Tools) -> None:
     tools.release.set()
-    journal = CallJournal()
+    journal = _journal()
     with _serve(journal, tools) as client:
         answer = _Server(client).call("held", {"text": "x"}, "call-1")
 
@@ -421,7 +439,7 @@ def test_a_journaled_call_is_answered_and_its_answer_journaled(tools: _Tools) ->
 
 
 def test_a_failed_call_is_journaled_as_the_failure_it_answered(tools: _Tools) -> None:
-    journal = CallJournal()
+    journal = _journal()
     with _serve(journal, tools) as client:
         answer = _Server(client).call("fails", {}, "call-1")
 
@@ -439,7 +457,7 @@ def _entries_written_or_removed(root: Path, before: int) -> bool:
 
 def test_a_call_that_names_no_call_id_is_not_journaled(tools: _Tools, root: Path) -> None:
     tools.release.set()
-    journal = CallJournal()
+    journal = _journal()
     before = (root / supervise.OWNER / "entry").stat().st_mtime_ns
     with _serve(journal, tools) as client:
         answer = _Server(client).call("held", {"text": "x"})
@@ -450,7 +468,7 @@ def test_a_call_that_names_no_call_id_is_not_journaled(tools: _Tools, root: Path
 
 def test_a_call_id_that_cannot_name_an_entry_is_answered_with_an_error_and_its_work_is_not_run(tools: _Tools, root: Path) -> None:
     # the tool holds until released, which this test never does, so an answer means its work was not run
-    journal = CallJournal()
+    journal = _journal()
     before = (root / supervise.OWNER / "entry").stat().st_mtime_ns
     with _serve(journal, tools) as client:
         answer = _text(_Server(client).call("held", {"text": "x"}, call_id="../x"))
@@ -462,7 +480,7 @@ def test_a_call_id_that_cannot_name_an_entry_is_answered_with_an_error_and_its_w
 
 
 def test_a_call_the_listener_refused_is_not_journaled(tools: _Tools) -> None:
-    journal = CallJournal()
+    journal = _journal()
     with _serve(journal, tools) as client:
         _Server(client)
         request = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "held", "arguments": {"text": "x"}}}
@@ -475,7 +493,7 @@ def test_a_call_the_listener_refused_is_not_journaled(tools: _Tools) -> None:
 
 
 def test_the_call_id_is_set_for_the_calls_work(tools: _Tools) -> None:
-    with _serve(CallJournal(), tools) as client:
+    with _serve(_journal(), tools) as client:
         answer = _Server(client).call("call_id", {}, "call-1")
 
     assert _text(answer) == CallResult("call-1")
@@ -483,7 +501,7 @@ def test_the_call_id_is_set_for_the_calls_work(tools: _Tools) -> None:
 
 def test_a_repeated_call_id_is_answered_with_the_journaled_answer_and_run_once(tools: _Tools) -> None:
     tools.release.set()
-    with _serve(CallJournal(), tools) as client:
+    with _serve(_journal(), tools) as client:
         server = _Server(client)
         first = server.call("held", {"text": "first"}, "call-1", request_id=7)
         repeated = server.call("held", {"text": "repeated"}, "call-1", request_id=8)
@@ -493,7 +511,7 @@ def test_a_repeated_call_id_is_answered_with_the_journaled_answer_and_run_once(t
 
 
 def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_runs_once(tools: _Tools) -> None:
-    journal = CallJournal()
+    journal = _journal()
     with _serve(journal, tools) as client:
         server = _Server(client)
         first = _Call(server, "call-1", request_id=7, text="first")
@@ -517,7 +535,7 @@ def test_a_repeated_call_id_an_ended_instance_answered_is_answered_from_the_jour
     tools.release.set()
     _ended_instance({"call-1": "the journaled answer"})
 
-    with _serve(CallJournal(), tools) as client:
+    with _serve(_journal(), tools) as client:
         answer = _Server(client).call("held", {"text": "x"}, "call-1")
 
     assert tools.runs == 0
@@ -528,7 +546,7 @@ def test_a_repeated_call_id_an_ended_instance_left_unanswered_is_answered_as_res
     tools.release.set()
     _ended_instance({"call-1": None})
 
-    journal = CallJournal()
+    journal = _journal()
     with _serve(journal, tools) as client:
         answer = _Server(client).call("held", {"text": "x"}, "call-1")
 
@@ -538,7 +556,7 @@ def test_a_repeated_call_id_an_ended_instance_left_unanswered_is_answered_as_res
 
 
 def test_a_call_cancelled_while_it_runs_is_journaled_as_a_failure(tools: _Tools) -> None:
-    journal = CallJournal()
+    journal = _journal()
     with _serve(journal, tools) as client:
         server = _Server(client)
         call = _Call(server, "call-1", request_id=7)
@@ -553,3 +571,12 @@ def test_a_call_cancelled_while_it_runs_is_journaled_as_a_failure(tools: _Tools)
 
     assert not resume.is_alive(), "the cancelled call was never journaled as answered"
     assert [answer.is_error for answer in resume.answers] == [True]
+
+
+def test_a_second_close_of_a_journal_does_nothing() -> None:
+    journal = _journal()
+    journal.close()
+
+    journal.close()
+
+    _journal().close()

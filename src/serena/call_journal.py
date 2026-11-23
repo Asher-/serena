@@ -256,13 +256,19 @@ class CallJournal:
 
         # the owners of the calls
         self._owners = tuple(_Owner(f"call-journal-{i}") for i in range(self._OWNERS))
+        self._closed = False
+        """whether this instance closed the journal; a later close does nothing"""
 
     def close(self) -> None:
         """
         Ends this instance's tenancy, after which another instance may open the journal. A call this instance still
         answers is answered as before, and a ``resume`` of it in the next instance waits for that answer. Each owner ends
-        with the last call it still answers, or at once if it answers none.
+        with the last call it still answers, or at once if it answers none. A second close does nothing.
         """
+        if self._closed:
+            return
+        self._closed = True
+
         # the signals of the calls still answered, each owner giving them to its own calls
         for owner in self._owners:
             owner.submit(lambda owner=owner: self._release(owner))
