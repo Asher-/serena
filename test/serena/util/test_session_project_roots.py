@@ -24,6 +24,35 @@ def _store(tmp_path: Path, **kwargs: float) -> ExplicitProjectRootStore:
     return ExplicitProjectRootStore(str(tmp_path / "state" / "session_project_roots.json"), **kwargs)
 
 
+class TestReadYourWrites:
+    """decision://serena/lock_removal/backend_close_and_store_read_your_writes: a read sees the store's own writes handed
+    over before it, though the configuration worker has not yet applied them when the read is asked for."""
+
+    def test_a_get_sees_a_set_the_worker_has_not_applied_yet(self, tmp_path: Path) -> None:
+        from serena.config.serena_config import post_config_file_change
+
+        store = _store(tmp_path)
+        worker_held = threading.Event()
+        release_worker = threading.Event()
+
+        def hold_the_worker() -> None:
+            worker_held.set()
+            assert release_worker.wait(10.0)
+
+        post_config_file_change(hold_the_worker)
+        assert worker_held.wait(10.0)
+        store.set("session/s", "/tmp/root")
+        read: list[str | None] = []
+        reader = threading.Thread(target=lambda: read.append(store.get("session/s")), daemon=True)
+        reader.start()
+        # the read is asked for while the set is still queued behind the held worker
+        reader.join(0.05)
+        release_worker.set()
+        reader.join(10.0)
+
+        assert read == ["/tmp/root"]
+
+
 class TestConftestIsolationGuardIsInEffect:
     """The blanket guard in ``test/serena/conftest.py`` has a silent failure mode.
 

@@ -68,7 +68,8 @@ class ExplicitProjectRootStore:
     Every write is a read-modify-write of the whole file. The writes of all stores in the process are therefore
     applied one after another by the process's single configuration worker (see
     :func:`~serena.config.serena_config.post_config_file_change`), so no write loses another's record. A write returns
-    once it is handed over; a read reads the file as written so far, waiting for no write (see :meth:`flush`).
+    once it is handed over; a read waits until every write handed over before it has been applied (see :meth:`flush`),
+    so it sees the store's own writes.
     """
 
     def __init__(self, path: str, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
@@ -86,11 +87,13 @@ class ExplicitProjectRootStore:
         :return: the project root this session explicitly activated, or None if
             the key is non-durable, unknown, or expired. The record under the
             session's record key is read first, and one under the session key
-            itself second. A write handed over before the call is read once it
-            has been applied.
+            itself second. Every write handed over before the call is applied
+            before the read, so the read sees it.
         """
         if not isinstance(session_key, str):
             return None
+        # the writes handed over before this read, which the configuration worker may not have applied yet
+        self.flush()
         entries = self._read()
         entry = entries.get(self._record_key(session_key), entries.get(session_key))
         return entry["root"] if entry is not None else None
