@@ -4,6 +4,7 @@ import logging
 
 from serena.agent import SerenaAgent
 from serena.config.serena_config import ModeSelectionDefinition, SerenaConfig
+from test.serena.ends import agent_shut_down_with_test
 
 
 class TestSetModes:
@@ -11,7 +12,7 @@ class TestSetModes:
 
     def _create_agent(self, modes: ModeSelectionDefinition | None = None) -> SerenaAgent:
         config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
-        return SerenaAgent(serena_config=config, modes=modes)
+        return agent_shut_down_with_test(SerenaAgent(serena_config=config, modes=modes))
 
     def test_set_modes_changes_active_modes(self) -> None:
         """Test that calling set_modes actually changes the active modes."""
@@ -33,7 +34,7 @@ class TestSetModes:
         """Test that set_modes takes precedence over config defaults."""
         config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
         config.default_modes = ["editing", "interactive"]
-        agent = SerenaAgent(serena_config=config)
+        agent = agent_shut_down_with_test(SerenaAgent(serena_config=config))
 
         # Verify config defaults are active
         initial_mode_names = [m.name for m in agent.get_active_modes().get_modes()]

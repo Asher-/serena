@@ -40,12 +40,13 @@ from serena.config.serena_config import ProjectHolds
 from serena.cursor import CursorManager
 from serena.project import Project
 from solidlsp.util.serial_executor import SerialExecutor
+from test.serena.ends import end_with_test
 from test.serena.session_owners import run_on_session_owners
 
 
 @pytest.fixture
-def agent() -> SerenaAgent:
-    """:return: a bare :class:`SerenaAgent` constructed without I/O side-effects."""
+def agent() -> Iterator[SerenaAgent]:
+    """:return: a bare :class:`SerenaAgent` constructed without I/O side-effects; its sessions' owners end with the test"""
     with patch.object(SerenaAgent, "__init__", return_value=None):
         a = SerenaAgent()
     # initialise only the fields the per-session cursor manager routing reads/writes
@@ -60,7 +61,9 @@ def agent() -> SerenaAgent:
     a._language_server_idle_stop = MagicMock()
     a._session_keys_by_project = {}
     a._cursor_session_keys_by_project = {}
-    return a
+    yield a
+    for session_key in list(a._session_owners):
+        a._end_session_owner(session_key)
 
 
 def _project_stub(project_root: str) -> Project:
@@ -69,6 +72,7 @@ def _project_stub(project_root: str) -> Project:
     project.project_root = project_root
     project.project_name = project_root.rsplit("/", 1)[-1]
     project.holders_owner = SerialExecutor("test-holders")
+    end_with_test(project.holders_owner.retire)
     project.holds = ProjectHolds()
     # ``get_cursor_manager`` calls this before constructing the manager; return a truthy stand-in
     project.get_language_server_manager_or_raise.return_value = MagicMock()

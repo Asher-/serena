@@ -5,8 +5,12 @@ conftest), before the owner-leak guard reads which owner threads are still unret
 
 import contextlib
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from serena.ls_manager import LanguageServerManager
+
+if TYPE_CHECKING:
+    from serena.agent import SerenaAgent
 
 _ends: list[Callable[[], None]] = []
 """the ends the running test registered, run in reverse order of registration"""
@@ -36,3 +40,14 @@ def manager_closed_with_test(manager: LanguageServerManager) -> LanguageServerMa
 
     end_with_test(close)
     return manager
+
+
+def agent_shut_down_with_test(agent: "SerenaAgent") -> "SerenaAgent":
+    """
+    :param agent: an agent the running test built
+    :return: the agent, shut down as the test ends, after which the registry of its configuration closes: an agent given
+        its configuration leaves the registry to whoever made the configuration
+    """
+    end_with_test(lambda: agent.serena_config.projects.close())
+    end_with_test(lambda: agent.on_shutdown(timeout=0.1))
+    return agent
