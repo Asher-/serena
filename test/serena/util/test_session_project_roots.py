@@ -41,16 +41,19 @@ class TestReadYourWrites:
 
         post_config_file_change(hold_the_worker)
         assert worker_held.wait(10.0)
-        store.set("session/s", "/tmp/root")
-        read: list[str | None] = []
-        reader = threading.Thread(target=lambda: read.append(store.get("session/s")), daemon=True)
-        reader.start()
-        # the read is asked for while the set is still queued behind the held worker
-        reader.join(0.05)
-        release_worker.set()
-        reader.join(10.0)
+        try:
+            store.set("session/s", "/tmp/root")
+            store.set("session/gone", "/tmp/gone")
+            store.discard("session/gone")
 
-        assert read == ["/tmp/root"]
+            # read while the writes are still queued behind the held worker, waiting for none of them
+            assert store.get("session/s") == "/tmp/root"
+            assert store.get("session/gone") is None
+        finally:
+            release_worker.set()
+        store.flush()
+        assert store.get("session/s") == "/tmp/root"
+        assert _store(tmp_path).get("session/s") == "/tmp/root"
 
 
 class TestConftestIsolationGuardIsInEffect:

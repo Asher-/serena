@@ -26,6 +26,7 @@ or a tool call from running. Failures are logged at warning level rather than
 raised.
 """
 
+import itertools
 import json
 import os
 import re
@@ -68,8 +69,8 @@ class ExplicitProjectRootStore:
     Every write is a read-modify-write of the whole file. The writes of all stores in the process are therefore
     applied one after another by the process's single configuration worker (see
     :func:`~serena.config.serena_config.post_config_file_change`), so no write loses another's record. A write returns
-    once it is handed over; a read waits until every write handed over before it has been applied (see :meth:`flush`),
-    so it sees the store's own writes.
+    once it is handed over; a read waits for no write, and reads this store's own writes not yet applied from the store
+    itself, so it sees them (see :meth:`flush` to wait until they reach the file).
     """
 
     def __init__(self, path: str, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
@@ -80,6 +81,12 @@ class ExplicitProjectRootStore:
         """
         self._path = path
         self._max_age_seconds = max_age_seconds
+        self._sequence = itertools.count(1)
+        """numbers this store's writes in the order they are handed over"""
+        self._handed_over: dict[str, tuple[int, str | None]] = {}
+        """the latest write of this store handed over for each key, by its number: the root set, or None for a discard"""
+        self._applied: dict[str, int] = {}
+        """the number of the latest write of this store the configuration worker applied for each key; changed on the worker"""
 
     def get(self, session_key: str | int) -> str | None:
         """
@@ -87,16 +94,23 @@ class ExplicitProjectRootStore:
         :return: the project root this session explicitly activated, or None if
             the key is non-durable, unknown, or expired. The record under the
             session's record key is read first, and one under the session key
-            itself second. Every write handed over before the call is applied
-            before the read, so the read sees it.
+            itself second. A write of this store handed over before the call
+            and not yet applied is read in place of the file's record, so the
+            read sees it without waiting for any write.
         """
         if not isinstance(session_key, str):
             return None
-        # the writes handed over before this read, which the configuration worker may not have applied yet
-        self.flush()
         entries = self._read()
-        entry = entries.get(self._record_key(session_key), entries.get(session_key))
-        return entry["root"] if entry is not None else None
+        for key in (self._record_key(session_key), session_key):
+            handed_over = self._handed_over.get(key)
+            if handed_over is not None and handed_over[0] > self._applied.get(key, 0):
+                root = handed_over[1]
+            else:
+                entry = entries.get(key)
+                root = entry["root"] if entry is not None else None
+            if root is not None:
+                return root
+        return None
 
     def set(self, session_key: str | int, project_root: str) -> None:
         """
@@ -114,7 +128,7 @@ class ExplicitProjectRootStore:
             entries[record_key] = {"root": project_root, "updated_at": time.time()}
             return True
 
-        self._apply(revise)
+        self._apply(revise, {record_key: project_root})
 
     def discard(self, session_key: str | int) -> None:
         """
@@ -131,7 +145,7 @@ class ExplicitProjectRootStore:
             removed = [entries.pop(key, None) for key in keys]
             return any(removed)
 
-        self._apply(revise)
+        self._apply(revise, dict.fromkeys(keys))
 
     @staticmethod
     def flush() -> None:
@@ -140,19 +154,26 @@ class ExplicitProjectRootStore:
         """
         await_config_file_changes()
 
-    def _apply(self, revise: Callable[[dict[str, dict[str, Any]]], bool]) -> None:
+    def _apply(self, revise: Callable[[dict[str, dict[str, Any]]], bool], roots: dict[str, str | None]) -> None:
         """
         Hands a read-modify-write of the file over to the configuration worker, which applies it after every change
-        handed over before it, and returns without waiting for it.
+        handed over before it, and returns without waiting for it. Until it is applied, :meth:`get` reads the roots it
+        writes from this store.
 
         :param revise: changes the entries read from the file in place and returns whether the changed entries are
             to be written
+        :param roots: the root the write leaves under each key it changes, or None for a key it drops
         """
+        number = next(self._sequence)
+        for key, root in roots.items():
+            self._handed_over[key] = (number, root)
 
         def read_modify_write() -> None:
             entries = self._read()
             if revise(entries):
                 self._write(entries)
+            for key in roots:
+                self._applied[key] = number
 
         post_config_file_change(read_modify_write)
 
