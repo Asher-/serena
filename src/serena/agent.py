@@ -1013,6 +1013,8 @@ class SerenaAgent:
 
         # obtain serena configuration using the decoupled factory function
         self.serena_config = serena_config or SerenaConfig.from_config_file()
+        self._owns_serena_config = serena_config is None
+        """whether the agent loaded its configuration itself, and so closes its project registry at its shutdown"""
         self._language_server_idle_stop = _LanguageServerIdleStop(self, self.serena_config.language_server_idle_timeout)
         # the process's answer to running out of file descriptors, installed once construction is complete
         self._descriptor_exhaustion_responder = _ShutdownOnDescriptorExhaustion(self)
@@ -1718,10 +1720,10 @@ class SerenaAgent:
             holds = project.holds
             if not holds.unhold(project):
                 self._language_server_idle_stop.forget(project)
-            if holds.removed and holds.is_empty():
-                # the last holder of a removed registration left: the project is released and its owner ends after the
-                # release decisions submitted to it before; a decision submitted after finds the owner ended, with
-                # nothing left to decide
+            if holds.is_ending() and holds.is_empty():
+                # the last holder of a removed registration, or of one whose registry was closed, left: the project is
+                # released and its owner ends after the release decisions submitted to it before; a decision submitted
+                # after finds the owner ended, with nothing left to decide
                 self._release_project_if_unheld_soon(project)
                 project.holders_owner.retire()
 
@@ -3268,6 +3270,22 @@ class SerenaAgent:
             log.info(f"Shutting down active project '{project.project_name}' ...")
             project.shutdown(timeout=timeout)
 
+        # every slot and cursor manager leaves the project it holds, on its session's owner, so the registrations' holds
+        # drain and a closed registry's owners end
+        for session_key in list(self._session_owners):
+            if session_key is None:
+                continue
+            try:
+                self._session_owner(session_key).run(functools.partial(self._drop_session_holders, session_key))
+            except SerialExecutor.Ended:
+                continue
+
+        def drop_legacy_holders() -> None:
+            self._set_legacy_cursor_manager(None)
+            self._set_legacy_slot(None)
+
+        self._session_owner(None).run(drop_legacy_holders)
+
         self._active_projects_by_session.clear()
         self._explicit_project_roots_by_session.clear()
         # deliberately NOT clearing _explicit_project_root_store: shutdown is the event the durable
@@ -3290,6 +3308,9 @@ class SerenaAgent:
         for session_key in list(self._session_owners):
             self._end_session_owner(session_key)
         self._tool_usage_stats.close()
+        # a configuration the agent loaded itself ends with it, and so do its registrations' owners
+        if self._owns_serena_config:
+            self.serena_config.projects.close()
 
     def shutdown(self) -> None:
         """

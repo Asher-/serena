@@ -893,14 +893,26 @@ class ProjectHolds:
         self._counts: dict[int, int] = {}
         self.removed = False
         """whether the registration was removed: it takes no new hold, and its owner ends once nothing holds it"""
+        self.closed = False
+        """whether the registry holding the registration was closed: it takes no new hold, and its owner ends once nothing
+        holds it (see :meth:`ProjectRegistry.close`)"""
+
+    def is_ending(self) -> bool:
+        """
+        :return: whether the registration's owner ends once nothing holds the registration: it was removed, or its
+            registry was closed
+        """
+        return self.removed or self.closed
 
     def hold(self, instance: object) -> None:
         """
         :param instance: an instance of the registration one more holder took
-        :raises RuntimeError: if the registration was removed
+        :raises RuntimeError: if the registration was removed, or its registry closed
         """
         if self.removed:
             raise RuntimeError("The project was removed from Serena's configuration; activate it again to register it anew")
+        if self.closed:
+            raise RuntimeError("The Serena configuration holding the project was closed")
         self._counts[id(instance)] = self._counts.get(id(instance), 0) + 1
 
     def unhold(self, instance: object) -> bool:
@@ -978,6 +990,11 @@ class RegisteredProject(ToStringMixin):
         :return: the owner
         """
         if self._owner is None:
+            self._owner = SerialExecutor(f"Registration[{self.project_name}]")
+        elif self.holds.removed and self.holds.is_empty():
+            # registered anew after a removal whose owner ended with it: a fresh owner and fresh holds (ruling A of
+            # decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises)
+            self.holds = ProjectHolds()
             self._owner = SerialExecutor(f"Registration[{self.project_name}]")
         return self._owner
 
@@ -1285,6 +1302,31 @@ class ProjectRegistry(Sequence[RegisteredProject]):
             return unregistered
 
         return owner.run(unregister)
+
+    def close(self) -> None:
+        """
+        Ends the registry, for an owner that discards it: the owner of each registration not removed ends at once if nothing
+        holds the registration, and otherwise as its last holder leaves (see :meth:`SerenaAgent._unhold`); a removed
+        registration's owner ends at its removal's own event. A closed registration takes no new hold.
+        """
+        for project in list(self._by_root.values()):
+            owner = project.owner
+            if owner is None:
+                continue
+
+            def end(project: RegisteredProject = project, owner: SerialExecutor = owner) -> None:
+                holds = project.holds
+                if holds.removed:
+                    return
+                holds.closed = True
+                if holds.is_empty():
+                    owner.retire()
+
+            try:
+                owner.run(end)
+            except SerialExecutor.Ended:
+                # its removal ended it
+                continue
 
     def find_by_root(self, root: str | Path) -> RegisteredProject | None:
         """
