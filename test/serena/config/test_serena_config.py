@@ -6,6 +6,7 @@ import tempfile
 import threading
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -25,6 +26,7 @@ from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
 from serena.project import MemoryManager, Project
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import create_default_serena_config, get_repos_dir
+from test.serena.ends import config_closed_with_test
 
 
 class TestProjectConfigAutogenerate:
@@ -34,7 +36,7 @@ class TestProjectConfigAutogenerate:
         """Set up test environment before each test method."""
         # Create a temporary directory for testing
         self.test_dir = tempfile.mkdtemp()
-        self.serena_config = create_default_serena_config()
+        self.serena_config = config_closed_with_test(create_default_serena_config())
         self.project_path = Path(self.test_dir)
 
     def teardown_method(self):
@@ -177,7 +179,7 @@ class TestProjectConfigRoundtripEquality:
     def setup_method(self):
         self.test_dir = tempfile.mkdtemp()
         self.project_path = Path(self.test_dir)
-        self.serena_config = create_default_serena_config()
+        self.serena_config = config_closed_with_test(create_default_serena_config())
         serena_dir = self.project_path / SERENA_MANAGED_DIR_NAME
         serena_dir.mkdir(parents=True, exist_ok=True)
         self.yml_path = serena_dir / ProjectConfig.SERENA_PROJECT_FILE
@@ -260,13 +262,28 @@ class TestProjectConfigLanguageBackend:
         assert config.language_backend is None
 
 
+def _new_config(*args: Any, **kwargs: Any) -> SerenaConfig:
+    """:return: a new configuration, whose registry closes with the test"""
+    return config_closed_with_test(SerenaConfig(*args, **kwargs))
+
+
+def _loaded_config(*args: Any, **kwargs: Any) -> SerenaConfig:
+    """:return: the configuration loaded from the configuration file, whose registry closes with the test"""
+    return config_closed_with_test(SerenaConfig.from_config_file(*args, **kwargs))
+
+
+def _initialised_config(*args: Any, **kwargs: Any) -> SerenaConfig:
+    """:return: a configuration initialised for a backend, whose registry closes with the test"""
+    return config_closed_with_test(SerenaConfig.init(*args, **kwargs))
+
+
 def _make_config_with_project(
     project_name: str,
     language_backend: LanguageBackend | None = None,
     global_backend: LanguageBackend = BuiltinLanguageBackend.LSP.get_instance(),
 ) -> tuple[SerenaConfig, str]:
     """Create a SerenaConfig with a single registered project and return (config, project_name)."""
-    config = SerenaConfig(
+    config = _new_config(
         gui_log_window=False,
         web_dashboard=False,
         log_level=logging.ERROR,
@@ -314,7 +331,7 @@ class TestEffectiveLanguageBackend:
 
     def test_no_project_uses_global_backend(self):
         """When no startup project is provided, effective backend is the global one."""
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             log_level=logging.ERROR,
@@ -438,7 +455,7 @@ class TestGetConfiguredProjectSerenaFolder:
     """Tests for SerenaConfig.get_configured_project_serena_folder (pure template resolution)."""
 
     def test_default_location(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
         )
@@ -446,7 +463,7 @@ class TestGetConfiguredProjectSerenaFolder:
         assert result == os.path.abspath("/home/user/myproject/.serena")
 
     def test_custom_location_with_project_folder_name(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="/projects-metadata/$projectFolderName/.serena",
@@ -455,7 +472,7 @@ class TestGetConfiguredProjectSerenaFolder:
         assert result == os.path.abspath("/projects-metadata/myproject/.serena")
 
     def test_custom_location_with_project_dir(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="$projectDir/.custom-serena",
@@ -464,7 +481,7 @@ class TestGetConfiguredProjectSerenaFolder:
         assert result == os.path.abspath("/home/user/myproject/.custom-serena")
 
     def test_custom_location_with_both_placeholders(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="/data/$projectFolderName/$projectDir/.serena",
@@ -473,14 +490,14 @@ class TestGetConfiguredProjectSerenaFolder:
         assert result == os.path.abspath("/data/proj/home/user/proj/.serena")
 
     def test_default_field_value(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
         )
         assert config.project_serena_folder_location == DEFAULT_PROJECT_SERENA_FOLDER_LOCATION
 
     def test_rejects_unknown_placeholder(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="$projectDir/$unknownVar/.serena",
@@ -490,7 +507,7 @@ class TestGetConfiguredProjectSerenaFolder:
 
     def test_rejects_typo_projectDirs(self):
         """$projectDirs should not be silently treated as $projectDir + 's'."""
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="$projectDirs/.serena",
@@ -499,7 +516,7 @@ class TestGetConfiguredProjectSerenaFolder:
             config.get_configured_project_serena_folder("/home/user/myproject")
 
     def test_rejects_typo_projectfoldername_lowercase(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="/data/$projectfoldername/.serena",
@@ -508,7 +525,7 @@ class TestGetConfiguredProjectSerenaFolder:
             config.get_configured_project_serena_folder("/home/user/myproject")
 
     def test_no_placeholders_is_valid(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="/fixed/path/.serena",
@@ -517,7 +534,7 @@ class TestGetConfiguredProjectSerenaFolder:
         assert result == os.path.abspath("/fixed/path/.serena")
 
     def test_error_message_lists_supported_placeholders(self):
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="$bogus/.serena",
@@ -552,7 +569,7 @@ class TestProjectSerenaDataFolder:
         return project
 
     def test_default_config_creates_in_project_dir(self):
-        config = SerenaConfig(gui_log_window=False, web_dashboard=False)
+        config = _new_config(gui_log_window=False, web_dashboard=False)
         project = self._make_project(config)
         expected = os.path.abspath(str(self.project_path / SERENA_MANAGED_DIR_NAME))
         assert project.path_to_serena_data_folder() == expected
@@ -560,7 +577,7 @@ class TestProjectSerenaDataFolder:
     def test_custom_location_creates_outside_project(self):
         custom_base = Path(self.test_dir) / "metadata"
         custom_base.mkdir()
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location=str(custom_base) + "/$projectFolderName/.serena",
@@ -573,7 +590,7 @@ class TestProjectSerenaDataFolder:
         """If config points to a non-existent path but .serena exists in the project root, use the existing one."""
         existing_serena = self.project_path / SERENA_MANAGED_DIR_NAME
         existing_serena.mkdir()
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location="/nonexistent/path/$projectFolderName/.serena",
@@ -590,7 +607,7 @@ class TestProjectSerenaDataFolder:
         custom_serena = custom_base / "myproject" / ".serena"
         custom_serena.mkdir(parents=True)
 
-        config = SerenaConfig(
+        config = _new_config(
             gui_log_window=False,
             web_dashboard=False,
             project_serena_folder_location=str(custom_base) + "/$projectFolderName/.serena",
@@ -626,7 +643,7 @@ class TestDataFolderPlacement:
         """
         if location is None:
             location = str(self.work_dir / "metadata") + "/$projectFolderName/" + SERENA_MANAGED_DIR_NAME
-        return SerenaConfig(gui_log_window=False, web_dashboard=False, project_serena_folder_location=location)
+        return _new_config(gui_log_window=False, web_dashboard=False, project_serena_folder_location=location)
 
     @staticmethod
     def _make_folder(folder: Path, holds_project_yml: bool = False) -> Path:
@@ -859,7 +876,7 @@ class TestRegisteredProjectReloadIfChanged:
         # tuple-vs-list divergence on Sequence[str] fields whose defaults are ().
         self.test_dir = tempfile.mkdtemp()
         self.project_path = Path(self.test_dir)
-        self.serena_config = create_default_serena_config()
+        self.serena_config = config_closed_with_test(create_default_serena_config())
         serena_dir = self.project_path / SERENA_MANAGED_DIR_NAME
         serena_dir.mkdir(parents=True, exist_ok=True)
         self.yml_path = serena_dir / ProjectConfig.SERENA_PROJECT_FILE
@@ -944,7 +961,7 @@ class TestGetRegisteredProjectWithRelocatedRoot:
         # three on-disk projects registered in list order -- a live one, a soon-to-be-relocated one,
         # and the target listed AFTER it (mirrors the real failure ordering: a live project, then the
         # dead entry, then the project that fails to resolve because it sits below the dead entry).
-        self.serena_config = create_default_serena_config()
+        self.serena_config = config_closed_with_test(create_default_serena_config())
         self.dirs: dict[str, Path] = {}
         registered: list[RegisteredProject] = []
         for name in ("live_before", "relocated", "target_after"):
@@ -1007,12 +1024,12 @@ class TestAgentInterface:
 
     def test_determine_agent_interface_precedence(self):
         # default
-        assert SerenaConfig().determine_agent_interface() == AgentInterface.TOOLS
-        assert SerenaConfig().determine_agent_interface(self._project_config(None)) == AgentInterface.TOOLS
+        assert _new_config().determine_agent_interface() == AgentInterface.TOOLS
+        assert _new_config().determine_agent_interface(self._project_config(None)) == AgentInterface.TOOLS
         # global configuration
-        assert SerenaConfig(agent_interface=AgentInterface.REPL).determine_agent_interface() == AgentInterface.REPL
+        assert _new_config(agent_interface=AgentInterface.REPL).determine_agent_interface() == AgentInterface.REPL
         # project configuration takes precedence
-        config = SerenaConfig(agent_interface=AgentInterface.REPL)
+        config = _new_config(agent_interface=AgentInterface.REPL)
         assert config.determine_agent_interface(self._project_config(AgentInterface.TOOLS)) == AgentInterface.TOOLS
         assert config.determine_agent_interface(self._project_config(None)) == AgentInterface.REPL
 
@@ -1056,7 +1073,7 @@ class TestProjectConfigYamlValidation:
             (serena_dir / "project.yml").write_text('project_name: "demo"\nlanguages: ["csharp"]\nignored_paths:\n- **/bin/**\n')
 
             with pytest.raises(ValueError) as exc_info:
-                ProjectConfig.load(project_dir, create_default_serena_config())
+                ProjectConfig.load(project_dir, config_closed_with_test(create_default_serena_config()))
 
             msg = str(exc_info.value)
             assert "values that start with `*` must be quoted" in msg
@@ -1103,57 +1120,57 @@ class TestSerenaConfigLoadSave:
     def test_empty_projects_key_is_treated_as_empty_list(self):
         """A bare ``projects:`` key should not abort config loading."""
         self.master_config_path.write_text("projects:\n")
-        config = SerenaConfig.from_config_file(generate_if_missing=False)
+        config = _loaded_config(generate_if_missing=False)
         assert config.projects == []
 
     @pytest.mark.parametrize("setting", ["", "auth_secret: null\n", 'auth_secret: ""\n'])
     def test_unset_auth_secret_is_generated_and_persisted(self, setting: str) -> None:
         # load an existing configuration without a usable secret
         self.master_config_path.write_text("projects: []\n" + setting)
-        config = SerenaConfig.from_config_file(generate_if_missing=False)
+        config = _loaded_config(generate_if_missing=False)
 
         # subsequent loads retain the generated random UUID
         assert UUID(config.auth_secret).version == 4
         # compared outside the assert, whose report would print both secrets
-        is_kept = SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == config.auth_secret
+        is_kept = _loaded_config(generate_if_missing=False).auth_secret == config.auth_secret
         assert is_kept, "a later load got another secret than the one generated"
 
     def test_configured_auth_secret_is_preserved(self) -> None:
         # retain a user-provided secret across loading and migration
         self.master_config_path.write_text("projects: []\nauth_secret: custom-secret\n")
         # compared outside the assert, whose report would print the loaded secret
-        is_preserved = SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == "custom-secret"
+        is_preserved = _loaded_config(generate_if_missing=False).auth_secret == "custom-secret"
         assert is_preserved, "the first load got another secret than the one configured"
-        is_preserved = SerenaConfig.from_config_file(generate_if_missing=False).auth_secret == "custom-secret"
+        is_preserved = _loaded_config(generate_if_missing=False).auth_secret == "custom-secret"
         assert is_preserved, "a later load got another secret than the one configured"
 
     @pytest.mark.parametrize("value", [True, False])
     def test_save_dashboard_launch_preference(self, value: bool) -> None:
         # load a configuration and apply a transient override
         self.master_config_path.write_text("projects: []\nweb_dashboard_open_on_launch: null\nlog_level: 20\n")
-        config = SerenaConfig.from_config_file(generate_if_missing=False)
+        config = _loaded_config(generate_if_missing=False)
         assert config.web_dashboard_open_on_launch is None
         config.log_level = 10
 
         # persist only the launch preference and retain other settings
         config.save_web_dashboard_open_on_launch(value)
-        reloaded = SerenaConfig.from_config_file(generate_if_missing=False)
+        reloaded = _loaded_config(generate_if_missing=False)
         assert config.web_dashboard_open_on_launch is value
         assert reloaded.web_dashboard_open_on_launch is value
         assert reloaded.log_level == 20
 
     def test_new_config_has_persistent_auth_secret(self) -> None:
         # generate the configuration from the template and retain its secret
-        config = SerenaConfig.from_config_file()
+        config = _loaded_config()
         assert UUID(config.auth_secret).version == 4
         # compared outside the assert, whose report would print both secrets
-        is_kept = SerenaConfig.from_config_file().auth_secret == config.auth_secret
+        is_kept = _loaded_config().auth_secret == config.auth_secret
         assert is_kept, "a later load got another secret than the one generated"
 
     def test_direct_config_instances_have_distinct_auth_secrets(self) -> None:
         # directly constructed configurations receive independent secrets
-        first = SerenaConfig()
-        second = SerenaConfig()
+        first = _new_config()
+        second = _new_config()
         assert UUID(first.auth_secret).version == 4
         assert UUID(second.auth_secret).version == 4
         # compared outside the assert, whose report would print both secrets
@@ -1174,7 +1191,7 @@ class TestSerenaConfigLoadSave:
         self._write_master_config([good_project, bad_project])
 
         with caplog.at_level(logging.ERROR):
-            config = SerenaConfig.from_config_file(generate_if_missing=False)
+            config = _loaded_config(generate_if_missing=False)
 
         registered_roots = {Path(p.project_root).resolve() for p in config.projects}
         assert registered_roots == {good_project.resolve()}, f"Expected only the good project to be registered, got {registered_roots}"
@@ -1194,7 +1211,7 @@ class TestSerenaConfigLoadSave:
         self._write_master_config([good_project, bad_project])
 
         with caplog.at_level(logging.ERROR):
-            config = SerenaConfig.from_config_file(generate_if_missing=False)
+            config = _loaded_config(generate_if_missing=False)
 
         registered_roots = {Path(p.project_root).resolve() for p in config.projects}
         assert registered_roots == {good_project.resolve()}
@@ -1211,13 +1228,13 @@ class TestSerenaConfigLoadSave:
 
         self._write_master_config([p1, p2])
 
-        config1 = SerenaConfig.from_config_file(generate_if_missing=False)
-        config2 = SerenaConfig.from_config_file(generate_if_missing=False)
+        config1 = _loaded_config(generate_if_missing=False)
+        config2 = _loaded_config(generate_if_missing=False)
 
         config1.add_project_from_path(p3)
         config2.add_project_from_path(p4)
 
-        resulting_config = SerenaConfig.from_config_file(generate_if_missing=False)
+        resulting_config = _loaded_config(generate_if_missing=False)
 
         assert len(resulting_config.projects) == 4
 
@@ -1227,10 +1244,10 @@ class TestSerenaConfigLoadSave:
         p2 = self._make_project_dir("project2", 'project_name: "project2"\nlanguages: ["python"]\n')
         self._write_master_config([p1, p2])
 
-        config = SerenaConfig.from_config_file(generate_if_missing=False)
+        config = _loaded_config(generate_if_missing=False)
         config.remove_project("project2")
 
-        reloaded = SerenaConfig.from_config_file(generate_if_missing=False)
+        reloaded = _loaded_config(generate_if_missing=False)
         assert [project.project_config.project_name for project in reloaded.projects] == ["project1"]
 
     def test_remove_project_preserves_concurrent_addition(self):
@@ -1240,12 +1257,12 @@ class TestSerenaConfigLoadSave:
         p3 = self._make_project_dir("project3", 'project_name: "project3"\nlanguages: ["python"]\n')
         self._write_master_config([p1, p2])
 
-        removing_config = SerenaConfig.from_config_file(generate_if_missing=False)
-        adding_config = SerenaConfig.from_config_file(generate_if_missing=False)
+        removing_config = _loaded_config(generate_if_missing=False)
+        adding_config = _loaded_config(generate_if_missing=False)
         adding_config.add_project_from_path(p3)
         removing_config.remove_project("project2")
 
-        reloaded = SerenaConfig.from_config_file(generate_if_missing=False)
+        reloaded = _loaded_config(generate_if_missing=False)
         assert {project.project_config.project_name for project in reloaded.projects} == {"project1", "project3"}
 
     def test_add_project_preserves_concurrent_removal(self):
@@ -1255,12 +1272,12 @@ class TestSerenaConfigLoadSave:
         p3 = self._make_project_dir("project3", 'project_name: "project3"\nlanguages: ["python"]\n')
         self._write_master_config([p1, p2])
 
-        removing_config = SerenaConfig.from_config_file(generate_if_missing=False)
-        adding_config = SerenaConfig.from_config_file(generate_if_missing=False)
+        removing_config = _loaded_config(generate_if_missing=False)
+        adding_config = _loaded_config(generate_if_missing=False)
         removing_config.remove_project("project2")
         adding_config.add_project_from_path(p3)
 
-        reloaded = SerenaConfig.from_config_file(generate_if_missing=False)
+        reloaded = _loaded_config(generate_if_missing=False)
         assert {project.project_config.project_name for project in reloaded.projects} == {"project1", "project3"}
 
     def test_overlapping_addition_and_removal_by_two_instances_both_persist(self):
@@ -1269,8 +1286,8 @@ class TestSerenaConfigLoadSave:
         p2 = self._make_project_dir("project2", 'project_name: "project2"\nlanguages: ["python"]\n')
         p3 = self._make_project_dir("project3", 'project_name: "project3"\nlanguages: ["python"]\n')
         self._write_master_config([p1, p2])
-        adding_config = SerenaConfig.from_config_file(generate_if_missing=False)
-        removing_config = SerenaConfig.from_config_file(generate_if_missing=False)
+        adding_config = _loaded_config(generate_if_missing=False)
+        removing_config = _loaded_config(generate_if_missing=False)
         both_ready = threading.Barrier(2, timeout=1)
 
         def add() -> None:
@@ -1284,7 +1301,7 @@ class TestSerenaConfigLoadSave:
         adder_thread.join(timeout=1)
         assert not adder_thread.is_alive()
 
-        reloaded = SerenaConfig.from_config_file(generate_if_missing=False)
+        reloaded = _loaded_config(generate_if_missing=False)
         assert {project.project_config.project_name for project in reloaded.projects} == {"project1", "project3"}
 
 
@@ -1310,7 +1327,7 @@ class TestGetRegisteredProjectWithDanglingProject:
         return project_dir
 
     def test_dangling_project_does_not_break_lookup_of_valid_project(self):
-        config = create_default_serena_config()
+        config = config_closed_with_test(create_default_serena_config())
         dangling_dir = self._make_project_dir("dangling_project")
         valid_dir = self._make_project_dir("valid_project")
 
@@ -1384,7 +1401,7 @@ class TestTrustedProjectPathPatterns:
 
     @staticmethod
     def _config(*patterns: str) -> SerenaConfig:
-        return SerenaConfig(
+        return _new_config(
             gui_log_window=False,
             web_dashboard=False,
             trusted_project_path_patterns=list(patterns),
