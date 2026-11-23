@@ -168,6 +168,8 @@ class LanguageServerInterface(ABC):
         """
         the thread that writes to the server, in order, and keeps the bookkeeping those writes depend on
         """
+        self._owner_ended = False
+        """whether the owner has ended with the server (see :meth:`_end_owner`); read and set on the owner alone"""
         self.on_request_handlers: dict[str, Callable[[Any], Any]] = {}
         self.on_notification_handlers: dict[str, Callable[[Any], None]] = {}
         """
@@ -266,6 +268,22 @@ class LanguageServerInterface(ABC):
     @abstractmethod
     def _stop(self, timeout: float) -> None:
         pass
+
+    def _end_owner(self) -> None:
+        """
+        Ends the owner with the server: on the owner, every pending request is cancelled and every request sent after
+        it fails instead of being written; the owner then retires. A stop after one that ended it does nothing.
+        """
+
+        def end() -> None:
+            self._owner_ended = True
+            self._cancel_pending_requests(LanguageServerTerminatedException("Language server stopped", self.ls_id))
+
+        try:
+            self._owner.run(end)
+        except SerialExecutor.Ended:
+            return
+        self._owner.retire()
 
     def _send_shutdown(self) -> None:
         """
@@ -387,14 +405,17 @@ class LanguageServerInterface(ABC):
         log.debug("Starting: %s", request)
         self._pending_requests[request_id] = request
 
-        def send() -> None:
-            self._on_request_numbered(request_id)
-            self._send_payload(make_request(method, request_id, params))
-
-        def not_sent(failure: SerialExecutor.Ended) -> None:
+        def not_sent(failure: Exception) -> None:
             # the owner ended with the server's stop: the request fails at once rather than awaiting a response
             if self._pending_requests.pop(request_id, None) is not None:
                 request.on_error(LanguageServerTerminatedException(f"Language server stopped before {method} was sent: {failure}", self.ls_id))
+
+        def send() -> None:
+            if self._owner_ended:
+                not_sent(LanguageServerTerminatedException("Language server stopped", self.ls_id))
+                return
+            self._on_request_numbered(request_id)
+            self._send_payload(make_request(method, request_id, params))
 
         self._owner.post(send, not_sent)
 
@@ -677,7 +698,7 @@ class StdioLanguageServer(LanguageServerInterface):
                 self._states.remove(self._state)
             self._state = None
             # the owner ends with the server, once the readers that post to it have read the server's end
-            self._owner.retire()
+            self._end_owner()
 
     def _stop(self, timeout: float) -> None:
         if self._process is None:
@@ -975,7 +996,7 @@ class TCPLanguageServer(LanguageServerInterface):
             super().stop(timeout)
         finally:
             # the owner ends with the connection; what the reader posts after it is logged and not run
-            self._owner.retire()
+            self._end_owner()
 
     def _start(self) -> None:
         deadline = time.monotonic() + self._connection_info.connection_timeout

@@ -139,3 +139,38 @@ def test_stop_ends_the_owner_and_a_request_after_it_fails_at_once(peer: _Reversi
     requester.join(1.0)
     assert not requester.is_alive(), "a request after the stop awaited a response"
     assert len(failures) == 1 and isinstance(failures[0].__cause__, LanguageServerTerminatedException)
+
+
+class _NumberingClient(TCPLanguageServer):
+    """a client that reports each request the owner thread numbers, just before the owner sends it"""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self.numbered = threading.Event()
+
+    def _on_request_numbered(self, request_id: int) -> None:
+        self.numbered.set()
+
+
+def test_a_request_pending_at_the_stop_is_cancelled_before_the_owner_ends(peer: _ReversingPeer) -> None:
+    # owner_end_events 6/7: the pending requests are cancelled on the owner before it retires, so no cancel is lost to
+    # SerialExecutor.Ended; the peer answers only once it holds many requests, so this one is never answered
+    client = _NumberingClient(TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO)
+    client.start()
+    failures: list[BaseException] = []
+
+    def request() -> None:
+        try:
+            client.send_request("test/echo", {"n": 0})
+        except BaseException as e:
+            failures.append(e)
+
+    requester = threading.Thread(target=request, daemon=True)
+    requester.start()
+    assert client.numbered.wait(1.0)
+
+    client.stop()
+
+    requester.join(1.0)
+    assert not requester.is_alive(), "a request pending at the stop awaited a response"
+    assert len(failures) == 1 and isinstance(failures[0].__cause__, LanguageServerTerminatedException)
