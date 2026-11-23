@@ -34,3 +34,13 @@ class TestToolUsageStatsUnderConcurrentRecording:
         stats.clear()
 
         assert stats.get_tool_stats_dict() == {}
+
+    def test_close_keeps_the_calls_recorded_before_it_and_a_later_recording_does_nothing(self) -> None:
+        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats.record_tool_usage("read_file", "x", "y")
+
+        stats.close()
+        stats.record_tool_usage("read_file", "x", "y")
+        stats.clear()
+
+        assert stats.get_tool_stats_dict()["read_file"]["num_times_called"] == 1

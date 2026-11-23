@@ -180,11 +180,26 @@ class ToolUsageStats:
         def record() -> None:
             self._tool_stats[tool_name] = self._tool_stats.get(tool_name, ToolUsageStats.Entry()).after_call(input_tokens, output_tokens)
 
-        self._owner.run(record)
+        try:
+            self._owner.run(record)
+        except SerialExecutor.Ended:
+            # the statistics of a closed agent take no further call
+            return
+
+    def close(self) -> None:
+        """
+        Ends the owner of the statistics once it has applied every recording submitted before; a later recording or
+        clearing does nothing. Called at the agent's shutdown.
+        """
+        self._owner.retire()
 
     def get_tool_stats_dict(self) -> dict[str, dict[str, int]]:
         # the entries as they stand, taken in one step, so that no recording changes the mapping while it is read
         return {name: asdict(entry) for name, entry in dict(self._tool_stats).items()}
 
     def clear(self) -> None:
-        self._owner.run(self._tool_stats.clear)
+        try:
+            self._owner.run(self._tool_stats.clear)
+        except SerialExecutor.Ended:
+            # the statistics of a closed agent change no more
+            return

@@ -3199,9 +3199,10 @@ class SerenaAgent:
         while self._session_finalizers:
             _, finalizer = self._session_finalizers.popitem()
             finalizer.detach()
-        # every session's owner ends with the agent, after the work submitted to it before
+        # every session's owner ends with the agent, after the work submitted to it before, and so do the tool statistics'
         for session_key in list(self._session_owners):
             self._end_session_owner(session_key)
+        self._tool_usage_stats.close()
 
     def shutdown(self) -> None:
         """
