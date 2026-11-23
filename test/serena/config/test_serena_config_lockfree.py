@@ -66,7 +66,9 @@ def _run_at_once(calls: list[Callable[[], object]]) -> tuple[list[object], list[
     return results, errors
 
 
-def _registered_config(new_registry: Callable[[list[RegisteredProject]], ProjectRegistry], directory: Path, count: int) -> tuple[SerenaConfig, Path]:
+def _registered_config(
+    new_registry: Callable[[list[RegisteredProject]], ProjectRegistry], directory: Path, count: int
+) -> tuple[SerenaConfig, Path]:
     """
     :param new_registry: the maker of the registry, which ends it with the test
     :return: a configuration with the given number of projects registered, and the root of the last one registered, the
@@ -92,7 +94,9 @@ def _median_seconds(call: Callable[[], object]) -> float:
 
 
 @pytest.mark.parametrize("by_name", [False, True], ids=["by_root", "by_name"])
-def test_a_lookup_takes_no_longer_with_many_registered_projects_than_with_one(work_dir: Path, by_name: bool, new_registry: Callable[[list[RegisteredProject]], ProjectRegistry]) -> None:
+def test_a_lookup_takes_no_longer_with_many_registered_projects_than_with_one(
+    work_dir: Path, by_name: bool, new_registry: Callable[[list[RegisteredProject]], ProjectRegistry]
+) -> None:
     small_config, small_root = _registered_config(new_registry, work_dir / "small", _SMALL_REGISTRY)
     large_config, large_root = _registered_config(new_registry, work_dir / "large", _LARGE_REGISTRY)
     small_key = small_root.name if by_name else str(small_root)
@@ -107,7 +111,8 @@ def test_a_lookup_takes_no_longer_with_many_registered_projects_than_with_one(wo
 
 
 def test_a_lookup_by_a_case_variant_of_the_root_finds_the_project_exactly_when_the_filesystem_names_the_same_directory(
-    work_dir: Path, new_registry: Callable[[list[RegisteredProject]], ProjectRegistry],
+    work_dir: Path,
+    new_registry: Callable[[list[RegisteredProject]], ProjectRegistry],
 ) -> None:
     config, root = _registered_config(new_registry, work_dir / "CaseProbe", _SMALL_REGISTRY)
     variant = root.parent / root.name.swapcase()
@@ -224,7 +229,9 @@ def test_a_registration_waits_on_no_other_roots_persistence(work_dir: Path, new_
     assert registry.find_by_name("one") == [one]
 
 
-def test_a_root_registered_twice_elects_the_first_project_and_persists_once(work_dir: Path, new_registry: Callable[[], ProjectRegistry]) -> None:
+def test_a_root_registered_twice_elects_the_first_project_and_persists_once(
+    work_dir: Path, new_registry: Callable[[], ProjectRegistry]
+) -> None:
     registry = new_registry()
     first = _registered_project(work_dir / "root")
     second = RegisteredProject(str(first.project_root), _project_config("root"))
@@ -237,7 +244,9 @@ def test_a_root_registered_twice_elects_the_first_project_and_persists_once(work
     assert second.owner is None
 
 
-def test_a_removal_persists_on_the_registration_owner_and_a_second_removal_finds_nothing(work_dir: Path, new_registry: Callable[[], ProjectRegistry]) -> None:
+def test_a_removal_persists_on_the_registration_owner_and_a_second_removal_finds_nothing(
+    work_dir: Path, new_registry: Callable[[], ProjectRegistry]
+) -> None:
     registry = new_registry()
     project = _registered_project(work_dir / "root")
     registry.register(project)

@@ -1,11 +1,30 @@
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from serena.analytics import RegisteredTokenCountEstimator, ToolUsageStats
+
+_made: list[ToolUsageStats] = []
+"""the statistics the running test made, each closed with it, so that its owner ends"""
+
+
+def _stats(estimator: RegisteredTokenCountEstimator) -> ToolUsageStats:
+    stats = ToolUsageStats(estimator)
+    _made.append(stats)
+    return stats
+
+
+@pytest.fixture(autouse=True)
+def _close_stats() -> Iterator[None]:
+    yield
+    while _made:
+        _made.pop().close()
 
 
 class TestToolUsageStatsUnderConcurrentRecording:
     def test_every_concurrent_call_is_counted(self) -> None:
-        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
         num_threads, calls_per_thread = 8, 200
 
         def record(_: int) -> None:
@@ -21,14 +40,14 @@ class TestToolUsageStatsUnderConcurrentRecording:
         assert entry.output_tokens == num_threads * calls_per_thread * stats._estimate_token_count("ef")
 
     def test_a_recorded_call_is_visible_to_the_recording_thread_at_once(self) -> None:
-        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
 
         stats.record_tool_usage("read_file", "x", "y")
 
         assert stats.get_tool_stats_dict()["read_file"]["num_times_called"] == 1
 
     def test_clear_discards_the_calls_recorded_before_it(self) -> None:
-        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
         stats.record_tool_usage("read_file", "x", "y")
 
         stats.clear()
@@ -36,7 +55,7 @@ class TestToolUsageStatsUnderConcurrentRecording:
         assert stats.get_tool_stats_dict() == {}
 
     def test_close_keeps_the_calls_recorded_before_it_and_a_later_recording_does_nothing(self) -> None:
-        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
         stats.record_tool_usage("read_file", "x", "y")
 
         stats.close()

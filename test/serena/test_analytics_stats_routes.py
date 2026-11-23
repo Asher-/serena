@@ -1,18 +1,37 @@
 import threading
+from collections.abc import Iterator
 from concurrent.futures import Future
 
+import pytest
+
 from serena.analytics import RegisteredTokenCountEstimator, ToolUsageStats
+
+_made: list[ToolUsageStats] = []
+"""the statistics the running test made, each closed with it, so that its owner ends"""
+
+
+def _stats(estimator: RegisteredTokenCountEstimator) -> ToolUsageStats:
+    stats = ToolUsageStats(estimator)
+    _made.append(stats)
+    return stats
+
+
+@pytest.fixture(autouse=True)
+def _close_stats() -> Iterator[None]:
+    yield
+    while _made:
+        _made.pop().close()
 
 
 class TestToolUsageStatsReads:
     def test_a_tool_never_recorded_reads_as_no_calls(self) -> None:
-        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
         stats.record_tool_usage("read_file", "x", "y")
 
         assert stats.get_stats("find_symbol") == ToolUsageStats.Entry()
 
     def test_the_stats_dict_of_no_recordings_is_empty(self) -> None:
-        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
 
         assert stats.get_tool_stats_dict() == {}
 
@@ -24,7 +43,7 @@ class TestToolUsageStatsWithItsOwnerThread:
         holds the owner for longer than an instant, and a constructor parameter for the owner would be production surface
         that nothing but this test uses.
         """
-        stats = ToolUsageStats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
         stats.record_tool_usage("find_symbol", "hello world", "result")
         first = stats.get_stats("find_symbol")
 

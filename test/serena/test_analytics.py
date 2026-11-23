@@ -1,7 +1,25 @@
+from collections.abc import Iterator
+
 import pytest
 import tiktoken
 
 from serena.analytics import RegisteredTokenCountEstimator, TiktokenCountEstimator, ToolUsageStats
+
+_made: list[ToolUsageStats] = []
+"""the statistics the running test made, each closed with it, so that its owner ends"""
+
+
+def _stats(estimator: RegisteredTokenCountEstimator) -> ToolUsageStats:
+    stats = ToolUsageStats(estimator)
+    _made.append(stats)
+    return stats
+
+
+@pytest.fixture(autouse=True)
+def _close_stats() -> Iterator[None]:
+    yield
+    while _made:
+        _made.pop().close()
 
 
 @pytest.fixture
@@ -35,7 +53,7 @@ def test_tiktoken_estimator_counts_special_token_literals_as_ordinary_text(tikto
 def test_tool_usage_stats_records_special_token_literals(monkeypatch: pytest.MonkeyPatch, tiktoken_encoding: tiktoken.Encoding) -> None:
     estimator = TiktokenCountEstimator()
     monkeypatch.setattr(RegisteredTokenCountEstimator, "load_estimator", lambda _: estimator)
-    stats = ToolUsageStats(RegisteredTokenCountEstimator.TIKTOKEN_GPT4O)
+    stats = _stats(RegisteredTokenCountEstimator.TIKTOKEN_GPT4O)
     input_text = "Read <|endoftext|> literally"
     output_text = "Wrote <|endofprompt|> literally"
 

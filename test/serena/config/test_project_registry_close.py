@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
 
 from serena.agent import SerenaAgent
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig
@@ -19,6 +22,16 @@ from solidlsp.ls_config import LanguageServerId
 
 _BOUND = 2.0
 """the seconds within which every wait in these tests ends"""
+
+_projects: list[Project] = []
+"""the projects the running test made, which shut down with it"""
+
+
+@pytest.fixture(autouse=True)
+def _shut_down_projects() -> Iterator[None]:
+    yield
+    while _projects:
+        _projects.pop().shutdown(timeout=0.1)
 
 
 def _config() -> SerenaConfig:
@@ -30,7 +43,9 @@ def _project(root: Path, serena_config: SerenaConfig) -> Project:
     project_config = ProjectConfig(
         project_name=root.name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
     )
-    return Project(project_root=str(root), project_config=project_config, serena_config=serena_config)
+    project = Project(project_root=str(root), project_config=project_config, serena_config=serena_config)
+    _projects.append(project)
+    return project
 
 
 def _registered(registry: ProjectRegistry, project: Project) -> threading.Thread:

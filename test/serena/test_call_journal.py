@@ -23,7 +23,6 @@ from serena.call_journal import CALL_ID_HEADER, RESUME_METHOD, CallJournal, Call
 from serena.mcp import _JournaledFastMCP
 from solidlsp.util import supervise
 
-
 _journals: list[CallJournal] = []
 """the journals the running test opened, each closed with the test unless the test closed it"""
 
