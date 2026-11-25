@@ -1,4 +1,4 @@
-import contextvars
+import logging
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -11,8 +11,15 @@ import pytest
 from flask import Flask
 from werkzeug.serving import make_server
 
-from serena.config.serena_config import SerenaConfig
+from serena.agent import SerenaAgent
+from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.language_backend import BuiltinLanguageBackend
+from serena.project import Project
 from serena.project_server import ProjectServer, ProjectServerClient, QueryProjectRequest
+from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
+from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import agent_shut_down_with_test, registered_with_test
+from test.serena.test_tool_call_session_queue import _activated, _Gate
 
 
 @pytest.fixture
@@ -188,46 +195,76 @@ def test_concurrent_lookups_load_each_project_only_once(project_server: ProjectS
     project.create_language_server_manager.assert_called_once_with()
 
 
-def test_concurrent_queries_each_run_in_their_own_project_without_waiting_for_one_another(project_server: ProjectServer) -> None:
-    first_query_started = threading.Event()
-    allow_first_query_to_finish = threading.Event()
-    active_project: contextvars.ContextVar[str | None] = contextvars.ContextVar("active_project", default=None)
+class _ActiveProjectProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
+    """A tool whose call names the active project, after holding on a gate if it is asked to."""
 
-    @contextmanager
-    def active_project_context(project: str) -> Iterator[None]:
-        token = active_project.set(project)
-        try:
-            yield
-        finally:
-            active_project.reset(token)
+    def __init__(self, agent: SerenaAgent, gate: _Gate) -> None:
+        super().__init__(agent)
+        self._gate = gate
 
-    def apply_tool(hold: bool = False) -> str | None:
+    def apply(self, hold: bool = False) -> str:
+        """
+        Names the active project.
+
+        :param hold: whether to hold on the gate first
+        :return: the name of the active project
+        """
         if hold:
-            first_query_started.set()
-            assert allow_first_query_to_finish.wait(timeout=1)
-        return active_project.get()
+            self._gate.hold()
+        return self.project.project_name
 
-    tool = MagicMock()
-    tool.is_readonly.return_value = True
-    tool.apply_ex.side_effect = apply_tool
-    server = cast(Any, project_server)
-    server._get_project = MagicMock(side_effect=lambda project_name: project_name)
-    agent = cast(Any, project_server._agent)
-    agent.active_project_context.side_effect = active_project_context
-    agent.get_tool_by_name.return_value = tool
-    first_request = QueryProjectRequest(project_name="first", tool_name="read_file", tool_params_json='{"hold": true}')
-    second_request = QueryProjectRequest(project_name="second", tool_name="read_file", tool_params_json="{}")
+
+def test_a_query_made_while_another_is_held_and_the_held_one_each_run_in_their_own_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a real agent and two real projects; only the load of a project and the lookup of the tool are the test's own
+    agent = agent_shut_down_with_test(
+        SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    )
+    projects: dict[str, Project] = {}
+    for name in ("first", "second"):
+        root = tmp_path / name
+        root.mkdir()
+        project_config = ProjectConfig(
+            project_name=name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
+        )
+        projects[name] = registered_with_test(
+            Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
+        )
+    gate = _Gate()
+    tool = _activated(_ActiveProjectProbeTool(agent, gate), monkeypatch)
+    in_context: dict[str, threading.Event] = {name: threading.Event() for name in projects}
+
+    class _Server(ProjectServer):
+        def __init__(self) -> None:
+            self._agent = agent
+
+        def _get_project(self, project_root_or_name: str) -> Project:
+            return projects[project_root_or_name]
+
+    server = _Server()
+
+    def get_tool_by_name(_: str) -> Tool:
+        # looked up within the request's project context, right before the call is issued
+        in_context[agent.get_active_project_or_raise().project_name].set()
+        return tool
+
+    monkeypatch.setattr(agent, "get_tool_by_name", get_tool_by_name)
+
+    def query(name: str, params_json: str) -> str:
+        return server._query_project(QueryProjectRequest(project_name=name, tool_name="probe", tool_params_json=params_json))
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        first_future = executor.submit(project_server._query_project, first_request)
-        assert first_query_started.wait(timeout=1)
-        second_future = executor.submit(project_server._query_project, second_request)
+        first = executor.submit(query, "first", '{"hold": true}')
         try:
-            assert second_future.result(timeout=1) == "second"
+            assert gate.entered.wait(timeout=1)
+            second = executor.submit(query, "second", "{}")
+            assert in_context["second"].wait(timeout=1)
         finally:
-            allow_first_query_to_finish.set()
+            gate.release.set()
 
-        assert first_future.result(timeout=1) == "first"
+        assert first.result(timeout=1) == "first"
+        assert second.result(timeout=1) == "second"
 
 
 def test_many_concurrent_lookups_of_one_project_load_it_once_and_share_it(project_server: ProjectServer) -> None:
