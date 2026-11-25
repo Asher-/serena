@@ -188,6 +188,24 @@ class ProjectServer:
 
         self._app.run(host=self._host, port=self._port, debug=False, use_reloader=False, threaded=True)
 
+    def shutdown(self, timeout: float = 2.0) -> None:
+        """
+        Ends the server once it serves no request any longer: every project it loaded shuts down, a load still running
+        first ending, then the agent shuts down and the registry of the configuration the server loaded closes.
+
+        :param timeout: the timeout, in seconds, of each project's and the agent's shutdown
+        """
+        for load in list(self._project_loads_by_root.values()):
+            try:
+                project = load.result()
+            except BaseException:
+                # a failed load left no project to shut down
+                continue
+            project.shutdown(timeout=timeout)
+        self._project_loads_by_root.clear()
+        self._agent.on_shutdown(timeout=timeout)
+        self._agent.serena_config.projects.close()
+
 
 class ProjectServerClient:
     """Client for interacting with a running :class:`ProjectServer`.

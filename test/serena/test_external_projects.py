@@ -52,7 +52,7 @@ def project_server(serena_config: SerenaConfig) -> Iterator[tuple[ProjectServer,
         yield server, port
     finally:
         http_server.shutdown()
-        server._agent.on_shutdown(timeout=5)
+        server.shutdown(timeout=5)
 
 
 @pytest.mark.python

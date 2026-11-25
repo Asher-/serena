@@ -736,7 +736,11 @@ class TopLevelCommands(AutoRegisteringGroup):
         log.info("Storing logs in %s", log_path)
 
         server = ProjectServer(host=host, port=port)
-        server.run()
+        try:
+            server.run()
+        finally:
+            # the projects the server loaded, its agent and its configuration end with it
+            server.shutdown()
 
     @staticmethod
     @click.command(
