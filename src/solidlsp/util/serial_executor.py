@@ -101,6 +101,12 @@ class SerialExecutor:
         if not starts_on_first_work:
             self._start_owner()
 
+    def start(self) -> None:
+        """
+        Starts the owner thread unless it was started already or the executor was retired before it started.
+        """
+        self._start_owner()
+
     def _start_owner(self) -> bool:
         """
         Starts the owner thread unless it was started already or the executor was retired before it started.

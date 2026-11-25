@@ -373,6 +373,18 @@ def test_an_executor_started_on_first_work_has_no_thread_until_work_is_submitted
     executor.retire()
 
 
+def test_an_executor_started_before_its_first_work_runs_that_work_on_the_thread_it_started() -> None:
+    executor = SerialExecutor("first-work-started", starts_on_first_work=True)
+    try:
+        executor.start()
+        [started] = _threads_named("first-work-started")
+
+        assert executor.run(threading.current_thread) is started
+        assert _threads_named("first-work-started") == [started]
+    finally:
+        executor.retire()
+
+
 def test_concurrent_first_submits_to_an_executor_started_on_first_work_start_exactly_one_thread() -> None:
     executor = SerialExecutor("first-work-raced", starts_on_first_work=True)
     submitters = 8
