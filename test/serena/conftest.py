@@ -90,6 +90,8 @@ def python_serena_agent() -> Iterator[SerenaAgent]:
     agent.execute_task(lambda: None)
     yield agent
     agent.on_shutdown(timeout=5)
+    # the fixture made the configuration, so its registry, which the agent leaves to whoever made it, closes with it
+    config.projects.close()
 
 
 @pytest.fixture

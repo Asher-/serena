@@ -48,6 +48,7 @@ from test.conftest import (
     language_tests_enabled,
 )
 from test.serena.config.test_context_mode import GROK_EXCLUDED_TOOLS
+from test.serena.ends import config_closed_with_test
 from test.solidlsp import clojure as clj
 
 
@@ -861,7 +862,8 @@ def serena_config():
             test_projects.append(RegisteredProject.from_project_instance(project))
 
     config.projects = test_projects
-    return config
+    # the agent leaves the registry to whoever made the configuration, so it closes with the test
+    return config_closed_with_test(config)
 
 
 def read_project_file(project: Project, relative_path: str) -> str:
