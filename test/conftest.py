@@ -157,8 +157,9 @@ def start_ls_context(
         solidlsp_dir,
     )
     log.info(f"Starting language server for {ls_id} {repo_path}")
-    ls.start()
     try:
+        # a start that fails stops the server too, which ends the owners it was built with
+        ls.start()
         log.info(f"Language server started for {ls_id} {repo_path}")
         yield ls
     finally:
