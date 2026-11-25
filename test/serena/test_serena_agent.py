@@ -48,7 +48,7 @@ from test.conftest import (
     language_tests_enabled,
 )
 from test.serena.config.test_context_mode import GROK_EXCLUDED_TOOLS
-from test.serena.ends import config_closed_with_test
+from test.serena.ends import agent_shut_down_with_test, config_closed_with_test
 from test.solidlsp import clojure as clj
 
 
@@ -924,7 +924,7 @@ class TestSerenaAgent:
         All cases must not raise an exception.
         """
         serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False)
-        SerenaAgent(project=project, serena_config=serena_config)
+        agent_shut_down_with_test(SerenaAgent(project=project, serena_config=serena_config))
 
     def _assert_find_symbol(self, serena_agent: SerenaAgent, symbol_name: str, expected_kind: str, expected_file: str) -> None:
         agent = serena_agent
