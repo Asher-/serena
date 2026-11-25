@@ -88,6 +88,8 @@ class Outcome(Generic[O]):
     """the generation at which the holder holds the resource or is taking it over, when the taking owner did not take it"""
     changes: tuple[Change, ...]
     """the changes that overtook the attempts before the last one, in the order they were observed"""
+    taking_over: bool = False
+    """whether the holder is taking the resource over, so that another owner may yet take it instead"""
 
 
 class TakeoverError(RuntimeError):
@@ -194,14 +196,22 @@ class FileTakeover(Generic[O]):
             seen = outcome
             outcome = self._attempt(seen, ended)
         took, holder = outcome
-        generation = seen.generation if holder is not None and seen is not None else None
-        return Outcome(took, holder, generation, tuple(changes))
+        generation, taking_over = None, False
+        if holder is not None and seen is not None:
+            generation, taking_over = seen.generation, holder is not seen.owner
+        return Outcome(took, holder, generation, tuple(changes), taking_over)
+
+    def holding(self) -> Holding[O] | None:
+        """
+        :return: what the holder file says, whose owner may have ended; None if there is no file
+        """
+        return self._read(self._holder)
 
     def holder(self) -> O | None:
         """
         :return: the owner the holder file names, which may have ended or released the resource; None if there is no file
         """
-        holding = self._read(self._holder)
+        holding = self.holding()
         return None if holding is None else holding.owner
 
     def release(self) -> None:

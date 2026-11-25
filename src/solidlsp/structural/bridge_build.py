@@ -5,6 +5,7 @@ concurrent first uses without any lock.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from concurrent.futures import Future
@@ -15,9 +16,15 @@ from solidlsp.structural.errors import ParseError
 from solidlsp.util import supervise
 from solidlsp.util.claim_file import ClaimFile
 
+log = logging.getLogger(__name__)
+
 
 class ArtifactBuilder(ABC):
     """A strategy building a product at the path it is published at."""
+
+    def __init__(self, language_key: str) -> None:
+        """:param language_key: the language of the bridge, for the errors raised."""
+        self.language_key = language_key
 
     @abstractmethod
     def build(self, path: Path) -> None:
@@ -35,10 +42,10 @@ class PublishedArtifact:
 
     One build runs for all the first uses of an absent product. Within a process, the first use elects itself by one
     setdefault and the others wait for its outcome; across processes, the builder is the process that claims the build
-    (see :class:`ClaimFile`), and the others wait for it to release the claim or end, then use the product or claim the
-    build anew. The builder builds the product at its published path and, once it is complete, creates the product's
-    ready marker beside it; the product counts as published only while the marker is there, so a build that did not
-    complete is built again by the next claimant.
+    (see :class:`ClaimFile`), and the others wait for it to release the claim or end, then use the product or fail, as
+    its build did; none of them claims the build after its wait. The builder builds the product at its published path
+    and, once it is complete, creates the product's ready marker beside it; the product counts as published only while
+    the marker is there, so a build that did not complete is built again by the next use.
     """
 
     _builds: ClassVar[dict[Path, "Future[Path]"]] = {}
@@ -77,32 +84,34 @@ class PublishedArtifact:
 
     def _ensure_published(self) -> Path:
         """
-        :return: the path of the published product, built by this process if it claims the build while the product is
-            not published, else by the process holding the claim, whose release or end is awaited.
+        :return: the path of the published product, built by this process if it claims the build, else by the process
+            holding the claim, whose release or end is awaited.
+        :raises ParseError: when the build fails, here or in the process awaited, or that process ends.
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         claim = ClaimFile(self._path.with_name(f".{self._path.name}.build"), signalled=True)
-        ended = None
-        while not self._ready.exists():
-            outcome = claim.claim(ended)
-            if not outcome.took:
-                ended = claim.await_holder(outcome)
-                continue
+        outcome = claim.claim()
+        if outcome.took:
             try:
                 if not self._ready.exists():
                     self._builder.build(self._path)
                     self._ready.touch()
             finally:
                 claim.release()
+        else:
+            log.info("The build of %s by process %s is awaited", self._path, outcome.holder_tag)
+            claim.await_holder(outcome)
+            if not self._ready.exists():
+                raise ParseError(
+                    language_key=self._builder.language_key,
+                    source_preview="",
+                    detail=f"the build of {self._path} by process {outcome.holder_tag} failed or its process ended; the next use builds it",
+                )
         return self._path
 
 
 class ToolchainBuilder(ArtifactBuilder, ABC):
     """A build of a bridge's product by a toolchain command."""
-
-    def __init__(self, language_key: str) -> None:
-        """:param language_key: the language of the bridge, for the errors raised."""
-        self._language_key = language_key
 
     def _run(self, command: Sequence[str], cwd: Path, product: Path) -> None:
         """
@@ -116,13 +125,13 @@ class ToolchainBuilder(ArtifactBuilder, ABC):
         result = supervise.run(list(command), check=False, cwd=str(cwd), capture_output=True, text=True)
         if result.returncode != 0:
             raise ParseError(
-                language_key=self._language_key,
+                language_key=self.language_key,
                 source_preview="",
                 detail=f"failed to run {' '.join(command)}:\n{result.stdout}\n{result.stderr}",
             )
         if not product.exists():
             raise ParseError(
-                language_key=self._language_key,
+                language_key=self.language_key,
                 source_preview="",
                 detail=f"{' '.join(command)} reported success but wrote no {product.name} at {product}",
             )

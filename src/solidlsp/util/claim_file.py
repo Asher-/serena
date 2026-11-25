@@ -5,7 +5,7 @@ Exclusive cross-process claims held through files naming their owning process.
 
 import os
 import select
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import psutil
@@ -33,9 +33,28 @@ class ClaimFile:
         """the process id"""
         start_time: float
         """the process's creation time, as psutil reports it"""
+        signal: Path | None = field(default=None, compare=False)
+        """the path of the signal the process holds open while it claims and holds the claim, if the claim is signalled"""
 
         _START_TIME_TOLERANCE = 1.0
         """the seconds by which two reports of the same process's creation time may differ"""
+
+        def _signal_closed(self) -> bool:
+            """
+            :return: whether the process's signal is there and no process holds it open for writing
+            """
+            if self.signal is None:
+                return False
+            try:
+                descriptor = os.open(self.signal, os.O_RDONLY | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return False
+            try:
+                return os.read(descriptor, 1) == b""
+            except BlockingIOError:
+                return False
+            finally:
+                os.close(descriptor)
 
         @classmethod
         def current(cls) -> "ClaimFile._Owner":
@@ -69,9 +88,10 @@ class ClaimFile:
 
         def is_alive(self) -> bool:
             """
-            :return: whether the process is still running
+            :return: whether the process is still running; one whose signal no process holds open any more has ended,
+                although it may, unreaped, still be reported as running
             """
-            if self.pid <= 0:
+            if self.pid <= 0 or self._signal_closed():
                 return False
             try:
                 return abs(psutil.Process(self.pid).create_time() - self.start_time) <= self._START_TIME_TOLERANCE
@@ -93,7 +113,15 @@ class ClaimFile:
         """
         :return: the takeover of the claim by the calling process
         """
-        return FileTakeover(self._path, self._Owner.current(), self._Owner.parse)
+        return FileTakeover(self._path, self._Owner.current(), self._parse_owner)
+
+    def _parse_owner(self, text: str) -> "ClaimFile._Owner":
+        """
+        :param text: the text naming an owner in the claim file
+        :return: the owner the text names, with its signal if the claim is signalled
+        """
+        owner = self._Owner.parse(text)
+        return replace(owner, signal=self._signal(owner.tag)) if self._signalled else owner
 
     @dataclass(frozen=True)
     class Outcome:
@@ -109,6 +137,8 @@ class ClaimFile:
         holder_generation: int | None = None
         """the generation of the claim file at which that process holds the claim or is taking it over, when the claim
         file names it"""
+        taking_over: bool = False
+        """whether that process is taking the claim over, so that another one may yet take it instead"""
 
         @classmethod
         def of(cls, outcome: TakeoverOutcome["ClaimFile._Owner"]) -> "ClaimFile.Outcome":
@@ -117,7 +147,7 @@ class ClaimFile:
             :return: how the claim ended
             """
             holder = outcome.holder
-            return cls(outcome.took, holder.tag if holder is not None else None, outcome.generation)
+            return cls(outcome.took, holder.tag if holder is not None else None, outcome.generation, outcome.taking_over)
 
     _signals: dict[Path, object] = {}
     """
@@ -169,8 +199,8 @@ class ClaimFile:
     def await_holder(self, outcome: "ClaimFile.Outcome") -> Ended | None:
         """
         Waits, on a kernel event, until the process that held the claim when :meth:`claim` returned the given outcome has
-        released it or ended, removing the signal of a holder that ended without releasing it. A holder whose signal is
-        not there has already released the claim or ended.
+        released it or ended. Where that process was taking the claim over and another one took it instead, waits for that
+        one likewise. A holder whose signal is not there has already released the claim or ended.
 
         :param outcome: an outcome of :meth:`claim` that did not take the claim
         :return: the holding that ended, for the next :meth:`claim` to count as ended although its process, unreaped,
@@ -181,12 +211,24 @@ class ClaimFile:
             raise ValueError(f"the claim {self._path} is not signalled, so its holder cannot be awaited")
         if outcome.took or outcome.holder_tag is None:
             return None
-        ended = None if outcome.holder_generation is None else Ended(outcome.holder_tag, outcome.holder_generation)
-        signal = self._signal(outcome.holder_tag)
+        self._await_signal(outcome.holder_tag)
+
+        # the process that took the claim instead of the one awaited, which was overtaken
+        if outcome.taking_over:
+            holding = self._takeover().holding()
+            if holding is not None and not holding.released and holding.owner.tag != outcome.holder_tag:
+                self._await_signal(holding.owner.tag)
+
+        return None if outcome.holder_generation is None else Ended(outcome.holder_tag, outcome.holder_generation)
+
+    def _await_signal(self, tag: str) -> None:
+        """
+        :param tag: the tag of a claimer whose signal is awaited: its end, or the claimer's closing it
+        """
         try:
-            descriptor = os.open(signal, os.O_RDONLY | os.O_NONBLOCK)
+            descriptor = os.open(self._signal(tag), os.O_RDONLY | os.O_NONBLOCK)
         except FileNotFoundError:
-            return ended
+            return
 
         # a read finds the end of a holder that has already closed its signal; otherwise the close or the end of the
         # holder's process makes the signal readable
@@ -197,11 +239,6 @@ class ClaimFile:
                 select.select([descriptor], [], [])
         finally:
             os.close(descriptor)
-
-        pid, _, start_time = outcome.holder_tag.partition("-")
-        if not self._Owner(pid=int(pid), start_time=float(start_time)).is_alive():
-            signal.unlink(missing_ok=True)
-        return ended
 
     def _signal(self, tag: str) -> Path:
         """

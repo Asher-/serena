@@ -1,8 +1,10 @@
 """
 A bridge's build product, ensured by concurrent first uses that each find it absent, is built once, by one of them,
-and every use gets it; a builder that ends mid-build is taken over by one of the uses that waited for it.
+and every use gets it; a build that fails or whose builder ends fails the uses that waited for it, and the next use
+builds.
 """
 
+import logging
 import multiprocessing
 import os
 import select
@@ -14,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from solidlsp.structural.bridge_build import ArtifactBuilder, PublishedArtifact
+from solidlsp.structural.errors import ParseError
 
 _BOUND = 1.0
 """the seconds within which every wait in these tests ends"""
@@ -25,6 +28,7 @@ class _CountingBuilder(ArtifactBuilder):
     """A build that records itself and writes a file or a directory product."""
 
     def __init__(self, builds: list[int], identity: int, directory: bool) -> None:
+        super().__init__("test")
         self._builds = builds
         self._identity = identity
         self._directory = directory
@@ -62,7 +66,7 @@ def test_a_use_finding_the_product_published_uses_it_without_building(tmp_path: 
         def build(self, path: Path) -> None:
             raise AssertionError("built although the product was published")
 
-    assert PublishedArtifact(published, _UnexpectedBuilder()).ensure().read_text() == "build 0\n"
+    assert PublishedArtifact(published, _UnexpectedBuilder("test")).ensure().read_text() == "build 0\n"
 
 
 def test_a_product_left_by_a_build_that_did_not_complete_is_built_again(tmp_path: Path) -> None:
@@ -74,16 +78,25 @@ def test_a_product_left_by_a_build_that_did_not_complete_is_built_again(tmp_path
     assert builds == [1]
 
 
+_FAILED = "failed"
+"""what a use that got no product reports"""
+
+
 class _HeldBuilder(ArtifactBuilder):
-    """A build in a process of its own that reports its start and writes its product only once released."""
+    """A build in a process of its own that reports its start and writes its product, or fails, only once told to."""
+
+    FAIL = b"f"
+    """the byte telling the build to fail"""
 
     def __init__(self, started: int, release: int) -> None:
+        super().__init__("test")
         self._started = started
         self._release = release
 
     def build(self, path: Path) -> None:
         os.write(self._started, f"{os.getpid()}\n".encode())
-        os.read(self._release, 1)
+        if os.read(self._release, 1) == self.FAIL:
+            raise ParseError(language_key=self.language_key, source_preview="", detail="told to fail")
         path.write_text(f"build {os.getpid()}\n")
 
 
@@ -94,10 +107,24 @@ class _ColdStart:
         self._started_read, started_write = os.pipe()
         release_read, self._release_write = os.pipe()
         self._done_read, done_write = os.pipe()
+        self._waiting_read, waiting_write = os.pipe()
+
+        class _ReportWaiting(logging.Handler):
+            """Reports a use that logs that it waits for the build of another process."""
+
+            def emit(self, record: logging.LogRecord) -> None:
+                if "is awaited" in record.msg:
+                    os.write(waiting_write, b"waiting\n")
 
         def use() -> None:
-            path = PublishedArtifact(published, _HeldBuilder(started_write, release_read)).ensure()
-            os.write(done_write, path.read_text().encode())
+            logger = logging.getLogger("solidlsp.structural.bridge_build")
+            logger.setLevel(logging.INFO)
+            logger.addHandler(_ReportWaiting())
+            try:
+                report = PublishedArtifact(published, _HeldBuilder(started_write, release_read)).ensure().read_text()
+            except ParseError:
+                report = f"{_FAILED}\n"
+            os.write(done_write, report.encode())
 
         context = multiprocessing.get_context("fork")
         self.processes = [context.Process(target=use) for _ in range(count)]
@@ -112,12 +139,24 @@ class _ColdStart:
     def release_build(self) -> None:
         os.write(self._release_write, b"x")
 
+    def fail_build(self) -> None:
+        os.write(self._release_write, _HeldBuilder.FAIL)
+
+    def uses_waiting(self, count: int) -> None:
+        """Waits until the given number of uses have lost the claim of the build and wait for it."""
+        self._lines(self._waiting_read, count, "a use did not wait")
+
     def uses_ended(self, count: int) -> list[str]:
         """:return: the product each of the given number of uses got, as they end"""
+        return self._lines(self._done_read, count, "a use did not end")
+
+    @staticmethod
+    def _lines(descriptor: int, count: int, failure: str) -> list[str]:
+        """:return: the given number of lines, as they can be read from the descriptor"""
         seen = b""
         while seen.count(b"\n") < count:
-            assert select.select([self._done_read], [], [], _BOUND)[0], "a use did not end"
-            seen += os.read(self._done_read, 4096)
+            assert select.select([descriptor], [], [], _BOUND)[0], failure
+            seen += os.read(descriptor, 4096)
         return seen.decode().splitlines()
 
     def no_other_build_started(self) -> bool:
@@ -147,23 +186,42 @@ def test_processes_racing_a_cold_start_run_one_build_and_all_get_its_product(tmp
 
 
 @pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "unreaped"])
-def test_a_builder_killed_mid_build_is_taken_over_by_one_waiting_process(tmp_path: Path, reaped: bool) -> None:
+def test_a_builder_killed_mid_build_fails_the_processes_waiting_for_it_and_the_next_use_builds(tmp_path: Path, reaped: bool) -> None:
     """
     A killed builder that its parent has not reaped is still reported as running; the waiting processes observe its end
-    nonetheless, and one of them takes over within the bound.
+    nonetheless, and so does the next use.
     """
-    cold_start = _ColdStart(tmp_path / "product", 3)
+    published = tmp_path / "product"
+    cold_start = _ColdStart(published, 3)
 
     killed = cold_start.started_build()
+    cold_start.uses_waiting(2)
     os.kill(killed, signal.SIGKILL)
     if reaped:
         cold_start.reap(killed)
-    taker = cold_start.started_build()
-    cold_start.release_build()
-    seen = cold_start.uses_ended(2)
+    waited = cold_start.uses_ended(2)
+
+    builds: list[int] = []
+    product = PublishedArtifact(published, _CountingBuilder(builds, 1, directory=False)).ensure()
     cold_start.join()
 
-    assert taker != killed
-    assert seen == [f"build {taker}"] * 2
+    assert waited == [_FAILED] * 2
     assert cold_start.no_other_build_started()
+    assert product.read_text() == "build 1\n"
+    assert builds == [1]
     assert list(tmp_path.glob(f"*{killed}-*.held")) == []
+
+
+def test_a_failed_build_fails_the_processes_waiting_for_it_and_the_next_use_builds(tmp_path: Path) -> None:
+    published = tmp_path / "product"
+    cold_start = _ColdStart(published, 3)
+
+    cold_start.started_build()
+    cold_start.uses_waiting(2)
+    cold_start.fail_build()
+    seen = cold_start.uses_ended(3)
+    cold_start.join()
+
+    assert seen == [_FAILED] * 3
+    assert cold_start.no_other_build_started()
+    assert PublishedArtifact(published, _CountingBuilder([], 1, directory=False)).ensure().read_text() == "build 1\n"

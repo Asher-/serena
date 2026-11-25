@@ -263,6 +263,18 @@ def test_a_released_resource_is_taken_and_a_held_one_is_refused_naming_its_holde
     assert files.files == {_HOLDER: "2 held\nsecond"}
 
 
+def test_a_refused_take_says_whether_the_owner_it_names_holds_the_resource_or_is_taking_it_over() -> None:
+    holding = _MemoryFiles({_HOLDER: "0 held\nother"})
+    taking = _MemoryFiles({_HOLDER: f"0 held\n{_ENDED}", _HOLDER.with_name(f"{_HOLDER.name}.0.next"): "1 held\nother"})
+
+    refused = [FileTakeover(_HOLDER, _Owner("claimer"), _parse, files).take() for files in (holding, taking)]
+
+    assert [(outcome.took, outcome.holder, outcome.taking_over) for outcome in refused] == [
+        (False, _Owner("other"), False),
+        (False, _Owner("other"), True),
+    ]
+
+
 def _contend_in_processes(holder: Path, count: int) -> list[bool]:
     """
     Forks ``count`` processes, each of which takes the claim on ``holder`` once the test writes the event on a pipe they
