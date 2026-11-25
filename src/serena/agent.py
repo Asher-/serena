@@ -49,6 +49,7 @@ from serena.config.serena_config import (
 from serena.dashboard.dashboard_api import SerenaDashboardAPI
 from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
+from serena.jetbrains.launcher import PluginServerLaunchers
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
 from serena.ls_manager import LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
@@ -902,7 +903,6 @@ class _ShutdownOnDescriptorExhaustion(DescriptorExhaustion.Responder):
 
 
 class SerenaAgent:
-
     def __init__(
         self,
         project: str | None = None,
@@ -3360,6 +3360,8 @@ class SerenaAgent:
             executor.shutdown()
         self._task_executors_by_session.clear()
         self._tool_usage_stats.close()
+        # the launchers of IDEs run by this process, whose callers are answered
+        PluginServerLaunchers.end()
         # a configuration the agent loaded itself ends with it, and so do its registrations' owners
         if self._owns_serena_config:
             self.serena_config.projects.close()

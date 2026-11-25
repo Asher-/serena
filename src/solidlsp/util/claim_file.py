@@ -272,3 +272,10 @@ class ClaimFile:
             del self._signals[self._path]
             self._signal(self._Owner.current().tag).unlink(missing_ok=True)
             os.close(descriptor)
+
+    @classmethod
+    def own_tag(cls) -> str:
+        """
+        :return: the tag by which an outcome of a claim names the calling process
+        """
+        return cls._Owner.current().tag
