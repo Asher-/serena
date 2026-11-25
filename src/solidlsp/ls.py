@@ -757,9 +757,10 @@ class SolidLanguageServer(ABC):
         """
         identifies the language server (not to be confused with the language_id passed to the language server)
         """
-        self._open_files = SerialExecutor(f"LSP-open-files:{ls_id.get_key()}")
+        self._open_files = SerialExecutor(f"LSP-open-files:{ls_id.get_key()}", starts_on_first_work=True)
         """
-        the registry of open files: the owner of :attr:`open_file_buffers` and of the reference counts of its buffers
+        the registry of open files: the owner of :attr:`open_file_buffers` and of the reference counts of its buffers.
+        It starts on its first work, so an instance whose construction fails leaves nothing to end
         """
         # The source filename matcher is a @cache'd per-language singleton. A previous project may
         # have extended it (e.g. Perl's file_filter adding .cgi); reset it here so every activation

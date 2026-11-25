@@ -164,9 +164,10 @@ class LanguageServerInterface(ABC):
         maps request ids to Request objects that store the results or errors of the requests; a request is registered
         before it is sent, and taken out, with a single pop, by whichever of its response or a cancellation comes first
         """
-        self._owner = SerialExecutor(f"LSP-owner:{ls_id.get_key()}")
+        self._owner = SerialExecutor(f"LSP-owner:{ls_id.get_key()}", starts_on_first_work=True)
         """
-        the thread that writes to the server, in order, and keeps the bookkeeping those writes depend on
+        the thread that writes to the server, in order, and keeps the bookkeeping those writes depend on. It starts on
+        its first work, so an interface whose language server's construction fails leaves nothing to end
         """
         self._owner_ended = False
         """whether the owner has ended with the server (see :meth:`_end_owner`); read and set on the owner alone"""

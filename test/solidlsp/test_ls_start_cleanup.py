@@ -1,8 +1,13 @@
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
 from solidlsp.ls import SolidLanguageServer
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.settings import SolidLSPSettings
+from solidlsp.util.serial_executor import SerialExecutor
 
 
 class _RaisingLanguageServer(SolidLanguageServer):
@@ -25,7 +30,26 @@ def _make_server(is_running: bool) -> _RaisingLanguageServer:
     server.server_started = False
     server.server = MagicMock()
     server.server.is_running.return_value = is_running
+    server.open_file_buffers = {}
+    server._open_files = SerialExecutor("test-open-files", starts_on_first_work=True)
     return server
+
+
+class _UnlaunchableLanguageServer(_RaisingLanguageServer):
+    """A server whose construction fails because what launches it is not installed."""
+
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        raise FileNotFoundError("simulated: not installed")
+
+
+def test_a_server_whose_construction_fails_leaves_no_owner_thread(tmp_path: Path) -> None:
+    settings = SolidLSPSettings(solidlsp_dir=tmp_path, project_data_path=str(tmp_path))
+    before = SerialExecutor.unretired()
+
+    with pytest.raises(FileNotFoundError, match="not installed"):
+        _UnlaunchableLanguageServer(LanguageServerConfig(ls_id=LanguageServerId.PYTHON), str(tmp_path), None, "python", settings)
+
+    assert SerialExecutor.unretired() - before == frozenset()
 
 
 def test_start_stops_process_when_start_server_raises_after_spawning():
