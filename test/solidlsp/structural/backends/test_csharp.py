@@ -32,6 +32,8 @@ from test.solidlsp.structural.harness import assert_round_trip
 def backend() -> Iterator[CSharpStructuralLanguage]:
     # module-scoped so the subprocess is spun up once per test module
     be = CSharpStructuralLanguage()
+    # spun up in the fixture, so that its bridge and the bridge's owner belong to the fixture, whose close ends them
+    list(be.walk_symbols(be.parse("class WarmUp {}\n")))
     try:
         yield be
     finally:

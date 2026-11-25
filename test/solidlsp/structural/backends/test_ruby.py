@@ -31,6 +31,8 @@ from test.solidlsp.structural.harness import assert_round_trip
 @pytest.fixture(scope="module")
 def backend() -> Iterator[RubyStructuralLanguage]:
     be = RubyStructuralLanguage()
+    # spun up in the fixture, so that its bridge and the bridge's owner belong to the fixture, whose close ends them
+    list(be.walk_symbols(be.parse("def warm_up\nend\n")))
     try:
         yield be
     finally:
