@@ -374,7 +374,8 @@ class TestReleaseDecisionAtScale:
     _MANY_SESSIONS = 200
 
     def _bind_many_sessions_to_other_projects(self, agent: SerenaAgent) -> None:
-        _bind_all(agent, {f"session-{index}": _bare_project(f"other_{index}") for index in range(self._MANY_SESSIONS)})
+        projects = [_bare_project(f"other_{index}") for index in range(_PROJECT_COUNT)]
+        _bind_all(agent, {f"session-{index}": projects[index % _PROJECT_COUNT] for index in range(self._MANY_SESSIONS)})
 
     def test_among_hundreds_of_sessions_a_project_is_stopped_once_by_the_last_call_holding_it(
         self, agent: SerenaAgent, work_dir: Path
