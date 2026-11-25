@@ -8,10 +8,10 @@ on any other port (:func:`daemon_owner`).
 """
 
 import json
-import os
+import logging
 import shutil
-import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,6 +27,8 @@ from solidlsp.util import supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 from solidlsp.util.file_takeover import FileTakeover
 from solidlsp.util.serial_executor import SerialExecutor
+
+log = logging.getLogger(__name__)
 
 CALL_ID_HEADER = "X-Brain-Call-Id"
 """The header in which the hop before a server names a call."""
@@ -194,12 +196,11 @@ class _Owner:
         """
         :param name: the name of the owner thread.
         """
-        self.open: dict[str, threading.Event] = {}
-        """the calls of this owner the instance answers, each with the event set when it is answered."""
-        self.released: dict[str, int] = {}
-        """the calls of this owner the instance still answers after it closed the journal, each with its signal's write end."""
-        self.closed = False
-        """whether the instance closed the journal; once it has, the owner ends with the last call it still answers."""
+        self.open: dict[str, Future[CallResult]] = {}
+        """
+        the calls of this owner the instance answers, each with what ends it in this instance: its answer, or the failure
+        that ended it without one. A call leaves them with its answer, and one that a failure ended stays.
+        """
 
         self._executor = SerialExecutor(name)
 
@@ -210,13 +211,15 @@ class _Owner:
         """
         return self._executor.run(run)
 
-    def end_if_done(self) -> None:
+    def end(self) -> None:
         """
-        Ends the owner thread, after the change now running, once the journal is closed and the owner answers no call any
-        longer; a change asked for after that fails with :class:`SerialExecutor.Ended`. Runs on the owner thread.
+        Ends each call of this owner that is still unanswered with a failure naming the instance's end, and then the owner
+        thread; a change asked for after that fails with :class:`SerialExecutor.Ended`. Runs on the owner thread.
         """
-        if self.closed and not self.released:
-            self._executor.retire()
+        for call_id, ending in self.open.items():
+            if not ending.done():
+                ending.set_result(CallResult(f"Error: this instance of serena ended before call {call_id} was answered", True))
+        self._executor.retire()
 
 
 class CallJournal:
@@ -261,17 +264,16 @@ class CallJournal:
 
     def close(self) -> None:
         """
-        Ends this instance's tenancy, after which another instance may open the journal. A call this instance still
-        answers is answered as before, and a ``resume`` of it in the next instance waits for that answer. Each owner ends
-        with the last call it still answers, or at once if it answers none. A second close does nothing.
+        Ends every owner, with the calls still unanswered, and then this instance's tenancy, after which another instance
+        may open the journal. Each such call is answered with a failure in this instance alone: its entry keeps no
+        answer, so that the next instance may still answer it by what outlived this one. A second close does nothing.
         """
         if self._closed:
             return
         self._closed = True
 
-        # the signals of the calls still answered, each owner giving them to its own calls
         for owner in self._owners:
-            owner.submit(lambda owner=owner: self._release(owner))
+            owner.submit(owner.end)
 
         self._tenancy.release()
 
@@ -286,14 +288,6 @@ class CallJournal:
         if call_id != Path(call_id).name or not call_id:
             raise NoCallError(call_id)
         return self._directory / f"{call_id}.json"
-
-    def _signal(self, call_id: str) -> Path:
-        """
-        :param call_id: a call.
-        :return: the named pipe whose write end an instance that closed the journal while answering the call holds open
-            until it answers the call or ends.
-        """
-        return self._directory / f"{call_id}.fifo"
 
     def _write(self, entry: dict[str, Any]) -> None:
         path = self._path(entry["id"])
@@ -329,7 +323,7 @@ class CallJournal:
         call_id = entry["id"]
         if call_id in owner.open or path.exists():
             return False
-        owner.open[call_id] = threading.Event()
+        owner.open[call_id] = Future()
         try:
             self._write(entry)
         except BaseException:
@@ -345,19 +339,23 @@ class CallJournal:
         :param call_id: the call.
         """
         owner = self._owner(call_id)
-        owner.submit(lambda: owner.open.setdefault(call_id, threading.Event()))
+        owner.submit(lambda: owner.open.setdefault(call_id, Future()))
 
     def finish(self, call_id: str, result: CallResult) -> None:
         """
         Records a call's answer, unless the call already holds one, which stands because its caller may have read it, and
-        releases every ``brain/resume`` waiting on the call.
+        releases every ``brain/resume`` waiting on the call. An answer that cannot be recorded ends the call with that
+        failure. A call the journal's close ended stays ended with the close's failure, and its answer is not recorded.
 
         :param call_id: the call.
         :param result: its answer.
         """
         with DescriptorExhaustion.watched("the call journal's record of a call's answer"):
             owner = self._owner(call_id)
-            owner.submit(lambda: self._answer(owner, call_id, result))
+            try:
+                owner.submit(lambda: self._answer(owner, call_id, result))
+            except SerialExecutor.Ended:
+                log.warning("The answer of call %s is not recorded: the journal is closed", call_id)
 
     def _answer(self, owner: _Owner, call_id: str, result: CallResult) -> None:
         """
@@ -365,61 +363,43 @@ class CallJournal:
         :param call_id: the call.
         :param result: its answer, recorded unless the call holds one.
         """
-        # the answer
-        entry = json.loads(self._path(call_id).read_text())
-        if "result" not in entry:
-            entry["result"] = {"text": result.text, "is_error": result.is_error}
-            entry["finished"] = datetime.now(UTC).isoformat()
-            self._write(entry)
+        ending = owner.open.get(call_id)
 
-        # the resumes waiting in this instance, and those waiting in the instance after it
-        event = owner.open.pop(call_id, None)
-        if event is not None:
-            event.set()
-        writer = owner.released.pop(call_id, None)
-        if writer is not None:
-            os.close(writer)
-            self._signal(call_id).unlink(missing_ok=True)
-        owner.end_if_done()
+        # the answer the entry holds, or the failure to record one
+        try:
+            entry = json.loads(self._path(call_id).read_text())
+            if "result" not in entry:
+                entry["result"] = {"text": result.text, "is_error": result.is_error}
+                entry["finished"] = datetime.now(UTC).isoformat()
+                self._write(entry)
+        except BaseException as e:
+            if ending is not None and not ending.done():
+                text = f"Error: the answer of call {call_id} could not be recorded: {type(e).__name__}: {e}"
+                ending.set_result(CallResult(text, True))
+            raise
 
-    def _release(self, owner: _Owner) -> None:
-        """
-        Gives each call of an owner this instance still answers a signal that a ``resume`` of it in the next instance
-        waits on, and records the close: the owner ends at once if it answers no call, and otherwise with the answer of
-        the last of them.
-
-        :param owner: the owner of the calls.
-        """
-        for call_id in owner.open:
-            signal = self._signal(call_id)
-            signal.unlink(missing_ok=True)
-            os.mkfifo(signal)
-            reader = os.open(signal, os.O_RDONLY | os.O_NONBLOCK)
-            try:
-                owner.released[call_id] = os.open(signal, os.O_WRONLY | os.O_NONBLOCK)
-            finally:
-                os.close(reader)
-        owner.closed = True
-        owner.end_if_done()
+        # the resumes waiting on the call
+        if ending is not None:
+            del owner.open[call_id]
+            if not ending.done():
+                ending.set_result(CallResult(entry["result"]["text"], entry["result"].get("is_error", False)))
 
     def resume(self, call_id: str) -> CallResult:
         """
         :param call_id: the call.
-        :return: the call's answer: the one journaled; once it is answered, for a call this instance answers or another
-            live instance received; otherwise, for a call whose instance ended before answering it, a failure naming the
-            restart, journaled as the call's answer.
+        :return: the call's answer: the one journaled; for a call this instance answers, the answer it is given or the
+            failure that ended it, once it has one; otherwise, for a call whose instance ended or closed the journal
+            before answering it, a failure naming the restart, journaled as the call's answer.
         :raises NoCallError: when the journal holds no such call.
         """
         with DescriptorExhaustion.watched("the call journal's record of a resumed call"):
             path = self._path(call_id)
             owner = self._owner(call_id)
             while True:
-                # the call's work, waited for where it runs: in this instance, or in one that closed the journal
-                event = owner.open.get(call_id)
-                if event is not None:
-                    event.wait()
-                else:
-                    self._await_signal(call_id)
+                # the end of a call this instance answers
+                ending = owner.open.get(call_id)
+                if ending is not None:
+                    return ending.result()
 
                 # the answer, or else, for work that ran only in an instance that is gone, the restart
                 try:
@@ -431,23 +411,6 @@ class CallJournal:
                 lost = owner.submit(lambda: self._lose(owner, call_id))
                 if lost is not None:
                     return lost
-
-    def _await_signal(self, call_id: str) -> None:
-        """
-        Returns once no instance holds the write end of the call's signal open: at once when there is no signal, and
-        otherwise when the instance holding it answers the call or ends.
-
-        :param call_id: the call.
-        """
-        try:
-            reader = os.open(self._signal(call_id), os.O_RDONLY | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return
-        try:
-            os.set_blocking(reader, True)
-            os.read(reader, 1)
-        finally:
-            os.close(reader)
 
     def _lose(self, owner: _Owner, call_id: str) -> CallResult | None:
         """
@@ -469,7 +432,6 @@ class CallJournal:
         entry["result"] = {"text": text, "is_error": True}
         entry["finished"] = datetime.now(UTC).isoformat()
         self._write(entry)
-        self._signal(call_id).unlink(missing_ok=True)
         return CallResult(text, True)
 
     def retire(self, call_id: str) -> None:

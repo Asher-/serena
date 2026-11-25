@@ -90,25 +90,78 @@ def _owner_thread(journal: CallJournal, call_id: str) -> threading.Thread:
     return journal._owner(call_id)._executor.run(threading.current_thread)
 
 
-def test_a_call_answered_after_the_close_is_answered_and_then_its_owner_ends() -> None:
-    # decision://serena/lock_removal/owner_end_events, item 1
+class _Resume(threading.Thread):
+    """A ``resume`` of a call, run on a thread of its own and waiting once this is made."""
+
+    def __init__(self, journal: CallJournal, call_id: str) -> None:
+        super().__init__(daemon=True)
+        self._journal = journal
+        self._call_id = call_id
+        self.answer: CallResult | None = None
+        self.start()
+
+    def run(self) -> None:
+        self.answer = self._journal.resume(self._call_id)
+
+    def answered(self) -> CallResult:
+        """:return: the answer, once the resume has it"""
+        self.join(_BOUND)
+        assert self.answer is not None, "the resume was never answered"
+        return self.answer
+
+
+def test_a_call_outstanding_at_the_close_is_answered_with_the_end_of_the_instance_and_every_owner_ends() -> None:
+    # decision://serena/lock_removal/call_journal_unanswered_call_end, (B)
     journal = CallJournal()
     assert journal.receive("late", "t", {})
-    late_owner = _owner_thread(journal, "late")
-    idle_owners = [owner._executor.run(threading.current_thread) for owner in journal._owners if owner is not journal._owner("late")]
+    owners = [owner._executor.run(threading.current_thread) for owner in journal._owners]
+    waiting = _Resume(journal, "late")
 
     journal.close()
 
-    for idle in idle_owners:
-        idle.join(_BOUND)
-        assert not idle.is_alive(), "an owner with no call still answered did not end at the close"
-    assert late_owner.is_alive()
+    for resume in (waiting, _Resume(journal, "late")):
+        assert resume.answered().is_error
+        assert "late" in resume.answered().text
+    for owner in owners:
+        owner.join(_BOUND)
+        assert not owner.is_alive(), "an owner outlived the close"
 
+    # the work's own end, after the call's
     journal.finish("late", CallResult("late answer", False))
+    assert "late answer" not in _Resume(journal, "late").answered().text
 
-    late_owner.join(_BOUND)
-    assert not late_owner.is_alive()
-    assert json.loads((_owner() / "entry" / "late.json").read_text())["result"]["text"] == "late answer"
+
+def test_a_call_outstanding_at_the_close_is_answered_by_the_next_instance_that_claims_it() -> None:
+    journal = CallJournal()
+    assert journal.receive("kept", "t", {})
+    journal.close()
+
+    following = CallJournal()
+    try:
+        following.claim("kept")
+        following.finish("kept", CallResult("the kept process's outcome", False))
+
+        assert following.resume("kept") == CallResult("the kept process's outcome", False)
+    finally:
+        following.close()
+
+
+def test_a_call_whose_answer_fails_ends_with_that_failure_and_its_owner_ends_with_the_close() -> None:
+    # decision://serena/lock_removal/call_journal_unanswered_call_end, (A)
+    journal = CallJournal()
+    assert journal.receive("removed", "t", {})
+    owner = _owner_thread(journal, "removed")
+    waiting = _Resume(journal, "removed")
+    (_owner() / "entry" / "removed.json").unlink()
+
+    with pytest.raises(FileNotFoundError):
+        journal.finish("removed", CallResult("answer", False))
+
+    assert waiting.answered().is_error
+    assert "FileNotFoundError" in waiting.answered().text
+    journal.close()
+    owner.join(_BOUND)
+    assert not owner.is_alive()
 
 
 def test_the_daemons_exit_closes_its_call_journal() -> None:
