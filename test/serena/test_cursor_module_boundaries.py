@@ -1,7 +1,8 @@
 """
 The cursor surface reaches upstream's modules only through the names it imports, and the structural package reaches the
 serena and solidlsp packages only within itself, through the supervised starts (task://upstream_merge.15) and through
-the utilities of owner threads and descriptor exhaustion (decision://serena/lock_removal/structural_boundary_util_modules).
+the utilities of owner threads, claim files and descriptor exhaustion
+(decision://serena/lock_removal/structural_boundary_util_modules, structural_boundary_claim_file).
 """
 
 import ast
@@ -21,6 +22,7 @@ _STRUCTURAL_ADMITTED_MODULES = {
     "solidlsp.ls_survival",
     "solidlsp.util.descriptor_exhaustion",
     "solidlsp.util.serial_executor",
+    "solidlsp.util.claim_file",
 }
 
 
