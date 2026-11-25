@@ -177,3 +177,89 @@ def test_an_owner_a_test_leaves_unretired_fails_that_test_while_a_module_fixture
     assert failure.startswith("teardown: ")
     assert "test-owner-leaked" in failure
     assert "module-owner-alongside" not in failure
+
+
+def test_an_owner_that_replaces_one_of_its_kind_ended_during_the_test_is_excused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outcomes = _run(
+        tmp_path,
+        monkeypatch,
+        "test_guard_scope_replaced",
+        """
+        @pytest.fixture(scope="module")
+        def holder():
+            holder = [SerialExecutor("restarted-owner")]
+            yield holder
+            holder[0].retire()
+
+        def test_restarting(holder):
+            holder[0].retire()
+            holder[0] = SerialExecutor("restarted-owner")
+
+        def test_after(holder):
+            holder[0].run(lambda: None)
+        """,
+    )
+
+    assert outcomes.failed == {}
+    assert outcomes.passed == {"test_restarting", "test_after"}
+
+
+def test_one_owner_beyond_the_replacements_of_its_kind_fails_the_test_and_names_the_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcomes = _run(
+        tmp_path,
+        monkeypatch,
+        "test_guard_scope_beyond",
+        """
+        @pytest.fixture(scope="module")
+        def holder():
+            holder = [SerialExecutor("replaced-kind"), SerialExecutor("other-kind")]
+            yield holder
+            for executor in holder:
+                executor.retire()
+
+        def test_leaking(holder):
+            holder[0].retire()
+            holder[1].retire()
+            holder[:] = [SerialExecutor("replaced-kind"), SerialExecutor("replaced-kind")]
+        """,
+    )
+
+    assert outcomes.passed == {"test_leaking"}
+    [failure] = outcomes.failed["test_leaking"]
+    assert failure.startswith("teardown: ")
+    assert "1 owner thread(s) unretired: replaced-kind" in failure
+
+
+def test_a_per_call_owner_that_accumulates_in_a_module_fixture_fails_each_test_that_adds_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcomes = _run(
+        tmp_path,
+        monkeypatch,
+        "test_guard_scope_accumulating",
+        """
+        @pytest.fixture(scope="module")
+        def calls():
+            calls = []
+            yield calls
+            for executor in calls:
+                executor.retire()
+
+        def test_first(calls):
+            calls.append(SerialExecutor("per-call-owner"))
+
+        def test_second(calls):
+            calls.append(SerialExecutor("per-call-owner"))
+
+        def test_third(calls):
+            pass
+        """,
+    )
+
+    assert outcomes.passed == {"test_first", "test_second", "test_third"}
+    assert sorted(outcomes.failed) == ["test_first", "test_second"]
+    for failures in outcomes.failed.values():
+        [failure] = failures
+        assert failure.startswith("teardown: ")

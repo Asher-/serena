@@ -5,11 +5,15 @@ at its retire, so one left unretired stays alive for the rest of the test proces
 
 An owner is charged to the test during which it started, unless a fixture wider than a function made it: such an owner,
 started at once or on its first work during some later test, is charged to that fixture and checked at its teardown.
+An owner charged to a test is excused if it replaces one: each owner alive at the test's start that ended during the test
+excuses one new owner of its kind, an owner's kind being its thread's name
+(decision://serena/lock_removal/owner_guard_replacement_rule).
 The suite's conftest installs the guard by importing :func:`_owner_threads_end_with_their_test` and
 :func:`pytest_fixture_setup`.
 """
 
 import threading
+from collections import Counter
 from collections.abc import Iterator
 
 import pytest
@@ -55,12 +59,20 @@ def _fail_on(left_alive: "set[threading.Thread] | frozenset[threading.Thread]", 
 def fail_on_owners_left_alive(before: frozenset[threading.Thread]) -> None:
     """
     Fails the running test if an owner thread started since ``before`` was read is still alive and unretired, but for
-    those charged to a wider-scoped fixture. It reads the executors' record of unretired owner threads as it stands,
+    those charged to a wider-scoped fixture and those that replace an owner ended since ``before`` was read. It reads the executors' record of unretired owner threads as it stands,
     without waiting on any thread.
 
     :param before: the unretired owner threads read before the test started
     """
-    _fail_on(SerialExecutor.unretired() - before - _charged_to_fixtures, "the test")
+    unretired = SerialExecutor.unretired()
+    replaceable = Counter(thread.name for thread in before - unretired)
+    beyond_replacements = set()
+    for thread in unretired - before - _charged_to_fixtures:
+        if replaceable[thread.name]:
+            replaceable[thread.name] -= 1
+        else:
+            beyond_replacements.add(thread)
+    _fail_on(beyond_replacements, "the test")
 
 
 def _fail_on_fixture_owners_left_alive(name: str, made: set[threading.Thread]) -> None:
