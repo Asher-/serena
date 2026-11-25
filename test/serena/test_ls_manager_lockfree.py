@@ -10,8 +10,10 @@ test.
 from __future__ import annotations
 
 import os
+import queue
 import threading
-import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -33,9 +35,6 @@ _GATE_TIMEOUT = 5.0
 _CALLERS = 8
 """the number of callers that act on one language server at the same time"""
 
-_OVERLAP_WINDOW = 0.005
-"""the seconds a serialised piece of work lasts, so that work overlapping it would begin before it ends"""
-
 
 class _RecordingLanguageServerFactory(LanguageServerFactory):
     """
@@ -48,6 +47,9 @@ class _RecordingLanguageServerFactory(LanguageServerFactory):
         # which is needed here
         self.created: list[SolidLanguageServer] = []
         self.start_trace: list[str] = []
+        self.start_gate = threading.Event()
+        """lets every start go on"""
+        self.start_gate.set()
 
     def create_language_server(self, language: LanguageServerId) -> SolidLanguageServer:  # type: ignore[override]
         server = MagicMock(spec=SolidLanguageServer)
@@ -59,15 +61,31 @@ class _RecordingLanguageServerFactory(LanguageServerFactory):
         return server
 
     def _start(self) -> None:
-        # a start that lasts a while, so that a start overlapping it would be recorded within it
         self.start_trace.append("enter")
-        time.sleep(_OVERLAP_WINDOW)
+        assert self.start_gate.wait(_GATE_TIMEOUT)
         self.start_trace.append("leave")
 
 
-def _run_concurrently(target, count: int) -> None:
+def _observed_submissions(monkeypatch: pytest.MonkeyPatch) -> "queue.SimpleQueue[str]":
     """
-    Runs ``target`` on ``count`` threads that are released together and waits for all of them to finish.
+    :param monkeypatch: observes the executors for the calling test alone
+    :return: the names of the executors work is submitted to from now on, each once its work is submitted
+    """
+    submissions: queue.SimpleQueue[str] = queue.SimpleQueue()
+    submit = SerialExecutor._submit
+
+    def observed(executor: SerialExecutor, work: SerialExecutor._Work) -> None:
+        submit(executor, work)
+        submissions.put(executor.name)
+
+    monkeypatch.setattr(SerialExecutor, "_submit", observed)
+    return submissions
+
+
+@contextmanager
+def _running_concurrently(target: Callable[[], object], count: int) -> Iterator[None]:
+    """
+    Runs ``target`` on ``count`` threads that are released together, and waits at its end for all of them to finish.
 
     :param target: the function each thread runs
     :param count: the number of threads
@@ -81,23 +99,44 @@ def _run_concurrently(target, count: int) -> None:
     threads = [threading.Thread(target=run, daemon=True) for _ in range(count)]
     for thread in threads:
         thread.start()
+    yield
     for thread in threads:
         thread.join(timeout=_GATE_TIMEOUT)
     assert not any(thread.is_alive() for thread in threads), "a caller never returned"
 
 
+def _run_concurrently(target: Callable[[], object], count: int) -> None:
+    """
+    Runs ``target`` on ``count`` threads that are released together and waits for all of them to finish.
+
+    :param target: the function each thread runs
+    :param count: the number of threads
+    """
+    with _running_concurrently(target, count):
+        pass
+
+
 class TestConcurrentRestartsOfOneLanguage:
     """verifies that concurrent restarts of one language serialise and leave exactly one server running."""
 
-    def test_concurrent_restarts_never_overlap_and_stop_every_server_but_the_held_one(self) -> None:
+    def test_concurrent_restarts_never_overlap_and_stop_every_server_but_the_held_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # a manager holding a running Python server
         factory = _RecordingLanguageServerFactory()
         manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
         factory.start_trace.clear()
         results: list[SolidLanguageServer] = []
 
-        # many callers restart Python at the same time
-        _run_concurrently(lambda: results.append(manager.restart_language_server(LanguageServerId.PYTHON)), _CALLERS)
+        # many callers restart Python at the same time; the first start is held until every restart has been submitted, so a
+        # start that did not wait for it would be entered meanwhile
+        submissions = _observed_submissions(monkeypatch)
+        factory.start_gate.clear()
+        with _running_concurrently(lambda: results.append(manager.restart_language_server(LanguageServerId.PYTHON)), _CALLERS):
+            try:
+                for _ in range(_CALLERS):
+                    submissions.get(timeout=_GATE_TIMEOUT)
+                assert factory.start_trace in ([], ["enter"])
+            finally:
+                factory.start_gate.set()
 
         # every caller received a server, no two starts overlapped, and every created server but the held one was stopped
         assert len(results) == _CALLERS
@@ -258,17 +297,26 @@ class TestFreshnessCheckOverAProjectTree:
 class TestSerialExecutor:
     """verifies that a serial executor runs work one item at a time and hands back its outcome."""
 
-    def test_concurrently_submitted_work_never_overlaps(self) -> None:
+    def test_concurrently_submitted_work_never_overlaps(self, monkeypatch: pytest.MonkeyPatch) -> None:
         executor = SerialExecutor("test")
         end_with_test(executor.retire)
+        submissions = _observed_submissions(monkeypatch)
+        release = threading.Event()
         trace: list[str] = []
 
         def work() -> None:
             trace.append("enter")
-            time.sleep(_OVERLAP_WINDOW)
+            assert release.wait(_GATE_TIMEOUT)
             trace.append("leave")
 
-        _run_concurrently(lambda: executor.run(work), _CALLERS)
+        # the first piece is held until every other one has been submitted, so one that did not wait for it would enter
+        with _running_concurrently(lambda: executor.run(work), _CALLERS):
+            try:
+                for _ in range(_CALLERS):
+                    submissions.get(timeout=_GATE_TIMEOUT)
+                assert "leave" not in trace and len(trace) <= 1
+            finally:
+                release.set()
 
         assert trace == ["enter", "leave"] * _CALLERS
 

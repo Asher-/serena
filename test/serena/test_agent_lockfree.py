@@ -12,12 +12,12 @@ import asyncio
 import contextlib
 import contextvars
 import logging
+import queue
 import threading
-import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, ClassVar, TypeVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -424,7 +424,7 @@ class _Session:
         self.exit_stack = contextlib.AsyncExitStack()
 
     def close(self) -> None:
-        """unwinds the connection's teardown, as the SDK's driver does when the connection closes"""
+        """Unwinds the connection's teardown, as the SDK's driver does when the connection closes"""
         asyncio.run(self.exit_stack.aclose())
 
 
@@ -467,17 +467,31 @@ class TestConcurrentSessionCloseRegistration:
 
 class TestConcurrentTaskExecutors:
     def test_the_tasks_a_session_issues_from_many_threads_at_once_run_one_after_another(self, agent: SerenaAgent) -> None:
-        events_by_session: dict[str, list[str]] = {f"session-{index}": [] for index in range(4)}
+        session_keys = [f"session-{index}" for index in range(4)]
+        events_by_session: dict[str, list[str]] = {session_key: [] for session_key in session_keys}
+        first_started = {session_key: threading.Event() for session_key in session_keys}
+        release = threading.Event()
+        issued: list[Any] = []
 
         def issue(session_key: str) -> None:
             def task() -> None:
                 events_by_session[session_key].append("start")
-                time.sleep(0.005)  # a span in which a second task of the session would start if tasks overlapped
+                first_started[session_key].set()
+                assert release.wait(_GATE_TIMEOUT)
                 events_by_session[session_key].append("end")
 
-            _in_session(session_key, lambda: agent.issue_task(task)).result(timeout=_GATE_TIMEOUT)  # type: ignore[attr-defined]
+            issued.append(_in_session(session_key, lambda: agent.issue_task(task)))
 
-        _run_concurrently([lambda session_key=session_key: issue(session_key) for session_key in events_by_session for _ in range(4)])
+        # every task is issued while the first of its session is held, so a task that did not wait for it would start
+        try:
+            _run_concurrently([lambda session_key=session_key: issue(session_key) for session_key in session_keys for _ in range(4)])
+            for session_key in session_keys:
+                assert first_started[session_key].wait(_GATE_TIMEOUT)
+            assert events_by_session == {session_key: ["start"] for session_key in session_keys}
+        finally:
+            release.set()
+        for task_execution in issued:
+            task_execution.result(timeout=_GATE_TIMEOUT)
 
         for events in events_by_session.values():
             assert events == ["start", "end"] * 4
@@ -598,15 +612,29 @@ class TestSessionOwners:
 
 
 class _ClosingCursorManager:
-    """A cursor manager double whose close retires its bridge's owner only after a while, as stopping a bridge takes."""
+    """A cursor manager double whose close, as it stops a bridge, holds on a gate before it retires the bridge's owner."""
 
     def __init__(self, project: Project, bridge: SerialExecutor) -> None:
         self.project = project
         self._bridge = bridge
+        self.release = threading.Event()
+        """lets the close go on"""
 
     def close(self) -> None:
-        time.sleep(0.2)
+        assert self.release.wait(_GATE_TIMEOUT)
         self._bridge.retire()
+
+
+class _ObservedFuture(Future):
+    """A future that tells of each wait for its result, as the wait begins."""
+
+    waits: "ClassVar[queue.SimpleQueue[threading.Thread]]" = queue.SimpleQueue()
+    """the threads that began to wait for the result of such a future"""
+
+    def result(self, timeout: float | None = None) -> Any:
+        if not self.done():
+            self.waits.put(threading.current_thread())
+        return super().result(timeout)
 
 
 def _bridge_owner(name: str) -> SerialExecutor:
@@ -623,12 +651,26 @@ def _unretired(name: str) -> bool:
 class TestCursorManagerCloses:
     """decision://serena/lock_removal/cursor_manager_close_is_awaitable"""
 
-    def test_shutdown_waits_for_the_close_of_every_cursor_manager_it_drops(self, agent: SerenaAgent) -> None:
+    def test_shutdown_waits_for_the_close_of_every_cursor_manager_it_drops(
+        self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # observed at the future the agent waits on: the close goes on only once the shutdown is seen to wait for it
+        monkeypatch.setattr("serena.agent.Future", _ObservedFuture)
+        monkeypatch.setattr(_ObservedFuture, "waits", queue.SimpleQueue())
         manager = _ClosingCursorManager(_bare_project("p"), _bridge_owner("bridge-of-shutdown"))
         agent._session_owner("session-one").run(lambda: agent._set_session_cursor_manager("session-one", manager))  # type: ignore[arg-type]
+        shutdown = threading.Thread(target=lambda: agent.on_shutdown(timeout=_GATE_TIMEOUT), daemon=True)
 
-        agent.on_shutdown(timeout=_GATE_TIMEOUT)
+        shutdown.start()
+        try:
+            waiting = _ObservedFuture.waits.get(timeout=_GATE_TIMEOUT)
+            assert waiting is shutdown
+            assert _unretired("bridge-of-shutdown")
+        finally:
+            manager.release.set()
+            shutdown.join(_GATE_TIMEOUT)
 
+        assert not shutdown.is_alive()
         assert not _unretired("bridge-of-shutdown")
 
     def test_an_evicted_sessions_close_completes_with_its_bridge_owner_retired(self, agent: SerenaAgent) -> None:
@@ -639,5 +681,7 @@ class TestCursorManagerCloses:
         close = agent.cursor_manager_close("session-one")
 
         assert close is not None
+        assert not close.done()
+        manager.release.set()
         close.result(timeout=_GATE_TIMEOUT)
         assert not _unretired("bridge-of-eviction")

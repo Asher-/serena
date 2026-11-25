@@ -12,6 +12,7 @@ import pytest
 
 from serena.call_journal import CallJournal, CallResult, JournalHeldError
 from solidlsp.util import supervise
+from test.serena.call_journal_waits import observed_waits
 
 _THREADS = 8
 _CALLS_PER_THREAD = 4
@@ -68,14 +69,16 @@ def test_a_call_id_received_on_many_threads_at_once_is_recorded_once() -> None:
     journal.close()
 
 
-def test_every_resume_waiting_on_a_call_is_released_with_its_answer_when_it_finishes() -> None:
+def test_every_resume_waiting_on_a_call_is_released_with_its_answer_when_it_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
     journal = CallJournal()
+    waits = observed_waits(monkeypatch)
     journal.receive("call-1", "the_tool", {})
     answers: list[CallResult] = []
     resumes = [threading.Thread(target=lambda: answers.append(journal.resume("call-1")), daemon=True) for _ in range(_THREADS)]
     for resume in resumes:
         resume.start()
-    resumes[-1].join(timeout=0.1)
+    waiting = {waits.get(timeout=1) for _ in resumes}
+    assert waiting == set(resumes), "a resume did not wait for the call to finish"
     assert answers == [], "a resume answered before the call finished"
 
     journal.finish("call-1", CallResult("found"))

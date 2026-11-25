@@ -7,6 +7,7 @@ call whose instance ended with the restart, and answers a call the journal never
 
 import json
 import os
+import queue
 import signal
 import threading
 import traceback
@@ -22,6 +23,7 @@ from serena import call_journal
 from serena.call_journal import CALL_ID_HEADER, RESUME_METHOD, CallJournal, CallJournalLayer, CallResult, NoCallError
 from serena.mcp import _JournaledFastMCP
 from solidlsp.util import supervise
+from test.serena.call_journal_waits import observed_waits
 
 _journals: list[CallJournal] = []
 """the journals the running test opened, each closed with the test unless the test closed it"""
@@ -60,10 +62,9 @@ class _Resume(threading.Thread):
         self.answers.append(self._journal.resume(self._call_id))
 
 
-def _await_wait(resume: threading.Thread) -> None:
-    """Gives the resume time to answer, and asserts it has not: it waits for the call's answer."""
-    resume.join(timeout=0.1)
-    assert resume.is_alive(), "the resume answered before the call it resumes was answered"
+def _await_wait(resume: threading.Thread, waits: "queue.SimpleQueue[threading.Thread]") -> None:
+    """Returns once the resume has begun to wait for the call to end."""
+    assert waits.get(timeout=1) is resume
 
 
 def _fork(body: Callable[[], None]) -> int:
@@ -168,12 +169,13 @@ def test_a_call_that_holds_an_answer_keeps_it_when_a_process_of_the_call_finishe
     assert journal.resume("call-1") == CallResult("the answer its caller read")
 
 
-def test_a_call_in_flight_in_this_instance_is_answered_when_it_finishes() -> None:
+def test_a_call_in_flight_in_this_instance_is_answered_when_it_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = observed_waits(monkeypatch)
     journal = _journal()
     journal.receive("call-1", "find_symbol", {})
     resume = _Resume(journal, "call-1")
     resume.start()
-    _await_wait(resume)
+    _await_wait(resume, waits)
 
     journal.finish("call-1", CallResult("found"))
     resume.join()
@@ -209,14 +211,15 @@ def test_a_received_call_id_is_not_recorded_again_and_its_entry_is_kept() -> Non
     assert journal.resume("call-1") == CallResult("found")
 
 
-def test_a_call_an_instance_claims_is_answered_once_that_instance_finishes_it() -> None:
+def test_a_call_an_instance_claims_is_answered_once_that_instance_finishes_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = observed_waits(monkeypatch)
     _ended_instance({"call-1": None})
     journal = _journal()
 
     journal.claim("call-1")
     resume = _Resume(journal, "call-1")
     resume.start()
-    _await_wait(resume)
+    _await_wait(resume, waits)
     journal.finish("call-1", CallResult("found"))
     resume.join()
 
@@ -508,7 +511,10 @@ def test_a_repeated_call_id_is_answered_with_the_journaled_answer_and_run_once(t
     assert _text(repeated) == _text(first) == CallResult("answered first")
 
 
-def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_runs_once(tools: _Tools) -> None:
+def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_runs_once(
+    tools: _Tools, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits = observed_waits(monkeypatch)
     journal = _journal()
     with _serve(journal, tools) as client:
         server = _Server(client)
@@ -516,12 +522,13 @@ def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_run
         first.start()
         tools.started.wait()
 
-        # the repeat, sent while the first runs, waiting on the journal or run a second time
+        # the repeat, sent while the first runs, which waits on the journal before the first may answer
         repeated = _Call(server, "call-1", request_id=8, text="repeated")
         repeated.start()
-        repeated.join(timeout=0.1)
-
-        tools.release.set()
+        try:
+            waits.get(timeout=1)
+        finally:
+            tools.release.set()
         first.join()
         repeated.join()
 
