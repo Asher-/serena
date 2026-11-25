@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -6,8 +7,20 @@ import pytest
 from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx
 from solidlsp.language_servers.basedpyright_server import BASEDPYRIGHT_VERSION, BasedPyrightLanguageServer
 from solidlsp.language_servers.pyright_server import PyrightServer
+from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
+
+_made: list[SolidLanguageServer] = []
+"""the servers the running test made, each stopped as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _stop_servers() -> Iterator[None]:
+    yield
+    while _made:
+        # the server's own stop, which ends the registry of its open files; its process is a stand-in
+        _made.pop().stop()
 
 
 def _make_basedpyright_server(
@@ -21,11 +34,13 @@ def _make_basedpyright_server(
     )
     server_interface = Mock()
     with patch.object(BasedPyrightLanguageServer, "_create_language_server_interface", return_value=server_interface):
-        return BasedPyrightLanguageServer(
+        server = BasedPyrightLanguageServer(
             LanguageServerConfig(ls_id=LanguageServerId.PYTHON_BASEDPYRIGHT),
             str(tmp_path),
             settings,
         )
+    _made.append(server)
+    return server
 
 
 def _make_pyright_server(tmp_path: Path) -> PyrightServer:
@@ -35,7 +50,9 @@ def _make_pyright_server(tmp_path: Path) -> PyrightServer:
     )
     server_interface = Mock()
     with patch.object(PyrightServer, "_create_language_server_interface", return_value=server_interface):
-        return PyrightServer(LanguageServerConfig(ls_id=LanguageServerId.PYTHON), str(tmp_path), settings)
+        pyright = PyrightServer(LanguageServerConfig(ls_id=LanguageServerId.PYTHON), str(tmp_path), settings)
+    _made.append(pyright)
+    return pyright
 
 
 def test_dependency_provider_uses_basedpyright_profile(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 """Regression tests for Kotlin LSP startup readiness handling."""
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from solidlsp.language_servers.kotlin_language_server import KotlinLanguageServer
+from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
 
@@ -26,6 +28,18 @@ _REQUIRED_CAPABILITIES = {
 }
 
 
+_made: list[SolidLanguageServer] = []
+"""the servers the running test made, each stopped as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _stop_servers() -> Iterator[None]:
+    yield
+    while _made:
+        # the server's own stop, which ends the registry of its open files; its process is a stand-in
+        _made.pop().stop()
+
+
 def _make_server(tmp_path: Path) -> tuple[KotlinLanguageServer, Mock, Mock]:
     settings = SolidLSPSettings(
         solidlsp_dir=str(tmp_path / "global"),
@@ -39,6 +53,7 @@ def _make_server(tmp_path: Path) -> tuple[KotlinLanguageServer, Mock, Mock]:
             str(tmp_path),
             settings,
         )
+    _made.append(server)
 
     indexing_complete = Mock()
     indexing_complete.wait.return_value = True

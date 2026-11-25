@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, call, patch
@@ -23,6 +24,18 @@ def _make_provider(
     )
 
 
+_made: list[NixLanguageServer] = []
+"""the servers the running test made, each stopped as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _stop_servers() -> Iterator[None]:
+    yield
+    while _made:
+        # the server's own stop, which ends the registry of its open files; its process is a stand-in
+        _made.pop().stop()
+
+
 def _make_server(
     tmp_path: Path,
     custom_settings: dict[str, Any] | None = None,
@@ -34,11 +47,13 @@ def _make_server(
     )
     server_interface = Mock()
     with patch.object(NixLanguageServer, "_create_language_server_interface", return_value=server_interface):
-        return NixLanguageServer(
+        server = NixLanguageServer(
             LanguageServerConfig(ls_id=LanguageServerId.NIX),
             str(tmp_path),
             settings,
         )
+    _made.append(server)
+    return server
 
 
 def test_ls_path_bypasses_managed_dependency_resolution(tmp_path: Path) -> None:
