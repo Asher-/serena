@@ -26,6 +26,7 @@ from serena.project import Project
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import registered_with_test
 from test.serena.test_tool_call_session_queue import _activated, _ForwardedMcpContext, _Gate
 
 _IDLE_TIMEOUT = 0.2
@@ -144,7 +145,8 @@ def factory() -> _RunningStateLanguageServerFactory:
 
 def _project(agent: SerenaAgent, root: Path, factory: LanguageServerFactory) -> Project:
     """
-    :return: a project over ``root``, bound to no slot, with a real language-server manager over ``factory``
+    :return: a project over ``root``, bound to no slot, with a real language-server manager over ``factory``, registered
+        and shut down with the test
     """
     root.mkdir()
     project_config = ProjectConfig(
@@ -152,7 +154,8 @@ def _project(agent: SerenaAgent, root: Path, factory: LanguageServerFactory) -> 
     )
     project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
     project.language_server_manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)
-    return project
+    # an instance of no registration may not be held: registered in a registry of its own, ended with the test
+    return registered_with_test(project)
 
 
 def _bind_project(agent: SerenaAgent, root: Path, factory: LanguageServerFactory, session_key: str | None = "session-1") -> Project:
