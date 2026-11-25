@@ -4,6 +4,7 @@ import pytest
 from click.testing import CliRunner
 
 from serena.cli import TopLevelCommands
+from serena.config.serena_config import ProjectRegistry
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 
@@ -25,10 +26,11 @@ class _RecordingLanguageServer:
 def installed_language_servers(monkeypatch) -> list[LanguageServerId]:
     installed: list[LanguageServerId] = []
 
-    # make the command read deterministic settings without creating a user config file
+    # make the command read deterministic settings without creating a user config file; the stand-in has the empty
+    # registry of a configuration listing no project, which the command closes as it discards the configuration
     monkeypatch.setattr(
         "serena.cli.SerenaConfig.from_config_file",
-        classmethod(lambda cls, generate_if_missing=True: SimpleNamespace(ls_specific_settings={})),
+        classmethod(lambda cls, generate_if_missing=True: SimpleNamespace(ls_specific_settings={}, projects=ProjectRegistry())),
     )
     monkeypatch.setattr(
         SolidLanguageServer,
