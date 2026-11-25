@@ -10,7 +10,7 @@ from pathlib import Path
 
 import psutil
 
-from solidlsp.util.file_takeover import Ended, FileTakeover
+from solidlsp.util.file_takeover import FileTakeover
 from solidlsp.util.file_takeover import Outcome as TakeoverOutcome
 
 
@@ -155,17 +155,15 @@ class ClaimFile:
     the process holds its signal open, a claim being made to the call making it, elected by one setdefault
     """
 
-    def claim(self, ended: Ended | None = None) -> "ClaimFile.Outcome":
+    def claim(self) -> "ClaimFile.Outcome":
         """
         Claims the resource unless a running process holds it, taking over a stale claim. A claimer holds its signal (see
         :meth:`await_holder`) open from before it takes the claim until it releases it, or ends.
 
-        :param ended: a holding :meth:`await_holder` observed to have ended, which counts as ended although its process
-            is still reported as running
         :return: how the claim ended, naming the process holding it when the calling process did not take it
         """
         if not self._signalled:
-            return self.Outcome.of(self._takeover().take(ended))
+            return self.Outcome.of(self._takeover().take())
 
         # one call of this process makes the claim at a time; the others find the process claiming or holding it
         call = object()
@@ -184,7 +182,7 @@ class ClaimFile:
 
         takeover = self._takeover()
         previous = takeover.holder()
-        outcome = takeover.take(ended)
+        outcome = takeover.take()
         if outcome.took:
             self._signals[self._path] = descriptor
             # the signal of a holder that ended without releasing the claim, which this takeover displaced
@@ -196,7 +194,7 @@ class ClaimFile:
             del self._signals[self._path]
         return self.Outcome.of(outcome)
 
-    def await_holder(self, outcome: "ClaimFile.Outcome") -> Ended | None:
+    def await_holder(self, outcome: "ClaimFile.Outcome") -> None:
         """
         Waits, on a kernel event, until the process that held the claim when :meth:`claim` returned the given outcome has
         released it or ended. Where that process was taking the claim over and another one took it at that takeover, so
@@ -204,14 +202,12 @@ class ClaimFile:
         released the claim or ended.
 
         :param outcome: an outcome of :meth:`claim` that did not take the claim
-        :return: the holding that ended, for the next :meth:`claim` to count as ended although its process, unreaped,
-            is still reported as running; None when the outcome names no holding of the claim file
         :raises ValueError: when the claim is not signalled
         """
         if not self._signalled:
             raise ValueError(f"the claim {self._path} is not signalled, so its holder cannot be awaited")
         if outcome.took or outcome.holder_tag is None:
-            return None
+            return
         self._await_signal(outcome.holder_tag)
 
         # the process that took the claim instead of the one awaited, which was overtaken; a claim held at any later
@@ -225,8 +221,6 @@ class ClaimFile:
                 and holding.owner.tag != outcome.holder_tag
             ):
                 self._await_signal(holding.owner.tag)
-
-        return None if outcome.holder_generation is None else Ended(outcome.holder_tag, outcome.holder_generation)
 
     def _await_signal(self, tag: str) -> None:
         """

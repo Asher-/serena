@@ -211,16 +211,22 @@ def test_a_launcher_that_closes_answers_the_launches_under_way_and_runs_none_of_
     assert ide.started.get(timeout=_BOUND) == roots[0]
     waiting = _requested(_launchers, _request_for(roots[1]))
     assert "malformed" in str(_answer_of(_requested(_launchers, b"no request\n")))
+    (owner,) = [thread for thread in SerialExecutor.unretired() if thread.name == "JetBrainsLauncher"]
 
     PluginServerLaunchers.end()
 
     with pytest.raises(LaunchError, match="not known"):
         first.result(_BOUND)
     assert "not known" in str(_answer_of(waiting))
-    ide.release()
-    assert not any(thread.name.startswith("JetBrainsLauncher") for thread in SerialExecutor.unretired())
+    assert owner not in SerialExecutor.unretired()
     assert list(_launchers.glob("*.sock")) == []
-    assert f"start {roots[1]}" not in ide.lines
+
+    # the launch under way ends by itself, and then the owner, without running the waiting one
+    ide.release()
+    ide.release()
+    owner.join(_BOUND)
+    assert not owner.is_alive()
+    assert ide.lines == [f"start {roots[0]}", f"end {roots[0]}"]
 
 
 def test_a_launcher_that_ends_mid_request_gives_its_caller_an_error_and_the_launch_is_not_run_again(
@@ -278,7 +284,7 @@ def test_a_call_whose_claim_names_an_ended_launcher_fails_and_claims_no_more(roo
     claims: list[str] = []
 
     class _Refused(launcher.ClaimFile):
-        def claim(self, ended: object = None) -> launcher.ClaimFile.Outcome:
+        def claim(self) -> launcher.ClaimFile.Outcome:
             claims.append("claim")
             return self.Outcome(took=False, holder_tag="1-0.0")
 
