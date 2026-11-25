@@ -320,9 +320,13 @@ def _project(root: Path, agent: SerenaAgent) -> Project:
 
 
 def _bind_project(agent: SerenaAgent, session_id: str, root: Path) -> Project:
-    """Binds a project over the root as the active project of the session, as an activation by that session does."""
+    """
+    Binds a project over the root as the active project of the session, as an activation by that session does: on the
+    session's own owner, which the agent's shutdown empties the session's slot on.
+    """
     project = _project(root, agent)
-    run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, project))
+    run_on_session_owners(agent, lambda: None)
+    agent._session_owner(session_id).run(lambda: agent._set_session_slot(session_id, project))
     return project
 
 
@@ -958,7 +962,14 @@ def test_a_call_failing_for_want_of_file_descriptors_tears_down_held_projects_an
     agent.serena_config.tool_timeout = 10.0
     project = _bind_project(agent, "session-a", tmp_path)
     shutdown_timeouts: list[float] = []
-    monkeypatch.setattr(project, "shutdown", lambda timeout=2.0: shutdown_timeouts.append(timeout))
+    shut_down = project.shutdown
+
+    def recorded_shutdown(timeout: float = 2.0) -> None:
+        # recorded, and still the project's own end, which ends the owners the agent's shutdown started on it
+        shutdown_timeouts.append(timeout)
+        shut_down(timeout=timeout)
+
+    monkeypatch.setattr(project, "shutdown", recorded_shutdown)
     signals: list[tuple[int, int]] = []
     monkeypatch.setattr(os, "kill", lambda process_id, signal_number: signals.append((process_id, signal_number)))
     probe = _activated(_RaisingProbeTool(agent, OSError(errno.EMFILE, "Too many open files")), monkeypatch)
