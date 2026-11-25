@@ -827,6 +827,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         agent._explicit_project_root_store.set("cc-session-evict", "/tmp/serena-evicted")
 
+        agent._session_owner("cc-session-evict")
         agent._evict_session_state("cc-session-evict")
         ExplicitProjectRootStore.flush()
 
@@ -837,6 +838,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         agent._explicit_project_root_store.set("/tmp/serena-pipe-root", "/tmp/serena-pipe-root")
 
+        agent._session_owner("/tmp/serena-pipe-root")
         agent.evict_pipe_session("/tmp/serena-pipe-root")
         ExplicitProjectRootStore.flush()
 

@@ -163,7 +163,7 @@ class _QueuedRuns:
             except BaseException as e:
                 result.set_exception(e)
 
-        self._owner.post(item)
+        self._owner.post(item, on_ended=result.set_exception)
         queued = self._queued.get(threading.current_thread().name)
         if queued is not None:
             queued.set()
@@ -517,6 +517,63 @@ class TestConcurrentTaskExecutors:
 
         assert first.result(timeout=_GATE_TIMEOUT) is True  # type: ignore[attr-defined]
 
+    @pytest.mark.parametrize("evict", ["forwarded", "claude", "pipe", "close"])
+    def test_a_task_issued_between_the_steps_of_its_sessions_eviction_leaves_no_executor(
+        self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, evict: str
+    ) -> None:
+        key = {"forwarded": "forwarded-id", "claude": "session/claude-id", "pipe": "/a/project/root", "close": "session-closed"}[evict]
+        # the key enters a per-session map, which the forwarded and Claude evictions search
+        agent._active_modes_by_session[key] = []
+        connection = _Session()
+        agent._register_session_close(connection, key)  # type: ignore[arg-type]
+        queued = {"evict": threading.Event(), "issue": threading.Event()}
+        owner = agent._session_owner(key)
+        agent._session_owners[key] = _QueuedRuns(owner, queued)  # type: ignore[assignment]
+        evicted = threading.Event()
+        failures: list[BaseException] = []
+
+        def close_connection() -> None:
+            connection.close()
+            queued["evict"].set()
+
+        eviction = {
+            "forwarded": lambda: agent.evict_forwarded_session("forwarded-id"),
+            "claude": lambda: agent.evict_claude_session("claude-id"),
+            "pipe": lambda: agent.evict_pipe_session(key),
+            "close": close_connection,
+        }[evict]
+
+        def run_eviction() -> None:
+            eviction()
+            evicted.set()
+
+        def issue() -> None:
+            try:
+                _in_session(key, lambda: agent.issue_task(lambda: None))
+            except SerialExecutor.Ended as e:
+                failures.append(e)
+
+        def executor_made_once_the_eviction_returned(name: str) -> TaskExecutor:
+            assert evicted.wait(_GATE_TIMEOUT)
+            return TaskExecutor(name)
+
+        monkeypatch.setattr("serena.agent.TaskExecutor", executor_made_once_the_eviction_returned)
+
+        # the task's executor is asked for after the eviction's first work on the owner and before any work after it
+        gate = threading.Event()
+        owner.post(lambda: gate.wait(_GATE_TIMEOUT))
+        threads = [threading.Thread(name="evict", target=run_eviction), threading.Thread(name="issue", target=issue)]
+        for thread in threads:
+            thread.start()
+            assert queued[thread.name].wait(_GATE_TIMEOUT)
+        gate.set()
+        for thread in threads:
+            thread.join(_GATE_TIMEOUT)
+
+        assert not any(thread.is_alive() for thread in threads)
+        assert key not in agent._task_executors_by_session
+        assert len(failures) == 1
+
     def test_the_last_executed_task_is_found_across_the_executors_of_concurrent_sessions(self, agent: SerenaAgent) -> None:
         def issue(session_key: str) -> None:
             task = _in_session(session_key, lambda: agent.issue_task(lambda: None, name=f"task-of-{session_key}"))
@@ -691,3 +748,20 @@ class TestCursorManagerCloses:
         manager.release.set()
         close.result(timeout=_GATE_TIMEOUT)
         assert not _unretired("bridge-of-eviction")
+        assert not agent._cursor_manager_closes
+
+    def test_two_closes_of_one_session_under_way_each_leave_the_others_entry(self, agent: SerenaAgent) -> None:
+        projects = [_bare_project("p"), _bare_project("q")]
+        managers = [_ClosingCursorManager(project, _bridge_owner(f"bridge-{project.project_name}")) for project in projects]
+        for manager in managers:
+            agent._session_owner("session-one").run(lambda manager=manager: agent._set_session_cursor_manager("session-one", manager))  # type: ignore[arg-type,misc]
+        agent.evict_pipe_session("session-one")
+        first, second = list(agent._cursor_manager_closes)
+
+        managers[0].release.set()
+        first.result(timeout=_GATE_TIMEOUT)
+        assert agent.cursor_manager_close("session-one") is second
+        managers[1].release.set()
+        second.result(timeout=_GATE_TIMEOUT)
+
+        assert not agent._cursor_manager_closes

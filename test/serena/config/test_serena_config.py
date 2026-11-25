@@ -885,6 +885,7 @@ class TestRegisteredProjectReloadIfChanged:
             encoding="utf-8",
         )
         self.registered = RegisteredProject.from_project_root(str(self.project_path), serena_config=self.serena_config)
+        self.serena_config.projects.register(self.registered)
 
     def teardown_method(self):
         shutil.rmtree(self.test_dir)

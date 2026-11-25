@@ -72,6 +72,12 @@ class UnconfiguredLanguageServersError(Exception):
     """
 
 
+class UnregisteredProjectInstanceError(RuntimeError):
+    """
+    The failure of taking a hold on a project instance that belongs to no registration.
+    """
+
+
 class Project(ToStringMixin):
     def __init__(
         self,
@@ -1013,11 +1019,11 @@ class Project(ToStringMixin):
         :return: the owner thread of what holds the instances of this project's registration, which the registration
             owns: one for every instance of the registered root, another once the root is registered anew. Work on it
             waits on no session's owner.
-        :raises RuntimeError: for an instance of no registration, which nothing may hold
+        :raises UnregisteredProjectInstanceError: for an instance of no registration, which nothing may hold
         """
         owner = self._registration.owner if self._registration is not None else None
         if owner is None:
-            raise RuntimeError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
+            raise UnregisteredProjectInstanceError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
         return owner
 
     def attach_registration(self, registration: "RegisteredProject") -> None:
@@ -1035,10 +1041,10 @@ class Project(ToStringMixin):
         """
         :return: the holds on the instances of this project's registration, counted per instance; changed on
             :attr:`holders_owner`
-        :raises RuntimeError: for an instance of no registration, which nothing may hold
+        :raises UnregisteredProjectInstanceError: for an instance of no registration, which nothing may hold
         """
         if self._registration is None:
-            raise RuntimeError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
+            raise UnregisteredProjectInstanceError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
         return self._registration.holds
 
     def get_language_server_manager_status(self) -> str:

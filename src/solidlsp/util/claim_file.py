@@ -139,6 +139,8 @@ class ClaimFile:
         file names it"""
         taking_over: bool = False
         """whether that process is taking the claim over, so that another one may yet take it instead"""
+        ended_tags: tuple[str, ...] = ()
+        """the tags of the processes the claim was taken over from that ended while they held it or were taking it over"""
 
         @classmethod
         def of(cls, outcome: TakeoverOutcome["ClaimFile._Owner"]) -> "ClaimFile.Outcome":
@@ -146,8 +148,13 @@ class ClaimFile:
             :param outcome: how a takeover of the claim ended
             :return: how the claim ended
             """
-            holder = outcome.holder
-            return cls(outcome.took, holder.tag if holder is not None else None, outcome.generation, outcome.taking_over)
+            return cls(
+                took=outcome.took,
+                holder_tag=outcome.holder.tag if outcome.holder is not None else None,
+                holder_generation=outcome.generation,
+                taking_over=outcome.taking_over,
+                ended_tags=tuple(owner.tag for owner in outcome.ended),
+            )
 
     _signals: dict[Path, object] = {}
     """

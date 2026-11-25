@@ -77,6 +77,9 @@ class Outcome(Generic[O]):
     """the changes that overtook the attempts before the last one, in the order they were observed"""
     taking_over: bool = False
     """whether the holder is taking the resource over, so that another owner may yet take it instead"""
+    ended: tuple[O, ...] = ()
+    """the owners the resource was taken over from that ended without releasing it: the one that held it, if it did not
+    release it, and those that ended while taking it over"""
 
 
 class TakeoverError(RuntimeError):
@@ -181,11 +184,11 @@ class FileTakeover(Generic[O]):
             changes.append(Change(before, outcome.generation))
             seen = outcome
             outcome = self._attempt(seen)
-        took, holder = outcome
+        took, holder, ended = outcome
         generation, taking_over = None, False
         if holder is not None and seen is not None:
             generation, taking_over = seen.generation, holder is not seen.owner
-        return Outcome(took, holder, generation, tuple(changes), taking_over)
+        return Outcome(took, holder, generation, tuple(changes), taking_over, ended)
 
     def holding(self) -> Holding[O] | None:
         """
@@ -213,17 +216,19 @@ class FileTakeover(Generic[O]):
         finally:
             self._files.unlink(candidate)
 
-    def _attempt(self, seen: Holding[O] | None) -> tuple[bool, O | None] | Holding[O]:
+    def _attempt(self, seen: Holding[O] | None) -> tuple[bool, O | None, tuple[O, ...]] | Holding[O]:
         """
         :param seen: what the holder file said when last read, or None if there was no file
-        :return: whether the taking owner took the resource, and the live owner holding it or taking it over if not; or,
-            when another claimer's write of the holder file overtook the attempt, what the file says after that write
+        :return: whether the taking owner took the resource, the live owner holding it or taking it over if not, and the
+            ended owners it was taken over from; or, when another claimer's write of the holder file overtook the attempt,
+            what the file says after that write
         """
         if seen is None:
             return self._create()
         if not seen.released and seen.owner.is_alive():
-            return False, seen.owner
+            return False, seen.owner, ()
 
+        ended = [] if seen.released else [seen.owner]
         candidate = self._candidate(seen.generation + 1, released=False)
         try:
             # the token of the takeover at the generation seen, taken over from each taker that ended before writing
@@ -239,7 +244,8 @@ class FileTakeover(Generic[O]):
                     return self._overtaken()
                 taker = self._decode(text).owner
                 if taker.is_alive():
-                    return False, taker
+                    return False, taker, ()
+                ended.append(taker)
                 tokens.append(self._holder.with_name(f"{self._holder.name}.{seen.generation}.{taker.tag}.next"))
 
             # the takeover, written only while the file is still at the generation seen, so that no later write is undone
@@ -250,11 +256,11 @@ class FileTakeover(Generic[O]):
             self._files.replace(candidate, self._holder)
             for token in tokens:
                 self._files.unlink(token)
-            return True, None
+            return True, None, tuple(ended)
         finally:
             self._files.unlink(candidate)
 
-    def _create(self) -> tuple[bool, O | None] | Holding[O]:
+    def _create(self) -> tuple[bool, O | None, tuple[O, ...]] | Holding[O]:
         """
         Takes the resource no holder file names by creating the file.
 
@@ -263,7 +269,7 @@ class FileTakeover(Generic[O]):
         candidate = self._candidate(0, released=False)
         try:
             self._files.link(candidate, self._holder)
-            return True, None
+            return True, None, ()
         except FileExistsError:
             return self._overtaken()
         finally:

@@ -346,6 +346,7 @@ class TestKeyThatOnlyContainsTheSessionSegment:
         agent._explicit_project_root_store.set(root_1, root_1)
         agent._explicit_project_root_store.set(root_2, root_2)
 
+        agent._session_owner(root_1)
         agent.evict_pipe_session(root_1)
 
         assert _recorded_keys(path) == {root_2}

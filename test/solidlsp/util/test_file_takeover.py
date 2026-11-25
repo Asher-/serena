@@ -25,7 +25,7 @@ _TURN_TIMEOUT = 5.0
 """the seconds a claimer waits for its turn before the test fails; a bound on a hang, never the ordering under test"""
 
 _ENDED = "ended"
-"""the owner that held the resource and ended before releasing it"""
+"""the owner that held the resource and ended before releasing it; a name beginning so is of an ended owner too"""
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,7 @@ class _Owner:
         return self.name
 
     def is_alive(self) -> bool:
-        return self.name != _ENDED
+        return not self.name.startswith(_ENDED)
 
     def format(self) -> str:
         return self.name
@@ -272,6 +272,22 @@ def test_a_refused_take_says_whether_the_owner_it_names_holds_the_resource_or_is
     assert [(outcome.took, outcome.holder, outcome.taking_over) for outcome in refused] == [
         (False, _Owner("other"), False),
         (False, _Owner("other"), True),
+    ]
+
+
+def test_a_take_names_the_owners_it_displaced_that_ended_and_none_that_released() -> None:
+    other = f"{_ENDED}-taking-over"
+    held = _MemoryFiles({_HOLDER: f"0 held\n{_ENDED}"})
+    taken_over = _MemoryFiles({_HOLDER: f"0 held\n{_ENDED}", _HOLDER.with_name(f"{_HOLDER.name}.0.next"): f"1 held\n{other}"})
+    released = _MemoryFiles({_HOLDER: f"1 released\n{_ENDED}"})
+
+    taken = [FileTakeover(_HOLDER, _Owner("claimer"), _parse, files).take() for files in (held, taken_over, released, _MemoryFiles({}))]
+
+    assert [(outcome.took, outcome.ended) for outcome in taken] == [
+        (True, (_Owner(_ENDED),)),
+        (True, (_Owner(_ENDED), _Owner(other))),
+        (True, ()),
+        (True, ()),
     ]
 
 

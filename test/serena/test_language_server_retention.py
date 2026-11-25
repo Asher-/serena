@@ -164,7 +164,7 @@ class TestReleaseOfAProject:
     def test_releasing_no_project_stops_nothing(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
         _activate(agent, "session-1", project_a)
 
-        agent._post_release_decision(None, "session-1")
+        agent._post_release_decision(None)
 
         _await_release_decisions(agent, project_a)
         project_a.manager.close.assert_not_called()
@@ -173,14 +173,14 @@ class TestReleaseOfAProject:
     def test_releasing_a_project_a_session_holds_leaves_it_running(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
         _activate(agent, "session-1", project_a)
 
-        agent._post_release_decision(project_a.project, "session-1")
+        agent._post_release_decision(project_a.project)
 
         _await_release_decisions(agent, project_a)
         project_a.manager.close.assert_not_called()
         assert project_a.project.language_server_manager is project_a.manager
 
     def test_releasing_a_project_no_session_holds_stops_and_detaches_its_manager(self, agent: SerenaAgent, project_a: _HeldProject) -> None:
-        agent._post_release_decision(project_a.project, "session-1")
+        agent._post_release_decision(project_a.project)
 
         _await_release_decisions(agent, project_a)
         project_a.manager.close.assert_called_once()

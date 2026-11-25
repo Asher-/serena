@@ -16,11 +16,14 @@ def run_on_session_owners(agent: SerenaAgent, work: Callable[[], T]) -> T:
     :param agent: the agent
     :param work: a change to the agent's per-session state, or nothing, to await the changes submitted before
     :return: what the work returned, run on an owner thread once every session's owner has run what was submitted to it
-        before this call
+        before this call; every session the work gave a holder has its owner
     """
     for owner in list(agent._session_owners.values()):
         owner.run(lambda: None)
-    return agent._session_owner(None).run(work)
+    result = agent._session_owner(None).run(work)
+    for session_key in {*agent._active_projects_by_session, *agent._cursor_managers_by_session}:
+        agent._session_owner(session_key)
+    return result
 
 
 def await_release_decisions(agent: SerenaAgent, *projects: Project) -> None:

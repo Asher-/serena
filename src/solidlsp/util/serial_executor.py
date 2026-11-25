@@ -74,7 +74,9 @@ class SerialExecutor:
             self.held = False
             self.backlog: deque[SerialExecutor._Work] = deque()
             self.retired = False
-            """whether the owner thread has taken the retirement from its queue"""
+            """whether the owner thread has taken the retirement from its queue, or was ended by the work it ran"""
+            self.ended = False
+            """whether the owner thread was ended by the work it ran, so that the work held back fails"""
 
     _unretired: "set[threading.Thread]" = set()
     """the owner threads started and not yet retired, but for the process-lived ones; see :meth:`unretired`. It holds the
@@ -157,6 +159,18 @@ class SerialExecutor:
             return
         self._queue.put(None)
 
+    def end(self) -> None:
+        """
+        Ends the owner thread with the piece of work now running: every piece submitted that has not run, whether queued or
+        held back, fails with :class:`SerialExecutor.Ended`, and so does work submitted after this. Must be called by work
+        running on the owner thread.
+        """
+        if threading.current_thread() is not self._thread:
+            raise RuntimeError(f"Only work running on {self._thread.name} may end it")
+        SerialExecutor._unretired.discard(self._thread)
+        self._holding.ended = True
+        self._holding.retired = True
+
     @staticmethod
     def _serve(
         work_queue: "queue.SimpleQueue[SerialExecutor._Work | SerialExecutor._Resumption | None]",
@@ -180,7 +194,12 @@ class SerialExecutor:
                 holding.held = False
                 item.continuation()
                 while not holding.held and holding.backlog:
-                    holding.backlog.popleft().run()
+                    held_back = holding.backlog.popleft()
+                    if holding.ended:
+                        held_back.fail(SerialExecutor.Ended("held back behind the end of the executor"))
+                    else:
+                        held_back.run()
+                    del held_back
             elif holding.retired:
                 item.fail(SerialExecutor.Ended("submitted after the executor was retired"))
             elif holding.held:

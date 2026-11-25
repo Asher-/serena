@@ -280,6 +280,32 @@ def test_a_call_after_the_launcher_closed_finds_one_anew(roots: list[str]) -> No
     assert ide.lines == [f"{event} {root}" for root in roots for event in ("start", "end")]
 
 
+def test_a_launcher_that_takes_over_from_one_that_was_killed_removes_its_socket(roots: list[str], _launchers: Path) -> None:
+    launched_read, launched_write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            PluginServerLaunchers.launch(_Ide("ide"), roots[0])
+            os.write(launched_write, b"x")
+            threading.Event().wait()
+        finally:
+            os._exit(1)
+    os.close(launched_write)
+    try:
+        assert os.read(launched_read, 1) == b"x"
+        left_behind = _server_of(_launchers)
+    finally:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        os.close(launched_read)
+    assert left_behind.exists()
+
+    PluginServerLaunchers.launch(_Ide("ide"), roots[0])
+
+    assert not left_behind.exists()
+    assert _answer_of(_requested(_launchers, _request_for(roots[1]))) is None
+
+
 def test_a_call_whose_claim_names_an_ended_launcher_fails_and_claims_no_more(roots: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     claims: list[str] = []
 

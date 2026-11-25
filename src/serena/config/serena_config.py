@@ -807,6 +807,18 @@ def _project_yml_state(project_yml_path: str) -> tuple:
     return tuple(states)
 
 
+class UnelectedRegistrationError(RuntimeError):
+    """
+    The failure of changing the instance slot of a project that no registry has elected at its root.
+    """
+
+
+class ProjectGoneError(RuntimeError):
+    """
+    The failure of changing the instance slot of a project whose registration has ended.
+    """
+
+
 class _ProjectInstanceSlot:
     """
     The place of the project instance built from one configuration of a registered project.
@@ -841,14 +853,11 @@ class _ProjectInstanceSlot:
         """
         return self._instance if self._settled.is_set() else None
 
-    @property
-    def is_building(self) -> bool:
-        return self._claimed and not self._settled.is_set()
-
-    def get(self, build: Callable[["ProjectConfig", Optional["Project"]], "Project"]) -> "Project":
+    def get(self, build: Callable[["ProjectConfig", Optional["Project"]], "Project"]) -> Optional["Project"]:
         """
         :param build: the factory of the instance from the configuration and the instance it replaces
-        :return: the instance, built by this call if no other call claimed the build
+        :return: the instance, built by this call if no other call claimed the build; None if the slot was replaced before
+            anything was built from it
         """
         if not self._settled.is_set() and self._claim():
             try:
@@ -861,7 +870,6 @@ class _ProjectInstanceSlot:
         self._settled.wait()
         if self._error is not None:
             raise self._error
-        assert self._instance is not None
         return self._instance
 
     def await_settled(self) -> None:
@@ -870,6 +878,20 @@ class _ProjectInstanceSlot:
         """
         if self._claimed:
             self._settled.wait()
+
+    def claim_for_replacement(self) -> bool:
+        """
+        Claims the build of a slot nothing was built from, so that nothing ever is.
+
+        :return: whether the slot may be replaced: False if a build from it is under way
+        """
+        return self._settled.is_set() or self._claim()
+
+    def settle_superseded(self) -> None:
+        """
+        Lets every caller that waits on this slot go on, once its replacement is in effect.
+        """
+        self._settled.set()
 
     def _claim(self) -> bool:
         """
@@ -956,7 +978,8 @@ class RegisteredProject(ToStringMixin):
         :param project_instance: an existing project instance (if already loaded)
         """
         self.project_root = Path(project_root).resolve()
-        # the configuration in effect together with the instance built from it, replaced as a whole by the serial worker
+        # the configuration in effect together with the instance built from it, replaced as a whole by this registration's
+        # owner
         self._slot = _ProjectInstanceSlot(project_config, instance=project_instance)
         # the state of project.yml and project.local.yml when this project was registered from an instance, whose
         # configuration may have been given in memory; None once project.yml has changed since (see reload_if_changed)
@@ -982,21 +1005,50 @@ class RegisteredProject(ToStringMixin):
         """
         return self._owner
 
-    def _elected(self) -> SerialExecutor:
+    class _OwnerElection:
         """
-        Starts the owner of this registration, unless it has one. Called by the registry that elected the project at its
-        root, before anything else can reach the project through that registry.
+        The owner a registration has for its publication by a registry, with what the registration had before.
+        """
 
-        :return: the owner
+        def __init__(self, project: "RegisteredProject", owner: SerialExecutor, previous: "SerialExecutor | None", holds: ProjectHolds):
+            """
+            :param project: the registration
+            :param owner: its owner
+            :param previous: the owner it had before, None for a project never registered
+            :param holds: the holds it had before
+            """
+            self._project = project
+            self.owner = owner
+            self._previous = previous
+            self._holds = holds
+
+        def withdraw(self) -> None:
+            """
+            Gives the registration back what it had before, as its publication lost to another's; an owner made for the
+            publication, which has run no work, never starts.
+            """
+            if self.owner is not self._previous:
+                self._project._owner = self._previous
+                self._project.holds = self._holds
+                self.owner.retire()
+
+    def _elect_owner(self) -> "RegisteredProject._OwnerElection":
         """
-        if self._owner is None:
-            self._owner = SerialExecutor(f"Registration[{self.project_name}]")
-        elif self.holds.removed and self.holds.is_empty():
-            # registered anew after a removal whose owner ended with it: a fresh owner and fresh holds (ruling A of
-            # decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises)
-            self.holds = ProjectHolds()
-            self._owner = SerialExecutor(f"Registration[{self.project_name}]")
-        return self._owner
+        Gives this registration an owner, unless it has one, whose thread starts with its first work. Called by a registry
+        before it publishes the project.
+
+        :return: the election, to be withdrawn if the publication loses to another's
+        """
+        previous, holds = self._owner, self.holds
+        owner = previous
+        if owner is None or (holds.removed and holds.is_empty()):
+            # registered for the first time, or anew after a removal whose owner ended with it: a fresh owner and, anew,
+            # fresh holds (ruling A of decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises)
+            if owner is not None:
+                self.holds = ProjectHolds()
+            owner = SerialExecutor(f"Registration[{self.project_name}]", starts_on_first_work=True)
+            self._owner = owner
+        return RegisteredProject._OwnerElection(self, owner, previous, holds)
 
     @property
     def project_config(self) -> "ProjectConfig":
@@ -1077,13 +1129,17 @@ class RegisteredProject(ToStringMixin):
                     registration=self,
                 )
 
-        slot = self._slot
-        try:
-            return slot.get(build)
-        except BaseException:
-            # a failed build leaves the configuration in effect for the next call to build from
-            _SerialWorker.run(lambda: self._replace_slot(slot, _ProjectInstanceSlot(slot.project_config, replaced=slot.replaced)))
-            raise
+        while True:
+            slot = self._slot
+            try:
+                instance = slot.get(build)
+            except BaseException:
+                # a failed build leaves the configuration in effect for the next call to build from
+                self._replace_slot(slot, _ProjectInstanceSlot(slot.project_config, replaced=slot.replaced))
+                raise
+            if instance is not None:
+                return instance
+            # the slot was replaced before anything was built from it; its replacement is in effect
 
     def reload_if_changed(self, serena_config: "SerenaConfig") -> bool:
         """
@@ -1120,7 +1176,7 @@ class RegisteredProject(ToStringMixin):
         # the configuration in effect is replaced once a build from it has ended, its instance becoming the replaced one
         slot.await_settled()
         replaced = slot.instance if slot.instance is not None else slot.replaced
-        if not _SerialWorker.run(lambda: self._replace_slot(slot, _ProjectInstanceSlot(new_config, replaced=replaced))):
+        if not self._replace_slot(slot, _ProjectInstanceSlot(new_config, replaced=replaced)):
             # another change came first: compare with the configuration it put in effect
             return self.reload_if_changed(serena_config)
         log.info(
@@ -1143,24 +1199,52 @@ class RegisteredProject(ToStringMixin):
         if slot.instance is not refused_instance or replaced_instance is None:
             return
         reinstated = _ProjectInstanceSlot(replaced_instance.project_config, instance=replaced_instance)
-        if not _SerialWorker.run(lambda: self._replace_slot(slot, reinstated)):
+        if not self._replace_slot(slot, reinstated):
             self.reinstate_replaced_instance(refused_instance)
 
     def _replace_slot(self, expected: _ProjectInstanceSlot, replacement: _ProjectInstanceSlot) -> bool:
         """
-        Puts the given slot in effect in place of the expected one; applied by the serial worker.
+        Puts the given slot in effect in place of the expected one, with the project's name indexed anew if the replacement
+        changes it, in one piece of work of the registration's owner, so that the replacements of one project are ordered
+        and wait for no other project's.
 
         :return: whether the expected slot was in effect, with no build from it under way, and was replaced
+        :raises UnelectedRegistrationError: if no registry has elected this registration
+        :raises ProjectGoneError: if the registration was removed, or its registry closed
         """
-        if self._slot is not expected or expected.is_building:
-            return False
-        self._slot = replacement
+
+        def replace() -> bool:
+            if self._slot is not expected or not expected.claim_for_replacement():
+                return False
+            try:
+                self._slot = replacement
+                if replacement.project_config.project_name != expected.project_config.project_name:
+                    for registry in list(self._registries):
+                        registry._reindex_name(self)
+            finally:
+                expected.settle_superseded()
+            return True
+
+        # an owner that has ended means that the project is gone, unless the project was registered anew meanwhile
         owner = self._owner
-        if owner is not None and replacement.project_config.project_name != expected.project_config.project_name:
-            # reindexed on the registration's owner, after any unregistration submitted before it; the owner's work never
-            # waits on the serial worker, so the worker may wait on it
-            owner.run(lambda: [registry._reindex_name(self) for registry in list(self._registries)])
-        return True
+        if owner is None:
+            raise UnelectedRegistrationError(f"The project {self.project_root} is registered in no Serena configuration")
+        try:
+            return owner.run(replace)
+        except SerialExecutor.Ended as ended:
+            fresh_owner = self._owner
+            if fresh_owner is None or fresh_owner is owner:
+                raise self._gone() from ended
+        try:
+            return fresh_owner.run(replace)
+        except SerialExecutor.Ended as ended:
+            raise self._gone() from ended
+
+    def _gone(self) -> ProjectGoneError:
+        """
+        :return: the failure of a change of this registration once its owner has ended
+        """
+        return ProjectGoneError(f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed")
 
 
 class _RegistrationClaim:
@@ -1272,8 +1356,10 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         :return: the project registered at the project's root: the given one, unless another was registered there before
         """
         key = self._root_key(project.project_root)
+        election = project._elect_owner()
         registered = self._by_root.setdefault(key, project)
         if registered is not project:
+            election.withdraw()
             return registered
 
         def index() -> None:
@@ -1281,7 +1367,7 @@ class ProjectRegistry(Sequence[RegisteredProject]):
             if persist is not None:
                 persist()
 
-        project._elected().run(index)
+        election.owner.run(index)
         return project
 
     def unregister(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> bool:
@@ -1400,10 +1486,11 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         Registers a project of the initial ones, before the registry is reachable by any other thread.
         """
         key = self._root_key(project.project_root)
+        election = project._elect_owner()
         registered = self._by_root.setdefault(key, project)
         if registered is not project:
+            election.withdraw()
             return registered
-        project._elected()
         self._index(project, key)
         return project
 

@@ -554,6 +554,9 @@ class _Election:
             launcher.close()
             raise
         if outcome.took:
+            # the places of the launchers whose processes ended without closing them
+            for ended_tag in outcome.ended_tags:
+                _Endpoint.of(directory, command.identity, ended_tag).close()
             launcher.serve(claim)
             return launcher
         launcher.close()

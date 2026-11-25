@@ -34,8 +34,7 @@ def launch_plugin_server(project: Project, launch_command: str | list[str]) -> N
     Launches the JetBrains IDE for `project` via `launch_command` unless a plugin server already serves the project,
     returning once the launch command has exited (see :class:`PluginServerLaunchers`).
 
-    The plugin server announces its readiness by no observable event, so no caller waits for it; a caller's
-    subsequent connection attempt finds it or reports it unreachable.
+    No caller waits for the plugin server; a caller's subsequent connection attempt finds it or reports it unreachable.
 
     :param project: the project being activated
     :param launch_command: the base command, to which the project directory is to be added, either as a string

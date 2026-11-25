@@ -163,6 +163,49 @@ class TestRetire:
         release.set()
         held.result(_WAIT)
 
+    def test_work_queued_behind_the_piece_that_ends_the_owner_fails_and_is_not_run(self) -> None:
+        executor = SerialExecutor("ending")
+        begun, go, failed = threading.Event(), threading.Event(), threading.Event()
+        ran: list[str] = []
+
+        def ending() -> None:
+            begun.set()
+            assert go.wait(5)
+            executor.end()
+            ran.append("ending")
+
+        executor.post(ending)
+        assert begun.wait(5)
+        executor.post(lambda: ran.append("queued"), on_ended=lambda _: failed.set())
+        go.set()
+
+        assert failed.wait(5)
+        with pytest.raises(SerialExecutor.Ended):
+            executor.run(lambda: ran.append("later"))
+        assert ran == ["ending"]
+
+    def test_work_held_back_behind_the_piece_that_ends_the_owner_fails_and_is_not_run(self) -> None:
+        executor = SerialExecutor("ending")
+        resume = threading.Event()
+        failed = threading.Event()
+        ran: list[str] = []
+        executor.run(lambda: executor.hold_while("phase", lambda: resume.wait(5), lambda result, error: None))
+        executor.post(executor.end)
+        executor.post(lambda: ran.append("held back"), on_ended=lambda _: failed.set())
+        resume.set()
+
+        assert failed.wait(5)
+        assert ran == []
+
+    def test_an_end_off_the_owner_thread_is_refused(self) -> None:
+        executor = SerialExecutor("refusing")
+        try:
+            with pytest.raises(RuntimeError, match="refusing"):
+                executor.end()
+            assert executor.run(lambda: "running") == "running"
+        finally:
+            executor.retire()
+
 
 def _outcome_of(submission: Callable[[], object]) -> "Future[object]":
     """
