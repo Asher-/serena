@@ -4,11 +4,22 @@ notifications for edits do; reusing the number breaks everything a server keys o
 """
 
 import os
+from collections.abc import Iterator
 from unittest.mock import MagicMock
 
 import pytest
 
 from solidlsp.ls import LSPFileBuffer
+
+_made: list[LSPFileBuffer] = []
+"""the buffers the running test made, each ended as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _end_buffers() -> Iterator[None]:
+    yield
+    while _made:
+        _made.pop().end()
 
 
 def _buffer(tmp_path, notify: MagicMock) -> LSPFileBuffer:
@@ -16,7 +27,7 @@ def _buffer(tmp_path, notify: MagicMock) -> LSPFileBuffer:
     path.write_text("x = 1\n", encoding="utf-8")
     language_server = MagicMock()
     language_server.server.notify = notify
-    return LSPFileBuffer(
+    buffer = LSPFileBuffer(
         abs_path=path,
         uri=path.as_uri(),
         encoding="utf-8",
@@ -25,6 +36,8 @@ def _buffer(tmp_path, notify: MagicMock) -> LSPFileBuffer:
         ref_count=1,
         language_server=language_server,
     )
+    _made.append(buffer)
+    return buffer
 
 
 def _bump_mtime(path) -> None:

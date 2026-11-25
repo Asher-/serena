@@ -1,7 +1,20 @@
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from solidlsp.ls import LSPFileBuffer
+
+_made: list[LSPFileBuffer] = []
+"""the buffers the running test made, each ended as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _end_buffers() -> Iterator[None]:
+    yield
+    while _made:
+        _made.pop().end()
 
 
 def _open_buffer(tmp_path: Path, notify: MagicMock, ref_count: int) -> LSPFileBuffer:
@@ -9,7 +22,7 @@ def _open_buffer(tmp_path: Path, notify: MagicMock, ref_count: int) -> LSPFileBu
     path.write_text("x = 1\n", encoding="utf-8")
     language_server = MagicMock()
     language_server.server.notify = notify
-    return LSPFileBuffer(
+    buffer = LSPFileBuffer(
         abs_path=path,
         uri=path.as_uri(),
         encoding="utf-8",
@@ -18,6 +31,8 @@ def _open_buffer(tmp_path: Path, notify: MagicMock, ref_count: int) -> LSPFileBu
         ref_count=ref_count,
         language_server=language_server,
     )
+    _made.append(buffer)
+    return buffer
 
 
 def test_close_sends_one_did_close_and_a_later_open_reopens_the_file(tmp_path: Path) -> None:
