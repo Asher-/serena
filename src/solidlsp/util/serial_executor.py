@@ -3,6 +3,7 @@ A single owner thread that runs submitted work one piece at a time, in submissio
 """
 
 import contextvars
+import functools
 import logging
 import queue
 import threading
@@ -324,3 +325,138 @@ class SerialExecutor:
                 DescriptorExhaustion.report(e, f"work posted to {self._thread.name}")
 
         self._submit(SerialExecutor._Work(item, ended))
+
+
+class IdleEndingExecutor:
+    """
+    An owner thread that runs submitted work one piece at a time, in submission order, and ends once no submitted work
+    remains; the next work starts another. Work submitted from the owner thread itself runs at once. The executor is retired
+    at its user's end (see :meth:`retire`); work submitted after that fails at once with :class:`SerialExecutor.Ended`.
+
+    The work is a list of nodes, each of which is followed by one other, decided once, by one setdefault. After a piece of
+    work comes the next piece, or the end of the owner that ran it. The submitter whose work follows an owner's end starts
+    the next owner, so one owner runs at a time, and work that meets an ending owner is run by it or follows its end.
+    """
+
+    class _Node:
+        """
+        A node of the list.
+        """
+
+        def __init__(self) -> None:
+            self._followed: dict[str, IdleEndingExecutor._Node] = {}
+
+        def follow(self, successor: "IdleEndingExecutor._Node") -> "IdleEndingExecutor._Node":
+            """
+            :param successor: the node to follow this one unless another already does
+            :return: the node that follows this one
+            """
+            return self._followed.setdefault("by", successor)
+
+    class _Work(_Node):
+        """
+        A piece of submitted work.
+        """
+
+        def __init__(self, run: Callable[[], Callable[[], None]]) -> None:
+            """
+            :param run: runs the work and returns what hands its outcome to its submitter
+            """
+            super().__init__()
+            self.run = run
+
+    class _End(_Node):
+        """
+        The end of an owner, or the beginning of the list.
+        """
+
+    class _Retirement(_Node):
+        """
+        The end of the list, which nothing follows.
+        """
+
+    def __init__(self, name: str) -> None:
+        """
+        :param name: the name of the owner threads
+        """
+        self._name = name
+        self._last: IdleEndingExecutor._Node = IdleEndingExecutor._End()
+        """a node at or before the end of the list, from which submitters go on to it"""
+        self._owner: threading.Thread | None = None
+        """the owner that runs work now, or ran it last"""
+
+    def run(self, work: Callable[[], T]) -> T:
+        """
+        Runs the work on an owner thread, after every piece submitted before it, in the context variables of the caller.
+
+        :param work: the work to run
+        :return: the value the work returned
+        :raises SerialExecutor.Ended: if the executor was retired before the work was submitted
+        :raises BaseException: whatever the work raised
+        """
+        if threading.current_thread() is self._owner:
+            return work()
+
+        # the piece of work, handing its outcome to the caller
+        future: Future[T] = Future()
+        context = contextvars.copy_context()
+
+        def run() -> Callable[[], None]:
+            try:
+                result = context.run(work)
+            except BaseException as e:
+                return functools.partial(future.set_exception, e)
+            return functools.partial(future.set_result, result)
+
+        submitted = IdleEndingExecutor._Work(run)
+        before = self._append(submitted)
+        if isinstance(before, IdleEndingExecutor._Retirement):
+            raise SerialExecutor.Ended(f"{self._name} has ended, so the work submitted to it is not run")
+        if isinstance(before, IdleEndingExecutor._End):
+            owner = threading.Thread(target=self._serve, args=(submitted,), name=self._name, daemon=True)
+            SerialExecutor._unretired.add(owner)
+            owner.start()
+        return future.result()
+
+    def retire(self) -> None:
+        """
+        Ends the executor once it has run every piece of work submitted before this call; work submitted after it fails.
+        """
+        self._append(IdleEndingExecutor._Retirement())
+
+    def _append(self, node: "IdleEndingExecutor._Node") -> "IdleEndingExecutor._Node":
+        """
+        Puts a node at the end of the list. Each step past a node follows one that another submitter or an owner put there.
+
+        :param node: the node
+        :return: the node it follows; the list's retirement, which it does not follow, where there is one
+        """
+        before = self._last
+        while not isinstance(before, IdleEndingExecutor._Retirement):
+            after = before.follow(node)
+            if after is node:
+                self._last = node
+                return before
+            before = after
+        return before
+
+    def _serve(self, first: "IdleEndingExecutor._Work") -> None:
+        """
+        Runs a piece of work and the pieces that follow it, until none does. Each piece's outcome is handed on only once the
+        owner knows whether it ends with it, so that a caller whose work was the last finds no owner left.
+
+        :param first: the work
+        """
+        owner = threading.current_thread()
+        piece = first
+        while True:
+            self._owner = owner
+            hand_on = piece.run()
+            end = IdleEndingExecutor._End()
+            after = piece.follow(end)
+            if not isinstance(after, IdleEndingExecutor._Work):
+                SerialExecutor._unretired.discard(owner)
+                hand_on()
+                return
+            hand_on()
+            piece = after

@@ -104,11 +104,10 @@ def test_a_buffer_still_held_at_its_servers_stop_ends_there_and_its_holders_rele
     language_server = _language_server(tmp_path, notify)
 
     with language_server.open_file("a.py") as buffer:
-        owner = buffer._document.run(threading.current_thread)  # the buffer's private owner, whose end is under test
         language_server.stop()
 
-        owner.join(_BOUND)
-        assert not owner.is_alive()
+        with pytest.raises(SerialExecutor.Ended):
+            buffer.ensure_open_in_ls()
         assert language_server.open_file_buffers == {}
 
     notify.did_close_text_document.assert_not_called()

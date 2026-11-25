@@ -62,7 +62,7 @@ from solidlsp.lsp_protocol_handler.server import (
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.cache import load_cache, save_cache
 from solidlsp.util.pickle_util import SafePickleLoader
-from solidlsp.util.serial_executor import SerialExecutor
+from solidlsp.util.serial_executor import IdleEndingExecutor, SerialExecutor
 
 RawDocumentSymbol = Union[DocumentSymbol, SymbolInformation]
 """
@@ -137,11 +137,11 @@ class LSPFileBuffer:
         """
         self.encoding = encoding
         self._content_hash: str | None = None
-        self._document = SerialExecutor(f"LSP-document:{uri}")
+        self._document = IdleEndingExecutor(f"LSP-document:{uri}")
         """
         the owner of this document's didOpen, of the didChange sent by ensure_open_in_ls and reload_from_disk, of its
         didClose, and of the open-in-LS flag they change, so that they reach the language server in the order in which
-        they were requested, independently of every other document's
+        they were requested, independently of every other document's; a document with nothing to send has no thread
         """
         self._is_open_in_ls = False
         if open_in_ls:
