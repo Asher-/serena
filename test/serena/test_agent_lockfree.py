@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import serena.agent
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold
 from serena.config.serena_config import ProjectConfig, ProjectHolds, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
@@ -42,8 +43,12 @@ _GATE_TIMEOUT = 5.0
 
 
 @pytest.fixture
-def agent() -> Iterator[SerenaAgent]:
-    """:return: an agent whose durable activation store is a double, so no activation or eviction writes to disk"""
+def agent(monkeypatch: pytest.MonkeyPatch) -> Iterator[SerenaAgent]:
+    """
+    :return: an agent whose durable activation store is a double, so no activation or eviction writes to disk, and whose
+        version is one too, so that its construction does not read it from git by several subprocesses
+    """
+    monkeypatch.setattr(serena.agent, "serena_version", lambda: "test")
     a = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
     store = MagicMock(spec=ExplicitProjectRootStore)
     store.get.return_value = None

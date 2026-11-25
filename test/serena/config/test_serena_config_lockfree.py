@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import serena.agent
 from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.ls_manager import LanguageServerManager
@@ -39,6 +40,14 @@ def _new_project_root(directory: Path) -> Path:
     directory.mkdir()
     (directory / "module.py").write_text("x = 1\n")
     return directory.resolve()
+
+
+def _use_new_serena_home(directory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes a new directory, holding a configuration of no projects, Serena's home."""
+    home = directory / "home"
+    home.mkdir()
+    (home / "serena_config.yml").write_text("projects: []\n")
+    monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(home))
 
 
 def _run_at_once(calls: list[Callable[[], object]]) -> tuple[list[object], list[BaseException]]:
@@ -125,40 +134,29 @@ def test_a_lookup_by_a_case_variant_of_the_root_finds_the_project_exactly_when_t
 
 
 def test_saves_made_at_the_same_time_each_reach_the_configuration_file(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = work_dir / "home"
-    home.mkdir()
-    monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(home))
+    _use_new_serena_home(work_dir, monkeypatch)
     configs = [config_closed_with_test(SerenaConfig.from_config_file()) for _ in range(_SAVING_THREADS)]
-    roots = []
-    for i in range(_SAVING_THREADS):
-        root = work_dir / f"saved_{i}"
-        root.mkdir()
-        roots.append(root)
-    all_ready = threading.Barrier(_SAVING_THREADS, timeout=30)
-    errors: list[BaseException] = []
 
-    def register(config: SerenaConfig, root: Path) -> None:
-        all_ready.wait()
-        try:
-            project_config = ProjectConfig.autogenerate(root, config, project_name=root.name, languages=[])
-            config.add_registered_project(RegisteredProject(project_root=str(root), project_config=project_config))
-        except BaseException as e:
-            errors.append(e)
+    # the roots' project configurations, written ahead of the saves
+    roots = [work_dir / f"saved_{i}" for i in range(_SAVING_THREADS)]
+    for root in roots:
+        project_file = Path(configs[0].get_project_yml_location(str(root)))
+        project_file.parent.mkdir(parents=True)
+        project_file.write_text(f"project_name: {root.name}\nlanguages: []\n")
 
-    threads = [threading.Thread(target=register, args=(config, root)) for config, root in zip(configs, roots, strict=True)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
+    def register(config: SerenaConfig, root: Path) -> Callable[[], object]:
+        project_config = ProjectConfig(project_name=root.name, language_servers=[])
+        project = RegisteredProject(project_root=str(root), project_config=project_config)
+        return lambda: config.add_registered_project(project)
+
+    _, errors = _run_at_once([register(config, root) for config, root in zip(configs, roots, strict=True)])
 
     assert errors == []
     assert set(config_closed_with_test(SerenaConfig.from_config_file()).project_paths) == {str(root.resolve()) for root in roots}
 
 
 def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = work_dir / "home"
-    home.mkdir()
-    monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(home))
+    _use_new_serena_home(work_dir, monkeypatch)
     config = config_closed_with_test(SerenaConfig.from_config_file())
     root = _new_project_root(work_dir / "fresh")
 
@@ -175,6 +173,8 @@ def test_activations_of_one_new_path_made_at_the_same_time_both_succeed_with_one
     work_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(_ManagerFactory().build))
+    # the agent's version, which is read from git by several subprocesses
+    monkeypatch.setattr(serena.agent, "serena_version", lambda: "test")
     agent = SerenaAgent(
         serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
     )
