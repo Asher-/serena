@@ -28,13 +28,29 @@ from solidlsp.ls_process import (
 )
 from solidlsp.util import supervise
 
+_made: list[StdioLanguageServer] = []
+"""the servers the running test made, each stopped as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _stop_servers() -> Iterator[None]:
+    yield
+    while _made:
+        server = _made.pop()
+        # a stand-in process is no process to signal, and a real one its fixture has ended already: the stop ends the
+        # server's owner, which every stop does whatever the process
+        server._process = None
+        server.stop()
+
 
 def _server() -> StdioLanguageServer:
-    return StdioLanguageServer(
+    server = StdioLanguageServer(
         process_launch_info=MagicMock(),
         ls_id=LanguageServerId.PYTHON,
         determine_log_level=lambda _line: logging.INFO,
     )
+    _made.append(server)
+    return server
 
 
 def _server_with_failing_stdin(exc: Exception | None) -> StdioLanguageServer:

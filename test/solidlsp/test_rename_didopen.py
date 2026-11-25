@@ -37,11 +37,15 @@ def test_request_rename_symbol_edit_opens_file_before_rename(tmp_path) -> None:
     language_server.language_id = "typescript"
     language_server.server = server
 
-    result = language_server.request_rename_symbol_edit(
-        relative_file_path="index.ts",
-        line=0,
-        column=0,
-        new_name="y",
-    )
+    try:
+        result = language_server.request_rename_symbol_edit(
+            relative_file_path="index.ts",
+            line=0,
+            column=0,
+            new_name="y",
+        )
+    finally:
+        # the owner the test gave the language server ends with the test
+        language_server._open_files.retire()
     assert result is None
     assert events == ["didOpen", "rename", "didClose"]

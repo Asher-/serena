@@ -6,6 +6,7 @@ import json
 import logging
 import socket
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -36,12 +37,24 @@ def _language_server(root: Path, notify: MagicMock) -> SolidLanguageServer:
     return _language_server_over(root, server)
 
 
+_open_files_owners: list[SerialExecutor] = []
+"""the open-files owners the running test's language servers were given, each retired as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _retire_open_files_owners() -> Iterator[None]:
+    yield
+    while _open_files_owners:
+        _open_files_owners.pop().retire()
+
+
 def _language_server_over(root: Path, server: object) -> SolidLanguageServer:
     language_server = object.__new__(_DummyLanguageServer)
     language_server.repository_root_path = str(root)
     language_server.server_started = True
     language_server.open_file_buffers = {}
     language_server._open_files = SerialExecutor("test-open-files")
+    _open_files_owners.append(language_server._open_files)
     language_server._encoding = "utf-8"
     language_server.language_id = "python"
     language_server.server = server
@@ -208,7 +221,10 @@ def test_concurrent_holders_of_documents_leave_each_document_opened_and_closed_i
         (tmp_path / document).write_text("x = 1\n", encoding="utf-8")
     peer = _RecordingPeer()
     server = TCPLanguageServer(
-        TCPConnectionInfo(port=peer.port, connection_timeout=_BOUND), LanguageServerId.PYTHON, lambda _line: logging.INFO, request_timeout=_BOUND
+        TCPConnectionInfo(port=peer.port, connection_timeout=_BOUND),
+        LanguageServerId.PYTHON,
+        lambda _line: logging.INFO,
+        request_timeout=_BOUND,
     )
     server.start()
     try:

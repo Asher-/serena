@@ -279,11 +279,13 @@ def _left(root: Path, call_id: str, kind: str, command: str) -> supervise.Popen:
 
 
 def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_skips_what_it_cannot_take_up(
-    root: Path, tmp_path: Path
+    root: Path, tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
     go = tmp_path / "go"
     wait = f'while [ ! -e "{go}" ]; do sleep 0.01; done'
     journal = CallJournal()
+    # the journal's owners end with the test
+    request.addfinalizer(journal.close)
     journal.receive("answered", "a_tool", {})
     journal.receive("failing", "a_tool", {})
     journal.receive("removed", "a_tool", {})
