@@ -88,6 +88,8 @@ def typescript_serena_agent() -> Iterator[SerenaAgent]:
         yield agent
     finally:
         agent.on_shutdown(timeout=5)
+        # the fixture made the configuration, so its registry, which the agent leaves to whoever made it, closes with it
+        agent.serena_config.projects.close()
 
 
 @pytest.mark.typescript
@@ -137,6 +139,8 @@ def go_serena_agent() -> Iterator[SerenaAgent]:
         yield agent
     finally:
         agent.on_shutdown(timeout=5)
+        # the fixture made the configuration, so its registry, which the agent leaves to whoever made it, closes with it
+        agent.serena_config.projects.close()
 
 
 @pytest.mark.go
@@ -270,6 +274,8 @@ def swift_serena_agent() -> Iterator[SerenaAgent]:
         yield agent
     finally:
         agent.on_shutdown(timeout=5)
+        # the fixture made the configuration, so its registry, which the agent leaves to whoever made it, closes with it
+        agent.serena_config.projects.close()
 
 
 @pytest.mark.swift
