@@ -218,7 +218,8 @@ class _Owner:
         """
         for call_id, ending in self.open.items():
             if not ending.done():
-                ending.set_result(CallResult(f"Error: this instance of serena ended before call {call_id} was answered", True))
+                text = f"Error: this instance of serena ended before call {call_id} was answered; the outcome of its work is not known"
+                ending.set_result(CallResult(text, True))
         self._executor.retire()
 
 

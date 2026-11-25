@@ -239,20 +239,19 @@ def test_an_instance_is_refused_the_journal_while_another_live_instance_holds_it
     _journal().close()
 
 
-def test_resume_of_a_call_another_live_instance_received_waits_for_its_answer() -> None:
+def test_resume_of_a_call_an_instance_left_unanswered_at_its_close_is_answered_with_the_restart_which_stands() -> None:
+    # decision://serena/lock_removal/call_journal_close_premises, (2)
     holder = _Holder("release")
     try:
         journal = _journal()
-        resume = _Resume(journal, "held")
-        resume.start()
-        _await_wait(resume)
-
+        answer = journal.resume("held")
         holder.go_on()
-        resume.join()
     finally:
         holder.kill()
 
-    assert resume.answers == [CallResult("done")]
+    assert answer.is_error
+    assert "serena restarted" in answer.text
+    assert journal.resume("held") == answer
 
 
 class _Listener:

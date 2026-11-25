@@ -409,7 +409,9 @@ class LanguageServerInterface(ABC):
         def not_sent(failure: Exception) -> None:
             # the owner ended with the server's stop: the request fails at once rather than awaiting a response
             if self._pending_requests.pop(request_id, None) is not None:
-                request.on_error(LanguageServerTerminatedException(f"Language server stopped before {method} was sent: {failure}", self.ls_id))
+                request.on_error(
+                    LanguageServerTerminatedException(f"Language server stopped before {method} was sent: {failure}", self.ls_id)
+                )
 
         def send() -> None:
             if self._owner_ended:

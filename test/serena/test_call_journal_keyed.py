@@ -121,7 +121,8 @@ def test_a_call_outstanding_at_the_close_is_answered_with_the_end_of_the_instanc
 
     for resume in (waiting, _Resume(journal, "late")):
         assert resume.answered().is_error
-        assert "late" in resume.answered().text
+        assert "ended before call late was answered" in resume.answered().text
+        assert "not known" in resume.answered().text
     for owner in owners:
         owner.join(_BOUND)
         assert not owner.is_alive(), "an owner outlived the close"
