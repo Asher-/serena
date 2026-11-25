@@ -31,7 +31,6 @@ from sensai.util.string import ToStringMixin, dict_string, list_string
 
 import serena.util.shell  # noqa: F401 -- registers the continuation of a shell command's record
 from interprompt.jinja_template import JinjaTemplate
-from serena import __version__ as serena_package_version
 from serena import serena_version
 from serena.analytics import RegisteredTokenCountEstimator, ToolUsageStats
 from serena.config.context_mode import SerenaAgentContext, SerenaAgentMode
@@ -1011,6 +1010,7 @@ class SerenaAgent:
         self._dashboard_manager: DashboardManager | None = None
         self._project_prompt_status = ProjectPromptProvisionStatus()
         self._session_registry = SessionRegistry()
+        self.version = serena_version()
         self._config_changed_callbacks: list[Callable[[], None]] = []
         self._repl: SerenaRepl | None = None
         self._prompt_params: SerenaAgent.PromptParams | None = None
@@ -1083,7 +1083,7 @@ class SerenaAgent:
 
         # log fundamental information
         log.info(
-            f"Starting Serena server (version={serena_package_version}, process id={os.getpid()}, parent process id={os.getppid()}; "
+            f"Starting Serena server (version={self.version}, process id={os.getpid()}, parent process id={os.getppid()}; "
             f"language backend={self.serena_config.language_backend.name}); Python version={platform.python_version()}, platform={platform.platform()}"
         )
         log.info("Configuration file: %s", self.serena_config.config_file_path)
@@ -2277,13 +2277,6 @@ class SerenaAgent:
         self._post_release_decision(evicted_project, session_id)
         self._end_session_owner(session_id)
         log.debug(f"Evicted pipe session state for session_id={session_id}")
-
-    @property
-    def version(self) -> str:
-        """
-        :return: the version of Serena, including git status if available; read on first use and cached per process
-        """
-        return serena_version()
 
     def get_active_project(self) -> Project | None:
         """
