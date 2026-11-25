@@ -3329,11 +3329,12 @@ class SerenaAgent:
             self._drop_cursor_manager(session_key, cursor_manager)
         if self._legacy_cursor_manager is not None:
             self._drop_cursor_manager(None, self._legacy_cursor_manager)
-        # the shutdown waits on every close begun, and reports the failures once it has waited on all of them
+        # the shutdown waits on every close begun until it has ended, so it never returns with a close in flight, and
+        # reports the failures once it has waited on all of them (decision://serena/lock_removal/cursor_manager_close_is_awaitable)
         failures: list[BaseException] = []
         for close in list(self._cursor_manager_closes.values()):
             try:
-                close.result(timeout=timeout)
+                close.result()
             except BaseException as failure:
                 failures.append(failure)
         for failure in failures:
