@@ -199,8 +199,9 @@ class ClaimFile:
     def await_holder(self, outcome: "ClaimFile.Outcome") -> Ended | None:
         """
         Waits, on a kernel event, until the process that held the claim when :meth:`claim` returned the given outcome has
-        released it or ended. Where that process was taking the claim over and another one took it instead, waits for that
-        one likewise. A holder whose signal is not there has already released the claim or ended.
+        released it or ended. Where that process was taking the claim over and another one took it at that takeover, so
+        that the awaited one never held it, waits for that one likewise. A holder whose signal is not there has already
+        released the claim or ended.
 
         :param outcome: an outcome of :meth:`claim` that did not take the claim
         :return: the holding that ended, for the next :meth:`claim` to count as ended although its process, unreaped,
@@ -213,10 +214,16 @@ class ClaimFile:
             return None
         self._await_signal(outcome.holder_tag)
 
-        # the process that took the claim instead of the one awaited, which was overtaken
-        if outcome.taking_over:
+        # the process that took the claim instead of the one awaited, which was overtaken; a claim held at any later
+        # generation may follow a holding of the awaited one
+        if outcome.taking_over and outcome.holder_generation is not None:
             holding = self._takeover().holding()
-            if holding is not None and not holding.released and holding.owner.tag != outcome.holder_tag:
+            if (
+                holding is not None
+                and not holding.released
+                and holding.generation == outcome.holder_generation + 1
+                and holding.owner.tag != outcome.holder_tag
+            ):
                 self._await_signal(holding.owner.tag)
 
         return None if outcome.holder_generation is None else Ended(outcome.holder_tag, outcome.holder_generation)

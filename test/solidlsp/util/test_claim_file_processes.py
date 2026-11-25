@@ -9,6 +9,7 @@ import pytest
 
 from solidlsp.util import claim_file
 from solidlsp.util.claim_file import ClaimFile
+from solidlsp.util.file_takeover import FileTakeover
 
 
 def test_a_claim_held_by_a_live_process_is_refused_naming_it_and_taken_over_once_it_ends(tmp_path: Path) -> None:
@@ -70,10 +71,20 @@ def test_a_signalled_claim_whose_holder_was_killed_and_not_reaped_is_taken_after
         os.close(took_read)
 
 
-def test_the_wait_for_a_claimer_that_was_overtaken_is_for_the_process_that_took_the_claim_instead(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("generation", "taking_over", "follows"),
+    [(0, True, True), (1, True, False), (0, False, False)],
+    ids=["overtaken", "held-and-ended-before-a-later-claim", "a-holder"],
+)
+def test_a_wait_is_for_another_process_only_where_the_awaited_one_was_overtaken_and_never_held_the_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, generation: int, taking_over: bool, follows: bool
 ) -> None:
+    """
+    The awaited claimer, named at generation 0, has ended; the process that holds the claim now took it over at the given
+    generation, the next one only if nothing was held in between.
+    """
     path = tmp_path / "resource.claim"
+    path.write_text(f"{generation} released\n1 0.0")
     took_read, took_write = os.pipe()
     waiting_read, waiting_write = os.pipe()
     pid = os.fork()
@@ -94,11 +105,37 @@ def test_the_wait_for_a_claimer_that_was_overtaken_is_for_the_process_that_took_
     try:
         assert os.read(took_read, 1) == b"1"
         monkeypatch.setattr(claim_file, "select", SimpleNamespace(select=wait))
-        overtaken = ClaimFile.Outcome(took=False, holder_tag="1-0.0", holder_generation=0, taking_over=True)
+        awaited = ClaimFile.Outcome(took=False, holder_tag="1-0.0", holder_generation=0, taking_over=taking_over)
 
-        ClaimFile(path, signalled=True).await_holder(overtaken)
+        ClaimFile(path, signalled=True).await_holder(awaited)
 
-        assert len(waits) == 1
+        assert len(waits) == (1 if follows else 0)
     finally:
         os.write(waiting_write, b"w")
         os.waitpid(pid, 0)
+
+
+def test_a_claimers_signal_is_open_before_its_claim_is_made(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "resource.claim"
+    open_when_taking: list[bool] = []
+    take = FileTakeover.take
+
+    def observe(takeover: FileTakeover, *args: object) -> object:
+        """Reads the claimer's signal as any other claimer does: a read finds no end while the signal is open for writing."""
+        (signal_path,) = tmp_path.glob("*.held")
+        descriptor = os.open(signal_path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            open_when_taking.append(os.read(descriptor, 1) != b"")
+        except BlockingIOError:
+            open_when_taking.append(True)
+        finally:
+            os.close(descriptor)
+        return take(takeover, *args)
+
+    monkeypatch.setattr(FileTakeover, "take", observe)
+    claim = ClaimFile(path, signalled=True)
+
+    assert claim.try_claim()
+
+    claim.release()
+    assert open_when_taking == [True]
