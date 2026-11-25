@@ -2,6 +2,7 @@
 
 import logging
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -16,10 +17,27 @@ from solidlsp.settings import SolidLSPSettings
 pytestmark = pytest.mark.dart
 
 
+_made: list[DartLanguageServer | LanguageServerInterface] = []
+"""the servers and fake interfaces the running test made, each stopped as the test ends"""
+
+
+@pytest.fixture(autouse=True)
+def _stop_servers() -> Iterator[None]:
+    yield
+    while _made:
+        _made.pop().stop()
+
+
 class _FakeLanguageServerInterface(LanguageServerInterface):
     def __init__(self) -> None:
         super().__init__(LanguageServerId.DART, lambda _line: logging.INFO)
+        _made.append(self)
         self._running = False
+
+    def stop(self, timeout: float = 5.0) -> None:
+        # a stop ends the owner whatever the state, as a real server's stop does
+        super().stop(timeout)
+        self._end_owner()
 
     def is_running(self) -> bool:
         return self._running
@@ -70,6 +88,7 @@ def test_analyzer_status_notification_is_handled_after_startup(
             str(tmp_path),
             settings,
         )
+        _made.append(server)
         server.start()
 
     with caplog.at_level(logging.WARNING):
@@ -118,6 +137,7 @@ def test_start_waits_for_analysis_readiness_signal(
             str(tmp_path),
             settings,
         )
+        _made.append(server)
 
         start_thread = threading.Thread(target=server.start)
         start_thread.start()
@@ -168,6 +188,7 @@ def test_start_proceeds_after_readiness_timeout_if_no_signal_arrives(
             str(tmp_path),
             settings,
         )
+        _made.append(server)
 
         start_thread = threading.Thread(target=server.start)
         with caplog.at_level(logging.WARNING):
