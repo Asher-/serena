@@ -1,6 +1,7 @@
 """
 The cursor surface reaches upstream's modules only through the names it imports, and the structural package reaches the
-serena and solidlsp packages only within itself and through the supervised starts (task://upstream_merge.15).
+serena and solidlsp packages only within itself, through the supervised starts (task://upstream_merge.15) and through
+the utilities of owner threads and descriptor exhaustion (decision://serena/lock_removal/structural_boundary_util_modules).
 """
 
 import ast
@@ -15,7 +16,12 @@ from serena.agent import SerenaAgent
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _CURSOR_MODULES = [_SRC / "serena" / "cursor.py", _SRC / "serena" / "tools" / "cursor_tools.py"]
 _STRUCTURAL = _SRC / "solidlsp" / "structural"
-_STRUCTURAL_SUPERVISION_MODULES = {"solidlsp.util.supervise", "solidlsp.ls_survival"}
+_STRUCTURAL_ADMITTED_MODULES = {
+    "solidlsp.util.supervise",
+    "solidlsp.ls_survival",
+    "solidlsp.util.descriptor_exhaustion",
+    "solidlsp.util.serial_executor",
+}
 
 
 def _is_source_module(name: str) -> bool:
@@ -60,14 +66,14 @@ def test_a_cursor_module_imports_no_configuration_or_dashboard_module(path: Path
 
 
 @pytest.mark.parametrize("path", sorted(_STRUCTURAL.rglob("*.py")), ids=lambda p: p.relative_to(_STRUCTURAL).as_posix())
-def test_a_structural_module_imports_only_structural_and_supervision_modules(path: Path) -> None:
+def test_a_structural_module_imports_only_structural_supervision_and_admitted_utility_modules(path: Path) -> None:
     reached = sorted(
         m
         for m in _imported_modules(path)
         if m.split(".")[0] in ("serena", "solidlsp")
         and m != "solidlsp.structural"
         and not m.startswith("solidlsp.structural.")
-        and m not in _STRUCTURAL_SUPERVISION_MODULES
+        and m not in _STRUCTURAL_ADMITTED_MODULES
     )
     assert reached == [], f"{path.relative_to(_SRC)} imports {reached}"
 
