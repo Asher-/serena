@@ -374,7 +374,7 @@ class _GatedOwners(dict):
 
 def _connect(agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """A new session of the key ``s`` binds a project and sets its modes."""
-    monkeypatch.setattr(agent, "_derive_active_modes", lambda *_: MagicMock(get_mode_names=lambda: []))
+    monkeypatch.setattr(agent, "_derive_active_modes", lambda *_: MagicMock(get_mode_names=list))
     monkeypatch.setattr(agent, "_derive_active_tools", lambda *_: MagicMock(tool_names=[]))
 
     def bind() -> None:
