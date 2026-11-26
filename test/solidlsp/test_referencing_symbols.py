@@ -79,7 +79,11 @@ def test_referencing_symbols_with_same_name_as_target_listed_after_its_declarati
     }
     language_server = _ScriptedLanguageServer(tmp_path, references, document_symbols)
 
-    refs = language_server.request_referencing_symbols("target.py", 0, 4, include_imports=False)
+    try:
+        refs = language_server.request_referencing_symbols("target.py", 0, 4, include_imports=False)
+    finally:
+        # the server's open-files registry ends with the test
+        language_server.stop()
 
     callers = {(ref.symbol["location"]["relativePath"], ref.symbol["name"]) for ref in refs}
     assert callers == {("first.py", "run"), ("second.py", "run")}, f"Expected both same-named callers, got {callers}"

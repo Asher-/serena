@@ -229,6 +229,8 @@ def test_a_server_adopted_after_it_went_quiet_starts_without_the_signal_it_gave_
         server = cast(StdioLanguageServer, ls.server)
         assert server.adopted and server.process is not None and server.process.pid == pid
     finally:
+        # the adopted server's instance ends with the test, its owners with it
+        ls.stop()
         for record in supervise.records():
             record.stop()
 
