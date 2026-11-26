@@ -16,6 +16,7 @@ from serena.config.serena_config import (
     ProjectGoneError,
     ProjectRegistry,
     RegisteredProject,
+    RegistrationOwnership,
     SerenaConfig,
     UnelectedRegistrationError,
     await_config_file_changes,
@@ -271,15 +272,15 @@ class _OwnerThatEndsFirst:
     A registration's owner whose first work finds that the project was removed, and registered anew, meanwhile.
     """
 
-    def __init__(self, reloaded: _ReloadedProject, owner: SerialExecutor) -> None:
+    def __init__(self, reloaded: _ReloadedProject, ownership: RegistrationOwnership) -> None:
         self._reloaded = reloaded
-        self._owner = owner
+        self._ownership = ownership
 
     def run(self, work: Callable[[], object]) -> object:
-        self._reloaded.registered._owner = self._owner
+        self._reloaded.registered._ownership = self._ownership
         self._reloaded.registry.unregister(self._reloaded.registered)
         self._reloaded.registry.register(self._reloaded.registered)
-        return self._owner.run(work)
+        return self._ownership.owner.run(work)
 
 
 def test_a_replacement_whose_owner_ended_as_its_project_was_registered_anew_runs_on_the_fresh_owner(
@@ -287,10 +288,11 @@ def test_a_replacement_whose_owner_ended_as_its_project_was_registered_anew_runs
 ) -> None:
     reloaded.registry.register(reloaded.registered)
     reloaded.rename("second")
-    owner = reloaded.registered.owner
-    assert owner is not None
+    ownership = reloaded.registered.ownership
+    assert ownership is not None
+    owner = ownership.owner
     # no public operation ends between the reading of the owner and its use, so the owner read is a double
-    reloaded.registered._owner = _OwnerThatEndsFirst(reloaded, owner)  # type: ignore[assignment]
+    reloaded.registered._ownership = RegistrationOwnership(_OwnerThatEndsFirst(reloaded, ownership), ownership.holds)  # type: ignore[arg-type]
 
     assert reloaded.registered.reload_if_changed(reloaded.config)
 

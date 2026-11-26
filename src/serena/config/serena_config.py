@@ -963,6 +963,21 @@ class ProjectHolds:
         return not self._counts
 
 
+@dataclass(frozen=True)
+class RegistrationOwnership:
+    """
+    The owner of one registration of a project together with the holds on its instances, set together and never changed
+    (decision://serena/lock_removal/reregistration_fresh_owner_and_holds): a registration anew after a removal has a new
+    pair, while each holder of the removed one keeps the pair it took and releases on it, so the removed pair's owner
+    ends at its last release.
+    """
+
+    owner: SerialExecutor
+    """the owner thread of the registration, on which its holds change"""
+    holds: ProjectHolds
+    """the holds on the instances of the registration"""
+
+
 class RegisteredProject(ToStringMixin):
     def __init__(
         self,
@@ -986,10 +1001,9 @@ class RegisteredProject(ToStringMixin):
         self._registered_project_yml_state: tuple | None = None
         # the registries holding this project, which index it by name
         self._registries: list["ProjectRegistry"] = []
-        self._owner: SerialExecutor | None = None
-        """the owner of this registration, started once the project is elected at its root; None before"""
-        self.holds = ProjectHolds()
-        """the holds on the instances of this registration, changed on its owner"""
+        self._ownership: RegistrationOwnership | None = None
+        """the owner of this registration with the holds on its instances, set once the project is elected at its root and
+        replaced as a whole by a registration anew after a removal; None before"""
         if project_instance is not None:
             # an instance built before its registration belongs to it from now on
             project_instance.attach_registration(self)
@@ -1003,52 +1017,114 @@ class RegisteredProject(ToStringMixin):
         :return: the owner thread of this registration, which applies the changes of its root's registration one at a time,
             so that no root waits on another's; None for a project never registered
         """
-        return self._owner
+        ownership = self._ownership
+        return ownership.owner if ownership is not None else None
+
+    @property
+    def ownership(self) -> RegistrationOwnership | None:
+        """
+        :return: the owner of this registration together with the holds on its instances, which a holder takes and releases
+            on; None for a project never registered
+        """
+        return self._ownership
+
+    @property
+    def holds(self) -> ProjectHolds | None:
+        """
+        :return: the holds on the instances of this registration, changed on its owner; None for a project never registered
+        """
+        ownership = self._ownership
+        return ownership.holds if ownership is not None else None
 
     class _OwnerElection:
         """
-        The owner a registration has for its publication by a registry, with what the registration had before.
+        The owner and holds a registration has for its publication by a registry, with the pair it had before.
         """
 
-        def __init__(self, project: "RegisteredProject", owner: SerialExecutor, previous: "SerialExecutor | None", holds: ProjectHolds):
+        def __init__(self, project: "RegisteredProject", ownership: RegistrationOwnership, previous: RegistrationOwnership | None):
             """
             :param project: the registration
-            :param owner: its owner
-            :param previous: the owner it had before, None for a project never registered
-            :param holds: the holds it had before
+            :param ownership: its owner and holds
+            :param previous: the owner and holds it had before, None for a project never registered
             """
             self._project = project
-            self.owner = owner
+            self._ownership = ownership
             self._previous = previous
-            self._holds = holds
+
+        @property
+        def owner(self) -> SerialExecutor:
+            """
+            :return: the registration's owner
+            """
+            return self._ownership.owner
 
         def withdraw(self) -> None:
             """
-            Gives the registration back what it had before, as its publication lost to another's; an owner made for the
+            Gives the registration back the pair it had before, as its publication lost to another's; an owner made for the
             publication, which has run no work, never starts.
             """
-            if self.owner is not self._previous:
-                self._project._owner = self._previous
-                self._project.holds = self._holds
-                self.owner.retire()
+            if self._ownership is not self._previous:
+                self._project._ownership = self._previous
+                self._ownership.owner.retire()
 
     def _elect_owner(self) -> "RegisteredProject._OwnerElection":
         """
-        Gives this registration an owner, unless it has one, whose thread starts with its first work. Called by a registry
-        before it publishes the project.
+        Gives this registration an owner and holds, unless it has them, whose thread starts with its first work. Called by a
+        registry before it publishes the project.
 
         :return: the election, to be withdrawn if the publication loses to another's
         """
-        previous, holds = self._owner, self.holds
-        owner = previous
-        if owner is None or (holds.removed and holds.is_empty()):
-            # registered for the first time, or anew after a removal whose owner ended with it: a fresh owner and, anew,
-            # fresh holds (ruling A of decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises)
-            if owner is not None:
-                self.holds = ProjectHolds()
-            owner = SerialExecutor(f"Registration[{self.project_name}]", starts_on_first_work=True)
-            self._owner = owner
-        return RegisteredProject._OwnerElection(self, owner, previous, holds)
+        previous = self._ownership
+        ownership = previous
+        if previous is None or previous.holds.removed:
+            # registered for the first time, or anew after a removal, held or not: a fresh owner with fresh holds, while the
+            # holders of the removed pair keep it (ruling A of decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises,
+            # decision://serena/lock_removal/reregistration_fresh_owner_and_holds)
+            if previous is not None:
+                self._leave_held_instances(previous)
+            ownership = RegistrationOwnership(
+                SerialExecutor(f"Registration[{self.project_name}]", starts_on_first_work=True), ProjectHolds()
+            )
+            self._ownership = ownership
+        return RegisteredProject._OwnerElection(self, ownership, previous)
+
+    def _leave_held_instances(self, removed: RegistrationOwnership) -> None:
+        """
+        Leaves the instances that holders of this registration's removed pair still hold to that pair, and puts in effect a
+        slot of the same configuration whose instance, built on demand, replaces them, so that no instance is held under two
+        pairs and the new instance starts its language servers only after the held one has stopped its own
+        (decision://serena/lock_removal/reregistration_held_replaces_slot). Applied on the removed pair's owner, so that its
+        last release either comes first, leaving nothing held, or finds its instances kept under the pair it releases on.
+
+        :param removed: the removed pair
+        """
+
+        def leave(slot: _ProjectInstanceSlot) -> bool | None:
+            if removed.holds.is_empty():
+                return None
+            if self._slot is not slot or not slot.claim_for_replacement():
+                return False
+            try:
+                held = slot.instance if slot.instance is not None else slot.replaced
+                for instance in (slot.instance, slot.replaced):
+                    if instance is not None:
+                        instance.keep_ownership(removed)
+                self._slot = _ProjectInstanceSlot(slot.project_config, replaced=held)
+            finally:
+                slot.settle_superseded()
+            return True
+
+        while True:
+            # the slot is replaced once a build from it has ended, its instance becoming the replaced one
+            slot = self._slot
+            slot.await_settled()
+            try:
+                left = removed.owner.run(lambda slot=slot: leave(slot))
+            except SerialExecutor.Ended:
+                # the removed pair's last release ended its owner: nothing holds an instance under it
+                return
+            if left is not False:
+                return
 
     @property
     def project_config(self) -> "ProjectConfig":
@@ -1226,13 +1302,13 @@ class RegisteredProject(ToStringMixin):
             return True
 
         # an owner that has ended means that the project is gone, unless the project was registered anew meanwhile
-        owner = self._owner
+        owner = self.owner
         if owner is None:
             raise UnelectedRegistrationError(f"The project {self.project_root} is registered in no Serena configuration")
         try:
             return owner.run(replace)
         except SerialExecutor.Ended as ended:
-            fresh_owner = self._owner
+            fresh_owner = self.owner
             if fresh_owner is None or fresh_owner is owner:
                 raise self._gone() from ended
         try:
@@ -1378,8 +1454,8 @@ class ProjectRegistry(Sequence[RegisteredProject]):
             The removal from the last registry the project belongs to ends its registration's owner once nothing holds it.
         :return: whether the project was registered
         """
-        owner = project.owner
-        if owner is None:
+        ownership = project.ownership
+        if ownership is None:
             return False
 
         def unregister() -> bool:
@@ -1389,13 +1465,13 @@ class ProjectRegistry(Sequence[RegisteredProject]):
             if unregistered and not project._registries:
                 # the removal from its last registry is the registration's last operation once nothing holds it; with
                 # holders, the last unhold releases the project and ends the owner (see SerenaAgent._unhold)
-                project.holds.removed = True
-                if project.holds.is_empty():
-                    owner.retire()
+                ownership.holds.removed = True
+                if ownership.holds.is_empty():
+                    ownership.owner.retire()
             return unregistered
 
         try:
-            return owner.run(unregister)
+            return ownership.owner.run(unregister)
         except SerialExecutor.Ended:
             # its removal ended the owner, so the project is registered nowhere
             return False
@@ -1407,20 +1483,20 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         registration's owner ends at its removal's own event. A closed registration takes no new hold.
         """
         for project in list(self._by_root.values()):
-            owner = project.owner
-            if owner is None:
+            ownership = project.ownership
+            if ownership is None:
                 continue
 
-            def end(project: RegisteredProject = project, owner: SerialExecutor = owner) -> None:
-                holds = project.holds
+            def end(ownership: RegistrationOwnership = ownership) -> None:
+                holds = ownership.holds
                 if holds.removed:
                     return
                 holds.closed = True
                 if holds.is_empty():
-                    owner.retire()
+                    ownership.owner.retire()
 
             try:
-                owner.run(end)
+                ownership.owner.run(end)
             except SerialExecutor.Ended:
                 # its removal ended it
                 continue

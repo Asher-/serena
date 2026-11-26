@@ -716,6 +716,67 @@ class TestARemovalIsTheRegistrationsLastOperation:
         with pytest.raises(RuntimeError, match="removed from Serena's configuration"):
             agent._hold(held)
 
+    def test_a_project_registered_anew_while_its_removed_registration_is_held_takes_a_new_hold(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        root = _write_project(tmp_path / "R")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root)
+        managers.await_managers(root, 1)
+        held = sessions.held(_SESSION_1)
+        assert held is not None
+        registered = agent.serena_config.get_registered_project(held.project_name)
+        assert registered is not None
+
+        agent.serena_config.remove_registered_project(registered)
+        agent.serena_config.add_registered_project(registered)
+        sessions.activate(_SESSION_2, root)
+
+        arrived = sessions.held(_SESSION_2)
+        assert arrived is not None, "a project registered anew was not activated for a new session"
+        assert arrived is not held, "a session arriving after the registration anew got the instance the removed one holds"
+        assert sessions.held(_SESSION_1) is held, "the registration anew moved the session holding the removed one"
+
+    def test_the_holders_of_a_removed_registration_and_of_its_new_one_each_end_their_own_owner(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        root_r, root_p = _write_project(tmp_path / "R"), _write_project(tmp_path / "P")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root_r)
+        (removed_manager,) = managers.await_managers(root_r, 1)
+        held = sessions.held(_SESSION_1)
+        assert held is not None
+        registered = agent.serena_config.get_registered_project(held.project_name)
+        assert registered is not None
+        removed_owner = held.holders_owner.run(threading.current_thread)
+
+        # a session arrives after the registration anew while the removed registration's holder stays
+        agent.serena_config.remove_registered_project(registered)
+        agent.serena_config.add_registered_project(registered)
+        sessions.activate(_SESSION_2, root_r)
+        arrived = sessions.held(_SESSION_2)
+        assert arrived is not None
+        new_owner = arrived.holders_owner.run(threading.current_thread)
+        assert not removed_manager.stopped.is_set(), "the servers of an instance still held stopped at the registration anew"
+
+        # the removed registration's last holder leaves: its servers stop, its owner ends, and the new instance's start
+        sessions.activate(_SESSION_1, root_p)
+        assert removed_manager.stopped.wait(_GATE_TIMEOUT), "the held instance's servers did not stop at its last release"
+        removed_owner.join(_GATE_TIMEOUT)
+        assert not removed_owner.is_alive(), "the owner of a removed registration outlived its last holder"
+        new_manager = managers.await_managers(root_r, 2)[1]
+        assert not new_manager.overlapped, "the new instance's servers started before the held instance's had stopped"
+        assert new_owner.is_alive(), "the last holder of a removed registration ended the owner of its new one"
+        assert not new_manager.stopped.is_set(), "the servers of the new registration's held instance were stopped"
+
+        # the new registration's last holder leaves after its removal
+        agent.serena_config.remove_registered_project(registered)
+        sessions.activate(_SESSION_2, root_p)
+
+        assert new_manager.stopped.wait(_GATE_TIMEOUT), "the new instance was not released once its last holder left"
+        new_owner.join(_GATE_TIMEOUT)
+        assert not new_owner.is_alive(), "the owner of a registration removed anew outlived its last holder"
+
 
 class TestARegistrationHasOneOwnerOfItsHolders:
     """decision://serena/lock_removal/residue_rulings_207_208, the owners of a project's holders"""

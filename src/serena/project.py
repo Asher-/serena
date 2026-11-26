@@ -17,6 +17,7 @@ from serena.config.serena_config import (
     ProjectConfigAutoGenerationMode,
     ProjectHolds,
     RegisteredProject,
+    RegistrationOwnership,
     SerenaConfig,
 )
 from serena.language_backend import LanguageBackend
@@ -132,6 +133,9 @@ class Project(ToStringMixin):
         # then this instance creates no language server manager, so that two instances of one root never both run
         # language servers over its tree (pg://serena/session/project/instance/uniqueness)
         self._replaced_project = replaced_project
+        # the owner and holds of the registration this instance's holders took, kept once its registration was registered
+        # anew while it was held (see keep_ownership); None while the instance follows its registration's pair
+        self._kept_ownership: RegistrationOwnership | None = None
         # set once this instance's language servers have been stopped for want of any holder (see
         # mark_language_servers_stopped), cleared when it creates a language server manager
         self._language_servers_stopped = threading.Event()
@@ -1021,10 +1025,7 @@ class Project(ToStringMixin):
             waits on no session's owner.
         :raises UnregisteredProjectInstanceError: for an instance of no registration, which nothing may hold
         """
-        owner = self._registration.owner if self._registration is not None else None
-        if owner is None:
-            raise UnregisteredProjectInstanceError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
-        return owner
+        return self.ownership.owner
 
     def attach_registration(self, registration: "RegisteredProject") -> None:
         """
@@ -1043,9 +1044,32 @@ class Project(ToStringMixin):
             :attr:`holders_owner`
         :raises UnregisteredProjectInstanceError: for an instance of no registration, which nothing may hold
         """
-        if self._registration is None:
+        return self.ownership.holds
+
+    @property
+    def ownership(self) -> "RegistrationOwnership":
+        """
+        :return: the owner of this project's registration together with the holds on its instances, which every holder of
+            this instance takes and releases on: the registration's pair, or, for an instance its registration left held as
+            it was registered anew, the pair kept then (see :meth:`keep_ownership`)
+        :raises UnregisteredProjectInstanceError: for an instance of no registration, which nothing may hold
+        """
+        ownership = self._kept_ownership
+        if ownership is None and self._registration is not None:
+            ownership = self._registration.ownership
+        if ownership is None:
             raise UnregisteredProjectInstanceError(f"Project instance {self.project_root} belongs to no registration; nothing may hold it")
-        return self._registration.holds
+        return ownership
+
+    def keep_ownership(self, ownership: "RegistrationOwnership") -> None:
+        """
+        Binds this instance for good to the owner and holds of its removed registration, which its holders took, as the
+        registration is registered anew with a new pair and a new instance; so no instance is held under two pairs
+        (decision://serena/lock_removal/reregistration_held_replaces_slot). Applied on that pair's owner.
+
+        :param ownership: the removed registration's owner and holds
+        """
+        self._kept_ownership = ownership
 
     def get_language_server_manager_status(self) -> str:
         """

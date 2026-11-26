@@ -175,7 +175,9 @@ def test_a_manager_for_an_instance_of_no_registration_is_refused(
 ) -> None:
     unregistered = MagicMock(spec=Project)
     type(unregistered).holders_owner = property(Project.holders_owner.fget)  # type: ignore[attr-defined]
+    type(unregistered).ownership = property(Project.ownership.fget)  # type: ignore[attr-defined]
     unregistered._registration = None
+    unregistered._kept_ownership = None
     unregistered.project_root = str(tmp_path)
 
     def construct() -> None:
