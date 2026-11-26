@@ -17,12 +17,13 @@ import psutil
 import pytest
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
-from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig
+from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.cursor import StructuralCursorState
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import registered_with_test
 
 _GATE_TIMEOUT = 10.0
 """the seconds a test waits on a bridge process's exit before failing; a bound on a hang, never the ordering under test"""
@@ -48,9 +49,7 @@ def go_project(agent: SerenaAgent, tmp_path: Path) -> Project:
     project_config = ProjectConfig(
         project_name="go_bridge_test", language_servers=[LanguageServerId.GO], language_backend=BuiltinLanguageBackend.LSP.get_instance()
     )
-    project = Project(project_root=str(tmp_path), project_config=project_config, serena_config=agent.serena_config)
-    # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
-    ProjectRegistry().register(RegisteredProject.from_project_instance(project))
+    project = registered_with_test(Project(project_root=str(tmp_path), project_config=project_config, serena_config=agent.serena_config))
     project.language_server_manager = MagicMock(spec=LanguageServerManager)
     return project
 

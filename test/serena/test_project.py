@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -526,7 +527,7 @@ class TestMergeLsSpecificSettings:
         monkeypatch.setattr(
             project_module.LanguageServerManager,
             "from_languages",
-            classmethod(lambda cls, *args, **kwargs: object()),
+            classmethod(lambda cls, *args, **kwargs: MagicMock(spec=project_module.LanguageServerManager)),
         )
         serena_config = SerenaConfig(
             gui_log_window=False,
@@ -545,8 +546,11 @@ class TestMergeLsSpecificSettings:
             serena_config=serena_config,
         )
 
-        with caplog.at_level(logging.WARNING, logger="serena.project"):
-            project.create_language_server_manager()
+        try:
+            with caplog.at_level(logging.WARNING, logger="serena.project"):
+                project.create_language_server_manager()
+        finally:
+            project.shutdown()
 
         assert "cpp" in caplog.text
         assert "ls_extra_args" in caplog.text
