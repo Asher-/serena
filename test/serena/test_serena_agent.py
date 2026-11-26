@@ -1431,7 +1431,10 @@ class TestSerenaAgent:
         )
         monkeypatch.setattr(tiktoken, "encoding_for_model", lambda _: encoding)
         agent = SerenaAgent(serena_config=serena_config)
+        # the statistics the agent built are closed as they are replaced, since the agent closes only those it holds
+        replaced_stats = agent._tool_usage_stats
         agent._tool_usage_stats = ToolUsageStats(RegisteredTokenCountEstimator.TIKTOKEN_GPT4O)
+        replaced_stats.close()
 
         class LiteralTokenTool(Tool, ToolMarkerDoesNotRequireActiveProject):
             def apply(self, text: str) -> str:

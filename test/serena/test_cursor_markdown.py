@@ -57,6 +57,8 @@ def markdown_serena_agent() -> Iterator[SerenaAgent]:
         yield agent
     finally:
         agent.on_shutdown(timeout=5)
+        # the agent leaves the registry to whoever made the configuration
+        config.projects.close()
 
 
 # ===========================================================================

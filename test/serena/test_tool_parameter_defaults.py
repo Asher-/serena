@@ -28,17 +28,21 @@ def test_no_tool_schema_requires_a_defaulted_parameter(python_serena_agent: Sere
 def test_cursor_grep_call_omitting_defaulted_parameters_is_answered(python_serena_agent: SerenaAgent) -> None:
     root = python_serena_agent.get_active_project_or_raise().project_root
 
-    # the session's project, bound through the published activate_project
-    activation = SerenaMCPFactory.make_mcp_tool(python_serena_agent.get_tool(ActivateProjectTool))
-    asyncio.run(activation.run({"project": root}, context=_make_mcp_ctx(forwarded_header=_CLIENT_SESSION)))
+    try:
+        # the session's project, bound through the published activate_project
+        activation = SerenaMCPFactory.make_mcp_tool(python_serena_agent.get_tool(ActivateProjectTool))
+        asyncio.run(activation.run({"project": root}, context=_make_mcp_ctx(forwarded_header=_CLIENT_SESSION)))
 
-    # a call omitting paths_include_glob, paths_exclude_glob, max_matches and max_answer_chars
-    grep = SerenaMCPFactory.make_mcp_tool(python_serena_agent.get_tool(CursorGrepTool))
-    answer = asyncio.run(
-        grep.run(
-            {"substring_pattern": "def ", "because": "test fixture: exercising the tool behaviour"},
-            context=_make_mcp_ctx(forwarded_header=_CLIENT_SESSION),
+        # a call omitting paths_include_glob, paths_exclude_glob, max_matches and max_answer_chars
+        grep = SerenaMCPFactory.make_mcp_tool(python_serena_agent.get_tool(CursorGrepTool))
+        answer = asyncio.run(
+            grep.run(
+                {"substring_pattern": "def ", "because": "test fixture: exercising the tool behaviour"},
+                context=_make_mcp_ctx(forwarded_header=_CLIENT_SESSION),
+            )
         )
-    )
+    finally:
+        # the session opened here ends with the test, not with the module's agent
+        python_serena_agent.evict_forwarded_session(_CLIENT_SESSION)
 
     assert "match(es)" in answer, f"a cursor_grep call omitting its defaulted parameters answered {answer!r}"
