@@ -271,6 +271,8 @@ def test_a_bridge_whose_fifo_is_gone_is_replaced_and_one_deaf_to_its_terminate_s
     assert left.poll() is None
     left.kill()
     left.wait()
+    # the first bridge, whose process the test took, ends its owner
+    first.close()
     assert list(BridgeStates(command).kind_directory().rglob("*.json")) == []
     assert BridgeState is not None
 

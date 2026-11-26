@@ -43,6 +43,7 @@ from serena.tools.cursor_tools import CursorReplaceRangeTool
 from serena.util.file_lifecycle import EntryKind, FilesystemLifecycle, content_version
 from serena.util.staleness import read_file_version
 from solidlsp.structural.registry import default_structural_backend_registry
+from test.serena.ends import end_with_test
 
 # --------------------------------------------------------------------------- #
 # Harness (mirrors test_cursor_plaintext / test_cursor_windowing verbatim so the
@@ -51,11 +52,13 @@ from solidlsp.structural.registry import default_structural_backend_registry
 
 
 def _manager(tmp_path: Path) -> CursorManager:
-    """A CursorManager over ``tmp_path`` with a stub project (default 13-backend registry)."""
+    """A CursorManager over ``tmp_path`` with a stub project (default 13-backend registry), closed as the test ends."""
     project = MagicMock()
     project.project_root = str(tmp_path)
     project.read_file = MagicMock(side_effect=lambda p: Path(tmp_path / p).read_text(encoding="utf-8"))
-    return CursorManager(project)
+    manager = CursorManager(project)
+    end_with_test(manager.close)
+    return manager
 
 
 def _force_lsp_miss():
