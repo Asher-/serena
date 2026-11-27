@@ -6,6 +6,7 @@ is kept whatever another process saves meanwhile, and the user's configuration f
 
 import hashlib
 import os
+import select
 import signal
 import stat
 import subprocess
@@ -366,44 +367,49 @@ def test_a_load_refuses_a_file_it_cannot_read_and_leaves_it_as_it_was(home: Path
     assert path.read_text() == "projects: [unterminated\n"
 
 
-_COLD_START = """
-import hashlib, sys
-import serena.agent  # the package imports without a cycle only from its entry point
-from serena.config.serena_config import SerenaConfig
-print("imported", flush=True)
-sys.stdin.read()
-sys.stdout.write(hashlib.sha256(SerenaConfig.from_config_file().auth_secret.encode()).hexdigest())
-"""
-"""
-a process that reports its imports done, starts Serena once its stdin closes and writes the SHA-256 of the secret it
-got, never the secret
-"""
-
-
 def _in_home(home: Path) -> dict[str, str]:
     """:return: the environment of a process whose Serena home is the given one"""
     return {**os.environ, "SERENA_HOME": str(home)}
 
 
-def test_two_processes_starting_in_a_home_without_a_secret_get_one_secret(home: Path) -> None:
-    # both processes import first, then start together once their stdin closes
-    starts = [
-        subprocess.Popen([sys.executable, "-c", _COLD_START], env=_in_home(home), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        for _ in range(2)
-    ]
-    for start in starts:
-        assert start.stdout is not None
-        assert start.stdout.readline() == b"imported\n"
-    for start in starts:
-        assert start.stdin is not None
-        start.stdin.close()
-    digests = []
-    for start in starts:
-        assert start.stdout is not None
-        digests.append(start.stdout.read().decode())
-        start.stdout.close()
+def _cold_start(gate: tuple[int, int]) -> tuple[int, int]:
+    """
+    Forks a process that starts Serena once the gate's write end is closed everywhere and writes the SHA-256 of the
+    secret it got, never the secret. Forked from this process, it has Serena imported and its home set already.
 
-    assert [start.wait(timeout=60) for start in starts] == [0, 0]
+    :param gate: the read and the write end of the pipe whose closing starts the process
+    :return: the process's id and the read end of its report
+    """
+    report, reported = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.close(report)
+            os.close(gate[1])
+            os.read(gate[0], 1)
+            secret = SerenaConfig.from_config_file().auth_secret
+            os.write(reported, hashlib.sha256(secret.encode()).hexdigest().encode())
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(reported)
+    return pid, report
+
+
+def test_two_processes_starting_in_a_home_without_a_secret_get_one_secret(home: Path) -> None:
+    # both processes are forked first, then start together as the gate closes
+    gate = os.pipe()
+    starts = [_cold_start(gate) for _ in range(2)]
+    for end in gate:
+        os.close(end)
+    digests = []
+    for pid, report in starts:
+        with os.fdopen(report, "rb") as answer:
+            assert select.select([answer], [], [], 60)[0], "a process did not report"
+            digests.append(answer.read().decode())
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+
     saved = config_records.SavedSettings(home).merged_into({})[config_records.SavedSetting.AUTH_SECRET.value]
     assert digests == [hashlib.sha256(saved.encode()).hexdigest()] * 2
 
