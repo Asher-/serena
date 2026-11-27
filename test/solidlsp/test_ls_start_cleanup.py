@@ -26,7 +26,7 @@ def _make_server(is_running: bool) -> _RaisingLanguageServer:
     server.server = MagicMock()
     server.server.is_running.return_value = is_running
     server._raw_document_symbols_store = MagicMock()
-    server._solidlsp_settings = MagicMock(document_symbols_cache_max_entries=1)
+    server._solidlsp_settings = MagicMock(document_symbols_cache_max_entries=1, document_symbols_cache_max_symbols=1)
     return server
 
 
