@@ -232,8 +232,8 @@ def _change_project_yml(agent: SerenaAgent, root: Path, **changes: object) -> No
 
 
 @pytest.fixture
-def agent() -> Iterator[SerenaAgent]:
-    """A minimal agent holding no project, its tool-usage recording stubbed out."""
+def agent(managers: _ManagerFactory) -> Iterator[SerenaAgent]:
+    """A minimal agent holding no project, its tool-usage recording stubbed out, whose projects build stand-in managers until it has shut down."""
     serena_agent = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
     serena_agent.record_tool_usage = lambda *args, **kwargs: None  # type: ignore[method-assign]
     yield serena_agent
