@@ -347,11 +347,11 @@ class VueLanguageServer(SolidLanguageServer):
 
         Uses the $/progress tracking in TypeScriptLanguageServer: after Vue files are
         opened, tsserver sends "Initializing JS/TS language features…" progress.
-        We wait for all progress tokens to complete, with a timeout fallback.
+        We wait for that progress to begin and then for all progress tokens to complete, with a timeout fallback.
         """
         assert self._ts_server is not None
         timeout = TypeScriptLanguageServer.INDEXING_PROGRESS_TIMEOUT
-        if self._ts_server.wait_for_indexing(timeout=timeout):
+        if self._ts_server._wait_for_indexing_start_or_completion(timeout=timeout):
             log.info("TypeScript server finished indexing Vue files (signaled via $/progress)")
         else:
             log.warning(f"Timeout ({timeout}s) waiting for TypeScript server to finish indexing Vue files, proceeding anyway")
