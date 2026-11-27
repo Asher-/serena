@@ -322,6 +322,84 @@ def test_a_call_whose_claim_names_an_ended_launcher_fails_and_claims_no_more(roo
     assert claims == ["claim"]
 
 
+def test_a_claim_that_raises_closes_the_listener_opened_for_it_and_the_call_fails(
+    roots: list[str], monkeypatch: pytest.MonkeyPatch, _launchers: Path
+) -> None:
+    class _Raising(launcher.ClaimFile):
+        def claim(self) -> launcher.ClaimFile.Outcome:
+            raise OSError("the claim file cannot be written")
+
+    monkeypatch.setattr(launcher, "ClaimFile", _Raising)
+
+    with pytest.raises(LaunchError, match="cannot be written"):
+        PluginServerLaunchers.launch(_Ide("ide"), roots[0])
+
+    assert list(_launchers.glob("*.sock")) == []
+
+
+@pytest.mark.parametrize("holder", ["none", "this process"])
+def test_a_claim_held_by_no_other_process_fails_the_call_as_the_launcher_ending(
+    roots: list[str], monkeypatch: pytest.MonkeyPatch, _launchers: Path, holder: str
+) -> None:
+    class _Unheld(launcher.ClaimFile):
+        def claim(self) -> launcher.ClaimFile.Outcome:
+            return self.Outcome(took=False, holder_tag=None if holder == "none" else launcher.ClaimFile.own_tag())
+
+    monkeypatch.setattr(launcher, "ClaimFile", _Unheld)
+    ide = _Ide("ide")
+
+    with pytest.raises(LaunchError, match="is ending"):
+        PluginServerLaunchers.launch(ide, roots[0])
+
+    assert ide.lines == []
+    assert list(_launchers.glob("*.sock")) == []
+
+
+def test_a_loopback_endpoint_whose_file_cannot_be_written_closes_its_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[socket.socket] = []
+    create_server = socket.create_server
+
+    def kept(*args: object, **kwargs: object) -> socket.socket:
+        created.append(create_server(*args, **kwargs))  # type: ignore[arg-type]
+        return created[-1]
+
+    monkeypatch.setattr(socket, "create_server", kept)
+    endpoint = launcher._LoopbackEndpoint(tmp_path / "no such directory" / "launcher.json")
+
+    with pytest.raises(FileNotFoundError):
+        endpoint.listen()
+
+    (port,) = created
+    assert port.fileno() == -1, "the port was left open"
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="no Unix sockets")
+def test_a_unix_endpoint_whose_socket_cannot_be_bound_closes_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[socket.socket] = []
+
+    class _Kept(socket.socket):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            created.append(self)
+
+    monkeypatch.setattr(socket, "socket", _Kept)
+    # longer than any platform's limit on the path of a Unix socket
+    endpoint = launcher._UnixEndpoint(tmp_path / ("x" * 200 + ".sock"))
+
+    with pytest.raises(OSError):
+        endpoint.listen()
+
+    (listener,) = created
+    assert listener.fileno() == -1, "the socket was left open"
+
+
+def test_a_peer_is_admitted_by_the_directory_alone_where_the_platform_reports_no_credentials(tmp_path: Path) -> None:
+    endpoint = launcher._UnixEndpoint(tmp_path / "unused", platform="sunos5")
+    one, other = socket.socketpair()
+    with one, other:
+        assert endpoint.admits(one, "")
+
+
 def test_a_request_the_launcher_does_not_admit_is_refused(roots: list[str], monkeypatch: pytest.MonkeyPatch, _launchers: Path) -> None:
     ide = _Ide("ide")
     PluginServerLaunchers.launch(ide, roots[0])

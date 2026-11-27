@@ -128,6 +128,14 @@ class _UnixEndpoint(_Endpoint):
     """by platform, the level and the name of the socket option reporting a peer's credentials, their leading fields and the
     position of the user id among these: SO_PEERCRED (struct ucred) and LOCAL_PEERCRED (struct xucred)"""
 
+    def __init__(self, path: Path, platform: str = sys.platform) -> None:
+        """
+        :param path: the socket by which the launcher is found
+        :param platform: the platform, as sys.platform names it, whose socket option reports a peer's credentials
+        """
+        super().__init__(path)
+        self._platform = platform
+
     @override
     def listen(self) -> socket.socket:
         self._path.unlink(missing_ok=True)
@@ -152,7 +160,7 @@ class _UnixEndpoint(_Endpoint):
 
     @override
     def admits(self, connection: socket.socket, token: str) -> bool:
-        option = self._PEER_UID_OPTIONS.get(sys.platform)
+        option = self._PEER_UID_OPTIONS.get(self._platform)
         if option is None:
             # the directory alone keeps other users out
             return True
