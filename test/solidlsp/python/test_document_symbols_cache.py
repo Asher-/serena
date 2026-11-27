@@ -26,7 +26,7 @@ from serena.config.serena_config import SerenaPaths
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.util.file_system import IgnoreSpecs
 from solidlsp import ls_types
-from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer, _PerFileCache
+from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer, _PerFileCache, _Weigher, _WeightBound
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_process import LanguageServerInterface
 from solidlsp.ls_utils import PathUtils
@@ -123,6 +123,7 @@ def _create(
     max_cached_files: int | None = None,
     details: dict[str, object] | None = None,
     store_factory: type[SymbolStore] = SymbolStore,
+    max_cached_symbols: int | None = None,
 ) -> _ScriptedLanguageServer:
     """
     :param root: the project directory
@@ -130,9 +131,14 @@ def _create(
         default
     :param details: the detail of the symbols the language server answers, by the relative path of their file
     :param store_factory: the store the server persists its raw document symbols in
+    :param max_cached_symbols: the number of symbols the server holds in memory, or None for the default
     :return: a language server for the project, not yet started
     """
-    settings_kwargs = {} if max_cached_files is None else {"document_symbols_cache_max_entries": max_cached_files}
+    settings_kwargs: dict[str, int] = {}
+    if max_cached_files is not None:
+        settings_kwargs["document_symbols_cache_max_entries"] = max_cached_files
+    if max_cached_symbols is not None:
+        settings_kwargs["document_symbols_cache_max_symbols"] = max_cached_symbols
     settings = SolidLSPSettings(
         solidlsp_dir=SerenaPaths().serena_user_home_dir,
         project_data_path=os.path.join(root, SERENA_MANAGED_DIR_NAME),
@@ -143,15 +149,16 @@ def _create(
 
 @contextmanager
 def _running(
-    root: Path, max_cached_files: int | None = None, details: dict[str, object] | None = None
+    root: Path, max_cached_files: int | None = None, details: dict[str, object] | None = None, max_cached_symbols: int | None = None
 ) -> Iterator[_ScriptedLanguageServer]:
     """
     :param root: the project directory
     :param max_cached_files: as for :func:`_create`
     :param details: as for :func:`_create`
+    :param max_cached_symbols: as for :func:`_create`
     :return: a started language server for the project, whose symbols are saved and which is stopped on exit
     """
-    server = _create(root, max_cached_files, details)
+    server = _create(root, max_cached_files, details, max_cached_symbols=max_cached_symbols)
     server.start()
     try:
         yield server
@@ -722,3 +729,73 @@ def test_the_store_grows_with_the_number_of_files(tmp_path: Path) -> None:
         sizes.append(_bytes_in(cache_dir))
     # each of the 199 further entries holds at least its symbol's name and ranges
     assert sizes[1] - sizes[0] > 199 * 100
+
+
+class _LengthWeigher(_Weigher[str]):
+    """
+    Weighs a text by its number of characters.
+    """
+
+    def weigh(self, value: str) -> int:
+        return len(value)
+
+
+def _weighed_cache(max_weight: int) -> _PerFileCache[str]:
+    """
+    :param max_weight: the total weight of the values the cache holds at most
+    :return: a cache of texts weighed by their length, holding up to 100 files' texts
+    """
+    return _PerFileCache(100, _WeightBound(_LengthWeigher(), max_weight))
+
+
+def test_a_put_that_takes_a_cache_over_its_weight_lets_go_of_the_values_used_least_recently() -> None:
+    cache = _weighed_cache(10)
+    for name in "abc":
+        cache.put(f"{name}.py", f"hash-{name}", name * 4)
+
+    assert [cache.get(f"{name}.py", f"hash-{name}") for name in "abc"] == [None, "bbbb", "cccc"]
+
+
+def test_a_value_heavier_than_the_whole_cache_is_not_held_and_a_lighter_one_for_its_file_is() -> None:
+    cache = _weighed_cache(10)
+    cache.put("d.py", "hash-d", "d" * 11)
+    assert cache.get("d.py", "hash-d") is None
+
+    cache.put("d.py", "hash-d", "d" * 3)
+    assert cache.get("d.py", "hash-d") == "ddd"
+
+
+def test_a_value_served_since_its_put_is_kept_over_one_not_served_when_the_weight_is_exceeded() -> None:
+    cache = _weighed_cache(10)
+    cache.put("a.py", "hash-a", "aaaa")
+    cache.put("b.py", "hash-b", "bbbb")
+    cache.get("a.py", "hash-a")
+
+    cache.put("c.py", "hash-c", "cccc")
+
+    assert [cache.get(f"{name}.py", f"hash-{name}") for name in "abc"] == ["aaaa", None, "cccc"]
+
+
+def test_a_files_symbols_more_than_the_symbol_budget_are_served_alike_on_every_request_and_built_each_time(tmp_path: Path) -> None:
+    root = _project(tmp_path / "project", 1)
+    with _running(root, max_cached_symbols=1) as server:
+        server.children = [
+            {
+                "name": "inner",
+                "kind": ls_types.SymbolKind.Variable.value,
+                "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                "selectionRange": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+            }
+        ]
+        first = [symbol["name"] for symbol in server.request_document_symbols("module_0.py").iter_symbols()]
+        with _counting(server) as counts:
+            second = [symbol["name"] for symbol in server.request_document_symbols("module_0.py").iter_symbols()]
+
+    assert first == second == ["function_0", "inner"]
+    assert counts["builds"] == 1
+
+
+@pytest.mark.parametrize("setting", ["document_symbols_cache_max_symbols", "document_symbols_json_max_bytes"])
+def test_a_symbol_limit_below_one_is_refused(setting: str, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=setting):
+        SolidLSPSettings(solidlsp_dir=str(tmp_path / "home"), project_data_path=str(tmp_path / "data"), **{setting: 0})  # type: ignore[arg-type]
