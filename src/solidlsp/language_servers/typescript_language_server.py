@@ -628,7 +628,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
     @override
     def _wait_for_additional_workspace_indexing(self) -> None:
         timeout = self._get_indexing_timeout()
-        if self.wait_for_indexing(timeout=timeout):
+        if self._wait_for_indexing_start_or_completion(timeout=timeout, start_grace=self._get_indexing_start_grace()):
             log.info("Additional workspace indexing complete")
         else:
             log.warning(

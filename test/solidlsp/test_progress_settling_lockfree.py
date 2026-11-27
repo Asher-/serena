@@ -101,6 +101,18 @@ class TestTypeScriptReadiness:
 
         assert server._wait_for_indexing_start_or_completion(timeout=_BOUND, start_grace=0.0) is True
 
+    def test_the_wait_for_additional_workspace_indexing_waits_for_the_indexing_it_expected(self) -> None:
+        server = _ts_server()
+        server._signal_expect_indexing()
+
+        waiter = _Waiter(server._wait_for_additional_workspace_indexing)
+
+        assert not waiter.returned.wait(timeout=0.5), "the wait returned before the indexing it expected began"
+        _on_dispatch_thread(lambda: server._on_progress_begin("t"))
+        assert not waiter.returned.wait(timeout=0.5), "the wait returned while the indexing it expected was running"
+        _on_dispatch_thread(lambda: server._on_progress_end("t"))
+        assert waiter.returned.wait(timeout=_BOUND)
+
 
 class TestMetalsReadiness:
     def test_work_announced_and_ended_after_the_expectation_leaves_the_tracker_idle(self) -> None:
