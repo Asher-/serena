@@ -95,6 +95,10 @@ def uvicorn_marks_agent_ending_context(agent: SerenaAgent) -> Iterator[None]:
     ``handle_exit`` before it closes any connection, so the sessions those closes end release their kept processes
     rather than stopping them.
 
+    The MCP SDK constructs ``uvicorn.Server`` itself and accepts no server of ours, so the subclass replaces the module
+    attribute for the duration of the context only, and the original is restored on exit, whether or not it raised. Should
+    the SDK stop constructing ``uvicorn.Server``, the SIGTERM tests of test/serena/test_startup_adoption_live.py fail.
+
     :param agent: the agent the server serves
     """
     original_server = uvicorn.Server
