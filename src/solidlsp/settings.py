@@ -52,8 +52,22 @@ class SolidLSPSettings:
     the file used least recently are let go of first, and are built again from the persisted raw symbols when next
     requested.
     """
+    document_symbols_cache_max_symbols: int = 200_000
+    """
+    The number of high-level document symbols, counted over every file, that a language server holds in memory at
+    most; the symbols of the files used least recently are let go of first, and the symbols of a file that has more
+    on its own are served without being held.
+    """
+    document_symbols_json_max_bytes: int = 5 * 2**20
+    """
+    The size in bytes above which a JSON file's document symbols are not requested from the language server: the file
+    is served no symbols, together with the reason.
+    """
 
     def __post_init__(self) -> None:
+        for name in ("document_symbols_cache_max_symbols", "document_symbols_json_max_bytes"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be at least 1, not {getattr(self, name)}")
         os.makedirs(str(self.solidlsp_dir), exist_ok=True)
         os.makedirs(str(self.ls_resources_dir), exist_ok=True)
 

@@ -452,8 +452,13 @@ class SymbolTreeCopy:
 
 
 class DocumentSymbols:
-    def __init__(self, root_symbols: list[ls_types.UnifiedSymbolInformation]):
+    def __init__(self, root_symbols: list[ls_types.UnifiedSymbolInformation], omitted_reason: str | None = None):
+        """
+        :param root_symbols: the root symbols of the file
+        :param omitted_reason: why the file's symbols were not requested and none are given, or None if they were
+        """
         self.root_symbols = root_symbols
+        self.omitted_reason = omitted_reason
         self._all_symbols: list[ls_types.UnifiedSymbolInformation] | None = None
 
     def slim(self) -> "DocumentSymbols":
@@ -474,7 +479,7 @@ class DocumentSymbols:
                 slim_location.pop("uri", None)
                 symbol["location"] = cast(ls_types.Location, slim_location)
 
-        return DocumentSymbols(self._copy_tree(slim_symbol))
+        return DocumentSymbols(self._copy_tree(slim_symbol), self.omitted_reason)
 
     def bound(self, lines: list[str], absolute_path: str, uri: str) -> "DocumentSymbols":
         """
@@ -494,7 +499,7 @@ class DocumentSymbols:
             if location is not None:
                 symbol["location"] = ls_types.Location(**{**location, "absolutePath": absolute_path, "uri": uri})  # type: ignore[typeddict-item]
 
-        return DocumentSymbols(self._copy_tree(bind_symbol))
+        return DocumentSymbols(self._copy_tree(bind_symbol), self.omitted_reason)
 
     def _copy_tree(self, adapt: Callable[[ls_types.UnifiedSymbolInformation], None]) -> list[ls_types.UnifiedSymbolInformation]:
         """
@@ -649,24 +654,65 @@ class SymbolRangeIndex:
 _Held = TypeVar("_Held")
 
 
+class _Weigher(Generic[_Held], ABC):
+    """
+    Weighs a value a per-file cache holds, in the unit of the cache's maximum weight.
+    """
+
+    @abstractmethod
+    def weigh(self, value: _Held) -> int:
+        """
+        :param value: the value
+        :return: its weight, at least 0
+        """
+
+
+class _SymbolCountWeigher(_Weigher["DocumentSymbols"]):
+    """
+    Weighs document symbols by the number of symbols in their tree, every root symbol and every descendant.
+    """
+
+    def weigh(self, value: "DocumentSymbols") -> int:
+        return sum(1 for _ in value.iter_symbols())
+
+
+class _WeightBound(Generic[_Held]):
+    """
+    The total weight of the values a per-file cache holds at most, and how a value is weighed.
+    """
+
+    def __init__(self, weigher: _Weigher[_Held], max_weight: int) -> None:
+        """
+        :param weigher: weighs each value put
+        :param max_weight: the total weight of the values held at most; at least 1
+        """
+        if max_weight < 1:
+            raise ValueError(f"A per-file cache must hold a weight of at least 1, not {max_weight}")
+        self.weigher = weigher
+        self.max_weight = max_weight
+
+
 class _PerFileCache(Generic[_Held]):
     """
     An in-memory map from the relative path of a file to a value derived from the file's content, holding the values of
-    at most a fixed number of files: putting the value of a file not held lets go of the value used least recently.
-    A value is served only for the content hash it was put for. Each operation is a single atomic step of the
+    at most a fixed number of files and, when it has a weight bound, values of at most a fixed total weight: putting a
+    value lets go of the values used least recently until both hold, and a value heavier than the whole bound is not
+    held. A value is served only for the content hash it was put for. Each operation is a single atomic step of the
     underlying ordered map or tolerates another thread's step in between, so the map takes no lock. A put lets go of
-    values until the map holds no more than its maximum, after it holds the value put, so once every put has returned
-    the map holds no more than its maximum.
+    values until the map is within its bounds, after it holds the value put, so once every put has returned the map is
+    within its bounds.
     """
 
-    def __init__(self, max_entries: int) -> None:
+    def __init__(self, max_entries: int, weight_bound: _WeightBound[_Held] | None = None) -> None:
         """
         :param max_entries: the number of files whose values are held at most; at least 1
+        :param weight_bound: the total weight of the values held at most, or None to bound only the number of files
         """
         if max_entries < 1:
             raise ValueError(f"A per-file cache must hold at least one file's value, not {max_entries}")
         self._max_entries = max_entries
-        self._entries: OrderedDict[str, tuple[str, _Held]] = OrderedDict()
+        self._weight_bound = weight_bound
+        self._entries: OrderedDict[str, tuple[str, _Held, int]] = OrderedDict()
 
     def get(self, relative_path: str, content_hash: str) -> _Held | None:
         """
@@ -685,18 +731,32 @@ class _PerFileCache(Generic[_Held]):
         """
         :param relative_path: the file's relative path
         :param content_hash: the hash of the file content the value derives from
-        :param value: the value
+        :param value: the value; one heavier than the whole weight bound is not held, and nothing is held for the file
         """
-        self._entries[relative_path] = (content_hash, value)
+        weight = 0 if self._weight_bound is None else self._weight_bound.weigher.weigh(value)
+        if self._weight_bound is not None and weight > self._weight_bound.max_weight:
+            self._entries.pop(relative_path, None)
+            return
+        self._entries[relative_path] = (content_hash, value, weight)
         with contextlib.suppress(KeyError):
             self._entries.move_to_end(relative_path)
 
-        # values used least recently, let go of while the map holds more than its maximum
-        while len(self._entries) > self._max_entries:
+        # values used least recently, let go of while the map holds more than its bounds
+        while self._is_over_bounds():
             try:
                 self._entries.popitem(last=False)
             except KeyError:
                 break
+
+    def _is_over_bounds(self) -> bool:
+        """
+        :return: whether the map holds more files than its maximum, or values heavier than its weight bound
+        """
+        if len(self._entries) > self._max_entries:
+            return True
+        if self._weight_bound is None:
+            return False
+        return sum(entry[2] for entry in list(self._entries.values())) > self._weight_bound.max_weight
 
 
 class SolidLanguageServer(ABC):
@@ -910,10 +970,11 @@ class SolidLanguageServer(ABC):
         self._ls_specific_raw_document_symbols_cache_version = cache_version_raw_document_symbols
         self._raw_document_symbols_store = self._open_raw_document_symbols_store(symbol_store_factory)
         # * high-level document symbols and the range indices built on them, held in memory for a bounded number of files
-        max_cached_files = self._solidlsp_settings.document_symbols_cache_max_entries
-        self._document_symbols_cache: _PerFileCache[DocumentSymbols] = _PerFileCache(max_cached_files)
+        self._document_symbols_cache: _PerFileCache[DocumentSymbols] = self._new_document_symbols_cache()
         """maps relative file paths to the slim document symbols of their content"""
-        self._symbol_range_index_cache: _PerFileCache[SymbolRangeIndex] = _PerFileCache(max_cached_files)
+        self._symbol_range_index_cache: _PerFileCache[SymbolRangeIndex] = _PerFileCache(
+            self._solidlsp_settings.document_symbols_cache_max_entries
+        )
         """maps relative file paths to the range index of their content's document symbols"""
 
         self.server_started = False
@@ -2459,7 +2520,13 @@ class SolidLanguageServer(ABC):
         :param file_buffer: an optional file buffer if the file is already opened.
         :return: the collection of symbols in the file, each with a location, children and a parent, which is None for root
             symbols. In :meth:`request_full_symbol_tree`, which also contains file symbols, it is the file symbol instead.
+            For a file whose symbols are not requested, no symbols and the reason.
         """
+        omitted_reason = self._document_symbols_omission(relative_file_path)
+        if omitted_reason is not None:
+            log.info("Serving no document symbols for %s: %s", relative_file_path, omitted_reason)
+            return DocumentSymbols([], omitted_reason)
+
         with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
             content_hash = file_data.content_hash
             held = self._document_symbols_cache.get(relative_file_path, content_hash)
@@ -2472,6 +2539,13 @@ class SolidLanguageServer(ABC):
                     self._document_symbols_cache.put(relative_file_path, content_hash, held)
             absolute_path = os.path.join(self.repository_root_path, relative_file_path)
             return held.bound(file_data.split_lines(), absolute_path, pathlib.Path(absolute_path).as_uri())
+
+    def _document_symbols_omission(self, relative_file_path: str) -> str | None:
+        """
+        :param relative_file_path: the relative path of a file
+        :return: why the file's document symbols are not requested from the language server, or None if they are
+        """
+        return None
 
     def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
         """
@@ -3789,9 +3863,18 @@ class SolidLanguageServer(ABC):
             self._raw_document_symbols_store.close()
         except Exception as e:
             log.error(f"Failed to save the raw document symbols cache to {self.cache_dir}: {e}", exc_info=e)
-        max_cached_files = self._solidlsp_settings.document_symbols_cache_max_entries
-        self._document_symbols_cache = _PerFileCache(max_cached_files)
-        self._symbol_range_index_cache = _PerFileCache(max_cached_files)
+        self._document_symbols_cache = self._new_document_symbols_cache()
+        self._symbol_range_index_cache = _PerFileCache(self._solidlsp_settings.document_symbols_cache_max_entries)
+
+    def _new_document_symbols_cache(self) -> _PerFileCache[DocumentSymbols]:
+        """
+        :return: an empty cache of high-level document symbols, bounded by the configured number of files and number of
+            symbols
+        """
+        return _PerFileCache(
+            self._solidlsp_settings.document_symbols_cache_max_entries,
+            _WeightBound(_SymbolCountWeigher(), self._solidlsp_settings.document_symbols_cache_max_symbols),
+        )
 
     @property
     def language_server(self) -> Self:
