@@ -31,6 +31,7 @@ from serena.agent import _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR, ProjectNotFound
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager
+from serena.lsp.lsp_backend import LSPLanguageBackend
 from serena.project import Project, UnconfiguredLanguageServersError
 from serena.tools.tools_base import Tool
 from solidlsp.ls_config import LanguageServerId
@@ -112,6 +113,14 @@ class _ManagerFactory:
             built = self._condition.wait_for(lambda: len(self._built_for(root)) >= count, timeout=_HANG_GUARD_SECONDS)
             assert built, f"fewer than {count} language-server managers were ever built for {root}"
             return self._built_for(root)[:count]
+
+    def built_for(self, root: Path) -> list[_StandInManager]:
+        """
+        :param root: a project root
+        :return: every manager built for ``root`` so far, in order of construction
+        """
+        with self._condition:
+            return self._built_for(root)
 
     def _built_for(self, root: Path) -> list[_StandInManager]:
         return [m for m in self._managers if m.project_root == str(root)]
@@ -827,3 +836,48 @@ class TestARegistrationHasOneOwnerOfItsHolders:
         registered_again = sessions.held(_SESSION_2)
         assert registered_again is not None
         assert registered_again.holders_owner is not first.holders_owner
+
+
+class TestTheAgentsShutdownStopsWhatItsActivationsStart:
+    """pg://serena/session/project/instance/shutdown"""
+
+    def test_a_start_decided_while_the_project_shuts_down_leaves_every_manager_it_builds_stopped(
+        self, agent: SerenaAgent, managers: _ManagerFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """
+        Session 1 activates R, whose activation is held back before it decides to start R's language servers until R's
+        language backend is shutting down; the start is then decided while R is shut down: once the start has ended and
+        the agent's shutdown has returned, every manager built for R is stopped.
+        """
+        root = _write_project(tmp_path / "R")
+        reached, proceed, decided = threading.Event(), threading.Event(), threading.Event()
+        starts: list[threading.Event] = []
+        wait_for_replaced_project = Project.wait_for_replaced_project
+        decide = agent._start_language_backend_if_held
+
+        def held_wait(project: Project) -> None:
+            reached.set()
+            proceed.wait(_HANG_GUARD_SECONDS)
+            wait_for_replaced_project(project)
+
+        def observed_decision(project: Project, initialised: threading.Event) -> None:
+            starts.append(initialised)
+            decide(project, initialised)
+            decided.set()
+
+        def decide_while_shutting_down(backend: LSPLanguageBackend, project: Project, timeout: float) -> None:
+            proceed.set()
+            assert decided.wait(_HANG_GUARD_SECONDS), "the activation never decided on the start of R's language servers"
+
+        monkeypatch.setattr(Project, "wait_for_replaced_project", held_wait)
+        monkeypatch.setattr(agent, "_start_language_backend_if_held", observed_decision)
+        monkeypatch.setattr(LSPLanguageBackend, "shutdown_active_project", decide_while_shutting_down)
+        _Sessions(agent).activate(_SESSION_1, root)
+        assert reached.wait(_HANG_GUARD_SECONDS), "the activation of R never got to its start of R's language servers"
+
+        agent.on_shutdown(timeout=1)
+
+        (initialised,) = starts
+        assert initialised.wait(_HANG_GUARD_SECONDS), "the start of R's language servers never ended"
+        running = [m for m in managers.built_for(root) if not m.stopped.is_set()]
+        assert not running, "a manager of R whose start was decided during R's shutdown was left running"

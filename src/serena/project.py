@@ -1195,11 +1195,19 @@ class Project(ToStringMixin):
 
         :param timeout: the timeout, in seconds
         """
-        # clean up internal resources
-        if self.language_server_manager is not None:
-            self.language_server_manager.close(save_cache=True, timeout=timeout)
-            self.language_server_manager = None
         # trigger additional backend-specific shutdown
         self.language_backend.shutdown_active_project(self, timeout=timeout)
-        # the owner of the language server manager work ends with the instance, after the work submitted before
-        self._language_server_manager_work.retire()
+
+        # the owner of the language server manager work ends, and the manager closes, as one piece of work on that owner:
+        # a creation submitted before it has put its manager in place, which this piece closes, and work submitted after it
+        # is refused
+        def close_and_retire() -> None:
+            self._language_server_manager_work.retire()
+            if self.language_server_manager is not None:
+                self.language_server_manager.close(save_cache=True, timeout=timeout)
+                self.language_server_manager = None
+
+        try:
+            self.serialize_language_server_manager_work(close_and_retire)
+        except SerialExecutor.Ended:
+            pass
