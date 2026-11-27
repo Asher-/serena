@@ -3,11 +3,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, cast
 
 import pytest
@@ -816,7 +818,7 @@ _KOTLIN_SKIP_MARKS = [
 
 
 @pytest.fixture
-def serena_config():
+def serena_config(tmp_path: Path):
     config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
 
     # Create test projects for all supported languages
@@ -844,6 +846,10 @@ def serena_config():
     ]:
         repo_path = get_repo_path(language)
         if repo_path.exists():
+            if language == LanguageServerId.PYTHON_TY:
+                # one registration per root (decision://serena/lock_removal/python_ty_own_root): the ty project, which
+                # shares the Python test repo, is registered at a copy of it made for this test
+                repo_path = Path(shutil.copytree(repo_path, tmp_path / "python_ty" / repo_path.name))
             project_name = f"test_repo_{language}"
             project = Project(
                 project_root=str(repo_path),
