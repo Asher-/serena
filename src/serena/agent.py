@@ -855,18 +855,37 @@ class _ShutdownOnDescriptorExhaustion(DescriptorExhaustion.Responder):
 
 class _AgentDashboardServingListener(DashboardServingListener):
     """
-    The agent's dashboard serving listener: once the dashboard serves, it starts the agent's dashboard manager and
-    posts the dashboard URL to the GUI log viewer, if any; a failed bind is logged.
+    The agent's dashboard serving listener, which holds the outcome of the dashboard's bind: once the dashboard is
+    bound, it starts the agent's dashboard manager and holds the dashboard URL; a failure is logged and held.
     """
 
     def __init__(self, agent: "SerenaAgent") -> None:
         self._agent = agent
+        self._ended = threading.Event()
+        self._url: str | None = None
+        self._error: Exception | None = None
 
     def on_serving(self, port: int) -> None:
-        self._agent.start_dashboard_manager(port)
+        self._url = self._agent.start_dashboard_manager(port)
+        self._ended.set()
 
     def on_failed(self, error: Exception) -> None:
         log.error("Serena web dashboard could not be started: %s", error)
+        self._error = error
+        self._ended.set()
+
+    def wait_for_url(self) -> str:
+        """
+        Waits for the dashboard's bind to end.
+
+        :return: the URL of the dashboard
+        :raises Exception: the error that prevented the dashboard from serving
+        """
+        self._ended.wait()
+        if self._error is not None:
+            raise self._error
+        assert self._url is not None
+        return self._url
 
 
 class SerenaAgent:
@@ -1118,9 +1137,10 @@ class SerenaAgent:
         self._config_active_tools = self._derive_active_tools(self._config_active_modes, None)
 
         # create the dashboard backend (if enabled), which will register callback.
-        dashboard_api: SerenaDashboardAPI | None = None
+        self._dashboard_api: SerenaDashboardAPI | None = None
+        self._dashboard_serving: _AgentDashboardServingListener | None = None
         if self.serena_config.web_dashboard:
-            dashboard_api = SerenaDashboardAPI(
+            self._dashboard_api = SerenaDashboardAPI(
                 get_memory_log_handler(),
                 tool_names,
                 agent=self,
@@ -1128,6 +1148,7 @@ class SerenaAgent:
                 host=self.serena_config.web_dashboard_listen_address,
                 trusted_hosts=self.serena_config.web_dashboard_trusted_hosts,
             )
+            self._dashboard_serving = _AgentDashboardServingListener(self)
 
         # propagate the initial config/state to listeners, particularly to the dashboard API.
         # Note: The only ongoing task can be the LS initialisation, which does not change the config
@@ -1138,8 +1159,8 @@ class SerenaAgent:
         # start the dashboard backend thread and the dashboard frontend manager (if enabled).
         # This should be the last thing to happen in the initialization since the dashboard
         # may access various parts of the agent
-        if dashboard_api:
-            dashboard_api.run_in_thread(_AgentDashboardServingListener(self))
+        if self._dashboard_api is not None and self._dashboard_serving is not None:
+            self._dashboard_api.run_in_thread(self._dashboard_serving)
 
         DescriptorExhaustion.install(self._descriptor_exhaustion_responder)
 
@@ -1429,23 +1450,28 @@ class SerenaAgent:
         log.debug(f"Recording tool usage for tool '{tool_name}'")
         self._tool_usage_stats.record_tool_usage(tool_name, input_str, output_str)
 
-    def start_dashboard_manager(self, port: int) -> None:
+    def start_dashboard_manager(self, port: int) -> str:
         """
         Starts the dashboard frontend manager for the dashboard serving on the port and posts the dashboard URL to the
         GUI log viewer, if any, which applies it on its own thread.
 
         :param port: the port the dashboard serves on
+        :return: the URL of the dashboard
         """
-        self._dashboard_manager = DashboardManager(
+        manager = DashboardManager(
             port,
             self.serena_config.web_dashboard_listen_address,
             self.serena_config.is_dashboard_opened_on_launch(),
             self._active_project,
             mode_str=self.serena_config.web_dashboard_interface,
         )
-        log.info("Serena web dashboard started at %s", self._dashboard_manager.url)
+        self._dashboard_manager = manager
+        # a project activated while the manager was being built updated no manager, so the active project is read again
+        manager.update_active_project(self._active_project)
+        log.info("Serena web dashboard started at %s", manager.url)
         if self._gui_log_viewer is not None:
-            self._gui_log_viewer.post_dashboard_url(self._dashboard_manager.url)
+            self._gui_log_viewer.post_dashboard_url(manager.url)
+        return manager.url
 
     def get_dashboard_url(self) -> str | None:
         """
@@ -1454,6 +1480,18 @@ class SerenaAgent:
         if self._dashboard_manager is None:
             return None
         return self._dashboard_manager.url
+
+    def wait_for_dashboard_url(self) -> str | None:
+        """
+        Waits for the web dashboard's bind to end, which it does once a port is bound and the dashboard manager is
+        started, or once every port has failed to bind.
+
+        :return: the URL of the web dashboard; None if the agent has no web dashboard
+        :raises Exception: the error that prevented the dashboard from serving
+        """
+        if self._dashboard_serving is None:
+            return None
+        return self._dashboard_serving.wait_for_url()
 
     def adopt_processes(self, calls: supervise.Calls) -> list[threading.Thread]:
         """
@@ -2599,7 +2637,7 @@ class SerenaAgent:
                     self._language_backend.init_active_project(self)
 
         # initialise the project's language backend in the background; readiness is signalled on the project's
-        # :attr:`Project._lsm_ready_event`, which only tool-call read paths
+        # :attr:`Project._lsm_readiness`, which only tool-call read paths
         # (:meth:`Project.get_language_server_manager_or_raise`) wait on. The signal lives on the project rather than on a
         # per-agent task handle so concurrent activations in other sessions cannot overwrite it. With a session in scope,
         # this activation runs inside a task of the session's own queue, and that task's read path waits for the signal
@@ -2851,6 +2889,17 @@ class SerenaAgent:
             except RuntimeError:
                 pass
 
+    def _stop_dashboard(self) -> None:
+        """
+        Stops the web dashboard, if any: first its server, which lets a bind in flight end, then its frontend manager,
+        which that bind may have started.
+        """
+        if self._dashboard_api is not None:
+            self._dashboard_api.shutdown()
+        if self._dashboard_manager is not None:
+            self._dashboard_manager.shutdown()
+            self._dashboard_manager = None
+
     def on_shutdown(self, timeout: float = 2.0) -> None:
         """
         Shutdown handler of the agent, freeing resources and stopping background tasks.
@@ -2866,9 +2915,7 @@ class SerenaAgent:
             log.info("Stopping the GUI log window ...")
             self._gui_log_viewer.stop()
             self._gui_log_viewer = None
-        if self._dashboard_manager:
-            self._dashboard_manager.shutdown()
-            self._dashboard_manager = None
+        self._stop_dashboard()
         # collect every project instance held in any slot, deduplicated by project root
         projects: list[Project] = []
         seen_roots: set[str] = set()

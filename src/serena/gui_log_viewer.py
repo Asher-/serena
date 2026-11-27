@@ -9,7 +9,7 @@ import traceback
 from collections.abc import Callable
 from enum import Enum, auto
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 from serena import constants
 from serena.util.logging import MemoryLogHandler
@@ -31,6 +31,15 @@ class GuiLogViewer:
     The log viewer supports coloring based on log levels (DEBUG, INFO, WARNING, ERROR).
     It can also highlight tool names in boldface when they appear in log messages.
     """
+
+    # colors for the different log levels
+    log_colors: ClassVar[dict[LogLevel, str]] = {
+        LogLevel.DEBUG: "#808080",  # Gray
+        LogLevel.INFO: "#000000",  # Black
+        LogLevel.WARNING: "#FF8C00",  # Dark Orange
+        LogLevel.ERROR: "#FF0000",  # Red
+        LogLevel.DEFAULT: "#000000",  # Black
+    }
 
     def __init__(
         self,
@@ -61,15 +70,6 @@ class GuiLogViewer:
         self.menubar: tk.Menu | None = None
         self.tool_names = []  # List to store tool names for highlighting
         self.shutdown_handler = shutdown_handler
-
-        # Define colors for different log levels
-        self.log_colors = {
-            LogLevel.DEBUG: "#808080",  # Gray
-            LogLevel.INFO: "#000000",  # Black
-            LogLevel.WARNING: "#FF8C00",  # Dark Orange
-            LogLevel.ERROR: "#FF0000",  # Red
-            LogLevel.DEFAULT: "#000000",  # Black
-        }
 
         if memory_log_handler is not None:
             for msg in memory_log_handler.get_log_messages().messages:
@@ -105,10 +105,10 @@ class GuiLogViewer:
 
     def post_dashboard_url(self, url: str) -> None:
         """
-        Hands the dashboard URL to the viewer from any thread.
-        The viewer's own thread adds the dashboard menu for it.
+        Hands the dashboard URL to the viewer from any thread; the viewer's own thread applies it through
+        :meth:`set_dashboard_url` on its next queue-processing tick.
 
-        :param url: the URL at which the dashboard is served
+        :param url: the URL of the dashboard
         """
         self._dashboard_url_queue.put(url)
 
@@ -156,13 +156,18 @@ class GuiLogViewer:
         else:
             return LogLevel.DEFAULT
 
+    def _process_tick(self) -> None:
+        """
+        One tick of the viewer's queue processing on its own thread: applies the dashboard URLs posted since the last
+        tick, then processes the queued log messages, which schedules the next tick.
+        """
+        while not self._dashboard_url_queue.empty():
+            self.set_dashboard_url(self._dashboard_url_queue.get_nowait())
+        self._process_queue()
+
     def _process_queue(self):
         """Process messages from the queue and update the text widget."""
         try:
-            # dashboard URLs posted from other threads
-            while not self._dashboard_url_queue.empty():
-                self.set_dashboard_url(self._dashboard_url_queue.get_nowait())
-
             while not self.message_queue.empty():
                 message = self.message_queue.get_nowait()
 
@@ -232,12 +237,12 @@ class GuiLogViewer:
 
             # Schedule to check the queue again
             if self.running:
-                self.root.after(100, self._process_queue)
+                self.root.after(100, self._process_tick)
 
         except Exception as e:
             print(f"Error processing message queue: {e}", file=sys.stderr)
             if self.running:
-                self.root.after(100, self._process_queue)
+                self.root.after(100, self._process_tick)
 
     def run_gui(self):
         """Run the GUI"""
@@ -306,7 +311,7 @@ class GuiLogViewer:
             self.text_widget.tag_configure("TOOL_NAME", background="#ffff00")
 
             # Set up the queue processing
-            self.root.after(100, self._process_queue)
+            self.root.after(100, self._process_tick)
 
             # Handle window close event depending on mode
             if self.mode == "dashboard":

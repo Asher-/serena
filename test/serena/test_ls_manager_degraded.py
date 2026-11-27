@@ -8,21 +8,25 @@ an unavailable language receive a typed :class:`LanguageUnavailableError`.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
+import socket
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import SerenaAgent
+from serena.agent import DashboardManager, SerenaAgent
 from serena.config.serena_config import (
     ProjectConfig,
     RegisteredProject,
@@ -633,15 +637,7 @@ class TestLanguageServerStatus:
             language_backend=BuiltinLanguageBackend.LSP.get_instance(),
         )
         config.tool_timeout = 5
-        project = Project(
-            project_root=self._PYTHON_REPO,
-            project_config=ProjectConfig(
-                project_name="status_test",
-                language_servers=[LanguageServerId.PYTHON],
-                language_backend=BuiltinLanguageBackend.LSP.get_instance(),
-            ),
-            serena_config=config,
-        )
+        project = self._project([LanguageServerId.PYTHON], config)
         config.projects = [RegisteredProject.from_project_instance(project)]
         agent = SerenaAgent(project=None, serena_config=config)
         yield _InactiveAgent(agent=agent, project=project)
@@ -755,13 +751,19 @@ class TestLanguageServerStatus:
 
         assert payload == {"configured": [], "active": [], "unavailable": {}}
 
-    def _project(self, languages: list[LanguageServerId]) -> Project:
-        config = SerenaConfig(
-            gui_log_window=False,
-            web_dashboard=False,
-            log_level=logging.ERROR,
-            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
-        )
+    def _project(self, languages: list[LanguageServerId], config: SerenaConfig | None = None) -> Project:
+        """
+        :param languages: the language servers of the project
+        :param config: the Serena configuration of the project; None for one with no GUI log window and no dashboard
+        :return: a project named ``status_test`` over the Python test repository
+        """
+        if config is None:
+            config = SerenaConfig(
+                gui_log_window=False,
+                web_dashboard=False,
+                log_level=logging.ERROR,
+                language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+            )
         return Project(
             project_root=self._PYTHON_REPO,
             project_config=ProjectConfig(
@@ -799,12 +801,35 @@ class TestLanguageServerStatus:
         assert {language: str(cause) for language, cause in unavailable.items()} == {LanguageServerId.SCALA: "metals crashed"}
 
 
-class TestAgentDashboard:
+class _HeldDashboardManager(DashboardManager):
     """
-    The web dashboard a real agent starts on construction, as observed through the agent's dashboard URL and its log.
+    A dashboard manager whose construction sets :attr:`constructing` and is then held until :attr:`release` is set.
+    Each built manager is listed in :attr:`built` and records the names of the active projects pushed to it.
     """
 
-    _DEADLINE_SECONDS = 5.0
+    constructing: ClassVar[threading.Event] = threading.Event()
+    release: ClassVar[threading.Event] = threading.Event()
+    built: ClassVar[list["_HeldDashboardManager"]] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.pushed_project_names: list[str | None] = []
+        type(self).constructing.set()
+        type(self).release.wait()
+        super().__init__(*args, **kwargs)
+        type(self).built.append(self)
+
+    def update_active_project(self, active_project: Project | None) -> None:
+        self.pushed_project_names.append(None if active_project is None else active_project.project_name)
+        super().update_active_project(active_project)
+
+
+class TestAgentDashboard:
+    """
+    The web dashboard a real agent starts on construction, as observed through the agent's wait for its dashboard URL,
+    the URL's port and the agent's log.
+    """
+
+    _TIMEOUT_SECONDS = 5.0
 
     @staticmethod
     def _agent(listen_address: str) -> SerenaAgent:
@@ -826,31 +851,93 @@ class TestAgentDashboard:
     def test_an_agent_whose_dashboard_binds_reports_a_url_that_is_served(self) -> None:
         agent = self._agent("127.0.0.1")
         try:
-            # the URL is reported once the serving thread has bound the port
-            deadline = time.monotonic() + self._DEADLINE_SECONDS
-            while (url := agent.get_dashboard_url()) is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert url is not None, "the agent reported no dashboard URL"
+            url = agent.wait_for_dashboard_url()
 
-            with urllib.request.urlopen(url, timeout=self._DEADLINE_SECONDS) as response:
+            assert url is not None
+            with urllib.request.urlopen(url, timeout=self._TIMEOUT_SECONDS) as response:
                 assert response.status == 200
         finally:
             agent.on_shutdown(timeout=5)
 
-    def test_an_agent_whose_dashboard_cannot_bind_logs_the_failure_and_reports_no_url(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_an_agent_whose_dashboard_cannot_bind_reports_the_bind_error_logs_it_and_reports_no_url(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         with caplog.at_level(logging.ERROR):
             # 203.0.113.1 (TEST-NET-3) is assigned to no local interface, so every bind to it fails
             agent = self._agent("203.0.113.1")
             try:
-                # the failure is logged once the serving thread's bind attempt has ended
-                deadline = time.monotonic() + self._DEADLINE_SECONDS
-                while not self._dashboard_failure_logged(caplog) and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                assert self._dashboard_failure_logged(caplog), "the failed bind was not logged"
+                with pytest.raises(OSError):
+                    agent.wait_for_dashboard_url()
 
+                assert self._dashboard_failure_logged(caplog), "the failed bind was not logged"
                 assert agent.get_dashboard_url() is None
             finally:
                 agent.on_shutdown(timeout=5)
+
+    def test_a_shut_down_agent_no_longer_serves_its_dashboard(self) -> None:
+        agent = self._agent("127.0.0.1")
+        try:
+            url = agent.wait_for_dashboard_url()
+        finally:
+            agent.on_shutdown(timeout=5)
+
+        assert url is not None
+        port = urllib.parse.urlsplit(url).port
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=self._TIMEOUT_SECONDS).close()
+
+    def test_an_agent_without_a_dashboard_has_no_dashboard_url_to_wait_for(self) -> None:
+        config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
+        agent = SerenaAgent(project=None, serena_config=config)
+        try:
+            assert agent.wait_for_dashboard_url() is None
+        finally:
+            agent.on_shutdown(timeout=5)
+
+    def test_a_project_activated_while_the_dashboard_manager_is_built_reaches_the_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_HeldDashboardManager, "constructing", threading.Event())
+        monkeypatch.setattr(_HeldDashboardManager, "release", threading.Event())
+        monkeypatch.setattr(_HeldDashboardManager, "built", [])
+        monkeypatch.setattr("serena.agent.DashboardManager", _HeldDashboardManager)
+        inactive = self._agent_with_registered_project()
+        try:
+            # the activation runs while the serving thread is held inside the manager's construction
+            assert _HeldDashboardManager.constructing.wait(timeout=self._TIMEOUT_SECONDS), "no dashboard manager was built"
+            inactive.agent.activate_project_from_path_or_name(inactive.project.project_name)
+            _HeldDashboardManager.release.set()
+            inactive.agent.wait_for_dashboard_url()
+
+            (manager,) = _HeldDashboardManager.built
+            assert manager.pushed_project_names[-1:] == [inactive.project.project_name]
+        finally:
+            _HeldDashboardManager.release.set()
+            inactive.agent.on_shutdown(timeout=5)
+
+    @staticmethod
+    def _agent_with_registered_project() -> _InactiveAgent:
+        """
+        :return: an inactive agent whose dashboard listens on the loopback address and opens nothing on launch, with a
+            registered project whose tool timeout below the minimum makes its manager's construction fail before any
+            server starts
+        """
+        config = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=True,
+            web_dashboard_open_on_launch=False,
+            web_dashboard_interface="browser",
+            web_dashboard_listen_address="127.0.0.1",
+            log_level=logging.ERROR,
+            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+        )
+        config.tool_timeout = 5
+        project_config = ProjectConfig(
+            project_name="dashboard_test",
+            language_servers=[LanguageServerId.PYTHON],
+            language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+        )
+        project = Project(project_root=str(get_repos_dir("python") / "test_repo"), project_config=project_config, serena_config=config)
+        config.projects = [RegisteredProject.from_project_instance(project)]
+        return _InactiveAgent(agent=SerenaAgent(project=None, serena_config=config), project=project)
 
     @staticmethod
     def _dashboard_failure_logged(caplog: pytest.LogCaptureFixture) -> bool:
@@ -861,3 +948,87 @@ class TestAgentDashboard:
         return any(
             record.levelno == logging.ERROR and "web dashboard could not be started" in record.getMessage() for record in caplog.records
         )
+
+
+class _PortRefused(Exception):
+    """
+    The refusal of a bound dashboard port by a dashboard serving listener.
+    """
+
+
+class _PortRefusingServingSignal(_DashboardServingSignal):
+    """
+    A dashboard serving listener that records the bound port, then refuses it by raising :class:`_PortRefused`.
+    """
+
+    def on_serving(self, port: int) -> None:
+        self.port = port
+        raise _PortRefused(port)
+
+
+class _BasePortRefusingSocket(socket.socket):
+    """
+    A socket whose bind to the dashboard's base port is refused with a permission error, as the operating system
+    refuses a bind to a port it reserves.
+    """
+
+    def bind(self, address: object) -> None:
+        if isinstance(address, tuple) and address[1] == SerenaDashboardAPI.BASE_PORT:
+            raise PermissionError(errno.EACCES, "the port is reserved")
+        super().bind(address)
+
+
+class TestDashboardServing:
+    """
+    The serving of a dashboard started by :meth:`SerenaDashboardAPI.run_in_thread`, as observed through its serving
+    listener, its port and its shutdown.
+    """
+
+    _TIMEOUT_SECONDS = 5.0
+
+    @staticmethod
+    def _dashboard() -> SerenaDashboardAPI:
+        """
+        :return: a dashboard over a stand-in agent, listening on the loopback address
+        """
+        return SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=MagicMock())
+
+    def test_a_dashboard_whose_base_port_is_refused_serves_on_a_later_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(socket, "socket", _BasePortRefusingSocket)
+        dashboard = self._dashboard()
+        serving = _DashboardServingSignal()
+
+        dashboard.run_in_thread(serving)
+
+        try:
+            assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
+            assert serving.port is not None and serving.port != SerenaDashboardAPI.BASE_PORT
+            socket.create_connection(("127.0.0.1", serving.port), timeout=self._TIMEOUT_SECONDS).close()
+        finally:
+            dashboard.shutdown()
+
+    def test_a_dashboard_whose_listener_refuses_the_port_reports_the_failure_and_releases_the_port(self) -> None:
+        dashboard = self._dashboard()
+        serving = _PortRefusingServingSignal()
+
+        dashboard.run_in_thread(serving)
+
+        assert serving.failed.wait(timeout=self._TIMEOUT_SECONDS), "the listener's refusal was not reported"
+        assert isinstance(serving.error, _PortRefused)
+        assert not dashboard.wait_until_serving(timeout=0.0)
+        assert serving.port is not None
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", serving.port), timeout=self._TIMEOUT_SECONDS).close()
+        self._assert_shutdown_returns(dashboard)
+
+    @classmethod
+    def _assert_shutdown_returns(cls, dashboard: SerenaDashboardAPI) -> None:
+        """
+        Asserts that the dashboard's shutdown returns within the timeout.
+
+        :param dashboard: the dashboard to shut down
+        """
+        stopping = threading.Thread(target=dashboard.shutdown, daemon=True)
+        stopping.start()
+        stopping.join(timeout=cls._TIMEOUT_SECONDS)
+        assert not stopping.is_alive(), "the dashboard's shutdown did not return"

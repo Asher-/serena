@@ -224,7 +224,8 @@ class DashboardServingListener(ABC):
     @abstractmethod
     def on_serving(self, port: int) -> None:
         """
-        Notifies the listener that the server is bound and accepts connections.
+        Notifies the listener that the server is bound. The server accepts connections once this returns; if this
+        raises, the server is closed and the error is reported through :meth:`on_failed`.
 
         :param port: the port the server is bound to
         """
@@ -232,14 +233,115 @@ class DashboardServingListener(ABC):
     @abstractmethod
     def on_failed(self, error: Exception) -> None:
         """
-        Notifies the listener that no port could be bound, so the dashboard does not serve.
+        Notifies the listener that the dashboard does not serve, because no port could be bound or because
+        :meth:`on_serving` raised.
 
-        :param error: the error that prevented the bind
+        :param error: the error that prevented serving
         """
+
+
+class _DashboardServing:
+    """
+    The serving of a dashboard's app on a thread of its own: the thread binds the first port from a base port on that
+    accepts the bind, reports the outcome to a :class:`DashboardServingListener` and, once the listener has accepted the
+    bound port, serves until :meth:`shutdown`.
+    """
+
+    def __init__(self, app: Flask, host: str, base_port: int) -> None:
+        """
+        :param app: the app to serve
+        :param host: the address to listen on
+        :param base_port: the first port to try to bind
+        """
+        self._app = app
+        self._host = host
+        self._base_port = base_port
+        self._server: BaseWSGIServer | None = None
+        self._bind_ended = threading.Event()
+
+    def start(self, listener: DashboardServingListener) -> threading.Thread:
+        """
+        :param listener: the listener notified, on the serving thread, of the bound port or of the failure to serve
+        :return: the serving thread, started
+        """
+        thread = threading.Thread(target=self._serve, args=(listener,), daemon=True)
+        thread.start()
+        return thread
+
+    def _serve(self, listener: DashboardServingListener) -> None:
+        """
+        Binds the server, reports the bound port to the listener and serves until :meth:`shutdown`. A failed bind, or
+        a listener raising on the bound port, is reported to the listener as a failure. The bind ends only once the
+        listener has been notified, so no notification follows a :meth:`shutdown` that has returned.
+
+        :param listener: the listener notified of the bound port or of the failure to serve
+        """
+        try:
+            server = self._bind_first_free_port()
+            self._report_serving(listener, server)
+        except Exception as e:
+            self._bind_ended.set()
+            listener.on_failed(e)
+            return
+        self._server = server
+        self._bind_ended.set()
+        server.serve_forever()
+
+    def _report_serving(self, listener: DashboardServingListener, server: BaseWSGIServer) -> None:
+        """
+        Reports the server's port to the listener, closing the server if the listener raises.
+
+        :param listener: the listener to notify
+        :param server: the bound server
+        """
+        log.info("Dashboard bound (listen_address=%s, port=%d)", self._host, server.port)
+        try:
+            listener.on_serving(server.port)
+        except Exception:
+            server.server_close()
+            raise
+
+    def _bind_first_free_port(self) -> BaseWSGIServer:
+        """
+        :return: a server bound to the first port from the base port on that accepts the bind
+        :raises OSError: the error of the last port tried, if no port accepts the bind
+        """
+        error = OSError(errno.EINVAL, f"no port from {self._base_port} on exists")
+        for port in range(self._base_port, 65536):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind((self._host, port))
+            except OSError as e:
+                sock.close()
+                error = e
+                continue
+            # the server takes over a duplicate of the bound socket's descriptor, so werkzeug binds nothing itself
+            with sock:
+                sock.listen()
+                return make_server(self._host, port, self._app, threaded=True, fd=sock.fileno())
+        raise error
+
+    def wait_until_serving(self, timeout: float | None) -> bool:
+        """
+        :param timeout: the longest time to wait for the bind to end, in seconds; None to wait without bound
+        :return: whether the server accepts connections; False if the bind did not end within the timeout
+        """
+        return self._bind_ended.wait(timeout) and self._server is not None
+
+    def shutdown(self) -> None:
+        """
+        Stops serving once the bind has ended and releases the port; the serving thread then ends.
+        """
+        self._bind_ended.wait()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
 
 
 class SerenaDashboardAPI:
     BASE_PORT = SerenaPorts.DASHBOARD_API_BASE_PORT
+    # the serving started by run_in_thread; None while the dashboard was never started
+    _serving: _DashboardServing | None = None
 
     log = logging.getLogger(__qualname__)
 
@@ -260,10 +362,6 @@ class SerenaDashboardAPI:
         if trusted_hosts:
             self._app.config["TRUSTED_HOSTS"] = trusted_hosts
         self._tool_usage_stats = tool_usage_stats
-        # the server bound by the thread run_in_thread starts, that thread, and the end of its bind attempt
-        self._server: BaseWSGIServer | None = None
-        self._serving_thread: threading.Thread | None = None
-        self._bind_attempted = threading.Event()
         self._loaded_news: dict[str, str] = {}
         self._news_ready = threading.Event()
         self._setup_routes()
@@ -894,75 +992,31 @@ class SerenaDashboardAPI:
         # remove_language is already thread-safe
         self._agent.remove_language_server(language)
 
-    def run_in_thread(self, listener: "DashboardServingListener") -> threading.Thread:
+    def run_in_thread(self, listener: DashboardServingListener) -> threading.Thread:
         """
-        Starts the dashboard: a new thread binds the server to the first free port from :attr:`BASE_PORT` on, reports
-        the outcome to the listener, and serves until :meth:`shutdown`. The caller's thread binds nothing.
+        Starts the dashboard: a new thread binds the server to the first port from :attr:`BASE_PORT` on that accepts
+        the bind, reports the outcome to the listener, and serves until :meth:`shutdown`. The caller's thread binds
+        nothing.
 
-        :param listener: the listener notified, on the serving thread, of the bound port or of the failure to bind
+        :param listener: the listener notified, on the serving thread, of the bound port or of the failure to serve
         :return: the serving thread
         """
-        thread = threading.Thread(target=self._serve, args=(listener,), daemon=True)
-        thread.start()
-        self._serving_thread = thread
-        return thread
-
-    def _serve(self, listener: "DashboardServingListener") -> None:
-        """
-        Binds the server to the first free port, signals the end of the bind attempt, reports its outcome to the
-        listener and, once bound, serves until :meth:`shutdown`.
-
-        :param listener: the listener notified of the bound port or of the failure to bind
-        """
-        try:
-            server = self._bind_first_free_port()
-        except Exception as e:
-            self._bind_attempted.set()
-            listener.on_failed(e)
-            return
-        self._server = server
-        self._bind_attempted.set()
-        log.info("Dashboard serving (listen_address=%s, port=%d)", self._host, server.port)
-        listener.on_serving(server.port)
-        server.serve_forever()
-
-    def _bind_first_free_port(self) -> BaseWSGIServer:
-        """
-        :return: a server bound to the first port from :attr:`BASE_PORT` on that is not in use
-        """
-        port = self.BASE_PORT
-        while port <= 65535:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                sock.bind((self._host, port))
-            except OSError as e:
-                sock.close()
-                if e.errno != errno.EADDRINUSE:
-                    raise
-                port += 1
-                continue
-            # the server takes over a duplicate of the bound socket's descriptor, so werkzeug binds nothing itself
-            with sock:
-                sock.listen()
-                return make_server(self._host, port, self._app, threaded=True, fd=sock.fileno())
-        raise RuntimeError(f"No free ports found starting from {self.BASE_PORT}")
+        self._serving = _DashboardServing(self._app, self._host, self.BASE_PORT)
+        return self._serving.start(listener)
 
     def wait_until_serving(self, timeout: float | None = None) -> bool:
         """
         :param timeout: the longest time to wait for the server started by :meth:`run_in_thread` to be bound, in
             seconds; None to wait without bound
-        :return: whether the server accepts connections; False if it was not bound within the timeout
+        :return: whether the server accepts connections; False if it was not bound within the timeout or the dashboard
+            was never started
         """
-        return self._bind_attempted.wait(timeout) and self._server is not None
+        return self._serving is not None and self._serving.wait_until_serving(timeout)
 
     def shutdown(self) -> None:
         """
-        Stops the dashboard started by :meth:`run_in_thread` once its bind attempt has ended, and releases its port; its
-        serving thread then ends. A dashboard never started is left as it is.
+        Stops the dashboard started by :meth:`run_in_thread` once its bind has ended, and releases its port; its serving
+        thread then ends. A dashboard never started is left as it is.
         """
-        if self._serving_thread is None:
-            return
-        self._bind_attempted.wait()
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
+        if self._serving is not None:
+            self._serving.shutdown()

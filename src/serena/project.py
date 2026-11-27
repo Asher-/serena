@@ -72,6 +72,56 @@ class ReadinessWaitListener(ABC):
         """
 
 
+class _ManagerReadiness:
+    """
+    The readiness of a project's language server manager: whether a construction is in flight, the signal that it has
+    ended, and the listeners notified when a caller is about to wait on a construction in flight.
+    """
+
+    def __init__(self) -> None:
+        self._ended = threading.Event()
+        self._in_flight = False
+        self._wait_listeners: list[ReadinessWaitListener] = []
+
+    def add_wait_listener(self, listener: ReadinessWaitListener) -> None:
+        """
+        :param listener: the listener to notify whenever a caller is about to wait on a construction in flight
+        """
+        self._wait_listeners.append(listener)
+
+    def begin(self) -> None:
+        """
+        Marks a construction as in flight. Called under the project's manager lock.
+        """
+        self._in_flight = True
+
+    def end(self) -> None:
+        """
+        Marks the construction as ended, successful or not, and wakes every caller waiting on it.
+        """
+        self._in_flight = False
+        self._ended.set()
+
+    def reset(self) -> None:
+        """
+        Makes callers wait again until a construction ends, as before the first construction.
+        """
+        self._ended.clear()
+
+    def await_construction(self, project: "Project", timeout: float | None) -> None:
+        """
+        Waits for the construction to end, first notifying each wait listener if a construction is in flight and has not
+        ended.
+
+        :param project: the project whose manager is waited for
+        :param timeout: the longest time to wait, in seconds; None to wait without bound
+        """
+        if self._in_flight and not self._ended.is_set():
+            for listener in tuple(self._wait_listeners):
+                listener.on_readiness_wait(project)
+        self._ended.wait(timeout=timeout)
+
+
 class Project(ToStringMixin):
     def __init__(
         self,
@@ -118,10 +168,7 @@ class Project(ToStringMixin):
         # the in-flight construction and observing a transient ``None`` slot. The signal
         # lives on Project (not SerenaAgent) so multi-session daemons share one event
         # per project across all activating sessions.
-        self._lsm_ready_event = threading.Event()
-        self._readiness_wait_listeners: list[ReadinessWaitListener] = []
-        # whether create_language_server_manager is constructing a manager; set and cleared under its lock
-        self._lsm_construction_in_flight = False
+        self._lsm_readiness = _ManagerReadiness()
         # the instance of the same root this instance replaces, dropped once its language servers have stopped; until
         # then this instance creates no language server manager, so that two instances of one root never both run
         # language servers over its tree (pg://serena/session/project/instance/uniqueness)
@@ -676,8 +723,8 @@ class Project(ToStringMixin):
         the previous one is torn down only after the swap, so concurrent readers always
         observe a healthy manager (either the previous one or the new one), never ``None``.
 
-        On every exit from the construction body — success or failure — this method sets
-        :attr:`_lsm_ready_event` so read-path callers blocked in
+        On every exit from the construction body — success or failure — this method ends the
+        construction in :attr:`_lsm_readiness` so read-path callers blocked in
         :meth:`get_language_server_manager_or_raise` wake up and re-check the manager slot.
 
         :param force_recreate: when True, replace any existing manager with a freshly built
@@ -695,7 +742,7 @@ class Project(ToStringMixin):
             if self.language_server_manager is not None and not force_recreate:
                 return self.language_server_manager
 
-            self._lsm_construction_in_flight = True
+            self._lsm_readiness.begin()
             try:
                 # determine timeout to use for LS calls
                 tool_timeout = self.serena_config.tool_timeout
@@ -755,12 +802,9 @@ class Project(ToStringMixin):
                 self._language_server_manager_init_error = e
                 raise
             finally:
-                # wake any read-path waiters whether construction succeeded or failed; the
-                # event is idempotent so re-entry under ``force_recreate=True`` is safe (the
-                # atomic swap above guarantees readers always observe a non-None manager
-                # during the recreate window)
-                self._lsm_construction_in_flight = False
-                self._lsm_ready_event.set()
+                # wake any read-path waiters whether construction succeeded or failed; ending is idempotent, so
+                # re-entry under ``force_recreate=True`` is safe
+                self._lsm_readiness.end()
 
     def language_server_manager_lock(self) -> threading.RLock:
         """
@@ -777,7 +821,7 @@ class Project(ToStringMixin):
 
         :return: the removed manager, or None if the project had none
         """
-        self._lsm_ready_event.clear()
+        self._lsm_readiness.reset()
         manager = self.language_server_manager
         self.language_server_manager = None
         return manager
@@ -860,10 +904,7 @@ class Project(ToStringMixin):
         if self.language_server_manager is None:
             tool_timeout = self.serena_config.tool_timeout
             wait_timeout = None if (tool_timeout is None or tool_timeout < 0) else tool_timeout
-            if self._lsm_construction_in_flight and not self._lsm_ready_event.is_set():
-                for listener in tuple(self._readiness_wait_listeners):
-                    listener.on_readiness_wait(self)
-            self._lsm_ready_event.wait(timeout=wait_timeout)
+            self._lsm_readiness.await_construction(self, wait_timeout)
 
         # this error path fires only when the entire manager could not be constructed, which is distinct from
         # the (now expected) case where the manager came up with partial coverage. Per-language startup failures
@@ -893,7 +934,7 @@ class Project(ToStringMixin):
 
         :param listener: the listener to notify
         """
-        self._readiness_wait_listeners.append(listener)
+        self._lsm_readiness.add_wait_listener(listener)
 
     def add_language_server(self, ls_id: LanguageServerIdLike) -> None:
         """
