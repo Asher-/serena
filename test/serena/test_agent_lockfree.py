@@ -660,6 +660,17 @@ class TestSessionOwners:
         owner.join(_GATE_TIMEOUT)
         assert not owner.is_alive()
 
+    def test_a_shutdown_that_meets_an_ended_owner_its_session_still_maps_fails(self, agent: SerenaAgent) -> None:
+        owner = agent._session_owner("session-one")
+        owner.run(lambda: None)
+        owner.retire()
+
+        try:
+            with pytest.raises(SerialExecutor.Ended):
+                agent.on_shutdown(timeout=0.1)
+        finally:
+            agent._session_owners.pop("session-one", None)
+
     def test_a_legacy_hold_refused_to_a_project_of_no_registration_leaves_the_legacy_slot_as_it_was(
         self, agent: SerenaAgent, tmp_path: Path
     ) -> None:

@@ -35,6 +35,7 @@ from serena.lsp.lsp_backend import LSPLanguageBackend
 from serena.project import Project, UnconfiguredLanguageServersError
 from serena.tools.tools_base import Tool
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 from test.conftest import get_repo_path
 from test.serena.session_owners import run_on_session_owners
 from test.serena.test_session_project_binding import _HANG_GUARD_SECONDS, _Gate
@@ -881,3 +882,64 @@ class TestTheAgentsShutdownStopsWhatItsActivationsStart:
         assert initialised.wait(_HANG_GUARD_SECONDS), "the start of R's language servers never ended"
         running = [m for m in managers.built_for(root) if not m.stopped.is_set()]
         assert not running, "a manager of R whose start was decided during R's shutdown was left running"
+
+
+class TestReloadAndShutdownAcrossSessionOwners:
+    """pg://serena/session/project/instance/shutdown"""
+
+    def test_a_reload_starts_no_owner_for_a_holding_session_that_has_none(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        """
+        Sessions 1 and 2 hold R, and session 2's owner is gone while its holders remain; R's project.yml changes and session 1
+        activates R: the reload moves nothing onto an owner of session 2, so session 2 gets no owner.
+        """
+        root = _write_project(tmp_path / "R")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root)
+        sessions.activate(_SESSION_2, root)
+        agent._session_owners.pop(_SESSION_2).retire()
+        try:
+            _change_project_yml(agent, root, initial_prompt="changed")
+            sessions.activate(_SESSION_1, root)
+
+            assert _SESSION_2 not in agent._session_owners, "the reload started an owner for a session that had none"
+        finally:
+            # session 2's holders drop on a live owner of its own, so R's registration can end
+            agent._session_owners.pop(_SESSION_2, None)
+            agent._session_owner(_SESSION_2)
+            agent.evict_pipe_session(_SESSION_2)
+
+    def test_a_reload_that_meets_an_ended_owner_a_holding_session_still_maps_fails(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        """
+        Sessions 1 and 2 hold R, and session 2's owner has ended while the agent still maps it; R's project.yml changes and
+        session 1 activates R: the activation fails with the owner's end rather than leaving session 2 where it was.
+        """
+        root = _write_project(tmp_path / "R")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root)
+        sessions.activate(_SESSION_2, root)
+        agent._session_owners[_SESSION_2].retire()
+        try:
+            _change_project_yml(agent, root, initial_prompt="changed")
+
+            with pytest.raises(SerialExecutor.Ended):
+                sessions.activate(_SESSION_1, root)
+        finally:
+            # session 2's holders drop on a live owner of its own, so R's registration can end
+            agent._session_owners.pop(_SESSION_2, None)
+            agent._session_owner(_SESSION_2)
+            agent.evict_pipe_session(_SESSION_2)
+
+    def test_a_claude_session_ending_after_the_agents_shutdown_evicts_nothing(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        """A Claude Code session activates R and the agent shuts down; that session's end then evicts no slot."""
+        root = _write_project(tmp_path / "R")
+        _Sessions(agent).activate("session/claude-id", root)
+
+        agent.on_shutdown(timeout=0.1)
+
+        assert agent.evict_claude_session("claude-id") == []
