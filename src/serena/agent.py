@@ -954,6 +954,10 @@ class _ShutdownOnDescriptorExhaustion(DescriptorExhaustion.Responder):
 
 
 class SerenaAgent:
+    _ending_process: bool = False
+    """whether the process is ending with the agent (see :meth:`mark_ending_process`); the ends of sessions then release
+    the kept processes they drop rather than stopping them"""
+
     def __init__(
         self,
         project: str | None = None,
@@ -1049,9 +1053,6 @@ class SerenaAgent:
         # the transport-keyed sessions whose eviction is registered on their connection's close (see
         # _register_session_close), so that registration happens once per session
         self._session_close_registrations: set[str | int] = set()
-        # set once the process is ending (see mark_ending_process); session ends then release kept processes instead of
-        # stopping them
-        self._ending_process = threading.Event()
         # one-time warning tracker for sessions that arrive without an
         # X-Forwarded-Mcp-Session-Id header (legacy direct-stdio path).
         self._warned_missing_forwarded_session_keys: set[str | int] = set()
@@ -2156,7 +2157,7 @@ class SerenaAgent:
 
         :param project: the project a holder stopped holding
         """
-        if self._ending_process.is_set():
+        if self._ending_process:
             # the servers outlive the process, held by their records for the next instance
             return
         if not self._is_project_held(project):
@@ -2344,7 +2345,7 @@ class SerenaAgent:
         owner = self._session_owners.get(session_key)
         if owner is None or not owner.is_owner_thread():
             return
-        if self._ending_process.is_set():
+        if self._ending_process:
             # the dropped cursor manager's close then stops no bridge, so each outlives the process
             StructuralBridge.release_every()
         evicted_project = self._drop_session_holders(session_key)
@@ -3470,7 +3471,7 @@ class SerenaAgent:
         language servers it drops rather than stopping them, so each outlives the process and is the next instance's
         (pg://brain/daemon/restart/readoption). Safe to call from a signal handler: it only sets a flag.
         """
-        self._ending_process.set()
+        self._ending_process = True
 
     def on_shutdown(self, timeout: float = 2.0, ending_process: bool = False) -> None:
         """
