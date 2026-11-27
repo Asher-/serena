@@ -7,6 +7,7 @@ from typing import TypeVar
 
 from serena.agent import SerenaAgent
 from serena.project import Project
+from solidlsp.util.serial_executor import SerialExecutor
 
 T = TypeVar("T")
 
@@ -18,8 +19,14 @@ def run_on_session_owners(agent: SerenaAgent, work: Callable[[], T]) -> T:
     :return: what the work returned, run on an owner thread once every session's owner has run what was submitted to it
         before this call; every session the work gave a holder has its owner
     """
-    for owner in list(agent._session_owners.values()):
-        owner.run(lambda: None)
+    for session_key, owner in list(agent._session_owners.items()):
+        try:
+            owner.run(lambda: None)
+        except SerialExecutor.Ended:
+            # the session was evicted since: its end ran on the owner after everything submitted to it, and took the
+            # owner out of the map before ending it
+            if agent._session_owners.get(session_key) is owner:
+                raise
     result = agent._session_owner(None).run(work)
     for session_key in {*agent._active_projects_by_session, *agent._cursor_managers_by_session}:
         agent._session_owner(session_key)
