@@ -5,8 +5,9 @@ other, whenever the work meets an owner that is ending.
 
 import functools
 import threading
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from typing import Any
 
 import pytest
 
@@ -21,6 +22,25 @@ def executor() -> Iterator[IdleEndingExecutor]:
     made = IdleEndingExecutor("test-owner")
     yield made
     made.retire()
+
+
+def _submit(fn: Callable[..., Any], *args: Any) -> "Future[Any]":
+    """
+    Calls ``fn`` on a daemon thread of its own. A call that never returns leaves only its thread behind, which neither the
+    test nor the process waits for, so a wait on the call's result with a bound fails the test within that bound.
+
+    :return: the call's result, or what it raised
+    """
+    future: Future[Any] = Future()
+
+    def call() -> None:
+        try:
+            future.set_result(fn(*args))
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=call, daemon=True).start()
+    return future
 
 
 def _owners() -> list[threading.Thread]:
@@ -72,8 +92,8 @@ def test_work_submitted_from_many_threads_runs_once_each_in_its_threads_order_an
         for piece in range(pieces):
             executor.run(functools.partial(work, submitter, piece))
 
-    with ThreadPoolExecutor(threads) as pool:
-        list(pool.map(submit, range(threads)))
+    for submitted in [_submit(submit, submitter) for submitter in range(threads)]:
+        submitted.result(_BOUND)
 
     for submitter in range(threads):
         assert [piece for by, piece in ran if by == submitter] == list(range(pieces))
@@ -87,17 +107,16 @@ def test_work_that_meets_an_ending_owner_runs_once_after_the_work_before_it(
 ) -> None:
     gate = _GatedEnd(monkeypatch, before)
     ran: list[tuple[str, threading.Thread]] = []
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(executor.run, lambda: ran.append(("first", threading.current_thread())))
-        assert gate.reached.wait(_BOUND)
+    first = _submit(executor.run, lambda: ran.append(("first", threading.current_thread())))
+    assert gate.reached.wait(_BOUND)
 
-        second = pool.submit(executor.run, lambda: ran.append(("second", threading.current_thread())))
-        if not before:
-            # the owner has ended, so the next one runs the work while that one has not yet returned
-            second.result(_BOUND)
-        gate.go.set()
-        first.result(_BOUND)
+    second = _submit(executor.run, lambda: ran.append(("second", threading.current_thread())))
+    if not before:
+        # the owner has ended, so the next one runs the work while that one has not yet returned
         second.result(_BOUND)
+    gate.go.set()
+    first.result(_BOUND)
+    second.result(_BOUND)
 
     assert [name for name, _ in ran] == ["first", "second"]
     assert (ran[0][1] is not ran[1][1]) or before
@@ -118,14 +137,13 @@ def test_work_linked_before_the_owner_takes_the_step_to_end_is_run_by_that_owner
         return followed
 
     monkeypatch.setattr(IdleEndingExecutor._Node, "follow", observed)
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(executor.run, lambda: owners.append(threading.current_thread()))
-        assert gate.reached.wait(_BOUND)
-        second = pool.submit(executor.run, lambda: owners.append(threading.current_thread()))
-        assert linked.wait(_BOUND)
-        gate.go.set()
-        first.result(_BOUND)
-        second.result(_BOUND)
+    first = _submit(executor.run, lambda: owners.append(threading.current_thread()))
+    assert gate.reached.wait(_BOUND)
+    second = _submit(executor.run, lambda: owners.append(threading.current_thread()))
+    assert linked.wait(_BOUND)
+    gate.go.set()
+    first.result(_BOUND)
+    second.result(_BOUND)
 
     assert owners[0] is owners[1]
 
@@ -145,16 +163,15 @@ def test_the_work_raising_fails_its_caller_and_the_work_after_it_runs(executor: 
 
 def test_work_submitted_before_the_retire_runs_and_work_after_it_fails(executor: IdleEndingExecutor) -> None:
     running, release = threading.Event(), threading.Event()
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(executor.run, lambda: (running.set(), release.wait(_BOUND))[1])
-        assert running.wait(_BOUND)
+    first = _submit(executor.run, lambda: (running.set(), release.wait(_BOUND))[1])
+    assert running.wait(_BOUND)
 
-        executor.retire()
+    executor.retire()
 
-        with pytest.raises(SerialExecutor.Ended):
-            executor.run(lambda: None)
-        release.set()
-        assert first.result(_BOUND)
+    with pytest.raises(SerialExecutor.Ended):
+        executor.run(lambda: None)
+    release.set()
+    assert first.result(_BOUND)
     executor.retire()
     assert _owners() == []
 
