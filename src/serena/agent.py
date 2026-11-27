@@ -86,7 +86,7 @@ from serena.util.logging import MemoryLogHandler
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerIdLike
 from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
-from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates
+from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates, StructuralBridge
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 from solidlsp.util.serial_executor import SerialExecutor
@@ -1049,6 +1049,9 @@ class SerenaAgent:
         # the transport-keyed sessions whose eviction is registered on their connection's close (see
         # _register_session_close), so that registration happens once per session
         self._session_close_registrations: set[str | int] = set()
+        # set once the process is ending (see mark_ending_process); session ends then release kept processes instead of
+        # stopping them
+        self._ending_process = threading.Event()
         # one-time warning tracker for sessions that arrive without an
         # X-Forwarded-Mcp-Session-Id header (legacy direct-stdio path).
         self._warned_missing_forwarded_session_keys: set[str | int] = set()
@@ -2153,6 +2156,9 @@ class SerenaAgent:
 
         :param project: the project a holder stopped holding
         """
+        if self._ending_process.is_set():
+            # the servers outlive the process, held by their records for the next instance
+            return
         if not self._is_project_held(project):
             project.post_language_server_manager_work(lambda: self._stop_released_project(project))
 
@@ -2338,6 +2344,9 @@ class SerenaAgent:
         owner = self._session_owners.get(session_key)
         if owner is None or not owner.is_owner_thread():
             return
+        if self._ending_process.is_set():
+            # the dropped cursor manager's close then stops no bridge, so each outlives the process
+            StructuralBridge.release_every()
         evicted_project = self._drop_session_holders(session_key)
         executor = self._task_executors_by_session.pop(session_key, None)
         if executor is not None:
@@ -3455,14 +3464,28 @@ class SerenaAgent:
             except RuntimeError:
                 pass
 
-    def on_shutdown(self, timeout: float = 2.0) -> None:
+    def mark_ending_process(self) -> None:
+        """
+        Marks the agent as ending with its process. From then on, the end of a session releases the structural bridges and
+        language servers it drops rather than stopping them, so each outlives the process and is the next instance's
+        (pg://brain/daemon/restart/readoption). Safe to call from a signal handler: it only sets a flag.
+        """
+        self._ending_process.set()
+
+    def on_shutdown(self, timeout: float = 2.0, ending_process: bool = False) -> None:
         """
         Shutdown handler of the agent, freeing resources and stopping background tasks.
 
         Tears down every project held by any session (the per-session map plus the legacy single
         slot), deduplicating in case multiple sessions share the same Project instance.
+
+        :param timeout: the timeout, in seconds, of each project's shutdown
+        :param ending_process: whether the process ends with the agent; its structural bridges are then released rather
+            than stopped, so each outlives the process and is the next instance's (pg://brain/daemon/restart/readoption)
         """
         log.info("SerenaAgent is shutting down ...")
+        if ending_process:
+            StructuralBridge.release_every()
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)
         self._language_server_idle_stop.shutdown()
         # apply shutdown depending on allocated resources, handling quick ones first (dashboard manager & GUI viewer)

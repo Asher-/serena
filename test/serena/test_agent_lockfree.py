@@ -11,12 +11,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
+import os
 import queue
+import shutil
+import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from pathlib import Path
+from secrets import token_hex
 from typing import Any, ClassVar, TypeVar
 from unittest.mock import MagicMock
 
@@ -31,8 +37,12 @@ from serena.project import Project
 from serena.task_executor import TaskExecutor
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.structural.bridge_process import BridgeStates, StructuralBridge
+from solidlsp.util import supervise
 from solidlsp.util.serial_executor import SerialExecutor
+from test.conftest import SCRATCH_ROOT
 from test.serena.session_owners import await_release_decisions, run_on_session_owners
+from test.serena.test_restart_survival import _running, _Started
 
 T = TypeVar("T")
 _SESSION_COUNT = 12
@@ -776,3 +786,86 @@ class TestCursorManagerCloses:
         second.result(timeout=_GATE_TIMEOUT)
 
         assert not agent._cursor_manager_closes
+
+
+_ECHO_BRIDGE = (
+    "import struct, sys\n"
+    "while header := sys.stdin.buffer.read(4):\n"
+    "    body = sys.stdin.buffer.read(struct.unpack('<I', header)[0])\n"
+    "    sys.stdout.buffer.write(header + body)\n"
+    "    sys.stdout.buffer.flush()\n"
+)
+"""a stand-in bridge that answers each request with the request itself"""
+
+
+class _BridgeClosingCursorManager:
+    """A cursor manager double whose close closes its bridge, as a real manager's close does."""
+
+    def __init__(self, project: Project, bridge: StructuralBridge) -> None:
+        self.project = project
+        self._bridge = bridge
+        self.closed = threading.Event()
+
+    def close(self) -> None:
+        self._bridge.close()
+        self.closed.set()
+
+
+@pytest.fixture
+def supervised_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """The root of the processes a test starts through supervise; whatever they left running is stopped after the test."""
+    if not os.environ.get(supervise.PROGRAM_ENV):
+        pytest.skip("BRAIN_SUPERVISE names no program")
+    directory = SCRATCH_ROOT / f"ending-{token_hex(4)}"
+    directory.mkdir(parents=True)
+    monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
+    yield directory
+    for path in (directory / supervise.OWNER / "process").glob("*.json"):
+        if "ended_at" not in json.loads(path.read_text()):
+            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+class TestEvictionWhileTheProcessEnds:
+    """decision://serena/lock_removal/ending_mark_in_uvicorn_handle_exit"""
+
+    def test_an_eviction_while_the_process_ends_leaves_the_bridge_running_and_its_state_in_place(
+        self, agent: SerenaAgent, supervised_root: Path
+    ) -> None:
+        bridge = StructuralBridge([sys.executable, "-I", "-S", "-c", _ECHO_BRIDGE], "stand-in")
+        assert bridge.call("ping") == {"op": "ping"}
+        (state,) = BridgeStates.kind_directory().rglob("*.json")
+        record = Path(json.loads(state.read_text())["record"])
+        fields = json.loads(record.read_text())
+        started = _Started(record, fields["pid"], fields["start"])
+        manager = _BridgeClosingCursorManager(_bare_project("p"), bridge)
+        agent._session_owner("session-one").run(lambda: agent._set_session_cursor_manager("session-one", manager))  # type: ignore[arg-type]
+
+        agent.mark_ending_process()
+        agent._evict_session_state("session-one")
+
+        assert manager.closed.wait(_GATE_TIMEOUT)
+        assert state.exists(), "the eviction removed the bridge's state"
+        assert _running(started), "the eviction stopped the bridge"
+
+    @pytest.mark.parametrize("ending", [False, True], ids=["running", "ending"])
+    def test_an_eviction_stops_the_language_servers_of_the_project_it_leaves_only_while_the_process_runs(
+        self, agent: SerenaAgent, work_dir: Path, ending: bool
+    ) -> None:
+        project = _project(agent, work_dir / "p")
+        manager = project.language_server_manager
+        assert isinstance(manager, MagicMock)
+        _activate(agent, "session-one", project)
+        if ending:
+            agent.mark_ending_process()
+
+        agent._evict_session_state("session-one")
+        await_release_decisions(agent, project)
+        project.serialize_language_server_manager_work(lambda: None)
+
+        if ending:
+            manager.close.assert_not_called()
+            assert project.language_server_manager is manager
+        else:
+            assert manager.stopped.wait(_GATE_TIMEOUT)
+            manager.close.assert_called_once()

@@ -114,6 +114,35 @@ def test_a_language_server_of_a_project_the_next_instance_never_activates_is_tha
     assert all(_running(server) for server in servers)
 
 
+def test_a_terminate_of_serena_leaves_each_language_server_it_holds_running_and_held_by_it(
+    instances: Any, project: Path, root: Path
+) -> None:
+    serena = instances()
+    serena.activate(project)
+    serena.overview()
+    servers = _language_servers(root)
+    assert servers, "serena started no language server"
+
+    serena.terminate()
+
+    assert _holders(LanguageServerStates) == [serena.process.pid] * len(servers), "a terminate of serena removed a server's state"
+    assert all(_running(server) for server in servers), "a language server ended with serena"
+
+
+def test_a_terminate_of_serena_leaves_each_bridge_it_holds_running_and_held_by_it(instances: Any, project: Path, root: Path) -> None:
+    serena = instances()
+    serena.activate(project)
+    result = serena.call("cursor_overview", {"relative_path": "greeter.rb", "because": "to start the ruby bridge"})
+    assert not result.get("isError"), result
+    bridges = _bridges(root)
+    assert bridges, "serena started no bridge"
+
+    serena.terminate()
+
+    assert _holders(BridgeStates) == [serena.process.pid] * len(bridges), "a terminate of serena removed a bridge's state"
+    assert all(_running(bridge) for bridge in bridges), "a bridge ended with serena"
+
+
 def test_a_bridge_outlives_a_terminate_of_serena_and_is_the_next_instances_from_its_startup(
     instances: Any, project: Path, root: Path
 ) -> None:

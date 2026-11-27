@@ -12,11 +12,12 @@ import struct
 import subprocess
 import sys
 import threading
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
-from typing import Any
+from typing import Any, ClassVar
 
 from solidlsp.ls_survival import HOLDINGS, KeptState, KeptStates
 from solidlsp.structural.errors import ParseError
@@ -77,6 +78,9 @@ class StructuralBridge:
     the bridge's own thread so concurrent callers do not interleave their frames.
     """
 
+    _of_this_process: ClassVar["weakref.WeakSet[StructuralBridge]"] = weakref.WeakSet()
+    """the bridges of this process, each until it is collected"""
+
     def __init__(self, command: Sequence[str], language_key: str) -> None:
         """
         :param command: the command that starts the bridge.
@@ -89,6 +93,16 @@ class StructuralBridge:
         self._state: BridgeState | None = None
         self._consumed = 0
         self._serial = SerialExecutor("structural-bridge")
+        StructuralBridge._of_this_process.add(self)
+
+    @classmethod
+    def release_every(cls) -> None:
+        """
+        Releases every bridge of this process (see :meth:`release`). Serena does this as its process ends, so each bridge it
+        holds outlives it and is the next instance's (pg://brain/daemon/restart/readoption).
+        """
+        for bridge in list(cls._of_this_process):
+            bridge.release()
 
     def call(self, op: str, **payload: Any) -> dict[str, Any]:
         """
@@ -98,10 +112,23 @@ class StructuralBridge:
         """
         return self._serial.run(lambda: self._exchange(op, payload))
 
+    def release(self) -> None:
+        """
+        Lets go of the bridge without stopping it and ends its owner thread. The bridge's record and its state, which names
+        this instance, stay, so the next instance takes the bridge over once this one has ended. A released bridge is not
+        used again, and a later :meth:`close` stops nothing. Idempotent.
+        """
+        try:
+            self._serial.run(self._release)
+        except SerialExecutor.Ended:
+            # released or closed before
+            return
+        self._serial.retire()
+
     def close(self) -> None:
         """
-        Stops the bridge and ends its owner thread; a closed bridge is not used again. Idempotent. Nothing here runs when
-        a signal ends serena, so a restart stops no bridge.
+        Stops the bridge, removes its state and ends its owner thread; a closed bridge is not used again. Idempotent. A bridge
+        released before (see :meth:`release`) is not stopped.
         """
         # the interpreter's finalization runs no daemon thread, and leaves the bridge to no other caller
         if sys.is_finalizing():
@@ -135,6 +162,10 @@ class StructuralBridge:
         if process is None or state is None:
             return
         self._stop(process, state)
+
+    def _release(self) -> None:
+        self._process = None
+        self._state = None
 
     def _ensure_started(self) -> supervise.Popen:
         # lazy start; replace a bridge that has ended

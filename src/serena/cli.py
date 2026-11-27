@@ -447,7 +447,12 @@ class TopLevelCommands(AutoRegisteringGroup):
         trace_lsp_communication: bool | None,
         tool_timeout: float | None,
     ) -> None:
-        from serena.mcp import SerenaMCPFactory, SessionEndRoute, uvicorn_ignore_logging_config_context
+        from serena.mcp import (
+            SerenaMCPFactory,
+            SessionEndRoute,
+            uvicorn_ignore_logging_config_context,
+            uvicorn_marks_agent_ending_context,
+        )
 
         # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config)
         #   * memory log handler (for use by GUI/Dashboard)
@@ -629,12 +634,12 @@ class TopLevelCommands(AutoRegisteringGroup):
                 finally:
                     await listener.stop()
 
-            with uvicorn_ignore_logging_config_context():
+            with uvicorn_ignore_logging_config_context(), uvicorn_marks_agent_ending_context(factory.agent):
                 _asyncio.run(_run_with_pipe())
         elif transport == "stdio":
             server.run(transport="stdio")
         else:
-            with uvicorn_ignore_logging_config_context():
+            with uvicorn_ignore_logging_config_context(), uvicorn_marks_agent_ending_context(factory.agent):
                 server.run(transport=transport, host=host, port=port)
 
     @staticmethod

@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial, wraps
 from inspect import signature
+from types import FrameType
 from typing import Any, Literal, cast
 
 import docstring_parser
@@ -84,6 +85,30 @@ def uvicorn_ignore_logging_config_context() -> Iterator[None]:
         yield
     finally:
         uvicorn.Config = original_config
+
+
+@contextmanager
+def uvicorn_marks_agent_ending_context(agent: SerenaAgent) -> Iterator[None]:
+    """
+    Temporarily makes the Uvicorn server that the MCP SDK builds one that marks ``agent`` as ending its process (see
+    :meth:`SerenaAgent.mark_ending_process`) when a signal ends it. Uvicorn routes SIGTERM and SIGINT through
+    ``handle_exit`` before it closes any connection, so the sessions those closes end release their kept processes
+    rather than stopping them.
+
+    :param agent: the agent the server serves
+    """
+    original_server = uvicorn.Server
+
+    class ProcessEndingServer(original_server):  # type: ignore[valid-type,misc]
+        def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+            agent.mark_ending_process()
+            super().handle_exit(sig, frame)
+
+    uvicorn.Server = ProcessEndingServer  # type: ignore[misc]
+    try:
+        yield
+    finally:
+        uvicorn.Server = original_server  # type: ignore[misc]
 
 
 @dataclass
@@ -563,7 +588,7 @@ class SerenaMCPFactory:
     def _on_process_exit(self) -> None:
         """Tear down the agent at process exit (atexit handler), then close the call journal, whose owners end with it."""
         if self.agent is not None:
-            self.agent.on_shutdown()
+            self.agent.on_shutdown(ending_process=True)
         if self._call_journal is not None:
             self._call_journal.close()
 
