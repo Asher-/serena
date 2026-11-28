@@ -1414,11 +1414,21 @@ class TestDashboardServing:
         assert not serving.served.is_set(), "a bind ending after the shutdown was reported as serving"
         assert not dashboard.wait_until_serving(timeout=0.0)
 
-    def test_a_dashboard_shut_down_once_its_port_is_reported_never_serves_and_releases_the_port(self) -> None:
+    def test_a_dashboard_shut_down_once_its_port_is_reported_never_serves_and_releases_the_port(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         dashboard = self._dashboard()
         serving = _ShutDownOnServingSignal(dashboard)
+        start = threading.Thread.start
 
+        def start_and_hold_until_served(thread: threading.Thread) -> None:
+            # holds run_in_thread from returning until the listener's shutdown has run on the serving thread
+            start(thread)
+            assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
+
+        monkeypatch.setattr(threading.Thread, "start", start_and_hold_until_served)
         serving_thread = dashboard.run_in_thread(serving)
+        monkeypatch.undo()
 
         assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
         serving_thread.join(timeout=self._TIMEOUT_SECONDS)

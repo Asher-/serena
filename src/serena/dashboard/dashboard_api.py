@@ -1054,9 +1054,14 @@ class SerenaDashboardAPI:
         :return: the serving thread
         """
         serving = _DashboardServing(self._app, self._host, self.BASE_PORT)
-        thread = serving.start(listener)
+        # set before the thread starts, so a shutdown the listener makes on the serving thread is never missed
         self._serving = serving
-        return thread
+        try:
+            return serving.start(listener)
+        except Exception:
+            # a serving whose thread never started leaves the dashboard never started
+            self._serving = None
+            raise
 
     def wait_until_serving(self, timeout: float | None = None) -> bool:
         """
