@@ -940,15 +940,19 @@ class Project(ToStringMixin):
         """
         return self._language_server_manager_work.run(work)
 
-    def post_language_server_manager_work(self, work: Callable[[], None]) -> None:
+    def post_language_server_manager_work(
+        self, work: Callable[[], None], on_ended: Callable[[SerialExecutor.Ended], None] | None = None
+    ) -> None:
         """
         Queues work on the creation and release of this project's language server manager to run on the project's owner
         thread after every piece submitted before it, and returns without waiting for it; an exception it raises is
         logged.
 
         :param work: the work to run
+        :param on_ended: called with the failure instead of the work, when the work is not run because the project's owner
+            thread has ended
         """
-        self._language_server_manager_work.post(work)
+        self._language_server_manager_work.post(work, on_ended)
 
     def hold_language_server_manager_work_while(
         self, name: str, phase: Callable[[], T], then: Callable[[T | None, BaseException | None], None]

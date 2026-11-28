@@ -36,7 +36,8 @@ class _Ide(LaunchCommand):
         self._identity = identity
         self._held = held
         self.started: queue.SimpleQueue[str] = queue.SimpleQueue()
-        self._released = threading.Semaphore(0)
+        # one entry per release, each ending one held launch
+        self._releases: queue.SimpleQueue[None] = queue.SimpleQueue()
         self.lines: list[str] = []
 
     @property
@@ -47,11 +48,11 @@ class _Ide(LaunchCommand):
         self.lines.append(f"start {project_root}")
         self.started.put(project_root)
         if self._held:
-            assert self._released.acquire(timeout=_BOUND)
+            self._releases.get(timeout=_BOUND)
         self.lines.append(f"end {project_root}")
 
     def release(self) -> None:
-        self._released.release()
+        self._releases.put(None)
 
 
 class _FailingIde(_Ide):

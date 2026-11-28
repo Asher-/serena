@@ -385,6 +385,24 @@ class TestIdleStopOfOneProject:
         assert call_hold.project is project
         agent_idle_at_once._unpin_project_for_call(call_hold)
 
+    def test_the_stop_of_a_project_whose_manager_work_has_ended_ends_and_lets_later_waits_go_on(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        idle_stop = agent_idle_at_once._language_server_idle_stop
+        # the project's shutdown ends the work on its language server manager, which the stop is then posted to
+        project.shutdown(timeout=0.1)
+
+        stop = threading.Thread(target=idle_stop._stop, args=(project,), daemon=True)
+        stop.start()
+        stop.join(timeout=_WAIT)
+        waiter = threading.Thread(target=idle_stop.wait_for_stop, args=(project,), daemon=True)
+        waiter.start()
+        waiter.join(timeout=_WAIT)
+
+        assert not stop.is_alive(), "the stop waited for work its project's ended owner never runs"
+        assert not waiter.is_alive(), "a call taking the project up waited for a stop that never ends"
+
     def test_the_stop_of_a_project_without_a_manager_ends_at_once(
         self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
     ) -> None:
