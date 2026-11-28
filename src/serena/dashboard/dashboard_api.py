@@ -387,7 +387,7 @@ class _DashboardServing:
         Posts the stop to the serving thread and returns without waiting. The serving thread stops its own server and
         releases the port, then ends; a bind still in flight is closed when it ends and never serves.
         """
-        self._stopping.set()  # type: ignore[attr-defined]
+        self._stopping.set()
 
 
 class SerenaDashboardAPI:

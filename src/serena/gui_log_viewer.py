@@ -346,8 +346,11 @@ class GuiLogViewer:
             self.running = False
 
     def _shutdown_server(self) -> None:
+        """
+        Starts the shutdown handler on a thread of its own, so the Tk thread returns to its event loop at once.
+        """
         if self.shutdown_handler is not None:
-            self.shutdown_handler()
+            threading.Thread(target=self.shutdown_handler, name="GuiLogViewer-shutdown", daemon=True).start()
 
 
 class GuiLogViewerHandler(logging.Handler):

@@ -1156,8 +1156,7 @@ class SerenaAgent:
         # start the dashboard backend thread and the dashboard frontend manager (if enabled).
         # This should be the last thing to happen in the initialization since the dashboard
         # may access various parts of the agent
-        if self._dashboard_api is not None and self._dashboard_serving is not None:
-            self._dashboard_serving_thread = self._dashboard_api.run_in_thread(self._dashboard_serving)
+        self._start_dashboard_serving()
 
         DescriptorExhaustion.install(self._descriptor_exhaustion_responder)
 
@@ -1186,6 +1185,13 @@ class SerenaAgent:
                 trusted_hosts=self.serena_config.web_dashboard_trusted_hosts,
             )
             self._dashboard_serving = _AgentDashboardServingListener(self)
+
+    def _start_dashboard_serving(self) -> None:
+        """
+        Starts serving the web dashboard on a thread of its own if the dashboard is enabled; otherwise does nothing.
+        """
+        if self._dashboard_api is not None and self._dashboard_serving is not None:
+            self._dashboard_serving_thread = self._dashboard_api.run_in_thread(self._dashboard_serving)
 
     def _open_gui_log_window(self, get_memory_log_handler: Callable[[], MemoryLogHandler]) -> Optional["GuiLogViewer"]:
         """

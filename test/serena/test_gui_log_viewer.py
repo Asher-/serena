@@ -9,6 +9,7 @@ import logging
 import os
 import platform
 import sys
+import threading
 import tkinter as tk
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -160,6 +161,45 @@ class TestProcessTick:
 
         assert "the menu bar refused the Dashboard cascade" in caplog.text
         assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
+
+    def test_the_shutdown_command_returns_while_the_shutdown_it_starts_is_held(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        released, finished = threading.Event(), threading.Event()
+        finished_at_return: list[bool] = []
+
+        def held_shutdown() -> None:
+            released.wait(timeout=2.0)
+            finished.set()
+
+        def invoke_shutdown(menubar: tk.Menu) -> None:
+            # runs on the Tk thread, as a click on Server → Shutdown does
+            menubar.nametowidget(menubar.entrycget(0, "menu")).invoke(0)
+            finished_at_return.append(finished.is_set())
+            viewer.message_queue.put(None)
+
+        viewer.shutdown_handler = held_shutdown
+        _intercept_dashboard_cascade(monkeypatch, invoke_shutdown)
+        viewer.post_dashboard_url(self._URL)
+        viewer.run_gui()
+        released.set()
+
+        assert finished_at_return == [False]
+        assert finished.wait(timeout=2.0)
+
+    def test_the_shutdown_command_without_a_shutdown_handler_leaves_the_event_loop_running(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def invoke_shutdown(menubar: tk.Menu) -> None:
+            menubar.nametowidget(menubar.entrycget(0, "menu")).invoke(0)
+            viewer.message_queue.put("INFO after the shutdown command")
+            viewer.message_queue.put(None)
+
+        _intercept_dashboard_cascade(monkeypatch, invoke_shutdown)
+        viewer.post_dashboard_url(self._URL)
+        viewer.run_gui()
+
+        assert "INFO after the shutdown command" in viewer.text_widget.get("1.0", "end")
 
     def test_a_message_that_fails_to_render_is_reported_and_the_next_tick_continues(
         self, viewer: GuiLogViewer, capsys: pytest.CaptureFixture[str]

@@ -38,6 +38,7 @@ from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
 from serena.project import Project, ReadinessWaitListener, _ManagerReadiness
 from serena.tools.config_tools import GetLanguageServerStatusTool
+from serena.util.logging import MemoryLogHandler
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repos_dir
@@ -740,7 +741,8 @@ class TestLanguageServerStatus:
         The port of a dashboard over the agent whose manager construction fails, serving during the test and shut
         down during teardown.
         """
-        dashboard = SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=agent_whose_manager_construction_fails.agent)
+        log_handler = MemoryLogHandler()
+        dashboard = SerenaDashboardAPI(memory_log_handler=log_handler, tool_names=[], agent=agent_whose_manager_construction_fails.agent)
         serving = _DashboardServingSignal()
         thread = dashboard.run_in_thread(serving)
         assert serving.served.wait(timeout=5.0), f"the dashboard was not bound: {serving.error}"
@@ -749,6 +751,7 @@ class TestLanguageServerStatus:
         yield serving.port
         dashboard.shutdown()
         thread.join(timeout=5.0)
+        log_handler.close()
 
     def test_dashboard_status_route_reports_each_configured_language_with_the_construction_failure(
         self, agent_whose_manager_construction_fails: _InactiveAgent, dashboard_port: int
@@ -926,6 +929,32 @@ class TestDashboardManagerModeResolution:
         assert "is not supported on the current platform" in caplog.text
 
 
+class TestDashboardManagerStartup:
+    """
+    What a dashboard manager does on construction in its interface mode, observed through the log. The display is an
+    external boundary, patched as absent so that nothing is opened.
+    """
+
+    @pytest.fixture(autouse=True)
+    def no_display(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: False)
+
+    def test_a_webview_manager_starts_no_viewer_without_a_display(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
+        with caplog.at_level(logging.INFO):
+            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="app")
+
+        assert "Not starting the Serena dashboard viewer because no usable display was detected" in caplog.text
+
+    def test_a_browser_manager_asked_to_open_on_launch_opens_nothing_without_a_display(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.INFO):
+            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="browser")
+
+        assert "Not opening the Serena dashboard because no usable display was detected" in caplog.text
+
+
 class TestAgentDashboard:
     """
     The web dashboard a real agent starts on construction, as observed through the agent's wait for its dashboard URL,
@@ -1009,20 +1038,18 @@ class TestAgentDashboard:
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=self._TIMEOUT_SECONDS).close()
 
-    def test_an_agent_shut_down_during_its_dashboard_bind_returns_within_its_timeout_and_starts_no_manager(
+    def test_an_agent_shut_down_during_its_dashboard_bind_returns_before_the_bind_ends_and_starts_no_manager(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
         monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
         monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
-        shutdown_timeout = 0.2
         agent = self._agent("127.0.0.1")
         assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the dashboard's bind was not entered"
         try:
-            stopping = threading.Thread(target=agent.on_shutdown, kwargs={"timeout": shutdown_timeout}, daemon=True)
-            stopping.start()
-            stopping.join(timeout=shutdown_timeout + 1.0)
-            assert not stopping.is_alive(), "the agent's shutdown waited on the dashboard's bind"
+            # the bind is released only once the shutdown has returned, so the shutdown returns while the bind is held
+            agent.on_shutdown(timeout=0.2)
+            assert agent.get_dashboard_url() is None
         finally:
             _BindHoldingSocket.bind_released.set()
 
