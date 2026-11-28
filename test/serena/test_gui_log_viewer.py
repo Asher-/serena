@@ -5,6 +5,7 @@ an agent opens.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import platform
@@ -53,6 +54,36 @@ def _intercept_dashboard_cascade(monkeypatch: pytest.MonkeyPatch, on_dashboard: 
         add_cascade(menubar, cnf or {}, **kw)
 
     monkeypatch.setattr(tk.Menu, "add_cascade", add_cascade_intercepted)
+
+
+class _LoggedMessage(logging.Handler):
+    """
+    A root log handler that records the thread of the first record whose message contains a text, and sets
+    :attr:`emitted` once it does.
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self._text = text
+        self.thread: int | None = None
+        self.emitted = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self._text in record.getMessage() and not self.emitted.is_set():
+            self.thread = record.thread
+            self.emitted.set()
+
+    @contextlib.contextmanager
+    def attached(self) -> Iterator[None]:
+        """
+        Attaches the handler to the root logger for the duration of the block.
+        """
+        root = logging.getLogger()
+        root.addHandler(self)
+        try:
+            yield
+        finally:
+            root.removeHandler(self)
 
 
 _EVENT_LOOP_BOUND_MS = 5000
@@ -146,20 +177,23 @@ class TestProcessTick:
 
         assert "INFO logged after an empty tick" in viewer.text_widget.get("1.0", "end")
 
-    def test_a_url_that_fails_to_apply_is_logged_and_the_next_tick_continues(
-        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    def test_a_url_that_fails_to_apply_is_logged_off_the_tk_thread_and_the_next_tick_continues(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def refuse(menubar: tk.Menu) -> None:
             raise tk.TclError("the menu bar refused the Dashboard cascade")
 
+        logged = _LoggedMessage("the menu bar refused the Dashboard cascade")
         _intercept_dashboard_cascade(monkeypatch, refuse)
         viewer.post_dashboard_url(self._URL)
         viewer.message_queue.put("INFO after the refused URL")
         viewer.message_queue.put(None)
+        with logged.attached():
+            # run_gui runs Tk on the test's thread
+            viewer.run_gui()
+            assert logged.emitted.wait(timeout=5.0), "the refused URL was not logged"
 
-        viewer.run_gui()
-
-        assert "the menu bar refused the Dashboard cascade" in caplog.text
+        assert logged.thread != threading.get_ident()
         assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
 
     def test_the_shutdown_command_returns_while_the_shutdown_it_starts_is_held(
