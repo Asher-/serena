@@ -944,13 +944,13 @@ class TestDashboardManagerStartup:
     ) -> None:
         monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
         with caplog.at_level(logging.INFO):
-            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="app")
+            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="app").start()
 
         assert "Not starting the Serena dashboard viewer because no usable display was detected" in caplog.text
 
     def test_a_browser_manager_asked_to_open_on_launch_opens_nothing_without_a_display(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="browser")
+            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="browser").start()
 
         assert "Not opening the Serena dashboard because no usable display was detected" in caplog.text
 
@@ -1152,8 +1152,27 @@ class TestAgentDashboard:
 
         manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
         try:
+            manager.start()
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
             assert tray.projects == {SerenaDashboardAPI.BASE_PORT: None}
+        finally:
+            manager.shutdown()
+
+    def test_a_tray_manager_registers_the_project_active_when_it_is_started(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        tray.registration_released.set()
+        active: list[Project] = []
+        port = SerenaDashboardAPI.BASE_PORT
+
+        manager = DashboardManager(port, "127.0.0.1", False, lambda: active[0] if active else None, mode_str="tray_manager")
+        try:
+            # the project becomes active after the manager is constructed and before it is started
+            active.append(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
+            manager.start()
+            assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
+
+            assert tray.projects == {port: "dashboard_test"}
         finally:
             manager.shutdown()
 
@@ -1166,6 +1185,7 @@ class TestAgentDashboard:
 
         manager = DashboardManager(port, "127.0.0.1", False, lambda: active[0] if active else None, mode_str="tray_manager")
         try:
+            manager.start()
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
             active.append(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
             manager.update_active_project()

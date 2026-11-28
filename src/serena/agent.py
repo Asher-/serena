@@ -701,6 +701,7 @@ class DashboardManager:
     ):
         self._port = port
         self._mode = self.Mode.resolve(mode_str)
+        self._open_dashboard_on_launch = open_dashboard_on_launch
         self._active_project = active_project
         self._dashboard_viewer_process: supervise.Popen | None = None
         self._tray_manager_lock = threading.Lock()
@@ -710,15 +711,20 @@ class DashboardManager:
             dashboard_host = "localhost"
         self.url = f"http://{dashboard_host}:{port}/dashboard/index.html"
 
-        # handle startup
+    def start(self) -> None:
+        """
+        Starts the dashboard's interface for the resolved mode: the dashboard viewer, the registration with the tray
+        manager (on a thread of its own, giving the project active when it registers) or the browser.
+        """
+        open_on_launch = self._open_dashboard_on_launch
         match self._mode:
             case self.Mode.WEBVIEW:
-                self._start_dashboard_viewer(minimized=not open_dashboard_on_launch)
+                self._start_dashboard_viewer(minimized=not open_on_launch)
             case self.Mode.TRAY_MANAGER:
-                init_fn = lambda: self._tray_manager_register(open_on_launch=open_dashboard_on_launch)
+                init_fn = lambda: self._tray_manager_register(open_on_launch=open_on_launch)
                 threading.Thread(target=init_fn, name="init-DashboardTrayManager", daemon=True).start()
             case self.Mode.BROWSER:
-                if open_dashboard_on_launch:
+                if open_on_launch:
                     if not system_has_usable_display():
                         log.info("Not opening the Serena dashboard because no usable display was detected.")
                     else:
@@ -1516,6 +1522,8 @@ class SerenaAgent:
             mode_str=self.serena_config.web_dashboard_interface,
         )
         self._install_dashboard_manager(manager)
+        # started once installed, so an activation from here on pushes its project to the started interface
+        manager.start()
         log.info("Serena web dashboard started at %s", manager.url)
         viewer = self._gui_log_viewer
         if viewer is not None:
