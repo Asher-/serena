@@ -1110,6 +1110,31 @@ class TestAgentDashboard:
         finally:
             manager.shutdown()
 
+    def test_a_tray_manager_update_pushes_the_project_active_now(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        tray.registration_released.set()
+        active: list[Project] = []
+        port = SerenaDashboardAPI.BASE_PORT
+
+        manager = DashboardManager(port, "127.0.0.1", False, lambda: active[0] if active else None, mode_str="tray_manager")
+        try:
+            assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
+            active.append(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
+            manager.update_active_project()
+            assert tray.projects == {port: "dashboard_test"}
+        finally:
+            manager.shutdown()
+
+    def test_a_browser_manager_update_pushes_nothing_to_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+
+        DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="browser").update_active_project()
+
+        assert tray.projects == {}
+        assert not tray.registration_entered.is_set()
+
     @staticmethod
     def _agent_with_registered_project(interface: str = "browser") -> _InactiveAgent:
         """
