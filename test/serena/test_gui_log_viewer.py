@@ -22,6 +22,7 @@ from serena import gui_log_viewer
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.gui_log_viewer import GuiLogViewer
+from serena.util.logging import MemoryLogHandler
 
 
 def _bundled_library(name: str, marker: str) -> Path | None:
@@ -234,6 +235,75 @@ class TestProcessTick:
         viewer.run_gui()
 
         assert "INFO after the shutdown command" in viewer.text_widget.get("1.0", "end")
+
+    def test_a_viewer_over_a_memory_log_handler_shows_its_earlier_and_later_messages(self, viewer: GuiLogViewer) -> None:
+        handler, earlier, later = MemoryLogHandler(), threading.Event(), threading.Event()
+        handler.add_emit_callback(lambda message: earlier.set())
+        handler.handle(logging.makeLogRecord({"msg": "logged before the viewer", "levelno": logging.INFO}))
+        assert earlier.wait(timeout=5.0), "the earlier message was not buffered"
+        over_handler = GuiLogViewer("dashboard", memory_log_handler=handler)
+        # runs after the viewer's own callback, which queues the message
+        handler.add_emit_callback(lambda message: later.set())
+        handler.handle(logging.makeLogRecord({"msg": "logged after the viewer", "levelno": logging.INFO}))
+        assert later.wait(timeout=5.0), "the later message was not emitted"
+        over_handler.message_queue.put(None)
+        try:
+            over_handler.run_gui()
+            text = over_handler.text_widget.get("1.0", "end")
+        finally:
+            over_handler.root.destroy()
+            # the handler's worker thread holds the viewer through its callback, so it ends here, letting the viewer's Tk
+            # objects be freed on this thread
+            handler.close()
+            handler.worker_thread.join(timeout=5.0)
+
+        assert "logged before the viewer" in text
+        assert "logged after the viewer" in text
+
+    def test_an_error_viewer_has_no_menu_bar_and_shows_its_messages(self, viewer: GuiLogViewer) -> None:
+        error_viewer = GuiLogViewer("error")
+        error_viewer.message_queue.put("ERROR the fatal error")
+        error_viewer.message_queue.put(None)
+        try:
+            error_viewer.run_gui()
+            text = error_viewer.text_widget.get("1.0", "end")
+        finally:
+            error_viewer.root.destroy()
+
+        assert error_viewer.menubar is None
+        assert "ERROR the fatal error" in text
+
+    def test_a_window_tk_cannot_open_is_reported_and_the_viewer_stops_running(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def refuse_window() -> tk.Tk:
+            raise tk.TclError("no display name and no $DISPLAY environment variable")
+
+        monkeypatch.setattr(tk, "Tk", refuse_window)
+
+        viewer.run_gui()
+
+        assert "Error in GUI thread: no display name" in capsys.readouterr().err
+        assert not viewer.running
+
+    def test_a_logo_tk_cannot_load_is_reported_and_the_window_still_shows_messages(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        photo_image = tk.PhotoImage
+
+        def refuse_logo(*args: Any, **kwargs: Any) -> tk.PhotoImage:
+            if str(kwargs.get("file", "")).endswith("serena-logs.png"):
+                raise tk.TclError("the logo is unreadable")
+            return photo_image(*args, **kwargs)
+
+        monkeypatch.setattr(tk, "PhotoImage", refuse_logo)
+        viewer.message_queue.put("INFO shown without the logo")
+        viewer.message_queue.put(None)
+
+        viewer.run_gui()
+
+        assert "Error loading logo image: the logo is unreadable" in capsys.readouterr().err
+        assert "INFO shown without the logo" in viewer.text_widget.get("1.0", "end")
 
     def test_a_message_that_fails_to_render_is_reported_and_the_next_tick_continues(
         self, viewer: GuiLogViewer, capsys: pytest.CaptureFixture[str]
