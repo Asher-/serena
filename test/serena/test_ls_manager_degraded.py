@@ -44,6 +44,19 @@ from solidlsp.ls_config import LanguageServerId
 from test.conftest import get_repos_dir
 
 
+@pytest.fixture(autouse=True)
+def _no_real_tray(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Refuses to start the real tray manager process, which would put a tray icon on the developer's desktop; a test
+    that composes the tray installs :class:`_StandInTray` over this refusal.
+    """
+
+    def refuse() -> None:
+        raise AssertionError("a test reached the real tray manager; install _StandInTray first")
+
+    monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.ensure_running", staticmethod(refuse))
+
+
 class _ScriptedLanguageServerFactory(LanguageServerFactory):
     def __init__(self, failures: dict[LanguageServerId, Exception] | None = None) -> None:
         # stored as instance state only; the base constructor is deliberately not invoked because
