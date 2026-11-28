@@ -134,11 +134,8 @@ def _create(
     :param max_cached_symbols: the number of symbols the server holds in memory, or None for the default
     :return: a language server for the project, not yet started
     """
-    settings_kwargs: dict[str, int] = {}
-    if max_cached_files is not None:
-        settings_kwargs["document_symbols_cache_max_entries"] = max_cached_files
-    if max_cached_symbols is not None:
-        settings_kwargs["document_symbols_cache_max_symbols"] = max_cached_symbols
+    limits = {"document_symbols_cache_max_entries": max_cached_files, "document_symbols_cache_max_symbols": max_cached_symbols}
+    settings_kwargs = {name: limit for name, limit in limits.items() if limit is not None}
     settings = SolidLSPSettings(
         solidlsp_dir=SerenaPaths().serena_user_home_dir,
         project_data_path=os.path.join(root, SERENA_MANAGED_DIR_NAME),
@@ -799,3 +796,8 @@ def test_a_files_symbols_more_than_the_symbol_budget_are_served_alike_on_every_r
 def test_a_symbol_limit_below_one_is_refused(setting: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=setting):
         SolidLSPSettings(solidlsp_dir=str(tmp_path / "home"), project_data_path=str(tmp_path / "data"), **{setting: 0})  # type: ignore[arg-type]
+
+
+def test_a_cache_weight_bound_below_one_is_refused() -> None:
+    with pytest.raises(ValueError, match="weight of at least 1"):
+        _weighed_cache(0)

@@ -713,6 +713,8 @@ class _PerFileCache(Generic[_Held]):
         self._max_entries = max_entries
         self._weight_bound = weight_bound
         self._entries: OrderedDict[str, tuple[str, _Held, int]] = OrderedDict()
+        self._held_weight = 0
+        """the total weight of the values held"""
 
     def get(self, relative_path: str, content_hash: str) -> _Held | None:
         """
@@ -734,19 +736,27 @@ class _PerFileCache(Generic[_Held]):
         :param value: the value; one heavier than the whole weight bound is not held, and nothing is held for the file
         """
         weight = 0 if self._weight_bound is None else self._weight_bound.weigher.weigh(value)
+        self._let_go(self._entries.pop(relative_path, None))
         if self._weight_bound is not None and weight > self._weight_bound.max_weight:
-            self._entries.pop(relative_path, None)
             return
         self._entries[relative_path] = (content_hash, value, weight)
+        self._held_weight += weight
         with contextlib.suppress(KeyError):
             self._entries.move_to_end(relative_path)
 
         # values used least recently, let go of while the map holds more than its bounds
         while self._is_over_bounds():
             try:
-                self._entries.popitem(last=False)
+                self._let_go(self._entries.popitem(last=False)[1])
             except KeyError:
                 break
+
+    def _let_go(self, entry: tuple[str, _Held, int] | None) -> None:
+        """
+        :param entry: an entry the map no longer holds, or None
+        """
+        if entry is not None:
+            self._held_weight -= entry[2]
 
     def _is_over_bounds(self) -> bool:
         """
@@ -754,9 +764,7 @@ class _PerFileCache(Generic[_Held]):
         """
         if len(self._entries) > self._max_entries:
             return True
-        if self._weight_bound is None:
-            return False
-        return sum(entry[2] for entry in list(self._entries.values())) > self._weight_bound.max_weight
+        return self._weight_bound is not None and self._held_weight > self._weight_bound.max_weight
 
 
 class SolidLanguageServer(ABC):
@@ -2526,7 +2534,14 @@ class SolidLanguageServer(ABC):
         if omitted_reason is not None:
             log.info("Serving no document symbols for %s: %s", relative_file_path, omitted_reason)
             return DocumentSymbols([], omitted_reason)
+        return self._held_or_built_document_symbols(relative_file_path, file_buffer)
 
+    def _held_or_built_document_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer | None) -> DocumentSymbols:
+        """
+        :param relative_file_path: the relative path of the file
+        :param file_buffer: the file's buffer, if it is already opened
+        :return: the symbols held for the file's current content, else the symbols built for it, which are then held
+        """
         with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
             content_hash = file_data.content_hash
             held = self._document_symbols_cache.get(relative_file_path, content_hash)
