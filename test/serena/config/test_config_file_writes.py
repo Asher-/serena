@@ -436,6 +436,27 @@ def test_a_load_that_a_removal_overtakes_reads_the_project_as_removed(
     assert _registered() == {str(kept)}
 
 
+def test_a_register_that_comes_as_a_removal_is_recorded_leaves_the_project_registered(
+    work_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(work_dir, "one")
+    remover, registrar = _loaded(), _loaded()
+    remover.add_project_from_path(root)
+    link = os.link
+
+    def overtaken(source: Any, destination: Any) -> None:
+        # the register runs whole once the removal record is published
+        link(source, destination)
+        if str(destination).endswith(".removed"):
+            monkeypatch.setattr(config_records.os, "link", link)
+            registrar.add_project_from_path(root)
+
+    monkeypatch.setattr(config_records.os, "link", overtaken)
+    remover.remove_project(remover.projects[0].project_name)
+
+    assert _registered() == {str(root)}
+
+
 _KILLED_REGISTER = """
 import os, signal, sys
 import serena.agent  # the package imports without a cycle only from its entry point

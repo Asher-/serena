@@ -66,6 +66,9 @@ class _RecordFile:
         finally:
             candidate.unlink(missing_ok=True)
 
+    def exists(self) -> bool:
+        return self._path.exists()
+
     def remove(self) -> None:
         self._path.unlink(missing_ok=True)
 
@@ -118,7 +121,6 @@ class ProjectRegistrations:
         identity = self._identity(str(root))
         for spelling in self._spellings.get(identity, set()) if identity is not None else set():
             self._literal_removal(spelling).create(spelling)
-        self._file(name).remove()
 
     def load(self, listed: Iterable[str]) -> list[Path]:
         """
@@ -147,12 +149,8 @@ class ProjectRegistrations:
                 if text:
                     roots[name] = Path(text)
 
-        removed = {
-            name.removesuffix(self._REMOVED_SUFFIX)
-            for name in names
-            if name.endswith(self._REMOVED_SUFFIX) and not name.endswith(self._LITERAL_REMOVED_SUFFIX)
-        }
-        return [root for name, root in roots.items() if name not in removed]
+        # the removals, each looked for once its candidate is read, so that a removal recorded meanwhile is seen
+        return [root for name, root in roots.items() if not self._removal(name).exists()]
 
     @staticmethod
     def _identity(path: str) -> tuple[int, int] | None:
