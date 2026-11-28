@@ -799,9 +799,7 @@ class DashboardManager:
         self._mode = mode
         self._dashboard_viewer_process: supervise.Popen | None = None
         # the owner thread of every exchange with the tray manager, which it runs one at a time, in submission order
-        self._tray_manager_work: SerialExecutor | None = (
-            SerialExecutor(f"DashboardTrayManager[{port}]") if mode == self.Mode.TRAY_MANAGER else None
-        )
+        self._tray_manager_work = SerialExecutor(f"DashboardTrayManager[{port}]") if mode == self.Mode.TRAY_MANAGER else None
 
         dashboard_host = "localhost" if host_listen_address == "0.0.0.0" else host_listen_address
         self.url = f"http://{dashboard_host}:{port}/dashboard/index.html"
@@ -973,6 +971,29 @@ class SerenaAgent:
     """whether the process is ending with the agent (see :meth:`mark_ending_process`); the ends of sessions then release
     the kept processes they drop rather than stopping them"""
 
+    def _init_holder_state(self) -> None:
+        """
+        Creates the owners of the agent's session state and the records of who holds which project instance. A session's
+        owner, one per session key (None for the legacy slot), changes that session's slot, cursor manager, close
+        registration and task executor, from the session's first use to its eviction or the shutdown. A project's holders
+        owner (Project.holders_owner) changes who holds the project, counted in Project.holds, and decides on its release.
+        A session's owner may wait on a project's, never the other way round, and none waits on another of its own level.
+        """
+        self._session_owners: dict[str | int | None, SerialExecutor] = {}
+        # the hold of each tool call in flight (see _pin_session_project_for_call), which keeps its project's servers running
+        self._projects_held_by_calls: dict[int, _CallHold] = {}
+        # by instance identity, the sessions whose slot holds it and those whose cursor manager is built over it
+        self._session_keys_by_project: dict[int, set[str | int]] = {}
+        self._cursor_session_keys_by_project: dict[int, set[str | int]] = {}
+        # the use of each cursor manager not yet over, by the manager's identity; each entry is changed on the use's owner
+        self._cursor_manager_uses: dict[int, _CursorManagerUse] = {}
+        # the closes of cursor managers under way, each with its session's key; each close removes its own entry
+        self._cursor_manager_closes: dict[Future[None], str | int | None] = {}
+        # the projects whose language backend the agent began to start, by instance; each shuts down with the agent
+        self._projects_started: dict[int, Project] = {}
+        # the transport-keyed sessions whose eviction is registered on their connection's close (_register_session_close)
+        self._session_close_registrations: set[str | int] = set()
+
     def __init__(
         self,
         project: str | None = None,
@@ -1031,24 +1052,7 @@ class SerenaAgent:
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
-        # two levels of owner threads. A session's owner, one per session key, changes that session's slot, the place of its
-        # cursor manager, its close registration and its task executor; the legacy slot has the owner of the key None. A
-        # session's owner starts at the session's first use and ends at its eviction (evict_forwarded_session,
-        # evict_claude_session, evict_pipe_session, the close of its connection) or at shutdown. A project's holders owner
-        # (Project.holders_owner) changes who holds the project and its cursor managers and decides on its release, so a
-        # session taking a project up cannot interleave with its release. A session's owner may wait on a project's, never
-        # the other way round, and none waits on another of its own level
-        self._session_owners: dict[str | int | None, SerialExecutor] = {}
-        # the hold of each tool call in flight, one entry per call (see _pin_session_project_for_call); a call holds the
-        # project its hold is on like a session's slot does, so no release stops that project's servers under it
-        self._projects_held_by_calls: dict[int, _CallHold] = {}
-        # the holders of each project instance (the session slots, the legacy slot, the cursor managers and the call holds
-        # on it) are counted in its registration's holds (Project.holds), changed only on the project's holders owner,
-        # through the methods that change a holder.
-        # The keys of the sessions whose slot holds each project instance, and of those whose cursor manager is built over
-        # it, keyed by the instance's identity; changed alongside the holds
-        self._session_keys_by_project: dict[int, set[str | int]] = {}
-        self._cursor_session_keys_by_project: dict[int, set[str | int]] = {}
+        self._init_holder_state()
         self._active_project = None  # routed through the _active_project property to the per-session map or legacy slot
         # per-session cursor managers, keyed identically to _active_projects_by_session. Each entry is
         # bound to that session's active project at the moment the manager was constructed; a per-session
@@ -1058,16 +1062,6 @@ class SerenaAgent:
         # fallback cursor manager for non-MCP callers (CLI, dashboard, scripts, tests) with no session in scope;
         # get_cursor_manager writes here when _SESSION_KEY_VAR is unset.
         self._legacy_cursor_manager: "CursorManager | None" = None
-        # the use of each cursor manager not yet over, by the manager's identity; each entry is changed on the use's owner
-        self._cursor_manager_uses: dict[int, _CursorManagerUse] = {}
-        # the closes of cursor managers under way, each with the key of the session its manager served; each close removes
-        # its own entry as it completes
-        self._cursor_manager_closes: dict[Future[None], str | int | None] = {}
-        # the projects whose language backend the agent began to start, by instance; each shuts down with the agent
-        self._projects_started: dict[int, Project] = {}
-        # the transport-keyed sessions whose eviction is registered on their connection's close (see
-        # _register_session_close), so that registration happens once per session
-        self._session_close_registrations: set[str | int] = set()
         # one-time warning tracker for sessions that arrive without an
         # X-Forwarded-Mcp-Session-Id header (legacy direct-stdio path).
         self._warned_missing_forwarded_session_keys: set[str | int] = set()
