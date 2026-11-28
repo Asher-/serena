@@ -224,7 +224,7 @@ Uses $projectDir and $projectFolderName as placeholders.
 
 class _SerialWorker:
     """
-    The process's one owner of Serena's configuration files and project registries: a :class:`SerialExecutor` that
+    The process's one owner of Serena's configuration files: a :class:`SerialExecutor` that
     applies every change to them one at a time in the order of submission, so that no change falls between the read and
     the write of another. The files themselves are replaced atomically, so that another process reads either the old
     text or the new one. A process forked from this one gets an executor of its own (see :meth:`_renew`), since it
@@ -1363,8 +1363,8 @@ class _RegistrationClaim:
 class ProjectRegistry(Sequence[RegisteredProject]):
     """
     The projects registered in a Serena configuration, in the order of their registration, indexed by the identity
-    of their root directory taken at registration and by name. A lookup reads an index directly; every change is applied
-    by the serial worker.
+    of their root directory taken at registration and by name. A lookup reads an index directly; every change of a
+    registration is applied on that registration's owner.
     """
 
     def __init__(self, projects: Iterable[RegisteredProject] = ()) -> None:
