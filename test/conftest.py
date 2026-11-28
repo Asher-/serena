@@ -35,7 +35,7 @@ SERENA_HOME = Path(tempfile.mkdtemp(prefix="serena-home-", dir=SCRATCH_ROOT))
 os.environ["SERENA_HOME"] = str(SERENA_HOME)
 
 from serena.agent import SerenaAgent
-from serena.config.serena_config import SerenaConfig, SerenaPaths
+from serena.config.serena_config import ProjectConfig, SerenaConfig, SerenaPaths
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.project import Project
 from serena.util.file_system import IgnoreSpecs
@@ -203,9 +203,22 @@ def create_default_serena_config():
     return SerenaConfig(gui_log_window=False, web_dashboard=False)
 
 
+def _project_root_stating_its_language(language: LanguageServerId, repo_root_override: str | None = None) -> str:
+    """
+    :param language: the language server
+    :param repo_root_override: a project root to use instead of the language's fixture repository
+    :return: the project root; one without a project configuration is given one that states the language of the
+        language's fixture repository
+    """
+    project_root = str(get_repo_path(language)) if repo_root_override is None else repo_root_override
+    serena_config = create_default_serena_config()
+    if not os.path.exists(serena_config.get_project_yml_location(project_root)):
+        ProjectConfig.autogenerate(project_root, serena_config, languages=[_LANGUAGE_REPO_ALIASES.get(language, language)])
+    return project_root
+
+
 def _create_default_project(language: LanguageServerId, repo_root_override: str | None = None) -> Project:
-    repo_path = str(get_repo_path(language)) if repo_root_override is None else repo_root_override
-    return Project.load(repo_path, serena_config=create_default_serena_config())
+    return Project.load(_project_root_stating_its_language(language, repo_root_override), serena_config=create_default_serena_config())
 
 
 @pytest.fixture(scope="session")
@@ -502,7 +515,7 @@ TYPESCRIPT_LANGUAGE_BACKENDS = [LanguageServerId.TYPESCRIPT, LanguageServerId.TY
 
 @contextmanager
 def agent_for_project_context(ls_id: LanguageServerId, repo_root_override: str | None = None) -> Iterator[SerenaAgent]:
-    project_root = str(get_repo_path(ls_id)) if repo_root_override is None else repo_root_override
+    project_root = _project_root_stating_its_language(ls_id, repo_root_override)
     agent = SerenaAgent(project=project_root, serena_config=create_default_serena_config())
 
     # wait for agent to be ready
