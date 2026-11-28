@@ -760,8 +760,7 @@ class _PerFileCache(Generic[_Held]):
         held_weight = sum(entry.weight for entry in list(self._entries.values()))
         while self._is_over_bounds(held_weight):
             try:
-                _, let_go = self._entries.popitem(last=False)
-                held_weight -= let_go.weight
+                held_weight -= self._entries.popitem(last=False)[1].weight
             except KeyError:
                 break
 
