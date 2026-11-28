@@ -327,7 +327,7 @@ class GuiLogViewer:
 
             # Create menu bar
             if self.mode == "dashboard":
-                self.menubar = tk.Menu(self.root)
+                self.menubar = tk.Menu(self.root, tearoff=0)
                 server_menu = tk.Menu(self.menubar, tearoff=0)
                 server_menu.add_command(label="Shutdown", command=self._shutdown_server)
                 self.menubar.add_cascade(label="Server", menu=server_menu)

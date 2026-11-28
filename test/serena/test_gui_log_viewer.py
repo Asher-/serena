@@ -135,10 +135,11 @@ class TestProcessTick:
     def _menu_labels(viewer: GuiLogViewer) -> list[str]:
         """
         :param viewer: a viewer whose event loop has run
-        :return: the labels of the viewer's menu bar
+        :return: the labels of the viewer's menu bar, without the tear-off entry Tk adds on X11
         """
         assert viewer.menubar is not None
-        return [viewer.menubar.entrycget(index, "label") for index in range(viewer.menubar.index("end") + 1)]
+        menubar = viewer.menubar
+        return [menubar.entrycget(index, "label") for index in range(menubar.index("end") + 1) if menubar.type(index) != "tearoff"]
 
     def test_a_posted_url_adds_the_dashboard_menu_and_queued_logs_are_drained(self, viewer: GuiLogViewer) -> None:
         viewer.post_dashboard_url(self._URL)
@@ -221,7 +222,7 @@ class TestProcessTick:
 
         def invoke_shutdown(menubar: tk.Menu) -> None:
             # runs on the Tk thread, as a click on Server → Shutdown does
-            menubar.nametowidget(menubar.entrycget(0, "menu")).invoke(0)
+            menubar.nametowidget(menubar.entrycget("Server", "menu")).invoke("Shutdown")
             finished_at_return.append(finished.is_set())
             viewer.message_queue.put(None)
 
@@ -238,7 +239,7 @@ class TestProcessTick:
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def invoke_shutdown(menubar: tk.Menu) -> None:
-            menubar.nametowidget(menubar.entrycget(0, "menu")).invoke(0)
+            menubar.nametowidget(menubar.entrycget("Server", "menu")).invoke("Shutdown")
             viewer.message_queue.put("INFO after the shutdown command")
             viewer.message_queue.put(None)
 
