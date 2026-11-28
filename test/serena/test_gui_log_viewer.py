@@ -48,24 +48,12 @@ def _bundled_library(name: str, marker: str) -> Path | None:
     return None
 
 
-def _intercept_dashboard_cascade(monkeypatch: pytest.MonkeyPatch, on_dashboard: Callable[[tk.Menu], None]) -> None:
+def _menu_labels(menubar: tk.Menu) -> list[str]:
     """
-    Makes the menu bar call ``on_dashboard`` with itself, on the Tk thread, as the Dashboard cascade is added; any other
-    cascade is added as before. The menu bar first schedules the end of the event loop after
-    :data:`_EVENT_LOOP_BOUND_MS`, so a tick chain that breaks ends run_gui instead of hanging the test.
-
-    :param monkeypatch: the test's monkeypatch
-    :param on_dashboard: called with the menu bar before the Dashboard cascade is added; may raise
+    :param menubar: a menu bar, read on its Tk thread or after its event loop has run
+    :return: the labels of the menu bar's entries, without any tear-off entry
     """
-    add_cascade = tk.Menu.add_cascade
-
-    def add_cascade_intercepted(menubar: tk.Menu, cnf: dict[str, Any] | None = None, **kw: Any) -> None:
-        if kw.get("label") == "Dashboard":
-            menubar.after(_EVENT_LOOP_BOUND_MS, menubar.quit)
-            on_dashboard(menubar)
-        add_cascade(menubar, cnf or {}, **kw)
-
-    monkeypatch.setattr(tk.Menu, "add_cascade", add_cascade_intercepted)
+    return [menubar.entrycget(index, "label") for index in range(menubar.index("end") + 1) if menubar.type(index) != "tearoff"]
 
 
 class _LoggedMessage(logging.Handler):
@@ -100,8 +88,34 @@ class _LoggedMessage(logging.Handler):
 
 _EVENT_LOOP_BOUND_MS = 5000
 """
-The longest a test's event loop runs once the Dashboard cascade is being added.
+The longest a test's event loop runs once its menu bar shows the Dashboard cascade.
 """
+
+
+def _on_dashboard_shown(
+    monkeypatch: pytest.MonkeyPatch, viewer: GuiLogViewer, on_dashboard: Callable[[tk.Menu], None], bound_ms: int | None
+) -> None:
+    """
+    Calls ``on_dashboard`` with the viewer's menu bar, on the viewer's Tk thread, after the first tick that leaves the
+    Dashboard cascade in the menu bar, as Tk's menu query reports it. Only this viewer's tick is wrapped; Tk is not.
+
+    :param monkeypatch: the test's monkeypatch
+    :param viewer: the viewer whose ticks are observed
+    :param on_dashboard: called with the menu bar once the Dashboard cascade is shown
+    :param bound_ms: if given, the event loop ends this long after, so a broken tick chain cannot hang the test
+    """
+    tick, shown = viewer._process_tick, threading.Event()
+
+    def tick_observed() -> None:
+        tick()
+        menubar = viewer.menubar
+        if menubar is not None and not shown.is_set() and "Dashboard" in _menu_labels(menubar):
+            shown.set()
+            if bound_ms is not None:
+                menubar.after(bound_ms, menubar.quit)
+            on_dashboard(menubar)
+
+    monkeypatch.setattr(viewer, "_process_tick", tick_observed)
 
 
 @pytest.fixture
@@ -109,13 +123,16 @@ def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
     """
     A dashboard-mode viewer whose Tk root is destroyed during teardown, for a test that opens a real window and is
     therefore skipped unless :func:`_skip_unless_a_window_may_open` admits it. The interpreter's bundled Tcl and Tk
-    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them.
+    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them. No root an earlier test's window
+    left on its own thread stays tkinter's default root, so the images a window makes without a master bind to its own
+    root.
     """
     _skip_unless_a_window_may_open()
     for variable, name, marker in (("TCL_LIBRARY", "tcl", "init.tcl"), ("TK_LIBRARY", "tk", "tk.tcl")):
         library = _bundled_library(name, marker)
         if library is not None and variable not in os.environ:
             monkeypatch.setenv(variable, str(library))
+    monkeypatch.setattr(tk, "_default_root", None)
     viewer = GuiLogViewer("dashboard")
     yield viewer
     root = getattr(viewer, "root", None)
@@ -135,11 +152,10 @@ class TestProcessTick:
     def _menu_labels(viewer: GuiLogViewer) -> list[str]:
         """
         :param viewer: a viewer whose event loop has run
-        :return: the labels of the viewer's menu bar, without the tear-off entry Tk adds on X11
+        :return: the labels of the viewer's menu bar
         """
         assert viewer.menubar is not None
-        menubar = viewer.menubar
-        return [menubar.entrycget(index, "label") for index in range(menubar.index("end") + 1) if menubar.type(index) != "tearoff"]
+        return _menu_labels(viewer.menubar)
 
     def test_a_posted_url_adds_the_dashboard_menu_and_queued_logs_are_drained(self, viewer: GuiLogViewer) -> None:
         viewer.post_dashboard_url(self._URL)
@@ -184,7 +200,7 @@ class TestProcessTick:
             # runs on the Tk thread once the tick that applies the URL, and finds no message, has returned
             menubar.after_idle(lambda: (viewer.message_queue.put("INFO logged after an empty tick"), viewer.message_queue.put(None)))
 
-        _intercept_dashboard_cascade(monkeypatch, log_once_idle)
+        _on_dashboard_shown(monkeypatch, viewer, log_once_idle, _EVENT_LOOP_BOUND_MS)
         viewer.post_dashboard_url(self._URL)
 
         viewer.run_gui()
@@ -194,11 +210,11 @@ class TestProcessTick:
     def test_a_url_that_fails_to_apply_is_logged_off_the_tk_thread_and_the_next_tick_continues(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def refuse(menubar: tk.Menu) -> None:
+        def refuse(url: str) -> None:
             raise tk.TclError("the menu bar refused the Dashboard cascade")
 
         logged = _LoggedMessage("the menu bar refused the Dashboard cascade")
-        _intercept_dashboard_cascade(monkeypatch, refuse)
+        monkeypatch.setattr(viewer, "set_dashboard_url", refuse)
         viewer.post_dashboard_url(self._URL)
         viewer.message_queue.put("INFO after the refused URL")
         viewer.message_queue.put(None)
@@ -227,7 +243,7 @@ class TestProcessTick:
             viewer.message_queue.put(None)
 
         viewer.shutdown_handler = held_shutdown
-        _intercept_dashboard_cascade(monkeypatch, invoke_shutdown)
+        _on_dashboard_shown(monkeypatch, viewer, invoke_shutdown, _EVENT_LOOP_BOUND_MS)
         viewer.post_dashboard_url(self._URL)
         viewer.run_gui()
         released.set()
@@ -243,7 +259,7 @@ class TestProcessTick:
             viewer.message_queue.put("INFO after the shutdown command")
             viewer.message_queue.put(None)
 
-        _intercept_dashboard_cascade(monkeypatch, invoke_shutdown)
+        _on_dashboard_shown(monkeypatch, viewer, invoke_shutdown, _EVENT_LOOP_BOUND_MS)
         viewer.post_dashboard_url(self._URL)
         viewer.run_gui()
 
@@ -379,21 +395,16 @@ class TestAgentGuiLogWindow:
 
     def test_an_agent_shut_down_ends_the_window_it_posts_to(self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch) -> None:
         shown = threading.Event()
-        add_cascade = tk.Menu.add_cascade
-
-        def add_cascade_shown(menubar: tk.Menu, cnf: dict[str, Any] | None = None, **kw: Any) -> None:
-            add_cascade(menubar, cnf or {}, **kw)
-            if kw.get("label") == "Dashboard":
-                shown.set()
-
-        monkeypatch.setattr(tk.Menu, "add_cascade", add_cascade_shown)
-        viewer.post_dashboard_url("http://localhost:1/dashboard/index.html")
-        agent = self._agent(gui_log_window=False, gui_log_viewer=viewer)
-        viewer.start()
+        # a viewer of its own, whose Tk objects live and end on its own thread; the fixture only gates the test
+        own = GuiLogViewer("dashboard")
+        _on_dashboard_shown(monkeypatch, own, lambda menubar: shown.set(), None)
+        own.post_dashboard_url("http://localhost:1/dashboard/index.html")
+        agent = self._agent(gui_log_window=False, gui_log_viewer=own)
+        own.start()
         assert shown.wait(timeout=5.0), "the window did not show the posted URL"
 
         agent.on_shutdown(timeout=0.2)
 
-        assert viewer.log_thread is not None
-        viewer.log_thread.join(timeout=5.0)
-        assert not viewer.log_thread.is_alive()
+        assert own.log_thread is not None
+        own.log_thread.join(timeout=5.0)
+        assert not own.log_thread.is_alive()
