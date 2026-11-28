@@ -654,6 +654,20 @@ class SymbolRangeIndex:
 _Held = TypeVar("_Held")
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldEntry(Generic[_Held]):
+    """
+    A value a per-file cache holds for a file.
+    """
+
+    content_hash: str
+    """the hash of the file content the value derives from"""
+    value: _Held
+    """the value"""
+    weight: int
+    """the value's weight under the cache's weight bound, or 0 for a cache without one"""
+
+
 class _Weigher(Generic[_Held], ABC):
     """
     Weighs a value a per-file cache holds, in the unit of the cache's maximum weight.
@@ -713,7 +727,7 @@ class _PerFileCache(Generic[_Held]):
             raise ValueError(f"A per-file cache must hold at least one file's value, not {max_entries}")
         self._max_entries = max_entries
         self._weight_bound = weight_bound
-        self._entries: OrderedDict[str, tuple[str, _Held, int]] = OrderedDict()
+        self._entries: OrderedDict[str, _HeldEntry[_Held]] = OrderedDict()
 
     def get(self, relative_path: str, content_hash: str) -> _Held | None:
         """
@@ -722,11 +736,11 @@ class _PerFileCache(Generic[_Held]):
         :return: the value held for the file, if it was put for that content, marked as used most recently; else None
         """
         entry = self._entries.get(relative_path)
-        if entry is None or entry[0] != content_hash:
+        if entry is None or entry.content_hash != content_hash:
             return None
         with contextlib.suppress(KeyError):
             self._entries.move_to_end(relative_path)
-        return entry[1]
+        return entry.value
 
     def put(self, relative_path: str, content_hash: str, value: _Held) -> None:
         """
@@ -738,15 +752,16 @@ class _PerFileCache(Generic[_Held]):
         self._entries.pop(relative_path, None)
         if self._weight_bound is not None and weight > self._weight_bound.max_weight:
             return
-        self._entries[relative_path] = (content_hash, value, weight)
+        self._entries[relative_path] = _HeldEntry(content_hash, value, weight)
         with contextlib.suppress(KeyError):
             self._entries.move_to_end(relative_path)
 
         # values used least recently, let go of while the map holds more than its bounds
-        held_weight = sum(entry[2] for entry in list(self._entries.values()))
+        held_weight = sum(entry.weight for entry in list(self._entries.values()))
         while self._is_over_bounds(held_weight):
             try:
-                held_weight -= self._entries.popitem(last=False)[1][2]
+                _, let_go = self._entries.popitem(last=False)
+                held_weight -= let_go.weight
             except KeyError:
                 break
 
