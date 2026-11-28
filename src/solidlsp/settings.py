@@ -65,9 +65,10 @@ class SolidLSPSettings:
     """
 
     def __post_init__(self) -> None:
-        for name in ("document_symbols_cache_max_symbols", "document_symbols_json_max_bytes"):
-            if getattr(self, name) < 1:
-                raise ValueError(f"{name} must be at least 1, not {getattr(self, name)}")
+        if self.document_symbols_cache_max_symbols < 1:
+            raise ValueError(f"document_symbols_cache_max_symbols must be at least 1, not {self.document_symbols_cache_max_symbols}")
+        if self.document_symbols_json_max_bytes < 1:
+            raise ValueError(f"document_symbols_json_max_bytes must be at least 1, not {self.document_symbols_json_max_bytes}")
         os.makedirs(str(self.solidlsp_dir), exist_ok=True)
         os.makedirs(str(self.ls_resources_dir), exist_ok=True)
 
