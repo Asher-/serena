@@ -1436,13 +1436,11 @@ class TestDashboardServing:
         finally:
             dashboard.shutdown()
 
-    def test_a_dashboard_whose_serving_thread_fails_to_start_shuts_down_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_dashboard_whose_serving_thread_fails_to_start_shuts_down_at_once(self) -> None:
         dashboard = self._dashboard()
-        monkeypatch.setattr(threading.Thread, "start", _refuse_to_start)
 
         with pytest.raises(RuntimeError, match="cannot start"):
-            dashboard.run_in_thread(_DashboardServingSignal())
-        monkeypatch.undo()
+            dashboard.run_in_thread(_DashboardServingSignal(), start_thread=_refuse_to_start)
 
         self._assert_shutdown_returns(dashboard)
 
@@ -1466,21 +1464,16 @@ class TestDashboardServing:
         assert not serving.served.is_set(), "a bind ending after the shutdown was reported as serving"
         assert not dashboard.wait_until_serving(timeout=0.0)
 
-    def test_a_dashboard_shut_down_once_its_port_is_reported_never_serves_and_releases_the_port(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_a_dashboard_shut_down_once_its_port_is_reported_never_serves_and_releases_the_port(self) -> None:
         dashboard = self._dashboard()
         serving = _ShutDownOnServingSignal(dashboard)
-        start = threading.Thread.start
 
         def start_and_hold_until_served(thread: threading.Thread) -> None:
             # holds run_in_thread from returning until the listener's shutdown has run on the serving thread
-            start(thread)
+            thread.start()
             assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
 
-        monkeypatch.setattr(threading.Thread, "start", start_and_hold_until_served)
-        serving_thread = dashboard.run_in_thread(serving)
-        monkeypatch.undo()
+        serving_thread = dashboard.run_in_thread(serving, start_thread=start_and_hold_until_served)
 
         assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
         serving_thread.join(timeout=self._TIMEOUT_SECONDS)

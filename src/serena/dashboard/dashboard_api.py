@@ -9,6 +9,7 @@ import threading
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from html import escape
 from typing import TYPE_CHECKING, Any, Self
 
@@ -297,13 +298,14 @@ class _DashboardServing:
         # posted by shutdown; the serving thread reads it and stops its own server
         self._stopping = threading.Event()
 
-    def start(self, listener: DashboardServingListener) -> threading.Thread:
+    def start(self, listener: DashboardServingListener, start_thread: Callable[[threading.Thread], None]) -> threading.Thread:
         """
         :param listener: the listener notified, on the serving thread, of the bound port or of the failure to serve
+        :param start_thread: starts the serving thread
         :return: the serving thread, started
         """
         thread = threading.Thread(target=self._serve, args=(listener,), daemon=True)
-        thread.start()
+        start_thread(thread)
         return thread
 
     def _serve(self, listener: DashboardServingListener) -> None:
@@ -1044,20 +1046,23 @@ class SerenaDashboardAPI:
         # remove_language is already thread-safe
         self._agent.remove_language_server(language)
 
-    def run_in_thread(self, listener: DashboardServingListener) -> threading.Thread:
+    def run_in_thread(
+        self, listener: DashboardServingListener, start_thread: Callable[[threading.Thread], None] = threading.Thread.start
+    ) -> threading.Thread:
         """
         Starts the dashboard: a new thread binds the server to the first port from :attr:`BASE_PORT` on that accepts
         the bind, reports the outcome to the listener, and serves until :meth:`shutdown`. The caller's thread binds
         nothing.
 
         :param listener: the listener notified, on the serving thread, of the bound port or of the failure to serve
+        :param start_thread: starts the serving thread; a caller passes another only to observe or refuse the start
         :return: the serving thread
         """
         serving = _DashboardServing(self._app, self._host, self.BASE_PORT)
         # set before the thread starts, so a shutdown the listener makes on the serving thread is never missed
         self._serving = serving
         try:
-            return serving.start(listener)
+            return serving.start(listener, start_thread)
         except Exception:
             # a serving whose thread never started leaves the dashboard never started
             self._serving = None
