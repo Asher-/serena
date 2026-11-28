@@ -368,11 +368,7 @@ class CallJournal:
 
         # the answer the entry holds, or the failure to record one
         try:
-            entry = json.loads(self._path(call_id).read_text())
-            if "result" not in entry:
-                entry["result"] = {"text": result.text, "is_error": result.is_error}
-                entry["finished"] = datetime.now(UTC).isoformat()
-                self._write(entry)
+            entry = self._record_answer(call_id, result)
         except BaseException as e:
             if ending is not None and not ending.done():
                 text = f"Error: the answer of call {call_id} could not be recorded: {type(e).__name__}: {e}"
@@ -384,6 +380,19 @@ class CallJournal:
             del owner.open[call_id]
             if not ending.done():
                 ending.set_result(CallResult(entry["result"]["text"], entry["result"].get("is_error", False)))
+
+    def _record_answer(self, call_id: str, result: CallResult) -> dict[str, Any]:
+        """
+        :param call_id: the call.
+        :param result: its answer, recorded in its entry unless the entry holds one.
+        :return: the entry, which holds an answer.
+        """
+        entry = json.loads(self._path(call_id).read_text())
+        if "result" not in entry:
+            entry["result"] = {"text": result.text, "is_error": result.is_error}
+            entry["finished"] = datetime.now(UTC).isoformat()
+            self._write(entry)
+        return entry
 
     def resume(self, call_id: str) -> CallResult:
         """

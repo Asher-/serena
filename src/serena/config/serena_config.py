@@ -4,6 +4,7 @@ The Serena Model Context Protocol (MCP) Server
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import dataclasses
+import functools
 import hashlib
 import itertools
 import os
@@ -790,36 +791,49 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
                 migration(config_path)
                 self._legacy_migration = None
 
-            # get the current configuration as a dictionary
+            # the current configuration as a dictionary, written to project.yml and, if asked, to project.local.yml
             cur_dict = self._to_yaml_dict()
-
-            # load commented map from the original file and update all non-overridden keys
-            config_with_comments, _ = self._load_yaml_dict(config_path, self.YAML_COMMENT_NORMALISATION)
-            for key in cur_dict:
-                if key not in self._local_override_keys:
-                    config_with_comments[key] = cur_dict[key]
-
-            # transfer missing comments from the template file
-            template_config, _ = self._load_yaml_dict(PROJECT_TEMPLATE_FILE, self.YAML_COMMENT_NORMALISATION)
-            transfer_yaml_comments(template_config, config_with_comments, self.YAML_COMMENT_NORMALISATION, force_update_all=True)
-
-            # save project.yml
-            save_yaml(config_path, config_with_comments)
-
-            # update project.local.yml to reflect overridden keys if necessary
+            self._write_project_yml(config_path, cur_dict)
             if save_project_local_yml:
-                project_local_yml_path = self._project_local_yml_path(project_yml_path)
-                if self._local_override_keys and os.path.exists(project_local_yml_path):
-                    log.info("Saving updated local project configuration to %s", project_local_yml_path)
-                    local_config_with_comments, _ = self._load_yaml_dict(
-                        project_local_yml_path, comment_normalisation=YamlCommentNormalisation.NONE, apply_defaults=False
-                    )
-                    for key in self._local_override_keys:
-                        if key in cur_dict:
-                            local_config_with_comments[key] = cur_dict[key]
-                    save_yaml(project_local_yml_path, local_config_with_comments)
+                self._write_project_local_yml(self._project_local_yml_path(project_yml_path), cur_dict)
 
         _ProjectFileOwners.run(config_path, write)
+
+    def _write_project_yml(self, config_path: str, cur_dict: dict[str, Any]) -> None:
+        """
+        Updates every key of project.yml that project.local.yml does not override, keeping the file's comments and adding
+        the template's missing ones.
+
+        :param config_path: the path of project.yml
+        :param cur_dict: the current configuration as a dictionary
+        """
+        config_with_comments, _ = self._load_yaml_dict(config_path, self.YAML_COMMENT_NORMALISATION)
+        for key, value in cur_dict.items():
+            if key not in self._local_override_keys:
+                config_with_comments[key] = value
+
+        # transfer missing comments from the template file
+        template_config, _ = self._load_yaml_dict(PROJECT_TEMPLATE_FILE, self.YAML_COMMENT_NORMALISATION)
+        transfer_yaml_comments(template_config, config_with_comments, self.YAML_COMMENT_NORMALISATION, force_update_all=True)
+        save_yaml(config_path, config_with_comments)
+
+    def _write_project_local_yml(self, project_local_yml_path: str, cur_dict: dict[str, Any]) -> None:
+        """
+        Updates the keys project.local.yml overrides, if it exists and overrides any.
+
+        :param project_local_yml_path: the path of project.local.yml
+        :param cur_dict: the current configuration as a dictionary
+        """
+        if not (self._local_override_keys and os.path.exists(project_local_yml_path)):
+            return
+        log.info("Saving updated local project configuration to %s", project_local_yml_path)
+        local_config_with_comments, _ = self._load_yaml_dict(
+            project_local_yml_path, comment_normalisation=YamlCommentNormalisation.NONE, apply_defaults=False
+        )
+        for key in self._local_override_keys:
+            if key in cur_dict:
+                local_config_with_comments[key] = cur_dict[key]
+        save_yaml(project_local_yml_path, local_config_with_comments)
 
 
 def _project_yml_state(project_yml_path: str) -> tuple:
@@ -1017,24 +1031,19 @@ class RegisteredProject(ToStringMixin):
         project_instance: Optional["Project"] = None,
     ) -> None:
         """
-        Represents a registered project in the Serena configuration.
-
         :param project_root: the root directory of the project
         :param project_config: the configuration of the project
         :param project_instance: an existing project instance (if already loaded)
         """
         self.project_root = Path(project_root).resolve()
-        # the configuration in effect together with the instance built from it, replaced as a whole by this registration's
-        # owner
+        # the configuration in effect with the instance built from it, replaced as a whole by this registration's owner
         self._slot = _ProjectInstanceSlot(project_config, instance=project_instance)
-        # the state of project.yml and project.local.yml when this project was registered from an instance, whose
-        # configuration may have been given in memory; None once project.yml has changed since (see reload_if_changed)
+        # project.yml's state when registered from an instance, None once it has changed since (see reload_if_changed)
         self._registered_project_yml_state: tuple | None = None
         # the registries holding this project, which index it by name
         self._registries: list["ProjectRegistry"] = []
+        # the owner with the holds, set at the election at the root, replaced whole by a registration anew after a removal
         self._ownership: RegistrationOwnership | None = None
-        """the owner of this registration with the holds on its instances, set once the project is elected at its root and
-        replaced as a whole by a registration anew after a removal; None before"""
         if project_instance is not None:
             # an instance built before its registration belongs to it from now on
             project_instance.attach_registration(self)
@@ -1129,33 +1138,41 @@ class RegisteredProject(ToStringMixin):
 
         :param removed: the removed pair
         """
-
-        def leave(slot: _ProjectInstanceSlot) -> bool | None:
-            if removed.holds.is_empty():
-                return None
-            if self._slot is not slot or not slot.claim_for_replacement():
-                return False
-            try:
-                held = slot.instance if slot.instance is not None else slot.replaced
-                for instance in (slot.instance, slot.replaced):
-                    if instance is not None:
-                        instance.keep_ownership(removed)
-                self._slot = _ProjectInstanceSlot(slot.project_config, replaced=held)
-            finally:
-                slot.settle_superseded()
-            return True
-
         while True:
             # the slot is replaced once a build from it has ended, its instance becoming the replaced one
             slot = self._slot
             slot.await_settled()
             try:
-                left = removed.owner.run(lambda slot=slot: leave(slot))
+                left = removed.owner.run(lambda slot=slot: self._leave_slot(removed, slot))
             except SerialExecutor.Ended:
                 # the removed pair's last release ended its owner: nothing holds an instance under it
                 return
             if left is not False:
                 return
+
+    def _leave_slot(self, removed: RegistrationOwnership, slot: _ProjectInstanceSlot) -> bool | None:
+        """
+        Leaves the instances of a settled slot to the removed pair and puts a slot of the same configuration in its place,
+        whose instance replaces them. Runs on the removed pair's owner.
+
+        :param removed: the removed pair
+        :param slot: the slot in effect when it was read
+        :return: True if the slot was left, None if nothing holds an instance under the removed pair, False if the slot is
+            no longer in effect or a replacement of it is under way
+        """
+        if removed.holds.is_empty():
+            return None
+        if self._slot is not slot or not slot.claim_for_replacement():
+            return False
+        try:
+            held = slot.instance if slot.instance is not None else slot.replaced
+            for instance in (slot.instance, slot.replaced):
+                if instance is not None:
+                    instance.keep_ownership(removed)
+            self._slot = _ProjectInstanceSlot(slot.project_config, replaced=held)
+        finally:
+            slot.settle_superseded()
+        return True
 
     @property
     def project_config(self) -> "ProjectConfig":
@@ -1223,19 +1240,7 @@ class RegisteredProject(ToStringMixin):
         Concurrent callers receive the same instance.
         An instance loaded after :meth:`reload_if_changed` dropped one is handed the dropped instance as the one it replaces.
         """
-        from ..project import Project
-
-        def build(project_config: ProjectConfig, replaced: Optional["Project"]) -> "Project":
-            serena_config.place_data_folder_outside_project(self.project_root)
-            with LogTime(f"Loading project instance for {self}", logger=log):
-                return Project(
-                    project_root=str(self.project_root),
-                    project_config=project_config,
-                    serena_config=serena_config,
-                    replaced_project=replaced,
-                    registration=self,
-                )
-
+        build = functools.partial(self._build_instance, serena_config)
         while True:
             slot = self._slot
             try:
@@ -1247,6 +1252,25 @@ class RegisteredProject(ToStringMixin):
             if instance is not None:
                 return instance
             # the slot was replaced before anything was built from it; its replacement is in effect
+
+    def _build_instance(self, serena_config: "SerenaConfig", project_config: ProjectConfig, replaced: Optional["Project"]) -> "Project":
+        """
+        :param serena_config: the global Serena configuration
+        :param project_config: the configuration to build the instance from
+        :param replaced: the instance the new one replaces, if any
+        :return: a new instance of this registration
+        """
+        from ..project import Project
+
+        serena_config.place_data_folder_outside_project(self.project_root)
+        with LogTime(f"Loading project instance for {self}", logger=log):
+            return Project(
+                project_root=str(self.project_root),
+                project_config=project_config,
+                serena_config=serena_config,
+                replaced_project=replaced,
+                registration=self,
+            )
 
     def reload_if_changed(self, serena_config: "SerenaConfig") -> bool:
         """
@@ -1271,11 +1295,7 @@ class RegisteredProject(ToStringMixin):
         try:
             new_config = ProjectConfig.load(self.project_root, serena_config=serena_config)
         except Exception as e:
-            log.warning(
-                "Could not reload project configuration for %s from disk: %s. Keeping cached configuration.",
-                self.project_root,
-                e,
-            )
+            log.warning("Could not reload project configuration for %s from disk: %s. Keeping cached configuration.", self.project_root, e)
             return False
         if new_config == slot.project_config:
             return False
@@ -1286,10 +1306,7 @@ class RegisteredProject(ToStringMixin):
         if not self._replace_slot(slot, _ProjectInstanceSlot(new_config, replaced=replaced)):
             # another change came first: compare with the configuration it put in effect
             return self.reload_if_changed(serena_config)
-        log.info(
-            "Detected on-disk change to project configuration for %s; dropping cached project instance.",
-            self.project_root,
-        )
+        log.info("Detected on-disk change to project configuration for %s; dropping cached project instance.", self.project_root)
         return True
 
     def reinstate_replaced_instance(self, refused_instance: "Project") -> None:
@@ -1311,28 +1328,15 @@ class RegisteredProject(ToStringMixin):
 
     def _replace_slot(self, expected: _ProjectInstanceSlot, replacement: _ProjectInstanceSlot) -> bool:
         """
-        Puts the given slot in effect in place of the expected one, with the project's name indexed anew if the replacement
-        changes it, in one piece of work of the registration's owner, so that the replacements of one project are ordered
-        and wait for no other project's.
+        Replaces the expected slot (see :meth:`_swap_slot`) on the registration's owner, so that the replacements of one
+        project are ordered and wait for no other project's.
 
         :return: whether the expected slot was in effect, with no build from it under way, and was replaced
         :raises UnelectedRegistrationError: if no registry has elected this registration
         :raises ProjectGoneError: if the registration was removed, or its registry closed
         """
-
-        def replace() -> bool:
-            if self._slot is not expected or not expected.claim_for_replacement():
-                return False
-            try:
-                self._slot = replacement
-                if replacement.project_config.project_name != expected.project_config.project_name:
-                    for registry in list(self._registries):
-                        registry._reindex_name(self)
-            finally:
-                expected.settle_superseded()
-            return True
-
         # an owner that has ended means that the project is gone, unless the project was registered anew meanwhile
+        replace = functools.partial(self._swap_slot, expected, replacement)
         owner = self.owner
         if owner is None:
             raise UnelectedRegistrationError(f"The project {self.project_root} is registered in no Serena configuration")
@@ -1346,6 +1350,24 @@ class RegisteredProject(ToStringMixin):
             return fresh_owner.run(replace)
         except SerialExecutor.Ended as ended:
             raise self._gone() from ended
+
+    def _swap_slot(self, expected: _ProjectInstanceSlot, replacement: _ProjectInstanceSlot) -> bool:
+        """
+        Puts the replacement in effect, reindexing the project's name if it changes, if the expected slot is in effect with
+        no build from it under way. Runs on the registration's owner.
+
+        :return: whether the expected slot was replaced
+        """
+        if self._slot is not expected or not expected.claim_for_replacement():
+            return False
+        try:
+            self._slot = replacement
+            if replacement.project_config.project_name != expected.project_config.project_name:
+                for registry in list(self._registries):
+                    registry._reindex_name(self)
+        finally:
+            expected.settle_superseded()
+        return True
 
     def _gone(self) -> ProjectGoneError:
         """
@@ -1434,6 +1456,17 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         claimed = self._claims.setdefault(key, claim)
         if claimed is not claim:
             return claimed.await_project()
+        return self._register_as_claimant(key, claim, register)
+
+    def _register_as_claimant(
+        self, key: tuple[int, int] | str, claim: "_RegistrationClaim", register: Callable[[], RegisteredProject]
+    ) -> RegisteredProject:
+        """
+        Registers the project at a root the caller claimed, unless one was registered there meanwhile, hands the outcome to
+        the callers awaiting the claim and withdraws it.
+
+        :return: the project registered at the root
+        """
         try:
             # a registration may have ended between the lookup and the claim
             registered = self._by_root.get(key)
@@ -1484,24 +1517,30 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         ownership = project.ownership
         if ownership is None:
             return False
-
-        def unregister() -> bool:
-            unregistered = self._unregister(project)
-            if unregistered and persist is not None:
-                persist()
-            if unregistered and not project._registries:
-                # the removal from its last registry is the registration's last operation once nothing holds it; with
-                # holders, the last unhold releases the project and ends the owner (see SerenaAgent._unhold)
-                ownership.holds.removed = True
-                if ownership.holds.is_empty():
-                    ownership.owner.retire()
-            return unregistered
-
         try:
-            return ownership.owner.run(unregister)
+            return ownership.owner.run(functools.partial(self._unregister_on_owner, project, ownership, persist))
         except SerialExecutor.Ended:
             # its removal ended the owner, so the project is registered nowhere
             return False
+
+    def _unregister_on_owner(
+        self, project: RegisteredProject, ownership: RegistrationOwnership, persist: Callable[[], None] | None
+    ) -> bool:
+        """
+        Unregisters the project and persists the removal; the removal from its last registry marks the registration
+        removed and ends its owner if nothing holds it. Runs on the registration's owner.
+
+        :return: whether the project was registered
+        """
+        unregistered = self._unregister(project)
+        if unregistered and persist is not None:
+            persist()
+        if unregistered and not project._registries:
+            # with holders, the last unhold releases the project and ends the owner (see SerenaAgent._unhold)
+            ownership.holds.removed = True
+            if ownership.holds.is_empty():
+                ownership.owner.retire()
+        return unregistered
 
     def close(self) -> None:
         """
@@ -1946,28 +1985,22 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :param settings: the settings in effect, which receive the migrated ones
         :param saved: the saved settings
         """
-
-        def migrate(setting: SavedSetting, value: Any) -> None:
-            settings[setting.value] = saved.save_if_unsaved(setting, value)
-
         # the Boolean field "jetbrains"
         if "jetbrains" in configured and SavedSetting.LANGUAGE_BACKEND.value not in settings:
             builtin = BuiltinLanguageBackend.JETBRAINS if configured["jetbrains"] else BuiltinLanguageBackend.LSP
-            migrate(SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key())
+            settings[SavedSetting.LANGUAGE_BACKEND.value] = saved.save_if_unsaved(SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key())
 
         # the field "gui_log_level"
         if "gui_log_level" in configured and SavedSetting.LOG_LEVEL.value not in settings:
-            migrate(SavedSetting.LOG_LEVEL, configured["gui_log_level"])
+            settings[SavedSetting.LOG_LEVEL.value] = saved.save_if_unsaved(SavedSetting.LOG_LEVEL, configured["gui_log_level"])
 
         # the field "edit_global_memories", false for read-only global memories
         if "edit_global_memories" in configured and not configured["edit_global_memories"]:
-            patterns = configured.get(SavedSetting.READ_ONLY_MEMORY_PATTERNS.value) or []
-            migrate(SavedSetting.READ_ONLY_MEMORY_PATTERNS, [*patterns, "global/.*"])
+            patterns = [*(configured.get(SavedSetting.READ_ONLY_MEMORY_PATTERNS.value) or []), "global/.*"]
+            settings[SavedSetting.READ_ONLY_MEMORY_PATTERNS.value] = saved.save_if_unsaved(SavedSetting.READ_ONLY_MEMORY_PATTERNS, patterns)
 
     @classmethod
-    def _read_legacy_project_config_file(
-        cls, path: Path, registrations: ProjectRegistrations
-    ) -> "tuple[Path, ProjectConfig] | None":
+    def _read_legacy_project_config_file(cls, path: Path, registrations: ProjectRegistrations) -> "tuple[Path, ProjectConfig] | None":
         """
         Reads a legacy project configuration file (a YAML file naming the project root) where it is, writing nothing. The
         configuration read moves the file to the project's configuration file and registers the root on its first save.
@@ -1986,16 +2019,24 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         except Exception as e:
             log.error(f"Error reading legacy project configuration file {path}: {e}")
             return None
-
-        def migrate(project_yml_path: str) -> None:
-            # registered before the move: a migration ended between the two still finds the legacy file next time, while
-            # the registered root has no configuration file yet and is skipped
-            registrations.register(project_root)
-            os.makedirs(os.path.dirname(project_yml_path), exist_ok=True)
-            shutil.move(str(path), project_yml_path)
-
-        project_config._legacy_migration = migrate
+        project_config._legacy_migration = functools.partial(cls._move_legacy_project_config_file, path, project_root, registrations)
         return project_root, project_config
+
+    @staticmethod
+    def _move_legacy_project_config_file(path: Path, project_root: Path, registrations: ProjectRegistrations, project_yml_path: str) -> None:
+        """
+        Registers the root of a legacy project configuration file, then moves the file to the project's configuration file.
+        Registered before the move: a migration ended between the two still finds the legacy file next time, while the
+        registered root has no configuration file yet and is skipped.
+
+        :param path: the legacy project configuration file
+        :param project_root: the resolved root it names
+        :param registrations: the registrations the root is added to
+        :param project_yml_path: the project's configuration file
+        """
+        registrations.register(project_root)
+        os.makedirs(os.path.dirname(project_yml_path), exist_ok=True)
+        shutil.move(str(path), project_yml_path)
 
     def set_builtin_language_backend(self, backend: BuiltinLanguageBackend) -> None:
         """

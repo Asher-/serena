@@ -57,6 +57,9 @@ class _Daemon:
     pipe_listener: MagicMock
     """the double of the daemon-side pipe listener, whose start and stop return at once"""
 
+    serve_over_http: AsyncMock
+    """the double of :func:`serena.mcp.serve_over_http`, which returns at once"""
+
     @property
     def operator_log_dir(self) -> Path:
         """
@@ -105,6 +108,7 @@ def daemon(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Daemon]
         patch("serena.util.watchdog.start_wedge_watchdog"),
         patch("serena.pipe.run_pipe_client") as run_pipe_client,
         patch("serena.mcp.build_pipe_listener", return_value=pipe_listener) as build_pipe_listener,
+        patch("serena.mcp.serve_over_http", new_callable=AsyncMock) as serve_over_http,
     ):
         factory_cls.return_value.create_mcp_server.return_value = server
         yield _Daemon(
@@ -114,6 +118,7 @@ def daemon(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Daemon]
             run_pipe_client=run_pipe_client,
             build_pipe_listener=build_pipe_listener,
             pipe_listener=pipe_listener,
+            serve_over_http=serve_over_http,
         )
 
     # the log handlers the command installs on the root logger, removed so they do not outlive the test
@@ -169,7 +174,7 @@ class TestFaultHandler:
 
         assert result.exit_code == 0, repr(result.exception)
         register.assert_called_once()
-        daemon.server.run.assert_called_once_with(transport="streamable-http", host="127.0.0.1", port=8000)
+        daemon.serve_over_http.assert_awaited_once_with(daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000)
 
 
 class TestProjectFromCwd:
@@ -222,7 +227,7 @@ class TestDaemonServer:
         handler = daemon.server.custom_route.return_value.call_args.args[0]
         assert isinstance(handler.__self__, SessionEndRoute)
         assert handler.__self__._agent is daemon.factory_cls.return_value.agent
-        daemon.server.run.assert_called_once_with(transport="streamable-http", host="127.0.0.1", port=8000)
+        daemon.serve_over_http.assert_awaited_once_with(daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000)
         daemon.build_pipe_listener.assert_not_called()
 
     def test_a_positional_project_argument_is_activated_with_a_deprecation_warning(

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import functools
 import logging
 import os.path
 import threading
@@ -114,11 +115,9 @@ class LanguageServerManager:
         :param language_servers: a mapping from language to language server; the servers are assumed to be already started.
             The first server in the iteration order is used as the default server.
             All servers are assumed to serve the same project root.
-        :param language_server_factory: factory for language server creation; if None, dynamic (re)creation of language servers
-            is not supported
-        :param unavailable_languages: a mapping from language to the exception captured during a failed startup attempt;
-            these languages are known to the manager but not currently served. Callers that request them receive a
-            typed :class:`LanguageUnavailableError` so the failure surface is loud rather than silent.
+        :param language_server_factory: factory for language server creation; None if servers cannot be (re)created
+        :param unavailable_languages: a mapping from language to the exception of a failed startup attempt; these languages
+            are known but not served, and a request for one raises a :class:`LanguageUnavailableError`.
         """
         self._language_servers = language_servers
         self._language_server_factory = language_server_factory
@@ -303,44 +302,43 @@ class LanguageServerManager:
         """
         if ls_id not in self._language_servers and ls_id not in self._unavailable_languages:
             raise ValueError(f"No language server for language {ls_id.get_key()} is known to this manager; cannot restart")
-        replaced = self._language_servers.get(ls_id)
-
-        def started(ls: SolidLanguageServer | None, error: BaseException | None) -> None:
-            if ls is None:
-                self._unavailable_languages[ls_id] = error  # type: ignore[assignment]
-                failure = LanguageUnavailableError(
-                    f"Failed to (re)start language server for {ls_id.get_key()}: {error}",
-                    language=ls_id,
-                    cause=error,
-                    unavailable_languages=dict(self._unavailable_languages),
-                )
-                failure.__cause__ = error
-                done.set_exception(failure)
-                return
-            try:
-                self._install(ls_id, replaced, ls, done)
-            except BaseException as e:
-                done.set_exception(e)
-
+        started = functools.partial(self._end_start, ls_id, self._language_servers.get(ls_id), done)
         self._slot_owner(ls_id).hold_while(f"StartLS:{ls_id.get_key()}", lambda: self._create_and_start_language_server(ls_id), started)
 
+    def _end_start(
+        self, ls_id: LanguageServerIdLike, replaced: SolidLanguageServer | None, done: "Future[SolidLanguageServer]", ls: SolidLanguageServer | None, error: BaseException | None
+    ) -> None:
+        """
+        Ends the start of a restart (see :meth:`_begin_restart`): installs the started server in place of ``replaced``, or
+        records the language as unavailable and fails ``done`` with what the start raised. Runs on the slot owner.
+        """
+        if ls is None:
+            self._unavailable_languages[ls_id] = error  # type: ignore[assignment]
+            failure = LanguageUnavailableError(
+                f"Failed to (re)start language server for {ls_id.get_key()}: {error}",
+                language=ls_id,
+                cause=error,
+                unavailable_languages=dict(self._unavailable_languages),
+            )
+            failure.__cause__ = error
+            done.set_exception(failure)
+            return
+        try:
+            self._install(ls_id, replaced, ls, done)
+        except BaseException as e:
+            done.set_exception(e)
+
     def _install(
-        self,
-        ls_id: LanguageServerIdLike,
-        expected: SolidLanguageServer | None,
-        started: SolidLanguageServer,
-        done: "Future[SolidLanguageServer]",
+        self, ls_id: LanguageServerIdLike, expected: SolidLanguageServer | None, started: SolidLanguageServer, done: "Future[SolidLanguageServer]"
     ) -> None:
         """
         Puts a newly started server in the slot of its language if the slot still holds the server its start began
         from, and stops on a thread of its own the server not kept: the one it replaces, or else the new one; to be run on
         the owner thread of slot changes.
 
-        :param ls_id: the language
-        :param expected: the server the slot held when the start began, or None if it held none
+        :param expected: the server the slot of language ``ls_id`` held when the start began, or None if it held none
         :param started: the newly started server
-        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep
-            any
+        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep any
         """
         if self._language_servers.get(ls_id) is expected:
             self._language_servers[ls_id] = started
@@ -352,18 +350,23 @@ class LanguageServerManager:
         if not_kept is None:
             done.set_result(started)
             return
+        stopped = functools.partial(self._end_stop, ls_id, kept, done)
+        self._slot_owner(ls_id).hold_while(f"StopLS:{ls_id.get_key()}", not_kept.stop, lambda result, error: stopped(error))
 
-        def stopped(result: None, error: BaseException | None) -> None:
-            if error is not None:
-                done.set_exception(error)
-            elif kept is None:
-                done.set_exception(
-                    LanguageUnavailableError(f"The language server for {ls_id.get_key()} was removed while starting", language=ls_id)
-                )
-            else:
-                done.set_result(kept)
-
-        self._slot_owner(ls_id).hold_while(f"StopLS:{ls_id.get_key()}", not_kept.stop, stopped)
+    @staticmethod
+    def _end_stop(
+        ls_id: LanguageServerIdLike, kept: SolidLanguageServer | None, done: "Future[SolidLanguageServer]", error: BaseException | None
+    ) -> None:
+        """
+        Ends the stop of the server not kept (see :meth:`_install`): sets ``done`` to the server the slot holds, or to the
+        failure of the stop, or to the failure to keep any if the slot was emptied meanwhile.
+        """
+        if error is not None:
+            done.set_exception(error)
+        elif kept is None:
+            done.set_exception(LanguageUnavailableError(f"The language server for {ls_id.get_key()} was removed while starting", language=ls_id))
+        else:
+            done.set_result(kept)
 
     def _get_suitable_language_server(self, relative_path: str) -> SolidLanguageServer | None:
         """:param relative_path: relative path to a file"""

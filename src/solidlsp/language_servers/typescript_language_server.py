@@ -152,13 +152,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         """
         Creates a TypeScriptLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        super().__init__(
-            config,
-            repository_root_path,
-            None,
-            "typescript",
-            solidlsp_settings,
-        )
+        super().__init__(config, repository_root_path, None, "typescript", solidlsp_settings)
         self.server_ready = threading.Event()
         self.initialize_searcher_command_available = threading.Event()
 

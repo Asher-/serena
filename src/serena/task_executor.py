@@ -297,9 +297,8 @@ class TaskExecutor:
 
     def issue_task(self, task: Callable[[], T], name: str | None = None, logged: bool = True, timeout: float | None = None) -> Task[T]:
         """
-        Issue a task to the executor for asynchronous execution.
-        It is ensured that tasks are executed in the order they are issued, one after another.
-        A task issued after :meth:`shutdown` is cancelled.
+        Issues a task for asynchronous execution, run in the order of issue, one after another; a task issued after
+        :meth:`shutdown` is cancelled.
 
         :param task: the task to execute
         :param name: the name of the task for logging purposes; if None, use the task function's name
@@ -308,8 +307,7 @@ class TaskExecutor:
         :return: the task object, through which the task's future result can be accessed
         """
         # create the task
-        task_prefix_name = f"Task-{next(self._task_indices)}" if logged else "BackgroundTask"
-        task_name = f"{task_prefix_name}:{name or getattr(task, '__name__', 'task')}"
+        task_name = f"{f'Task-{next(self._task_indices)}' if logged else 'BackgroundTask'}:{name or getattr(task, '__name__', 'task')}"
         if logged:
             log.info(f"Scheduling {task_name}")
         task_obj = self.Task(function=task, name=task_name, logged=logged, timeout=timeout)
@@ -322,9 +320,15 @@ class TaskExecutor:
 
         # a task enqueued behind the shutdown marker is never taken up
         if self._shutdown_requested.is_set():
-            self._queued_tasks_by_id.pop(id(task_obj), None)
-            task_obj.cancel()
+            self._cancel_queued(task_obj)
         return task_obj
+
+    def _cancel_queued(self, task: "TaskExecutor.Task") -> None:
+        """
+        :param task: a queued task that no worker takes up, cancelled and forgotten
+        """
+        self._queued_tasks_by_id.pop(id(task), None)
+        task.cancel()
 
     def execute_task(self, task: Callable[[], T], name: str | None = None, logged: bool = True, timeout: float | None = None) -> T:
         """
@@ -350,16 +354,9 @@ class TaskExecutor:
 
     def shutdown(self) -> None:
         """
-        Signal the dispatcher loop to exit and cancel any tasks still queued.
-
-        Idempotent. The currently running task is allowed to finish; pending tasks have
-        their futures cancelled so callers blocked on :meth:`Task.result` raise
+        Signals the dispatcher loop to exit and cancels the tasks still queued; idempotent. The task running is allowed to
+        finish; the futures of pending tasks are cancelled, so that callers blocked on :meth:`Task.result` raise
         :class:`concurrent.futures.CancelledError` instead of hanging.
-
-        Per-session :class:`TaskExecutor` instances are shut down explicitly when their
-        owning session is evicted (so their worker thread does not wait out its keepalive
-        window). Every executor of a :class:`SerenaAgent`, the daemon-wide one included, is shut down
-        at the agent's shutdown.
         """
         self._shutdown_requested.set()
 
@@ -370,6 +367,5 @@ class TaskExecutor:
             except queue.Empty:
                 break
             if task is not None:
-                self._queued_tasks_by_id.pop(id(task), None)
-                task.cancel()
+                self._cancel_queued(task)
         self._task_queue.put(None)

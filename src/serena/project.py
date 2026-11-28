@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import functools
 import logging
 import os
 import threading
@@ -119,15 +120,29 @@ class Project(ToStringMixin):
         # resolve line ending (project -> global)
         self.line_ending = project_config.line_ending or serena_config.line_ending
 
+        self._init_language_server_manager_state(replaced_project)
+        # the registration owns the owner of the holders of all its instances and their holds; an unregistered instance
+        # starts no owner
+        self._registration = registration
+        self.is_newly_created = is_newly_created
+        self._agent: Optional["SerenaAgent"] = None
+        self._ensure_data_folder_gitignore()
+
+        # prepare ignore spec asynchronously, ensuring immediate project activation.
+        self.__ignored_patterns: list[str] | None = None
+        self.__ignore_spec: pathspec.PathSpec | None = None
+        self._ignore_spec_available = threading.Event()
+        threading.Thread(name=f"gather-ignorespec[{self.project_config.project_name}]", target=self._gather_ignorespec, daemon=True).start()
+
+    def _init_language_server_manager_state(self, replaced_project: Optional["Project"]) -> None:
+        """
+        Creates the state of the project's language server manager: the manager slot, its readiness, the instance it
+        replaces (``replaced_project``, as in :meth:`__init__`), and the owner of the work on the manager.
+        """
         self.language_server_manager: LanguageServerManager | None = None
         self._language_server_manager_init_error: Exception | None = None
-        # readiness signal for the language server manager: set inside
-        # :meth:`create_language_server_manager`'s ``finally`` once construction has been
-        # attempted at least once (success or failure). Read-path callers
-        # (:meth:`get_language_server_manager_or_raise`) block on this rather than racing
-        # the in-flight construction and observing a transient ``None`` slot. The signal
-        # lives on Project (not SerenaAgent) so multi-session daemons share one event
-        # per project across all activating sessions.
+        # set once a construction of the manager has been attempted, so that get_language_server_manager_or_raise waits on it
+        # rather than read a transient None; kept per project, so the sessions of one daemon share it
         self._lsm_ready_event = threading.Event()
         # the instance of the same root this instance replaces, dropped once its language servers have stopped; until
         # then this instance creates no language server manager, so that two instances of one root never both run
@@ -140,15 +155,13 @@ class Project(ToStringMixin):
         # mark_language_servers_stopped), cleared when it creates a language server manager
         self._language_servers_stopped = threading.Event()
         self._language_server_manager_work = SerialExecutor(
-            f"LanguageServerManagerWork[{project_config.project_name}]", starts_on_first_work=True
+            f"LanguageServerManagerWork[{self.project_config.project_name}]", starts_on_first_work=True
         )
-        # the registration owns the owner of the holders of all its instances and their holds; an unregistered instance
-        # starts no owner
-        self._registration = registration
-        self.is_newly_created = is_newly_created
-        self._agent: Optional["SerenaAgent"] = None
 
-        # create .gitignore file in the project's Serena data folder if not yet present
+    def _ensure_data_folder_gitignore(self) -> None:
+        """
+        Creates the .gitignore file of the project's Serena data folder if it is not yet present.
+        """
         serena_data_gitignore_path = os.path.join(self._serena_data_folder, ".gitignore")
         if not os.path.exists(serena_data_gitignore_path):
             os.makedirs(os.path.dirname(serena_data_gitignore_path), exist_ok=True)
@@ -156,12 +169,6 @@ class Project(ToStringMixin):
             with open(serena_data_gitignore_path, "w", encoding="utf-8") as f:
                 f.write(f"/{SolidLanguageServer.CACHE_FOLDER_NAME}\n")
                 f.write(f"/{ProjectConfig.SERENA_LOCAL_PROJECT_FILE}\n")
-
-        # prepare ignore spec asynchronously, ensuring immediate project activation.
-        self.__ignored_patterns: list[str] | None = None
-        self.__ignore_spec: pathspec.PathSpec | None = None
-        self._ignore_spec_available = threading.Event()
-        threading.Thread(name=f"gather-ignorespec[{self.project_config.project_name}]", target=self._gather_ignorespec, daemon=True).start()
 
     def _gather_ignorespec(self) -> None:
         with LogTime(f"Gathering ignore spec for project {self.project_config.project_name}", logger=log):
@@ -826,32 +833,63 @@ class Project(ToStringMixin):
             created.set_result(self.language_server_manager)
             return
         self._language_server_manager_init_error = None
-
-        def built(new_manager: LanguageServerManager | None, error: BaseException | None) -> None:
-            if new_manager is None:
-                self._fail_language_server_manager_creation(created, error)
-                return
-
-            # atomic swap then post-swap teardown of the previous manager (if any), so the
-            # ``self.language_server_manager`` slot transitions directly from old to new
-            # without ever being ``None``
-            previous_manager = self.language_server_manager
-            self.language_server_manager = new_manager
-            self._language_servers_stopped.clear()
-            self._lsm_ready_event.set()
-            if previous_manager is None:
-                created.set_result(new_manager)
-                return
-            log.info("Stopping previous language server manager (post-swap) ...")
-            self._language_server_manager_work.hold_while(
-                f"StopLanguageServerManager[{self.project_name}]",
-                previous_manager.close,
-                lambda result, stop_error: self._end_language_server_manager_creation(created, new_manager, stop_error),
-            )
-
         self._language_server_manager_work.hold_while(
-            f"CreateLanguageServerManager[{self.project_name}]", self._build_language_server_manager, built
+            f"CreateLanguageServerManager[{self.project_name}]",
+            self._build_language_server_manager,
+            lambda new_manager, error: self._install_built_language_server_manager(created, new_manager, error),
         )
+
+    def _install_built_language_server_manager(
+        self, created: "Future[LanguageServerManager]", new_manager: LanguageServerManager | None, error: BaseException | None
+    ) -> None:
+        """
+        Puts a newly built manager (None if building it failed with ``error``) in place of the project's, then stops the
+        one it replaced; or fails ``created`` if none was built. Runs as work on the project's language server manager.
+        """
+        if new_manager is None:
+            self._fail_language_server_manager_creation(created, error)
+            return
+
+        # atomic swap then post-swap teardown of the previous manager (if any), so the slot goes from old to new, never None
+        previous_manager = self.language_server_manager
+        self.language_server_manager = new_manager
+        self._language_servers_stopped.clear()
+        self._lsm_ready_event.set()
+        if previous_manager is None:
+            created.set_result(new_manager)
+            return
+        log.info("Stopping previous language server manager (post-swap) ...")
+        end = functools.partial(self._end_language_server_manager_creation, created, new_manager)
+        self._language_server_manager_work.hold_while(
+            f"StopLanguageServerManager[{self.project_name}]", previous_manager.close, lambda result, stop_error: end(stop_error)
+        )
+
+    def _ls_timeout(self) -> float | None:
+        """
+        :return: the timeout of a single language server call, shorter than the tool timeout, or None for no timeout
+        :raises ValueError: if the tool timeout is shorter than 10 seconds
+        """
+        tool_timeout = self.serena_config.tool_timeout
+        if tool_timeout is None or tool_timeout < 0:
+            return None
+        if tool_timeout < 10:
+            raise ValueError(f"Tool timeout must be at least 10 seconds, but is {tool_timeout} seconds")
+        return tool_timeout - 5
+
+    def _ls_specific_settings(self, is_trusted: bool) -> dict:
+        """
+        :param is_trusted: whether the project is trusted
+        :return: the global language-server-specific settings, merged with the project's if the project is trusted
+        """
+        if not self.project_config.ls_specific_settings:
+            return dict(self.serena_config.ls_specific_settings)
+        if is_trusted:
+            return merge_ls_specific_settings(self.serena_config.ls_specific_settings, self.project_config.ls_specific_settings)
+        log.warning(
+            f"Project path {self.project_root} is not trusted, ignoring LS-specific settings from project configuration. "
+            "To trust the project, modify the trusted path patterns in the global configuration."
+        )
+        return dict(self.serena_config.ls_specific_settings)
 
     def _build_language_server_manager(self) -> LanguageServerManager:
         """
@@ -860,33 +898,11 @@ class Project(ToStringMixin):
         # ensure that the project configuration, particularly the list of languages is complete,
         # despite asynchronous first-time project configuration generation (which may not have completed yet)
         self.project_config.await_asynchronous_completion()
+        ls_timeout = self._ls_timeout()
 
-        # determine timeout to use for LS calls
-        tool_timeout = self.serena_config.tool_timeout
-        if tool_timeout is None or tool_timeout < 0:
-            ls_timeout = None
-        else:
-            if tool_timeout < 10:
-                raise ValueError(f"Tool timeout must be at least 10 seconds, but is {tool_timeout} seconds")
-            ls_timeout = tool_timeout - 5  # the LS timeout is for a single call, it should be smaller than the tool timeout
-
-        # build the new manager BEFORE touching the existing one so concurrent readers
-        # continue to observe the previous (healthy) manager throughout the construction
-        # window; this is what eliminates the cross-session "could not be constructed"
-        # race that motivated this method's redesign
         log.info(f"Creating language server manager for {self.project_root}")
         is_trusted = self.is_trusted()
-        ls_specific_settings = dict(self.serena_config.ls_specific_settings)
-        if self.project_config.ls_specific_settings:
-            if is_trusted:
-                ls_specific_settings = merge_ls_specific_settings(
-                    self.serena_config.ls_specific_settings, self.project_config.ls_specific_settings
-                )
-            else:
-                log.warning(
-                    f"Project path {self.project_root} is not trusted, ignoring LS-specific settings from project configuration. "
-                    "To trust the project, modify the trusted path patterns in the global configuration."
-                )
+        ls_specific_settings = self._ls_specific_settings(is_trusted)
         factory = LanguageServerFactory(
             project_root=self.project_root,
             project_config=self.project_config,

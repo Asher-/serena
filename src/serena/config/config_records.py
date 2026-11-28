@@ -133,7 +133,25 @@ class ProjectRegistrations:
         names = sorted(os.listdir(self._directory)) if self._directory.is_dir() else []
         removed_spellings = {name.removesuffix(self._LITERAL_REMOVED_SUFFIX) for name in names if name.endswith(self._LITERAL_REMOVED_SUFFIX)}
 
-        # the candidates, by name, then the registered ones among them
+        # the candidates, by name: the listed ones, then the registered ones
+        roots = self._listed_candidates(listed, removed_spellings)
+        for name in names:
+            if name not in roots and self._NAME.fullmatch(name):
+                text = self._file(name).read()
+                if text:
+                    roots[name] = Path(text)
+
+        # the removals, each looked for once its candidate is read, so that a removal recorded meanwhile is seen
+        return [root for name, root in roots.items() if not self._removal(name).exists()]
+
+    def _listed_candidates(self, listed: Iterable[str], removed_spellings: set[str]) -> dict[str, Path]:
+        """
+        Indexes the spelling of each listed entry under the identity of the directory it names.
+
+        :param listed: the roots the configuration file lists
+        :param removed_spellings: the names of the spellings whose entries a literal removal removes
+        :return: the resolved roots of the listed entries that no literal removal removes, by name, in their order
+        """
         roots: dict[str, Path] = {}
         for listed_root in listed:
             identity = self._identity(listed_root)
@@ -143,14 +161,7 @@ class ProjectRegistrations:
                 continue
             resolved = Path(listed_root).resolve()
             roots.setdefault(self._name(resolved), resolved)
-        for name in names:
-            if name not in roots and self._NAME.fullmatch(name):
-                text = self._file(name).read()
-                if text:
-                    roots[name] = Path(text)
-
-        # the removals, each looked for once its candidate is read, so that a removal recorded meanwhile is seen
-        return [root for name, root in roots.items() if not self._removal(name).exists()]
+        return roots
 
     @staticmethod
     def _identity(path: str) -> tuple[int, int] | None:

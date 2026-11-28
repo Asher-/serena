@@ -1134,9 +1134,17 @@ class LanguageServerRegistry:
         if elected is not constructed:
             elected.wait()
             return cls.get_instance()
+        return cls._construct(constructed)
 
-        # construct the singleton, which registration entry points already reach during discovery; a construction that
-        # fails withdraws the election, so that a later caller constructs anew
+    @classmethod
+    def _construct(cls, constructed: threading.Event) -> "LanguageServerRegistry":
+        """
+        Constructs the singleton, which registration entry points already reach during discovery, for the elected caller;
+        a construction that fails withdraws the election, so that a later caller constructs anew.
+
+        :param constructed: the election's event, set once the construction has ended
+        :return: the singleton
+        """
         try:
             cls._instance = cls(True)
             cls._discover_language_server_registrations_from_entry_points()

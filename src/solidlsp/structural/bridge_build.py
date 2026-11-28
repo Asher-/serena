@@ -99,15 +99,25 @@ class PublishedArtifact:
             finally:
                 claim.release()
         else:
-            log.info("The build of %s by process %s is awaited", self._path, outcome.holder_tag)
-            claim.await_holder(outcome)
-            if not self._ready.exists():
-                raise ParseError(
-                    language_key=self._builder.language_key,
-                    source_preview="",
-                    detail=f"the build of {self._path} by process {outcome.holder_tag} failed or its process ended; the next use builds it",
-                )
+            self._await_build(claim, outcome)
         return self._path
+
+    def _await_build(self, claim: ClaimFile, outcome: ClaimFile.Outcome) -> None:
+        """
+        Awaits the release or end of the process holding the build's claim.
+
+        :param claim: the build's claim, which this process did not take
+        :param outcome: the outcome of the claim, naming the process holding it
+        :raises ParseError: when that process's build failed or the process ended without publishing the product
+        """
+        log.info("The build of %s by process %s is awaited", self._path, outcome.holder_tag)
+        claim.await_holder(outcome)
+        if not self._ready.exists():
+            raise ParseError(
+                language_key=self._builder.language_key,
+                source_preview="",
+                detail=f"the build of {self._path} by process {outcome.holder_tag} failed or its process ended; the next use builds it",
+            )
 
 
 class ToolchainBuilder(ArtifactBuilder, ABC):

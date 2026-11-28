@@ -209,8 +209,17 @@ class LanguageBackendRegistry:
         claimed_creation = cls._instances_by_type.setdefault(cls, creation)
         if claimed_creation is not creation:
             return claimed_creation.result()
+        return cls._create(creation)
 
-        # create the instance and discover its backends; a failed creation is withdrawn so that a later request retries
+    @classmethod
+    def _create(cls, creation: "Future[LanguageBackendRegistry]") -> "LanguageBackendRegistry":
+        """
+        Creates the instance and discovers its backends, for the request that claimed the creation; a failed creation is
+        withdrawn so that a later request retries.
+
+        :param creation: the claimed creation, set to the instance or to the failure
+        :return: the instance
+        """
         try:
             instance = cls(True)
             token = cls._registry_under_discovery.set(instance)

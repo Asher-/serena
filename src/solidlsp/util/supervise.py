@@ -680,33 +680,33 @@ class Popen:
             "env": None if env is None else [f"{key}={value}" for key, value in env.items()],
         }
 
-        # the id, entered into the index of live records before its record exists and forgotten when no process starts
-        index = LiveIndex(directory.parent)
-        index.enter(self.identifier)
+        self.pid: int = self._start_supervised(spec, stdin, input_bytes, stdout, stderr)
+        self._open_ends(spec, stdin, stdout, stderr)
 
-        # the streams, each a path or a descriptor the supervisor hands on
-        handed: list[int] = []
+    def _start_supervised(self, spec: dict[str, Any], stdin: Any, input_bytes: bytes | None, stdout: Any, stderr: Any) -> int:
+        """
+        Starts the supervisor with the process's streams placed in ``spec``, the id in the index of live records from before
+        its record exists, and forgotten when no process starts.
+
+        :return: the process's pid
+        :raises OSError: the supervisor's failure, as the OS error it met when it names one
+        """
+        index, handed = LiveIndex(self._directory.parent), list[int]()
+        index.enter(self.identifier)
         try:
             self._place_stdin(spec, stdin, input_bytes, handed)
             self._place_output(spec, "stdout", stdout, handed)
             self._place_output(spec, "stderr", stderr, handed)
             report = self._start(spec, handed)
+            if report.get("errno") or report.get("error"):
+                raise OSError(report["errno"], report["error"]) if report.get("errno") else OSError(report["error"])
         except BaseException:
             index.forget(self.identifier)
             raise
         finally:
             for fd in handed:
                 os.close(fd)
-
-        # the supervisor's failure, as the OS error it met when it names one
-        if report.get("errno") or report.get("error"):
-            index.forget(self.identifier)
-        if report.get("errno"):
-            raise OSError(report["errno"], report["error"])
-        if report.get("error"):
-            raise OSError(report["error"])
-        self.pid: int = report["pid"]
-        self._open_ends(spec, stdin, stdout, stderr)
+        return report["pid"]
 
     @classmethod
     def adopt(cls, record: Path, stdout_offset: int = 0) -> "Popen":

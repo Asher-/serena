@@ -219,20 +219,8 @@ class VueLanguageServer(SolidLanguageServer):
 
         :param settled: the event to set once the warm-up has ended, successfully or not
         """
-        # execute the operational warm-up
         try:
-            # wait for cross-file reference readiness
-            if not self._has_waited_for_cross_file_references:
-                sleep(self._get_wait_time_for_cross_file_referencing())
-                self._has_waited_for_cross_file_references = True
-
-            # index Vue files on the companion TypeScript server
-            if not self.server_started:
-                raise SolidLSPException("Language Server not started")
-            self._ensure_vue_files_indexed_on_ts_server()
-
-            # publish operational readiness
-            self._ls_operational_ready_event.set()
+            self._run_ls_operational_warm_up()
         except SolidLSPException:
             if not self.server_started:
                 log.debug("Skipping Vue language server operational warm-up because the server is stopping")
@@ -243,10 +231,24 @@ class VueLanguageServer(SolidLanguageServer):
         finally:
             settled.set()
 
+    def _run_ls_operational_warm_up(self) -> None:
+        """
+        Runs the warm-up sequence: waits for cross-file reference readiness, indexes the Vue files on the companion
+        TypeScript server, then publishes operational readiness.
+
+        :raises SolidLSPException: if the server is not started
+        """
+        if not self._has_waited_for_cross_file_references:
+            sleep(self._get_wait_time_for_cross_file_referencing())
+            self._has_waited_for_cross_file_references = True
+        if not self.server_started:
+            raise SolidLSPException("Language Server not started")
+        self._ensure_vue_files_indexed_on_ts_server()
+        self._ls_operational_ready_event.set()
+
     def _ensure_ls_operational(self) -> None:
         """
-        Waits for the current start's operational warm-up to end; a warm-up attempt found to have failed is followed
-        by a fresh attempt, which is waited for in turn.
+        Waits for the current start's operational warm-up to end, retrying once with a fresh attempt if it failed.
 
         :raises SolidLSPException: if the server is not started or the fresh warm-up attempt failed as well
         """
@@ -255,8 +257,7 @@ class VueLanguageServer(SolidLanguageServer):
             return
 
         # validate server availability
-        attempt = self._ls_operational_attempt
-        settled = self._ls_operational_attempts.get(attempt)
+        settled = self._ls_operational_attempts.get(attempt := self._ls_operational_attempt)
         if not self.server_started or settled is None:
             raise SolidLSPException("Language Server not started")
 
@@ -268,8 +269,7 @@ class VueLanguageServer(SolidLanguageServer):
         # retry once with a fresh attempt
         if not self.server_started:
             raise SolidLSPException("Language Server not started")
-        self._begin_ls_operational_warm_up(attempt + 1).wait()
-        if not self._ls_operational_ready_event.is_set():
+        if not (self._begin_ls_operational_warm_up(attempt + 1).wait() and self._ls_operational_ready_event.is_set()):
             raise SolidLSPException("Vue language server operational warm-up failed")
 
     @override

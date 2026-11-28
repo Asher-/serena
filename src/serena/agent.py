@@ -278,13 +278,16 @@ class _LanguageServerIdleStop:
 
     def end_call(self, project: Project) -> None:
         """
-        Counts a tool call that no longer holds a project. Must be called on the project's holders owner.
+        Counts a tool call that no longer holds a project, and records that the call used the project until now. Must be
+        called on the project's holders owner.
 
         :param project: the project the call held
         """
         remaining = self._calls.pop(id(project)) - 1
         if remaining > 0:
             self._calls[id(project)] = remaining
+        self._last_use[id(project)] = time.monotonic()
+        self._stopped.discard(id(project))
 
     def shutdown(self) -> None:
         """
@@ -1732,9 +1735,7 @@ class SerenaAgent:
         # the new project is taken before the old is dropped, so that at no point the call holds neither
         self._hold_for_call(project)
         left_project, call_hold.project = call_hold.project, project
-        if left_project is not None:
-            left_project.holders_owner.run(lambda: self._language_server_idle_stop.end_call(left_project))
-        self._unhold(left_project)
+        self._unhold_for_call(left_project)
         return left_project, True
 
     def _register_session_close(self, connection: "Connection", session_key: str | int) -> None:
@@ -1837,6 +1838,18 @@ class SerenaAgent:
             self._language_server_idle_stop.begin_call(project)
 
         project.holders_owner.run(hold)
+
+    def _unhold_for_call(self, project: Project | None) -> bool:
+        """
+        Counts a tool call as one holder fewer of a project instance and as a call no longer in flight on it, the
+        counterpart of :meth:`_hold_for_call`.
+
+        :param project: the project the call left, or None
+        :return: as :meth:`_unhold`
+        """
+        if project is not None:
+            project.holders_owner.run(lambda: self._language_server_idle_stop.end_call(project))
+        return self._unhold(project)
 
     def _unhold(self, project: Project | None) -> bool:
         """
@@ -2200,7 +2213,6 @@ class SerenaAgent:
         def unpin() -> None:
             self._projects_held_by_calls.pop(id(call_hold), None)
             self._language_server_idle_stop.end_call(project)
-            self._language_server_idle_stop.record_use(project)
             if not self._unhold(project):
                 self._release_project_if_unheld_soon(project)
 

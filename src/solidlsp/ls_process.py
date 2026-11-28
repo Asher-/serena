@@ -156,19 +156,15 @@ class LanguageServerInterface(ABC):
         an object that can be used to send notifications to the server
         """
         self._request_ids = itertools.count(1)
-        """
-        the ids of the requests to send, in order
-        """
+        """the ids of the requests to send, in order"""
         self._pending_requests: dict[Any, Request] = {}
         """
         maps request ids to Request objects that store the results or errors of the requests; a request is registered
         before it is sent, and taken out, with a single pop, by whichever of its response or a cancellation comes first
         """
         self._owner = SerialExecutor(f"LSP-owner:{ls_id.get_key()}", starts_on_first_work=True)
-        """
-        the thread that writes to the server, in order, and keeps the bookkeeping those writes depend on. It starts on
-        its first work, so an interface whose language server's construction fails leaves nothing to end
-        """
+        """the thread that writes to the server, in order, with the bookkeeping those writes depend on; started on its first
+        work, so an interface whose language server's construction fails leaves nothing to end"""
         self._owner_ended = False
         """whether the owner has ended with the server (see :meth:`_end_owner`); read and set on the owner alone"""
         self.on_request_handlers: dict[str, Callable[[Any], Any]] = {}
@@ -405,9 +401,20 @@ class LanguageServerInterface(ABC):
         request = Request(request_id=request_id, method=method)
         log.debug("Starting: %s", request)
         self._pending_requests[request_id] = request
+        self._post_request(request_id, request, method, params)
+
+        log.debug("Waiting for response to request %s with params:\n%s", method, params)
+        result = request.get_result(timeout=self._request_timeout)
+        log.debug("Completed: %s", request)
+        return result
+
+    def _post_request(self, request_id: int, request: Request, method: str, params: dict | None) -> None:
+        """
+        Posts the write of a registered request to the owner thread; a request the owner does not write, as it has ended
+        with the server's stop, fails at once rather than awaiting a response.
+        """
 
         def not_sent(failure: Exception) -> None:
-            # the owner ended with the server's stop: the request fails at once rather than awaiting a response
             if self._pending_requests.pop(request_id, None) is not None:
                 request.on_error(
                     LanguageServerTerminatedException(f"Language server stopped before {method} was sent: {failure}", self.ls_id)
@@ -421,11 +428,6 @@ class LanguageServerInterface(ABC):
             self._send_payload(make_request(method, request_id, params))
 
         self._owner.post(send, not_sent)
-
-        log.debug("Waiting for response to request %s with params:\n%s", method, params)
-        result = request.get_result(timeout=self._request_timeout)
-        log.debug("Completed: %s", request)
-        return result
 
     def _on_request_numbered(self, request_id: int) -> None:
         """
@@ -590,16 +592,12 @@ class StdioLanguageServer(LanguageServerInterface):
 
         self._process_launch_info = process_launch_info
         self._process: supervise.Popen | None = None
+        # the state kept for an instance adopting the server; once the server is started, changed and saved on the owner alone
         self._state: LanguageServerState | None = None
-        """
-        the state kept for an instance adopting the server; once the server is started, changed and saved only on the
-        owner thread
-        """
         self._states: LanguageServerStates | None = None
+        # the threads reading the server's stdout and stderr, from its start until its stop
         self._readers: tuple[threading.Thread, ...] = ()
-        """the threads reading the server's stdout and stderr, from its start until its stop"""
-        self._reclaimed = 0
-        self._adopted = False
+        self._reclaimed, self._adopted = 0, False
         self._start_independent_lsp_process = start_independent_lsp_process
 
     @property
@@ -665,16 +663,8 @@ class StdioLanguageServer(LanguageServerInterface):
 
         # start threads to read stdout and stderr of the process
         self._readers = (
-            threading.Thread(
-                target=self._read_ls_process_stdout,
-                name=f"LSP-stdout-reader:{self.ls_id.get_key()}",
-                daemon=True,
-            ),
-            threading.Thread(
-                target=self._read_ls_process_stderr,
-                name=f"LSP-stderr-reader:{self.ls_id.get_key()}",
-                daemon=True,
-            ),
+            threading.Thread(target=self._read_ls_process_stdout, name=f"LSP-stdout-reader:{self.ls_id.get_key()}", daemon=True),
+            threading.Thread(target=self._read_ls_process_stderr, name=f"LSP-stderr-reader:{self.ls_id.get_key()}", daemon=True),
         )
         for reader in self._readers:
             reader.start()
@@ -767,8 +757,7 @@ class StdioLanguageServer(LanguageServerInterface):
                 try:
                     num_bytes = content_length(line)
                 except ValueError:
-                    self._mark_consumed(consumed)
-                    continue
+                    num_bytes = None
                 if num_bytes is None:
                     self._mark_consumed(consumed)
                     continue
@@ -786,9 +775,7 @@ class StdioLanguageServer(LanguageServerInterface):
         except (BrokenPipeError, ConnectionResetError) as e:
             exception = LanguageServerTerminatedException("Language server process terminated while reading stdout", self.ls_id, cause=e)
         except BaseException as e:
-            exception = LanguageServerTerminatedException(
-                "Unexpected error while reading stdout from language server process", self.ls_id, cause=e
-            )
+            exception = LanguageServerTerminatedException("Unexpected error while reading stdout from language server process", self.ls_id, cause=e)
             DescriptorExhaustion.report(e, f"the stdout reader of language server {self.ls_id.get_key()}")
         log.info("Language server stdout reader thread has terminated")
         if not self._is_stopping:

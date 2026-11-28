@@ -54,12 +54,7 @@ class StructuralBackendRegistry:
         # consulted by structural_backend_for only after the explicit map misses
         self._fallback_resolver: Callable[[str], "StructuralLanguage | None"] | None = None
 
-    def register(
-        self,
-        language: str,
-        extensions: Iterable[str],
-        factory: Callable[[], StructuralLanguage],
-    ) -> None:
+    def register(self, language: str, extensions: Iterable[str], factory: Callable[[], StructuralLanguage]) -> None:
         """Register ``factory`` as the structural backend constructor for ``language``.
 
         :param language: normalized language key (lowercase, e.g. ``"python"``).

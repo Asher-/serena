@@ -531,8 +531,7 @@ class SerenaMCPFactory:
         # a listening server, which takes up the processes an ended instance started before the first call is served
         # (pg://brain/daemon/restart/readoption) and journals its calls
         else:
-            journal = CallJournal()
-            self._call_journal = journal
+            journal = self._call_journal = CallJournal()
             assert self.agent is not None
             self.agent.adopt_processes(journal)
             mcp = _JournaledFastMCP(journal, **settings)

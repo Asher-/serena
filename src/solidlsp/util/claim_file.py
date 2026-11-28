@@ -177,16 +177,34 @@ class ClaimFile:
         if self._signals.setdefault(self._path, call) is not call:
             return self.Outcome(False, self._Owner.current().tag)
 
-        # the signal, held open for writing before the claim is taken, so that it is open while the claim names this process
         try:
-            signal = self._signal(self._Owner.current().tag)
-            signal.unlink(missing_ok=True)
-            os.mkfifo(signal)
-            descriptor = os.open(signal, os.O_RDWR | os.O_NONBLOCK)
+            signal, descriptor = self._open_signal()
         except BaseException:
             del self._signals[self._path]
             raise
+        return self._take_holding_signal(signal, descriptor)
 
+    def _open_signal(self) -> tuple[Path, int]:
+        """
+        Opens the calling process's signal for writing, made anew, before the claim is taken, so that it is open while the
+        claim names this process.
+
+        :return: the signal's path and the descriptor holding it open
+        """
+        signal = self._signal(self._Owner.current().tag)
+        signal.unlink(missing_ok=True)
+        os.mkfifo(signal)
+        return signal, os.open(signal, os.O_RDWR | os.O_NONBLOCK)
+
+    def _take_holding_signal(self, signal: Path, descriptor: int) -> "ClaimFile.Outcome":
+        """
+        Takes the claim while holding the calling process's signal open, keeping it open if the claim was taken and
+        removing the signal of a holder this takeover displaced; closing and removing it otherwise.
+
+        :param signal: the signal's path
+        :param descriptor: the descriptor holding it open
+        :return: how the claim ended
+        """
         takeover = self._takeover()
         previous = takeover.holder()
         outcome = takeover.take()
@@ -216,18 +234,27 @@ class ClaimFile:
         if outcome.took or outcome.holder_tag is None:
             return
         self._await_signal(outcome.holder_tag)
+        overtaker_tag = self._overtaker_tag(outcome)
+        if overtaker_tag is not None:
+            self._await_signal(overtaker_tag)
 
-        # the process that took the claim instead of the one awaited, which was overtaken; a claim held at any later
-        # generation may follow a holding of the awaited one
-        if outcome.taking_over and outcome.holder_generation is not None:
-            holding = self._takeover().holding()
-            if (
-                holding is not None
-                and not holding.released
-                and holding.generation == outcome.holder_generation + 1
-                and holding.owner.tag != outcome.holder_tag
-            ):
-                self._await_signal(holding.owner.tag)
+    def _overtaker_tag(self, outcome: "ClaimFile.Outcome") -> str | None:
+        """
+        :param outcome: an outcome of :meth:`claim` naming a process that was taking the claim over
+        :return: the tag of the process that took the claim at that takeover instead of the one named, which then never held
+            it; None if there is none. A claim held at any later generation may follow a holding of the one named.
+        """
+        if not (outcome.taking_over and outcome.holder_generation is not None):
+            return None
+        holding = self._takeover().holding()
+        if (
+            holding is not None
+            and not holding.released
+            and holding.generation == outcome.holder_generation + 1
+            and holding.owner.tag != outcome.holder_tag
+        ):
+            return holding.owner.tag
+        return None
 
     def _await_signal(self, tag: str) -> None:
         """

@@ -231,34 +231,54 @@ class FileTakeover(Generic[O]):
         ended = [] if seen.released else [seen.owner]
         candidate = self._candidate(seen.generation + 1, released=False)
         try:
-            # the token of the takeover at the generation seen, taken over from each taker that ended before writing
-            tokens = [self._holder.with_name(f"{self._holder.name}.{seen.generation}.next")]
-            while True:
-                try:
-                    self._files.link(candidate, tokens[-1])
-                    break
-                except FileExistsError:
-                    text = self._files.read(tokens[-1])
-                if text is None:
-                    # the token's taker wrote the holder file, or withdrew because another had written it
-                    return self._overtaken()
-                taker = self._decode(text).owner
-                if taker.is_alive():
-                    return False, taker, ()
-                ended.append(taker)
-                tokens.append(self._holder.with_name(f"{self._holder.name}.{seen.generation}.{taker.tag}.next"))
-
-            # the takeover, written only while the file is still at the generation seen, so that no later write is undone
-            current = self._read(self._holder)
-            if current is None or current.generation != seen.generation:
-                self._files.unlink(tokens[-1])
-                return self._overtaken(current)
-            self._files.replace(candidate, self._holder)
-            for token in tokens:
-                self._files.unlink(token)
-            return True, None, tuple(ended)
+            tokens = self._take_token(seen, candidate, ended)
+            if not isinstance(tokens, list):
+                return tokens
+            return self._write_takeover(seen, candidate, tokens, ended)
         finally:
             self._files.unlink(candidate)
+
+    def _write_takeover(
+        self, seen: Holding[O], candidate: Path, tokens: list[Path], ended: list[O]
+    ) -> tuple[bool, O | None, tuple[O, ...]] | Holding[O]:
+        """
+        Writes the takeover, only while the holder file is still at the generation seen, so that no later write is undone;
+        then removes the tokens. Withdraws the token taken, the last of ``tokens``, if a write overtook the attempt.
+
+        :return: as :meth:`_attempt`
+        """
+        current = self._read(self._holder)
+        if current is None or current.generation != seen.generation:
+            self._files.unlink(tokens[-1])
+            return self._overtaken(current)
+        self._files.replace(candidate, self._holder)
+        for token in tokens:
+            self._files.unlink(token)
+        return True, None, tuple(ended)
+
+    def _take_token(self, seen: Holding[O], candidate: Path, ended: list[O]) -> list[Path] | tuple[bool, O | None, tuple[O, ...]] | Holding[O]:
+        """
+        Takes the token of the takeover at the generation ``seen`` names, linking the ``candidate`` to it, and takes it over
+        from each taker that ended before writing, adding each to ``ended``.
+
+        :return: the tokens from the first on, the last of which is taken; or, as :meth:`_attempt`, the refusal by a live
+            taker or what the holder file says after the write that overtook the attempt
+        """
+        tokens = [self._holder.with_name(f"{self._holder.name}.{seen.generation}.next")]
+        while True:
+            try:
+                self._files.link(candidate, tokens[-1])
+                return tokens
+            except FileExistsError:
+                text = self._files.read(tokens[-1])
+            if text is None:
+                # the token's taker wrote the holder file, or withdrew because another had written it
+                return self._overtaken()
+            taker = self._decode(text).owner
+            if taker.is_alive():
+                return False, taker, ()
+            ended.append(taker)
+            tokens.append(self._holder.with_name(f"{self._holder.name}.{seen.generation}.{taker.tag}.next"))
 
     def _create(self) -> tuple[bool, O | None, tuple[O, ...]] | Holding[O]:
         """

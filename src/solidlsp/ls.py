@@ -113,15 +113,7 @@ class LSPFileBuffer:
     """
 
     def __init__(
-        self,
-        abs_path: Path,
-        uri: str,
-        encoding: str,
-        version: int,
-        language_id: str,
-        ref_count: int,
-        language_server: "SolidLanguageServer",
-        open_in_ls: bool = True,
+        self, abs_path: Path, uri: str, encoding: str, version: int, language_id: str, ref_count: int, language_server: "SolidLanguageServer", open_in_ls: bool = True
     ) -> None:
         self.abs_path = abs_path
         self.language_server = language_server
@@ -155,44 +147,50 @@ class LSPFileBuffer:
 
         def open_in_ls() -> None:
             if not self._is_open_in_ls:
-                self._is_open_in_ls = True
-                current_contents = self.contents
-                self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
-                self.language_server.server.notify.did_open_text_document(
-                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                        LSPConstants.TEXT_DOCUMENT: {
-                            LSPConstants.URI: self.uri,
-                            LSPConstants.LANGUAGE_ID: self.language_id,
-                            LSPConstants.VERSION: self.version,
-                            LSPConstants.TEXT: current_contents,
-                        }
-                    }
-                )
+                self._send_did_open()
             else:
                 # file already open: check if contents have changed and notify if so
                 current_contents = self.contents
                 if self._read_file_modified_date != self._read_file_modified_date_passed_to_ls:
                     self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
-                    # A VersionedTextDocumentIdentifier's version must increase after each change,
-                    # like the range-based didChange notifications sent for edits do. Reusing the
-                    # previous number makes diagnostics/resolve data for the old and the new text
-                    # indistinguishable to servers that key on it (rust-analyzer, pyright).
-                    self.version += 1
-                    self.language_server.server.notify.did_change_text_document(
-                        {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                            LSPConstants.TEXT_DOCUMENT: {
-                                LSPConstants.URI: self.uri,
-                                LSPConstants.VERSION: self.version,
-                            },
-                            LSPConstants.CONTENT_CHANGES: [
-                                {
-                                    LSPConstants.TEXT: current_contents,
-                                }
-                            ],
-                        }
-                    )
+                    self._send_full_document_change(current_contents)
 
         self._document.run(open_in_ls)
+
+    def _send_did_open(self) -> None:
+        """
+        Opens the file in the language server with its current contents; runs on the document's owner.
+        """
+        self._is_open_in_ls = True
+        current_contents = self.contents
+        self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
+        self.language_server.server.notify.did_open_text_document(
+            {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                LSPConstants.TEXT_DOCUMENT: {
+                    LSPConstants.URI: self.uri,
+                    LSPConstants.LANGUAGE_ID: self.language_id,
+                    LSPConstants.VERSION: self.version,
+                    LSPConstants.TEXT: current_contents,
+                }
+            }
+        )
+
+    def _send_full_document_change(self, text: str) -> None:
+        """
+        Sends the whole text of the open document as its change, at the next version; runs on the document's owner. A
+        VersionedTextDocumentIdentifier's version must increase after each change, like the range-based didChange
+        notifications sent for edits do: reusing the previous number makes diagnostics/resolve data for the old and the
+        new text indistinguishable to servers that key on it (rust-analyzer, pyright).
+
+        :param text: the document's text
+        """
+        self.version += 1
+        self.language_server.server.notify.did_change_text_document(
+            {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                LSPConstants.TEXT_DOCUMENT: {LSPConstants.URI: self.uri, LSPConstants.VERSION: self.version},
+                LSPConstants.CONTENT_CHANGES: [{LSPConstants.TEXT: text}],
+            }
+        )
 
     def close(self) -> None:
         """
@@ -257,39 +255,28 @@ class LSPFileBuffer:
         :return: True if a reload was performed, False if the buffer was already
             in sync with disk
         """
+        return self._document.run(lambda: self._reload(force))
 
-        def reload() -> bool:
-            # no prior read → nothing to reload; the first read through the contents
-            # property will populate the cache naturally
-            if self._read_file_modified_date is None:
-                return False
+    def _reload(self, force: bool) -> bool:
+        """
+        The reload of :meth:`reload_from_disk`; runs on the document's owner.
+        """
+        # no prior read → nothing to reload; the first read through the contents property populates the cache naturally
+        if self._read_file_modified_date is None:
+            return False
+        file_modified_date = self.abs_path.stat().st_mtime
+        if not force and file_modified_date <= self._read_file_modified_date:
+            return False
 
-            file_modified_date = self.abs_path.stat().st_mtime
-            if not force and file_modified_date <= self._read_file_modified_date:
-                return False
+        # refresh the in-memory buffer from disk
+        self._read_file_modified_date = file_modified_date
+        self._contents = FileUtils.read_file(str(self.abs_path), self.encoding)
+        self._content_hash = None
 
-            # refresh the in-memory buffer from disk
-            self._read_file_modified_date = file_modified_date
-            self._contents = FileUtils.read_file(str(self.abs_path), self.encoding)
-            self._content_hash = None
-
-            # resync the language server's copy via a full-document didChange; an
-            # incremental delta would be meaningless because the whole file was
-            # rewritten externally
-            if self._is_open_in_ls:
-                self.version += 1
-                self.language_server.server.notify.did_change_text_document(
-                    {
-                        LSPConstants.TEXT_DOCUMENT: {  # type: ignore
-                            LSPConstants.URI: self.uri,
-                            LSPConstants.VERSION: self.version,
-                        },
-                        LSPConstants.CONTENT_CHANGES: [{"text": self._contents}],
-                    }
-                )
-            return True
-
-        return self._document.run(reload)
+        # resync the language server's copy with the whole document, the whole file having been rewritten externally
+        if self._is_open_in_ls:
+            self._send_full_document_change(self._contents)
+        return True
 
     def _invalidate_cached_data(self, mtime: float | None = None) -> float | None:
         """
@@ -748,35 +735,16 @@ class SolidLanguageServer(ABC):
         """
         default language identifier to be passed to the language server in `textDocument/didOpen` notifications.
         """
-        self.open_file_buffers: dict[str, LSPFileBuffer] = {}
-        """
-        maps URIs to the shared buffers of the open files; it and the reference counts of its buffers change only on
-        :attr:`_open_files`
-        """
         self.ls_id = ls_id
         """
         identifies the language server (not to be confused with the language_id passed to the language server)
         """
-        self._open_files = SerialExecutor(f"LSP-open-files:{ls_id.get_key()}", starts_on_first_work=True)
-        """
-        the registry of open files: the owner of :attr:`open_file_buffers` and of the reference counts of its buffers.
-        It starts on its first work or with the server, whichever comes first, so an instance whose construction fails
-        leaves nothing to end
-        """
+        self._init_document_state()
         # The source filename matcher is a @cache'd per-language singleton. A previous project may
         # have extended it (e.g. Perl's file_filter adding .cgi); reset it here so every activation
         # starts from the language's default extensions, then language-server subclasses re-apply
         # their own settings during the rest of __init__.
         self.ls_id.get_source_fn_matcher().reset()
-        self._published_diagnostics: dict[str, _PublishedDiagnostics] = {}
-        """
-        maps canonical URIs to the diagnostics last published for them
-        """
-        self._published_diagnostics_generations = itertools.count(1)
-        self._published_diagnostics_arrivals: dict[str, threading.Event] = {}
-        """
-        maps canonical URIs to the event that the next publication for the URI sets, shared by all who await it
-        """
 
         # initialise symbol caches
         self.cache_dir = Path(self._solidlsp_settings.project_data_path) / self.CACHE_FOLDER_NAME / self.ls_id.get_key()
@@ -823,6 +791,28 @@ class SolidLanguageServer(ABC):
         but which are not indexed by SolidLSP, i.e. not traversed for full symbol tree
         """
         self._abs_workspace_folders_all = self._abs_workspace_folders_indexed + self._abs_workspace_folders_additional
+
+    def _init_document_state(self) -> None:
+        """
+        Creates the state of the server's documents: the registry of open files with its buffers, and the diagnostics
+        published for them with their awaiters.
+        """
+        self.open_file_buffers: dict[str, LSPFileBuffer] = {}
+        """
+        maps URIs to the shared buffers of the open files; it and the reference counts of its buffers change only on
+        :attr:`_open_files`
+        """
+        self._open_files = SerialExecutor(f"LSP-open-files:{self.ls_id.get_key()}", starts_on_first_work=True)
+        """
+        the registry of open files: the owner of :attr:`open_file_buffers` and of the reference counts of its buffers.
+        It starts on its first work or with the server, whichever comes first, so an instance whose construction fails
+        leaves nothing to end
+        """
+        self._published_diagnostics: dict[str, _PublishedDiagnostics] = {}
+        """maps canonical URIs to the diagnostics last published for them"""
+        self._published_diagnostics_generations = itertools.count(1)
+        self._published_diagnostics_arrivals: dict[str, threading.Event] = {}
+        """maps canonical URIs to the event that the next publication for the URI sets, shared by all who await it"""
 
     @property
     def custom_settings(self) -> SolidLSPSettings.CustomLSSettings:
@@ -939,14 +929,11 @@ class SolidLanguageServer(ABC):
                 normalized_diagnostic["source"] = diagnostic["source"]
             normalized_diagnostics.append(ls_types.Diagnostic(**normalized_diagnostic))
 
-        # canonicalize the key so lookups using URIs produced by pathlib.Path.as_uri() match
-        # what servers publish (e.g. file:///c%3A/... or file:///c:/... vs. file:///C:/...)
+        # canonicalize the key so lookups using URIs produced by pathlib.Path.as_uri() match what servers publish
         key = self._canonicalize_published_diagnostics_uri(uri)
 
         # the publication stored before its awaiters are woken, so an awaiter that registers after the wake-up finds it
-        self._published_diagnostics[key] = _PublishedDiagnostics(
-            next(self._published_diagnostics_generations), tuple(normalized_diagnostics)
-        )
+        self._published_diagnostics[key] = _PublishedDiagnostics(next(self._published_diagnostics_generations), tuple(normalized_diagnostics))
         arrival = self._published_diagnostics_arrivals.pop(key, None)
         if arrival is not None:
             arrival.set()
@@ -1654,9 +1641,8 @@ class SolidLanguageServer(ABC):
         """
         Opens a file.
 
-        Note: Opening a file in the language server is typically a precondition for further requests
-        pertaining to the respective file.
-        Concurrent callers opening the same file share one buffer, which is opened in the language server
+        Note: Opening a file in the language server is typically a precondition for further requests pertaining to the
+        respective file. Concurrent callers opening the same file share one buffer, which is opened in the language server
         once and closed there when the last of them leaves.
 
         :param relative_file_path: The relative path of the file to open.
@@ -1701,9 +1687,8 @@ class SolidLanguageServer(ABC):
             if open_in_ls:
                 fb.ensure_open_in_ls()
             if not is_new_buffer:
-                # resync the language server with disk before yielding: an external
-                # mutation (e.g. git checkout during a project re-activation) could
-                # have made both the cached buffer and the LSP copy stale
+                # resync the language server with disk before yielding: an external mutation (e.g. git checkout during a
+                # project re-activation) could have made both the cached buffer and the LSP copy stale
                 fb.reload_from_disk()
             yield fb
         finally:

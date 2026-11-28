@@ -16,7 +16,7 @@ import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import psutil
 import pytest
@@ -121,7 +121,7 @@ def listener(agent: SerenaAgent) -> FastMCP:
     with (
         patch("serena.mcp.SerenaMCPFactory") as factory_cls,
         patch("serena.util.watchdog.start_wedge_watchdog"),
-        patch.object(server, "run") as run,
+        patch("serena.mcp.serve_over_http", new_callable=AsyncMock) as serve,
     ):
         factory_cls.return_value.agent = agent
         factory_cls.return_value.create_mcp_server.return_value = server
@@ -134,7 +134,7 @@ def listener(agent: SerenaAgent) -> FastMCP:
     logging.root.setLevel(root_level)
 
     assert result.exit_code == 0, repr(result.exception)
-    run.assert_called_once_with(transport="streamable-http", host="127.0.0.1", port=8000)
+    serve.assert_awaited_once_with(server, agent, "streamable-http", "127.0.0.1", 8000)
     return server
 
 

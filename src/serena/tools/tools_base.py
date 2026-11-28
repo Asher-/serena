@@ -435,10 +435,9 @@ class Tool(Component):
                         session_key = f"{session_key}/agent/{agent_id}"
                 else:
                     # tier 3: legacy direct-stdio / streamable-http without the multiplexer.
-                    # The SDK builds a ServerSession per request and holds the client's Connection
-                    # for the lifetime of the MCP session, so the key follows the Connection and its
-                    # eviction is the Connection's close; emit a one-time warning per session for
-                    # observability so the legacy path stays visible in logs.
+                    # The SDK builds a ServerSession per request and holds the client's Connection for the lifetime
+                    # of the MCP session, so the key follows the Connection and its eviction is the Connection's
+                    # close; a one-time warning per session keeps the legacy path visible in logs.
                     mcp_connection = getattr(mcp_ctx.session, "_connection", None)
                     mcp_client = mcp_connection if isinstance(mcp_connection, Connection) else mcp_ctx.session
                     session_key = id(mcp_client)

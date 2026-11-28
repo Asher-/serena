@@ -96,69 +96,69 @@ class SerenaAgnoAgentProvider:
         """
         # change to Serena root
         os.chdir(REPO_ROOT)
-
         load_dotenv()
 
-        parser = argparse.ArgumentParser(description="Serena coding assistant")
-
-        # Create a mutually exclusive group
-        group = parser.add_mutually_exclusive_group()
-
-        # Add arguments to the group, both pointing to the same destination
-        group.add_argument(
-            "--project-file",
-            required=False,
-            help="Path to the project (or project.yml file).",
-        )
-        group.add_argument(
-            "--project",
-            required=False,
-            help="Path to the project (or project.yml file).",
-        )
-        args = parser.parse_args()
-
-        args_project_file = args.project or args.project_file
-
-        if args_project_file:
-            project_file = Path(args_project_file).resolve()
-            # If project file path is relative, make it absolute by joining with project root
-            if not project_file.is_absolute():
-                # Get the project root directory (parent of scripts directory)
-                project_root = Path(REPO_ROOT)
-                project_file = project_root / args_project_file
-
-            # Ensure the path is normalized and absolute
-            project_file = str(project_file.resolve())
-        else:
-            project_file = None
-
+        project_file = cls._project_file_from_arguments()
         with LogTime("Loading Serena agent"):
             try:
                 serena_agent = SerenaAgent(project_file, context=SerenaAgentContext.load("agent"))
             except Exception as e:
                 show_fatal_exception_safe(e)
                 raise
+        return cls._agno_agent(model, serena_agent, cls._fresh_database_path())
 
-        # Even though we don't want to keep history between sessions,
-        # for agno-ui to work as a conversation, we use a persistent database on disk.
-        # This database should be deleted between sessions.
-        # Note that this might collide with custom options for the agent, like adding vector-search based tools.
+    @staticmethod
+    def _project_file_from_arguments() -> str | None:
+        """
+        :return: the absolute, normalised path of the project (or project.yml file) the command line names, a relative one
+            taken from the Serena root; None if it names none
+        """
+        parser = argparse.ArgumentParser(description="Serena coding assistant")
+
+        # a mutually exclusive group of two arguments, both pointing to the same destination
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument("--project-file", required=False, help="Path to the project (or project.yml file).")
+        group.add_argument("--project", required=False, help="Path to the project (or project.yml file).")
+        args = parser.parse_args()
+
+        args_project_file = args.project or args.project_file
+        if not args_project_file:
+            return None
+        project_file = Path(args_project_file).resolve()
+        if not project_file.is_absolute():
+            project_file = Path(REPO_ROOT) / args_project_file
+        return str(project_file.resolve())
+
+    @staticmethod
+    def _fresh_database_path() -> Path:
+        """
+        Deletes the agent's database, kept on disk so that agno-ui works as a conversation although no history is kept
+        between sessions. This might collide with custom options for the agent, like adding vector-search based tools.
+
+        :return: the path of the database, which does not exist
+        """
         sql_db_path = (Path("temp") / "agno_agent_storage.db").absolute()
         sql_db_path.parent.mkdir(exist_ok=True)
-        # delete the db file if it exists
         log.info(f"Deleting DB from PID {os.getpid()}")
         if sql_db_path.exists():
             sql_db_path.unlink()
+        return sql_db_path
 
+    @staticmethod
+    def _agno_agent(model: Model, serena_agent: SerenaAgent, sql_db_path: Path) -> Agent:
+        """
+        :param model: the large language model to use for the agent
+        :param serena_agent: the Serena agent whose tools the agent uses
+        :param sql_db_path: the path of the agent's database (see :meth:`_fresh_database_path`)
+        :return: a new agent
+        """
         agno_agent = Agent(
             name="Serena",
             model=model,
-            # See explanation above on why database is needed
             db=SqliteDb(db_file=str(sql_db_path)),
             description="A fully-featured coding assistant",
             tools=[SerenaAgnoToolkit(serena_agent)],
-            # Tool calls will be shown in the UI since that's configurable per tool
-            # To see detailed logs, you should use the serena logger (configure it in the project file path)
+            # tool calls are shown in the UI, configurable per tool; detailed logs come from the serena logger
             markdown=True,
             system_message=serena_agent.create_system_prompt(),
             telemetry=False,

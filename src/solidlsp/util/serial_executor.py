@@ -187,34 +187,53 @@ class SerialExecutor:
         :param exit: whether the thread has begun to end
         """
         while True:
-            item = work_queue.get()
-            if item is None:
-                holding.retired = True
-            elif isinstance(item, SerialExecutor._Resumption):
-                holding.held = False
-                item.continuation()
-                while not holding.held and holding.backlog:
-                    held_back = holding.backlog.popleft()
-                    if holding.ended:
-                        held_back.fail(SerialExecutor.Ended("held back behind the end of the executor"))
-                    else:
-                        held_back.run()
-                    del held_back
-            elif holding.retired:
-                item.fail(SerialExecutor.Ended("submitted after the executor was retired"))
-            elif holding.held:
-                holding.backlog.append(item)
-            else:
-                item.run()
-
-            # drop the finished piece, so that it holds nothing alive while the next is awaited
-            del item
+            SerialExecutor._take(work_queue.get(), holding)
 
             if holding.retired and not holding.held:
                 # a submitter that queues after this finds the exit begun and fails what it queued itself
                 exit.begun = True
                 SerialExecutor._fail_queued(work_queue)
                 return
+
+    @staticmethod
+    def _take(item: "SerialExecutor._Work | SerialExecutor._Resumption | None", holding: "SerialExecutor._Holding") -> None:
+        """
+        Handles one item taken from the queue, which holds nothing alive once this returns: the retirement marks the holds
+        retired; a resumption ends the hold; a piece of work runs, is set aside while a hold is in effect, or fails once
+        the executor is retired.
+
+        :param item: the item
+        :param holding: the state of the holds
+        """
+        if item is None:
+            holding.retired = True
+        elif isinstance(item, SerialExecutor._Resumption):
+            SerialExecutor._resume(item, holding)
+        elif holding.retired:
+            item.fail(SerialExecutor.Ended("submitted after the executor was retired"))
+        elif holding.held:
+            holding.backlog.append(item)
+        else:
+            item.run()
+
+    @staticmethod
+    def _resume(resumption: "SerialExecutor._Resumption", holding: "SerialExecutor._Holding") -> None:
+        """
+        Ends the hold in effect with the work that ends it, then runs the work held back, in order, until a piece holds
+        again; held-back work fails once the executor has ended.
+
+        :param resumption: the resumption of the hold
+        :param holding: the state of the holds
+        """
+        holding.held = False
+        resumption.continuation()
+        while not holding.held and holding.backlog:
+            held_back = holding.backlog.popleft()
+            if holding.ended:
+                held_back.fail(SerialExecutor.Ended("held back behind the end of the executor"))
+            else:
+                held_back.run()
+            del held_back
 
     @staticmethod
     def _fail_queued(work_queue: "queue.SimpleQueue[SerialExecutor._Work | SerialExecutor._Resumption | None]") -> None:
@@ -276,21 +295,29 @@ class SerialExecutor:
         if threading.current_thread() is not self._thread:
             raise RuntimeError(f"Only work running on {self._thread.name} may hold it")
         self._holding.held = True
-        work_queue = self._queue
-        name = self._thread.name
+        return functools.partial(SerialExecutor._resumption, self._queue, self._thread.name)
 
-        def resume(continuation: Callable[[], None]) -> None:
-            context = contextvars.copy_context()
+    @staticmethod
+    def _resumption(
+        work_queue: "queue.SimpleQueue[SerialExecutor._Work | SerialExecutor._Resumption | None]", name: str, continuation: Callable[[], None]
+    ) -> None:
+        """
+        Queues the end of a hold: the continuation, run on the owner thread in the context variables of the caller, its
+        exception logged.
 
-            def logged() -> None:
-                try:
-                    context.run(continuation)
-                except Exception as e:
-                    log.error(f"Error in work resuming {name}: {e}", exc_info=e)
+        :param work_queue: the queue of the held owner thread
+        :param name: the name of the owner thread
+        :param continuation: the work that ends the hold
+        """
+        context = contextvars.copy_context()
 
-            work_queue.put(SerialExecutor._Resumption(logged))
+        def logged() -> None:
+            try:
+                context.run(continuation)
+            except Exception as e:
+                log.error(f"Error in work resuming {name}: {e}", exc_info=e)
 
-        return resume
+        work_queue.put(SerialExecutor._Resumption(logged))
 
     def run(self, work: Callable[[], T]) -> T:
         """
@@ -334,16 +361,23 @@ class SerialExecutor:
             if on_ended is not None:
                 on_ended(failure)
 
-        context = contextvars.copy_context()
-
-        def item() -> None:
-            try:
-                context.run(work)
-            except Exception as e:
-                log.error(f"Error in work posted to {self._thread.name}: {e}", exc_info=e)
-                DescriptorExhaustion.report(e, f"work posted to {self._thread.name}")
-
+        item = functools.partial(SerialExecutor._run_posted, contextvars.copy_context(), work, name)
         self._submit(SerialExecutor._Work(item, ended))
+
+    @staticmethod
+    def _run_posted(context: contextvars.Context, work: Callable[[], None], name: str) -> None:
+        """
+        Runs posted work in the given context variables, logging what it raises and reporting descriptor exhaustion.
+
+        :param context: the context variables of the poster
+        :param work: the work
+        :param name: the name of the owner thread
+        """
+        try:
+            context.run(work)
+        except Exception as e:
+            log.error(f"Error in work posted to {name}: {e}", exc_info=e)
+            DescriptorExhaustion.report(e, f"work posted to {name}")
 
 
 class IdleEndingExecutor:
@@ -418,16 +452,7 @@ class IdleEndingExecutor:
 
         # the piece of work, handing its outcome to the caller
         future: Future[T] = Future()
-        context = contextvars.copy_context()
-
-        def run() -> Callable[[], None]:
-            try:
-                result = context.run(work)
-            except BaseException as e:
-                return functools.partial(future.set_exception, e)
-            return functools.partial(future.set_result, result)
-
-        submitted = IdleEndingExecutor._Work(run)
+        submitted = IdleEndingExecutor._Work(functools.partial(IdleEndingExecutor._outcome_of, contextvars.copy_context(), work, future))
         before = self._append(submitted)
         if isinstance(before, IdleEndingExecutor._Retirement):
             raise SerialExecutor.Ended(f"{self._name} has ended, so the work submitted to it is not run")
@@ -436,6 +461,19 @@ class IdleEndingExecutor:
             SerialExecutor._unretired.add(owner)
             owner.start()
         return future.result()
+
+    @staticmethod
+    def _outcome_of(context: contextvars.Context, work: Callable[[], T], future: "Future[T]") -> Callable[[], None]:
+        """
+        Runs a piece of work in the given context variables.
+
+        :return: what hands the work's outcome, its value or what it raised, to the future
+        """
+        try:
+            result = context.run(work)
+        except BaseException as e:
+            return functools.partial(future.set_exception, e)
+        return functools.partial(future.set_result, result)
 
     def retire(self) -> None:
         """

@@ -342,14 +342,7 @@ class _LocalLauncher(_Launcher):
         if self._closing.setdefault("closer", token) is not token:
             return
         self._ending = True
-
-        # no connection is accepted once the listener is closed
-        if self._claim is not None:
-            self._wake_write.send(b"x")
-            self._server.join()
-        for opened in (self._listener, self._wake_read, self._wake_write):
-            opened.close()
-        self._endpoint.close()
+        self._stop_accepting()
 
         # the launches under way are answered, and those not yet begun are not run
         self._owner.retire()
@@ -359,6 +352,18 @@ class _LocalLauncher(_Launcher):
         if self._claim is not None:
             self._claim.release()
         self._ended = True
+
+    def _stop_accepting(self) -> None:
+        """
+        Ends the thread accepting connections, if it was started, then closes the listener and its endpoint, so that no
+        connection is accepted from now on.
+        """
+        if self._claim is not None:
+            self._wake_write.send(b"x")
+            self._server.join()
+        for opened in (self._listener, self._wake_read, self._wake_write):
+            opened.close()
+        self._endpoint.close()
 
     def _submit(self, project_root: str) -> "Future[None]":
         """
@@ -453,8 +458,17 @@ class _LocalLauncher(_Launcher):
         if not complete:
             connection.close()
             return
+        self._take_up(connection, bytes(request))
+
+    def _take_up(self, connection: socket.socket, request: bytes) -> None:
+        """
+        Answers a complete request with its refusal, or with the outcome of the launch it asks for once that has ended.
+
+        :param connection: the connection of the request, no longer registered with the selector
+        :param request: the request
+        """
         connection.setblocking(True)
-        refusal, project_root = self._examine(connection, bytes(request))
+        refusal, project_root = self._examine(connection, request)
         if refusal is not None:
             self._answer(connection, refusal)
             return
@@ -562,12 +576,30 @@ class _Election:
             launcher.close()
             raise
         if outcome.took:
-            # the places of the launchers whose processes ended without closing them
-            for ended_tag in outcome.ended_tags:
-                _Endpoint.of(directory, command.identity, ended_tag).close()
-            launcher.serve(claim)
-            return launcher
+            return _Election._serve_taken(launcher, claim, outcome, directory, command)
         launcher.close()
+        return _Election._holders_launcher(outcome, own_tag, directory, command)
+
+    @staticmethod
+    def _serve_taken(
+        launcher: _LocalLauncher, claim: ClaimFile, outcome: ClaimFile.Outcome, directory: Path, command: LaunchCommand
+    ) -> _Launcher:
+        """
+        Closes the places of the launchers whose processes ended without closing them, then serves the claim taken.
+
+        :return: the launcher, now serving
+        """
+        for ended_tag in outcome.ended_tags:
+            _Endpoint.of(directory, command.identity, ended_tag).close()
+        launcher.serve(claim)
+        return launcher
+
+    @staticmethod
+    def _holders_launcher(outcome: ClaimFile.Outcome, own_tag: str, directory: Path, command: LaunchCommand) -> _Launcher:
+        """
+        :return: the launcher of the process holding the claim, which this process did not take
+        :raises LaunchError: when the claim names no other process
+        """
         if outcome.holder_tag is None or outcome.holder_tag == own_tag:
             raise LaunchError("The launcher of the IDE is ending; the next activation launches the IDE.")
         return _RemoteLauncher(_Endpoint.of(directory, command.identity, outcome.holder_tag))
