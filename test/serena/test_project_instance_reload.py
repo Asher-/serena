@@ -28,7 +28,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.agent import _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR, ProjectNotFoundError, SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager
 from serena.lsp.lsp_backend import LSPLanguageBackend
@@ -677,6 +677,25 @@ class TestTheSingleSlotsCursorManagerHoldsItsInstance:
         assert not manager.stopped.is_set(), "the language servers of the instance the single slot's cursor manager holds were stopped"
 
 
+@dataclass
+class _RegisteredAnew:
+    """A project R whose registration was removed and registered anew while session 1 held its instance."""
+
+    sessions: _Sessions
+    root: Path
+    registered: RegisteredProject
+    """R's registration, removed and registered anew"""
+    held: Project
+    """the instance of the removed registration, which session 1 holds"""
+    removed_manager: _StandInManager
+    removed_owner: threading.Thread
+    """the owner of the removed registration's holders"""
+    arrived: Project
+    """the instance of the new registration, which session 2 holds"""
+    new_owner: threading.Thread
+    """the owner of the new registration's holders"""
+
+
 class TestARemovalIsTheRegistrationsLastOperation:
     """
     decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises, premise A: a removal with no holder ends
@@ -696,17 +715,14 @@ class TestARemovalIsTheRegistrationsLastOperation:
         assert held is not None
         owner = held.holders_owner.run(threading.current_thread)
 
-        def remove() -> None:
-            agent.serena_config.remove_project(held.project_name)
-
         if removal_first:
-            remove()
+            agent.serena_config.remove_project(held.project_name)
             assert owner.is_alive(), "the owner of a removed project ended while a session still held it"
             assert not manager.stopped.is_set(), "a removal stopped the servers of a project a session still held"
             sessions.activate(_SESSION_1, root_p)
         else:
             sessions.activate(_SESSION_1, root_p)
-            remove()
+            agent.serena_config.remove_project(held.project_name)
 
         assert manager.stopped.wait(_GATE_TIMEOUT), "the removed project was not released once its last holder left"
         owner.join(_GATE_TIMEOUT)
@@ -726,66 +742,67 @@ class TestARemovalIsTheRegistrationsLastOperation:
         with pytest.raises(RuntimeError, match="removed from Serena's configuration"):
             agent._hold(held)
 
-    def test_a_project_registered_anew_while_its_removed_registration_is_held_takes_a_new_hold(
-        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
-    ) -> None:
+    @pytest.fixture
+    def registered_anew(self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path) -> _RegisteredAnew:
+        """:return: R, whose instance session 1 holds, removed and registered anew, and then activated by session 2"""
         root = _write_project(tmp_path / "R")
         sessions = _Sessions(agent)
         sessions.activate(_SESSION_1, root)
-        managers.await_managers(root, 1)
-        held = sessions.held(_SESSION_1)
-        assert held is not None
-        registered = agent.serena_config.get_registered_project(held.project_name)
-        assert registered is not None
-
-        agent.serena_config.remove_registered_project(registered)
-        agent.serena_config.add_registered_project(registered)
-        sessions.activate(_SESSION_2, root)
-
-        arrived = sessions.held(_SESSION_2)
-        assert arrived is not None, "a project registered anew was not activated for a new session"
-        assert arrived is not held, "a session arriving after the registration anew got the instance the removed one holds"
-        assert sessions.held(_SESSION_1) is held, "the registration anew moved the session holding the removed one"
-
-    def test_the_holders_of_a_removed_registration_and_of_its_new_one_each_end_their_own_owner(
-        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
-    ) -> None:
-        root_r, root_p = _write_project(tmp_path / "R"), _write_project(tmp_path / "P")
-        sessions = _Sessions(agent)
-        sessions.activate(_SESSION_1, root_r)
-        (removed_manager,) = managers.await_managers(root_r, 1)
+        (removed_manager,) = managers.await_managers(root, 1)
         held = sessions.held(_SESSION_1)
         assert held is not None
         registered = agent.serena_config.get_registered_project(held.project_name)
         assert registered is not None
         removed_owner = held.holders_owner.run(threading.current_thread)
 
-        # a session arrives after the registration anew while the removed registration's holder stays
         agent.serena_config.remove_registered_project(registered)
         agent.serena_config.add_registered_project(registered)
-        sessions.activate(_SESSION_2, root_r)
+        sessions.activate(_SESSION_2, root)
         arrived = sessions.held(_SESSION_2)
-        assert arrived is not None
+        assert arrived is not None, "a project registered anew was not activated for a new session"
         new_owner = arrived.holders_owner.run(threading.current_thread)
-        assert not removed_manager.stopped.is_set(), "the servers of an instance still held stopped at the registration anew"
+        return _RegisteredAnew(sessions, root, registered, held, removed_manager, removed_owner, arrived, new_owner)
+
+    def test_a_project_registered_anew_while_its_removed_registration_is_held_takes_a_new_hold(
+        self, registered_anew: _RegisteredAnew
+    ) -> None:
+        r = registered_anew
+
+        assert r.arrived is not r.held, "a session arriving after the registration anew got the instance the removed one holds"
+        assert r.sessions.held(_SESSION_1) is r.held, "the registration anew moved the session holding the removed one"
+        assert not r.removed_manager.stopped.is_set(), "the servers of an instance still held stopped at the registration anew"
+
+    def test_the_last_holder_of_a_removed_registration_ends_its_own_owner_and_not_that_of_its_new_one(
+        self, managers: _ManagerFactory, tmp_path: Path, registered_anew: _RegisteredAnew
+    ) -> None:
+        r = registered_anew
 
         # the removed registration's last holder leaves: its servers stop, its owner ends, and the new instance's start
-        sessions.activate(_SESSION_1, root_p)
-        assert removed_manager.stopped.wait(_GATE_TIMEOUT), "the held instance's servers did not stop at its last release"
-        removed_owner.join(_GATE_TIMEOUT)
-        assert not removed_owner.is_alive(), "the owner of a removed registration outlived its last holder"
-        new_manager = managers.await_managers(root_r, 2)[1]
+        r.sessions.activate(_SESSION_1, _write_project(tmp_path / "P"))
+
+        assert r.removed_manager.stopped.wait(_GATE_TIMEOUT), "the held instance's servers did not stop at its last release"
+        r.removed_owner.join(_GATE_TIMEOUT)
+        assert not r.removed_owner.is_alive(), "the owner of a removed registration outlived its last holder"
+        new_manager = managers.await_managers(r.root, 2)[1]
         assert not new_manager.overlapped, "the new instance's servers started before the held instance's had stopped"
-        assert new_owner.is_alive(), "the last holder of a removed registration ended the owner of its new one"
+        assert r.new_owner.is_alive(), "the last holder of a removed registration ended the owner of its new one"
         assert not new_manager.stopped.is_set(), "the servers of the new registration's held instance were stopped"
 
+    def test_the_last_holder_of_a_registration_removed_anew_ends_its_owner(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path, registered_anew: _RegisteredAnew
+    ) -> None:
+        r = registered_anew
+        root_p = _write_project(tmp_path / "P")
+        r.sessions.activate(_SESSION_1, root_p)
+        new_manager = managers.await_managers(r.root, 2)[1]
+
         # the new registration's last holder leaves after its removal
-        agent.serena_config.remove_registered_project(registered)
-        sessions.activate(_SESSION_2, root_p)
+        agent.serena_config.remove_registered_project(r.registered)
+        r.sessions.activate(_SESSION_2, root_p)
 
         assert new_manager.stopped.wait(_GATE_TIMEOUT), "the new instance was not released once its last holder left"
-        new_owner.join(_GATE_TIMEOUT)
-        assert not new_owner.is_alive(), "the owner of a registration removed anew outlived its last holder"
+        r.new_owner.join(_GATE_TIMEOUT)
+        assert not r.new_owner.is_alive(), "the owner of a registration removed anew outlived its last holder"
 
 
 class TestARegistrationHasOneOwnerOfItsHolders:
@@ -811,13 +828,9 @@ class TestARegistrationHasOneOwnerOfItsHolders:
         assert replaced_manager.stopped.is_set(), "the replaced instance kept running while only its replacement was held"
         assert not replacement_manager.stopped.is_set()
 
-    def test_a_replacement_shares_its_owner_and_a_root_registered_again_gets_a_fresh_one(
-        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
-    ) -> None:
-        """
-        R is reloaded, then removed and registered again: the reload keeps the owner of R's holders, and the new
-        registration has an owner of its own.
-        """
+    @pytest.fixture
+    def reloaded(self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path) -> tuple[_Sessions, Path, Project, Project]:
+        """:return: the sessions of a project R, its root, the instance session 1 held first and the one a reload replaced it with"""
         root = _write_project(tmp_path / "R")
         sessions = _Sessions(agent)
         sessions.activate(_SESSION_1, root)
@@ -828,7 +841,19 @@ class TestARegistrationHasOneOwnerOfItsHolders:
         replacement = sessions.held(_SESSION_1)
         managers.await_managers(root, 2)
         assert replacement is not None and replacement is not first
+        return sessions, root, first, replacement
+
+    def test_a_replacement_shares_the_owner_of_the_instance_it_replaced(self, reloaded: tuple[_Sessions, Path, Project, Project]) -> None:
+        """R is reloaded: the reload keeps the owner of R's holders."""
+        _, _, first, replacement = reloaded
+
         assert replacement.holders_owner is first.holders_owner
+
+    def test_a_root_registered_again_gets_an_owner_of_its_own(
+        self, agent: SerenaAgent, managers: _ManagerFactory, reloaded: tuple[_Sessions, Path, Project, Project]
+    ) -> None:
+        """R is reloaded, then removed and registered again: the new registration has an owner of its own."""
+        sessions, root, first, replacement = reloaded
 
         agent.serena_config.remove_project(replacement.project_name)
         sessions.activate(_SESSION_2, root)
@@ -842,19 +867,11 @@ class TestARegistrationHasOneOwnerOfItsHolders:
 class TestTheAgentsShutdownStopsWhatItsActivationsStart:
     """pg://serena/session/project/instance/shutdown"""
 
-    def test_a_start_decided_while_the_project_shuts_down_leaves_every_manager_it_builds_stopped(
-        self, agent: SerenaAgent, managers: _ManagerFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """
-        Session 1 activates R, whose activation is held back before it decides to start R's language servers until R's
-        language backend is shutting down; the start is then decided while R is shut down: once the start has ended and
-        the agent's shutdown has returned, every manager built for R is stopped.
-        """
-        root = _write_project(tmp_path / "R")
-        reached, proceed, decided = threading.Event(), threading.Event(), threading.Event()
-        starts: list[threading.Event] = []
+    @pytest.fixture
+    def held_start(self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, list[threading.Event]]:
+        """:return: an event set once an activation, held until the backend shuts down, reaches its start; and the starts decided"""
+        reached, proceed, decided, starts = threading.Event(), threading.Event(), threading.Event(), list[threading.Event]()
         wait_for_replaced_project = Project.wait_for_replaced_project
-        decide = agent._start_language_backend_if_held
 
         def held_wait(project: Project) -> None:
             reached.set()
@@ -863,7 +880,7 @@ class TestTheAgentsShutdownStopsWhatItsActivationsStart:
 
         def observed_decision(project: Project, initialised: threading.Event) -> None:
             starts.append(initialised)
-            decide(project, initialised)
+            SerenaAgent._start_language_backend_if_held(agent, project, initialised)
             decided.set()
 
         def decide_while_shutting_down(backend: LSPLanguageBackend, project: Project, timeout: float) -> None:
@@ -873,6 +890,33 @@ class TestTheAgentsShutdownStopsWhatItsActivationsStart:
         monkeypatch.setattr(Project, "wait_for_replaced_project", held_wait)
         monkeypatch.setattr(agent, "_start_language_backend_if_held", observed_decision)
         monkeypatch.setattr(LSPLanguageBackend, "shutdown_active_project", decide_while_shutting_down)
+        return reached, starts
+
+    def test_a_start_decided_while_the_project_shuts_down_ends(
+        self, agent: SerenaAgent, tmp_path: Path, held_start: tuple[threading.Event, list[threading.Event]]
+    ) -> None:
+        """
+        Session 1 activates R, whose activation is held back before it decides to start R's language servers until R's
+        language backend is shutting down; the start is then decided while R is shut down, and it ends.
+        """
+        reached, starts = held_start
+        _Sessions(agent).activate(_SESSION_1, _write_project(tmp_path / "R"))
+        assert reached.wait(_HANG_GUARD_SECONDS), "the activation of R never got to its start of R's language servers"
+
+        agent.on_shutdown(timeout=1)
+
+        (initialised,) = starts
+        assert initialised.wait(_HANG_GUARD_SECONDS), "the start of R's language servers never ended"
+
+    def test_a_start_decided_while_the_project_shuts_down_leaves_every_manager_it_builds_stopped(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path, held_start: tuple[threading.Event, list[threading.Event]]
+    ) -> None:
+        """
+        Session 1 activates R, whose start of R's language servers is decided while R's language backend shuts down: once
+        the start has ended and the agent's shutdown has returned, every manager built for R is stopped.
+        """
+        reached, starts = held_start
+        root = _write_project(tmp_path / "R")
         _Sessions(agent).activate(_SESSION_1, root)
         assert reached.wait(_HANG_GUARD_SECONDS), "the activation of R never got to its start of R's language servers"
 

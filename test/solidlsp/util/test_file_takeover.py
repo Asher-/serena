@@ -168,49 +168,61 @@ _DIRECTORY = Path("/claims")
 _HOLDER = _DIRECTORY / "resource.holder"
 
 
+class _Claimer(threading.Thread):
+    """A claimer that takes the resource ``_ROUNDS`` times in its turns, releasing what it took after each."""
+
+    def __init__(self, name: str, files: dict[Path, str], schedule: _Schedule, writes: list[tuple[str, int]]) -> None:
+        super().__init__(name=name, daemon=True)
+        self._takeover = FileTakeover(_HOLDER, _Owner(name), _parse, _ScheduledFiles(files, name, schedule, _HOLDER, writes))
+        self._schedule = schedule
+        self.outcomes: list[Outcome[_Owner]] = []
+        self.failure: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            for _ in range(_ROUNDS):
+                outcome = self._takeover.take()
+                self.outcomes.append(outcome)
+                if outcome.took:
+                    self._takeover.release()
+        except BaseException as e:
+            self.failure = e
+        finally:
+            self._schedule.finish(self.name)
+
+
 def _run_schedule(seed: int) -> _Run:
-    holder = _HOLDER
-    files = {holder: f"0 held\n{_ENDED}"}
+    files = {_HOLDER: f"0 held\n{_ENDED}"}
     names = [f"claimer-{i}" for i in range(_CLAIMERS)]
     schedule = _Schedule(names, seed)
     writes: list[tuple[str, int]] = []
-    outcomes: dict[str, list[Outcome[_Owner]]] = {name: [] for name in names}
-    failures: list[BaseException] = []
-
-    def claim(name: str) -> None:
-        takeover = FileTakeover(holder, _Owner(name), _parse, _ScheduledFiles(files, name, schedule, holder, writes))
-        try:
-            for _ in range(_ROUNDS):
-                outcome = takeover.take()
-                outcomes[name].append(outcome)
-                if outcome.took:
-                    takeover.release()
-        except BaseException as e:
-            failures.append(e)
-        finally:
-            schedule.finish(name)
-
-    threads = [threading.Thread(target=claim, args=(name,), daemon=True) for name in names]
-    for thread in threads:
-        thread.start()
+    claimers = [_Claimer(name, files, schedule, writes) for name in names]
+    for claimer in claimers:
+        claimer.start()
     schedule.begin()
-    for thread in threads:
-        thread.join(_TURN_TIMEOUT * 10)
-        assert not thread.is_alive(), f"a claimer did not finish under schedule {seed}"
+    for claimer in claimers:
+        claimer.join(_TURN_TIMEOUT * 10)
+        assert not claimer.is_alive(), f"a claimer did not finish under schedule {seed}"
+    failures = [claimer.failure for claimer in claimers if claimer.failure is not None]
     if failures:
         raise failures[0]
-    return _Run(outcomes, writes)
+    return _Run({claimer.name: claimer.outcomes for claimer in claimers}, writes)
 
 
-def test_every_write_of_the_holder_file_raises_its_generation_by_one_and_every_retry_follows_another_claimers_write() -> None:
+@pytest.fixture(scope="module")
+def runs() -> list[_Run]:
+    """:return: the run under each of the seeded schedules, the seed being its index"""
+    return [_run_schedule(seed) for seed in range(_SCHEDULES)]
+
+
+def test_every_write_of_the_holder_file_raises_its_generation_by_one_and_every_retry_follows_another_claimers_write(
+    runs: list[_Run],
+) -> None:
     retries = 0
-    for seed in range(_SCHEDULES):
-        run = _run_schedule(seed)
-
+    for seed, run in enumerate(runs):
         # no write undoes or skips another: the generations written are 1, 2, 3, ... in the order written
         assert [generation for _, generation in run.writes] == list(range(1, len(run.writes) + 1)), f"schedule {seed}"
         writer_of = {generation: writer for writer, generation in run.writes}
-
         for name, outcomes in run.outcomes.items():
             for outcome in outcomes:
                 # each retry consumed a distinct write that another claimer completed, observed in the order written
@@ -220,15 +232,20 @@ def test_every_write_of_the_holder_file_raises_its_generation_by_one_and_every_r
                 assert all(change.before < change.after for change in outcome.changes)
                 retries += len(outcome.changes)
 
-            # the retries of the claimer never outnumber the writes the other claimers completed
+    assert retries > 0, "no schedule overtook an attempt, so none exercised a retry"
+
+
+def test_the_retries_of_a_claimer_never_outnumber_the_writes_the_other_claimers_completed(runs: list[_Run]) -> None:
+    for seed, run in enumerate(runs):
+        for name, outcomes in run.outcomes.items():
             others_writes = sum(1 for writer, _ in run.writes if writer != name)
             assert sum(len(outcome.changes) for outcome in outcomes) <= others_writes, f"schedule {seed}: {name}"
 
-            # a take that failed names the live owner holding or taking over the resource
-            for outcome in outcomes:
-                assert outcome.took or (outcome.holder is not None and outcome.holder.is_alive())
 
-    assert retries > 0, "no schedule overtook an attempt, so none exercised a retry"
+def test_a_take_that_failed_under_a_schedule_names_the_live_owner_holding_or_taking_over_the_resource(runs: list[_Run]) -> None:
+    for run in runs:
+        for outcome in (outcome for outcomes in run.outcomes.values() for outcome in outcomes):
+            assert outcome.took or (outcome.holder is not None and outcome.holder.is_alive())
 
 
 def test_an_attempt_overtaken_by_no_new_write_raises() -> None:
@@ -292,12 +309,7 @@ def test_a_take_names_the_owners_it_displaced_that_ended_and_none_that_released(
 
 
 def _contend_in_processes(holder: Path, count: int) -> list[bool]:
-    """
-    Forks ``count`` processes, each of which takes the claim on ``holder`` once the test writes the event on a pipe they
-    all wait on, reports whether it took it, and ends without releasing it.
-
-    :return: whether each process took the claim
-    """
+    """:return: whether each of ``count`` forked processes, let go at once, took the claim on ``holder``; none releases it"""
     go_read, go_write = os.pipe()
     report_read, report_write = os.pipe()
     children = []
@@ -313,9 +325,7 @@ def _contend_in_processes(holder: Path, count: int) -> list[bool]:
         children.append(pid)
     os.close(go_read)
     os.close(report_write)
-
-    # the event every process waits on, written once for each, so they take the claim at once
-    os.write(go_write, b"g" * count)
+    os.write(go_write, b"g" * count)  # the event every process waits on, written once for each, so they take the claim at once
     os.close(go_write)
     with os.fdopen(report_read, "rb") as reports:
         outcomes = reports.read()

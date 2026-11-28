@@ -16,7 +16,7 @@ from serena.config.serena_config import ProjectConfig, RegisteredProject, Serena
 from serena.project import Project
 from serena.tools.cursor_tools import CursorConfigureTool, CursorOverviewTool, CursorStartTool
 from solidlsp.ls_config import LanguageServerId
-from test.conftest import get_repo_path
+from test.conftest import get_repo_path, shut_down_agent
 
 pytestmark = pytest.mark.markdown
 
@@ -56,9 +56,7 @@ def markdown_serena_agent() -> Iterator[SerenaAgent]:
     try:
         yield agent
     finally:
-        agent.on_shutdown(timeout=5)
-        # the agent leaves the registry to whoever made the configuration
-        config.projects.close()
+        shut_down_agent(agent, timeout=5)
 
 
 # ===========================================================================

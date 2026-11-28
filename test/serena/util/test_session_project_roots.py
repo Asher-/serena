@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
 
 from serena.config.serena_config import SerenaPaths
 from serena.util.session_project_roots import ExplicitProjectRootStore
@@ -26,12 +28,14 @@ def _store(tmp_path: Path, **kwargs: float) -> ExplicitProjectRootStore:
 
 class TestReadYourWrites:
     """decision://serena/lock_removal/backend_close_and_store_read_your_writes: a read sees the store's own writes handed
-    over before it, though the configuration worker has not yet applied them when the read is asked for."""
+    over before it, though the configuration worker has not yet applied them when the read is asked for.
+    """
 
-    def test_a_get_sees_a_set_the_worker_has_not_applied_yet(self, tmp_path: Path) -> None:
+    @pytest.fixture
+    def held_worker(self) -> Iterator[threading.Event]:
+        """:return: the release of the configuration worker, held on a task of this test until it is set or the test ends"""
         from serena.config.serena_config import post_config_file_change
 
-        store = _store(tmp_path)
         worker_held = threading.Event()
         release_worker = threading.Event()
 
@@ -41,16 +45,28 @@ class TestReadYourWrites:
 
         post_config_file_change(hold_the_worker)
         assert worker_held.wait(10.0)
-        try:
-            store.set("session/s", "/tmp/root")
-            store.set("session/gone", "/tmp/gone")
-            store.discard("session/gone")
+        yield release_worker
+        release_worker.set()
+        ExplicitProjectRootStore.flush()
 
-            # read while the writes are still queued behind the held worker, waiting for none of them
-            assert store.get("session/s") == "/tmp/root"
-            assert store.get("session/gone") is None
-        finally:
-            release_worker.set()
+    def test_a_get_sees_a_set_the_worker_has_not_applied_yet(self, tmp_path: Path, held_worker: threading.Event) -> None:
+        store = _store(tmp_path)
+        store.set("session/s", "/tmp/root")
+        store.set("session/gone", "/tmp/gone")
+        store.discard("session/gone")
+
+        # read while the writes are still queued behind the held worker, waiting for none of them
+        assert store.get("session/s") == "/tmp/root"
+        assert store.get("session/gone") is None
+
+    def test_a_set_read_before_the_worker_applied_it_reads_the_same_once_applied(
+        self, tmp_path: Path, held_worker: threading.Event
+    ) -> None:
+        store = _store(tmp_path)
+        store.set("session/s", "/tmp/root")
+        assert store.get("session/s") == "/tmp/root"
+
+        held_worker.set()
         store.flush()
         assert store.get("session/s") == "/tmp/root"
         assert _store(tmp_path).get("session/s") == "/tmp/root"

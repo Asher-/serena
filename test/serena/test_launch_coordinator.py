@@ -89,9 +89,7 @@ def pool() -> Iterator[ThreadPoolExecutor]:
 
 def _in_another_process(function: Callable[[], None]) -> "Callable[[], str]":
     """
-    Runs the function in a forked process that finds its launchers anew.
-
-    :return: a wait for the process's end, returning what the function raised, or an empty text
+    :return: a wait for the end of a forked process that runs the function, finding its launchers anew, returning what it raised or ""
     """
     read, write = os.pipe()
     pid = os.fork()
@@ -229,44 +227,50 @@ def test_a_launcher_that_closes_answers_the_launches_under_way_and_runs_none_of_
     assert ide.lines == [f"start {roots[0]}", f"end {roots[0]}"]
 
 
-def test_a_launcher_that_ends_mid_request_gives_its_caller_an_error_and_the_launch_is_not_run_again(
-    roots: list[str], monkeypatch: pytest.MonkeyPatch, pool: ThreadPoolExecutor
-) -> None:
-    held_read, held_write = os.pipe()
+@pytest.fixture
+def ended_mid_request(roots: list[str], pool: ThreadPoolExecutor) -> tuple[BaseException | None, _Ide]:
+    """:return: the failure of a call whose launcher, another process, was killed while running its launch, and the call's command"""
+    started_read, started_write = os.pipe()
 
     class _Reporting(_Ide):
         def run(self, project_root: str) -> None:
-            os.write(held_write, b"x")
-            threading.Event().wait()
+            os.write(started_write, b"x")
+            if project_root == roots[1]:
+                threading.Event().wait()
 
     pid = os.fork()
     if pid == 0:
         PluginServerLaunchers.launch(_Reporting("ide"), roots[0])
-        os._exit(0)
-    connected = threading.Event()
-    connect = launcher._UnixEndpoint.connect
-
-    def observe(endpoint: launcher._UnixEndpoint) -> socket.socket:
-        connection = connect(endpoint)
-        connected.set()
-        return connection
-
-    monkeypatch.setattr(launcher._UnixEndpoint, "connect", observe)
+        threading.Event().wait()
     ide = _Ide("ide")
     try:
-        assert os.read(held_read, 1) == b"x"
-        caller = pool.submit(PluginServerLaunchers.launch, ide, roots[0])
-        assert connected.wait(_BOUND)
+        assert os.read(started_read, 1) == b"x"
+        caller = pool.submit(PluginServerLaunchers.launch, ide, roots[1])
+        assert os.read(started_read, 1) == b"x"
     finally:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
-    with pytest.raises(LaunchError, match="not known"):
-        caller.result(_BOUND)
+    return caller.exception(_BOUND), ide
+
+
+def test_a_launcher_that_ends_mid_request_gives_its_caller_an_error_and_the_launch_is_not_run_again(
+    ended_mid_request: tuple[BaseException | None, _Ide],
+) -> None:
+    failure, ide = ended_mid_request
+
+    assert isinstance(failure, LaunchError)
+    assert "not known" in str(failure)
     assert ide.lines == []
 
-    # the next call finds a launcher anew, in this process
-    PluginServerLaunchers.launch(ide, roots[0])
-    assert ide.lines == [f"start {roots[0]}", f"end {roots[0]}"]
+
+def test_a_call_after_its_launcher_ended_mid_request_finds_a_launcher_anew_in_this_process(
+    roots: list[str], ended_mid_request: tuple[BaseException | None, _Ide]
+) -> None:
+    _, ide = ended_mid_request
+
+    PluginServerLaunchers.launch(ide, roots[1])
+
+    assert ide.lines == [f"start {roots[1]}", f"end {roots[1]}"]
 
 
 def test_a_call_after_the_launcher_closed_finds_one_anew(roots: list[str]) -> None:

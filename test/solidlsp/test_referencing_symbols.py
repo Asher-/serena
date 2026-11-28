@@ -4,9 +4,11 @@
 No language markers: the language server process is replaced by a test double, so these run in catch-all.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 from solidlsp import ls_types
 from solidlsp.ls import SolidLanguageServer
@@ -17,6 +19,16 @@ from solidlsp.settings import SolidLSPSettings
 
 _TARGET_SOURCE = "def run():\n    return 1\n"
 _CALLER_SOURCE = "import target\n\n\ndef run():\n    return target.run()\n"
+
+_made: list[SolidLanguageServer] = []
+"""the language servers the running test made, each stopped as the test ends, which ends its open-files registry"""
+
+
+@pytest.fixture(autouse=True)
+def _stop_language_servers() -> Iterator[None]:
+    yield
+    while _made:
+        _made.pop().stop()
 
 
 class _ScriptedLanguageServer(SolidLanguageServer):
@@ -32,6 +44,7 @@ class _ScriptedLanguageServer(SolidLanguageServer):
         self._document_symbols = document_symbols
         settings = SolidLSPSettings(solidlsp_dir=str(repository_root_path / ".solidlsp"), project_data_path=str(repository_root_path))
         super().__init__(LanguageServerConfig(LanguageServerId.PYTHON), str(repository_root_path), None, "python", settings)
+        _made.append(self)
         self.server_started = True
 
     def _create_language_server_interface(self, logging_fn: Callable[[str, str, StringDict | str], None] | None) -> LanguageServerInterface:
@@ -79,11 +92,7 @@ def test_referencing_symbols_with_same_name_as_target_listed_after_its_declarati
     }
     language_server = _ScriptedLanguageServer(tmp_path, references, document_symbols)
 
-    try:
-        refs = language_server.request_referencing_symbols("target.py", 0, 4, include_imports=False)
-    finally:
-        # the server's open-files registry ends with the test
-        language_server.stop()
+    refs = language_server.request_referencing_symbols("target.py", 0, 4, include_imports=False)
 
     callers = {(ref.symbol["location"]["relativePath"], ref.symbol["name"]) for ref in refs}
     assert callers == {("first.py", "run"), ("second.py", "run")}, f"Expected both same-named callers, got {callers}"

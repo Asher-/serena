@@ -5,7 +5,7 @@ Behaviour of a :class:`TaskExecutor` whose tasks are issued from many threads at
 import concurrent.futures
 import queue
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -18,11 +18,6 @@ _GATE_TIMEOUT = 5.0
 """the seconds a test waits on a gate or a thread before failing; a bound on a hang, never the ordering under test"""
 _IDLE_WINDOW = 0.05
 """the idle window of the executors whose idle worker a test acts on"""
-
-
-def _use_task_queue_type(monkeypatch: pytest.MonkeyPatch, task_queue_type: type) -> None:
-    """Makes the executors created from now on queue their tasks in a queue of the given type."""
-    monkeypatch.setattr("serena.task_executor.queue", SimpleNamespace(SimpleQueue=task_queue_type, Empty=queue.Empty))
 
 
 def _issue_from_many_threads(executor: TaskExecutor, body_of: Callable[[int], Callable[[], object]]) -> list[TaskExecutor.Task]:
@@ -137,111 +132,133 @@ def test_tasks_queued_at_shutdown_are_cancelled_and_the_running_one_finishes() -
             task.result(timeout=5)
 
 
-def test_a_task_issued_as_the_worker_goes_idle_and_before_it_withdraws_is_run_by_that_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+class _Probe:
+    """
+    what a test shares with the task queue of the executor it starts: the executor, the one task the queue issues to it
+    from a worker, that worker's thread, the thread that takes each task, and the release a later worker waits on
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
+        self.constructed = threading.Event()
+        self.issue_made = threading.Event()
+        self.release = threading.Event()
+        self.executor: TaskExecutor | None = None
+        self.issued: list[TaskExecutor.Task] = []
+        self.issuers: list[threading.Thread] = []
+        self.taken_by: list[threading.Thread] = []
+
+    def start_executor(self, task_queue_type: "type[_ProbedQueue]", name: str) -> None:
+        """
+        Starts the executor of the given name, with the idle window :data:`_IDLE_WINDOW`, queuing its tasks in a queue of
+        the given type that shares this probe.
+
+        The queue type is patched rather than passed to the executor: the instants the tests act at are reached only from
+        inside the queue, and a constructor parameter for the queue would be production surface that nothing but tests use.
+        """
+
+        def task_queue() -> _ProbedQueue:
+            made = task_queue_type()
+            made.probe = self
+            return made
+
+        self._monkeypatch.setattr("serena.task_executor.queue", SimpleNamespace(SimpleQueue=task_queue, Empty=queue.Empty))
+        self.executor = TaskExecutor(name, idle_keepalive_seconds=_IDLE_WINDOW)
+        self.constructed.set()
+
+    def issue(self, name: str) -> None:
+        """Issues the probe's one task, from the calling worker, once the executor is built."""
+        assert self.constructed.wait(_GATE_TIMEOUT)
+        assert self.executor is not None
+        self.issuers.append(threading.current_thread())
+        self.issued.append(self.executor.issue_task(lambda: "ran", name=name))
+        self.issue_made.set()
+
+
+class _ProbedQueue(queue.SimpleQueue):
+    """a task queue that records, in its probe, the thread that takes each task"""
+
+    probe: _Probe
+
+    def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
+        item = super().get(block, timeout)
+        if item is not None:
+            self.probe.taken_by.append(threading.current_thread())
+        return item
+
+
+class _IssueOnFirstIdle(_ProbedQueue):
+    """a task queue whose first wait to time out issues the probe's task before it reports the queue empty"""
+
+    def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
+        try:
+            return super().get(block, timeout)
+        except queue.Empty:
+            if not self.probe.issued:
+                self.probe.issue("at-idle")
+            raise
+
+
+class _IssueOnWithdrawal(_ProbedQueue):
+    """
+    a task queue whose first worker, on checking the queue after its withdrawal, issues the probe's task; any later
+    worker waits for the probe's release before it takes a task
+    """
+
+    first_worker: threading.Thread | None = None
+
+    def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
+        if self.first_worker is None:
+            self.first_worker = threading.current_thread()
+        elif threading.current_thread() is not self.first_worker:
+            assert self.probe.release.wait(_GATE_TIMEOUT)
+        return super().get(block, timeout)
+
+    def empty(self) -> bool:
+        if threading.current_thread() is self.first_worker and not self.probe.issued:
+            self.probe.issue("after-withdrawal")
+        return super().empty()
+
+
+@pytest.fixture
+def probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Probe]:
+    """:return: a probe whose executor, once started, is shut down after the test, with any waiting worker released"""
+    made = _Probe(monkeypatch)
+    yield made
+    made.release.set()
+    if made.executor is not None:
+        made.executor.shutdown()
+
+
+def test_a_task_issued_as_the_worker_goes_idle_and_before_it_withdraws_is_run_by_that_worker(probe: _Probe) -> None:
     """
     A task issued once the worker's idle window has passed, while the worker is still the queue's worker, starts no
     worker of its own; the idle worker finds it queued and runs it.
-
-    The queue type is patched rather than passed to the executor: the instant between the idle wait timing out and the
-    worker withdrawing is reached only from inside the queue, and a constructor parameter for the queue would be
-    production surface that nothing but this test uses.
     """
-    constructed = threading.Event()
-    idle_issue_made = threading.Event()
-    executors: list[TaskExecutor] = []
-    issued: list[TaskExecutor.Task] = []
-    idle_workers: list[threading.Thread] = []
-    taken_by: list[threading.Thread] = []
+    probe.start_executor(_IssueOnFirstIdle, "IdleReclaim")
 
-    class _IssueOnFirstIdle(queue.SimpleQueue):
-        """
-        a task queue whose first wait to time out issues a task before it reports the queue empty, and which records the
-        thread that takes each task
-        """
-
-        def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
-            try:
-                item = super().get(block, timeout)
-                if item is not None:
-                    taken_by.append(threading.current_thread())
-                return item
-            except queue.Empty:
-                if not issued:
-                    assert constructed.wait(_GATE_TIMEOUT)
-                    idle_workers.append(threading.current_thread())
-                    issued.append(executors[0].issue_task(lambda: "ran", name="at-idle"))
-                    idle_issue_made.set()
-                raise
-
-    _use_task_queue_type(monkeypatch, _IssueOnFirstIdle)
-    executor = TaskExecutor("IdleReclaim", idle_keepalive_seconds=_IDLE_WINDOW)
-    executors.append(executor)
-    constructed.set()
-    try:
-        # the task issued as the worker went idle is taken up and run by the worker that went idle
-        assert idle_issue_made.wait(_GATE_TIMEOUT)
-        (task,) = issued
-        assert task.result(timeout=_GATE_TIMEOUT) == "ran"
-        assert taken_by == idle_workers
-    finally:
-        executor.shutdown()
+    # the task issued as the worker went idle is taken up and run by the worker that went idle
+    assert probe.issue_made.wait(_GATE_TIMEOUT)
+    (task,) = probe.issued
+    assert task.result(timeout=_GATE_TIMEOUT) == "ran"
+    assert probe.taken_by == probe.issuers
 
 
-def test_a_task_issued_after_the_idle_worker_withdrew_is_run_by_the_worker_its_issue_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_task_issued_after_the_idle_worker_withdrew_is_run_by_the_worker_its_issue_starts(probe: _Probe) -> None:
     """
     A task issued once the idle worker has withdrawn as the queue's worker starts a worker of its own, which runs it;
     the idle worker, finding the queue claimed by that worker, exits.
-
-    The queue type is patched rather than passed to the executor: the instant after the worker withdraws and before it
-    checks the queue again is reached only from inside the queue, and a constructor parameter for the queue would be
-    production surface that nothing but this test uses.
     """
-    constructed = threading.Event()
-    withdrawn_issue_made = threading.Event()
-    release = threading.Event()
-    executors: list[TaskExecutor] = []
-    issued: list[TaskExecutor.Task] = []
-    first_workers: list[threading.Thread] = []
-    taken_by: list[threading.Thread] = []
+    probe.start_executor(_IssueOnWithdrawal, "IdleHandOver")
 
-    class _IssueOnWithdrawal(queue.SimpleQueue):
-        """
-        a task queue whose first worker, on checking the queue after its withdrawal, issues a task; any later worker waits
-        for the test's release before it takes a task. It records the thread that takes each task.
-        """
+    # the idle worker issues the task after its withdrawal and exits
+    assert probe.issue_made.wait(_GATE_TIMEOUT)
+    (idle_worker,) = probe.issuers
+    idle_worker.join(_GATE_TIMEOUT)
+    assert not idle_worker.is_alive()
 
-        def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
-            if not first_workers:
-                first_workers.append(threading.current_thread())
-            elif threading.current_thread() is not first_workers[0]:
-                assert release.wait(_GATE_TIMEOUT)
-            item = super().get(block, timeout)
-            if item is not None:
-                taken_by.append(threading.current_thread())
-            return item
-
-        def empty(self) -> bool:
-            if threading.current_thread() is first_workers[0] and not issued:
-                assert constructed.wait(_GATE_TIMEOUT)
-                issued.append(executors[0].issue_task(lambda: "ran", name="after-withdrawal"))
-                withdrawn_issue_made.set()
-            return super().empty()
-
-    _use_task_queue_type(monkeypatch, _IssueOnWithdrawal)
-    executor = TaskExecutor("IdleHandOver", idle_keepalive_seconds=_IDLE_WINDOW)
-    executors.append(executor)
-    constructed.set()
-    try:
-        # the idle worker issues the task after its withdrawal and exits
-        assert withdrawn_issue_made.wait(_GATE_TIMEOUT)
-        first_workers[0].join(_GATE_TIMEOUT)
-        assert not first_workers[0].is_alive()
-
-        # the worker the issue started takes the task up and runs it
-        release.set()
-        (task,) = issued
-        assert task.result(timeout=_GATE_TIMEOUT) == "ran"
-        assert len(taken_by) == 1 and taken_by[0] is not first_workers[0] and taken_by[0].name == "IdleHandOver"
-    finally:
-        release.set()
-        executor.shutdown()
+    # the worker the issue started takes the task up and runs it
+    probe.release.set()
+    (task,) = probe.issued
+    assert task.result(timeout=_GATE_TIMEOUT) == "ran"
+    assert len(probe.taken_by) == 1 and probe.taken_by[0] is not idle_worker and probe.taken_by[0].name == "IdleHandOver"

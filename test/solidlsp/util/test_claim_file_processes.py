@@ -12,30 +12,43 @@ from solidlsp.util.claim_file import ClaimFile
 from solidlsp.util.file_takeover import FileTakeover
 
 
-def test_a_claim_held_by_a_live_process_is_refused_naming_it_and_taken_over_once_it_ends(tmp_path: Path) -> None:
-    path = tmp_path / "resource.claim"
+def _fork_holder(path: Path, signalled: bool, release: bool) -> tuple[int, bytes, int]:
+    """
+    :return: the pid of a forked process that claims the path and, once the returned descriptor is written to or closed,
+        releases the claim if it is to and ends; ``b"1"`` if its claim took, else ``b"0"``; and that descriptor.
+    """
     took_read, took_write = os.pipe()
     end_read, end_write = os.pipe()
     pid = os.fork()
     if pid == 0:
         os.close(took_read)
         os.close(end_write)
-        os.write(took_write, b"1" if ClaimFile(path).try_claim() else b"0")
+        claim = ClaimFile(path, signalled=signalled)
+        os.write(took_write, b"1" if claim.try_claim() else b"0")
         os.read(end_read, 1)
+        if release:
+            claim.release()
         os._exit(0)
     os.close(took_write)
     os.close(end_read)
+    took = os.read(took_read, 1)
+    os.close(took_read)
+    return pid, took, end_write
+
+
+def test_a_claim_held_by_a_live_process_is_refused_naming_it_and_taken_over_once_it_ends(tmp_path: Path) -> None:
+    path = tmp_path / "resource.claim"
+    pid, took, end = _fork_holder(path, signalled=False, release=False)
     try:
-        assert os.read(took_read, 1) == b"1"
+        assert took == b"1"
 
         refused = ClaimFile(path).claim()
         assert not refused.took and refused.ended_tags == ()
         assert refused.holder_tag == f"{pid}-{psutil.Process(pid).create_time()!r}"
         assert not ClaimFile(path).try_claim()
     finally:
-        os.close(end_write)
+        os.close(end)
         assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
-        os.close(took_read)
 
     taken = ClaimFile(path).claim()
     assert taken.took and taken.holder_tag is None
@@ -48,17 +61,10 @@ def test_a_signalled_claim_whose_holder_was_killed_and_not_reaped_is_taken_after
     any claim made after that takes over.
     """
     path = tmp_path / "resource.claim"
-    took_read, took_write = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(took_read)
-        os.write(took_write, b"1" if ClaimFile(path, signalled=True).try_claim() else b"0")
-        select.select([], [], [])
-        os._exit(0)
-    os.close(took_write)
+    pid, took, end = _fork_holder(path, signalled=True, release=False)
     claim = ClaimFile(path, signalled=True)
     try:
-        assert os.read(took_read, 1) == b"1"
+        assert took == b"1"
         refused = claim.claim()
         os.kill(pid, signal.SIGKILL)
         claim.await_holder(refused)
@@ -68,52 +74,48 @@ def test_a_signalled_claim_whose_holder_was_killed_and_not_reaped_is_taken_after
         assert psutil.pid_exists(pid)
     finally:
         claim.release()
+        os.close(end)
         os.waitpid(pid, 0)
-        os.close(took_read)
 
 
-@pytest.mark.parametrize(
-    ("generation", "taking_over", "follows"),
-    [(0, True, True), (1, True, False), (0, False, False)],
-    ids=["overtaken", "held-and-ended-before-a-later-claim", "a-holder"],
-)
-def test_a_wait_is_for_another_process_only_where_the_awaited_one_was_overtaken_and_never_held_the_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, generation: int, taking_over: bool, follows: bool
-) -> None:
+def _waits_awaiting(path: Path, monkeypatch: pytest.MonkeyPatch, generation: int, taking_over: bool) -> list[list[int]]:
     """
-    The awaited claimer, named at generation 0, has ended; the process that holds the claim now took it over at the given
-    generation, the next one only if nothing was held in between.
+    :return: the waits of an await for a claimer named at generation 0 that has ended, where the process that holds the
+        claim now took it over at the given generation; that holder releases the claim once it is waited for.
     """
-    path = tmp_path / "resource.claim"
     path.write_text(f"{generation} released\n1 0.0")
-    took_read, took_write = os.pipe()
-    waiting_read, waiting_write = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        claim = ClaimFile(path, signalled=True)
-        os.write(took_write, b"1" if claim.try_claim() else b"0")
-        os.read(waiting_read, 1)
-        claim.release()
-        os._exit(0)
+    pid, took, end = _fork_holder(path, signalled=True, release=True)
     waits: list[list[int]] = []
 
     def wait(descriptors: list[int], *others: list[int]) -> tuple[list[int], list[int], list[int]]:
-        """Lets the holder release the claim once it is waited for, so that the wait ends."""
         waits.append(descriptors)
-        os.write(waiting_write, b"w")
+        os.write(end, b"w")
         return select.select(descriptors, *others, 5.0)
 
     try:
-        assert os.read(took_read, 1) == b"1"
+        assert took == b"1"
         monkeypatch.setattr(claim_file, "select", SimpleNamespace(select=wait))
         awaited = ClaimFile.Outcome(took=False, holder_tag="1-0.0", holder_generation=0, taking_over=taking_over)
-
         ClaimFile(path, signalled=True).await_holder(awaited)
-
-        assert len(waits) == (1 if follows else 0)
     finally:
-        os.write(waiting_write, b"w")
+        os.close(end)
         os.waitpid(pid, 0)
+    return waits
+
+
+def test_a_wait_is_for_another_process_where_the_awaited_one_was_overtaken_and_never_held_the_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The holder took the claim over at generation 0, the awaited claimer's, so nothing was held in between."""
+    assert len(_waits_awaiting(tmp_path / "resource.claim", monkeypatch, generation=0, taking_over=True)) == 1
+
+
+@pytest.mark.parametrize(("generation", "taking_over"), [(1, True), (0, False)], ids=["held-and-ended-before-a-later-claim", "a-holder"])
+def test_a_wait_is_for_no_other_process_where_the_awaited_one_held_the_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, generation: int, taking_over: bool
+) -> None:
+    """The holder took the claim over at a later generation than the awaited claimer's, or did not take it over at all."""
+    assert len(_waits_awaiting(tmp_path / "resource.claim", monkeypatch, generation, taking_over)) == 0
 
 
 def test_a_claimers_signal_is_open_before_its_claim_is_made(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

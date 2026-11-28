@@ -38,8 +38,9 @@ def _no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ls_process.time, "sleep", lambda _seconds: None)
 
 
-_made: list[_ScriptedServer] = []
-"""the scripted servers the running test made, each stopped as the test ends"""
+_made: list[_ScriptedServer | ErlangLanguageServer] = []
+"""the scripted servers and language servers the running test made, each stopped, last made first, as the test ends;
+a language server's own stop stops its scripted server and ends the registry of its open files"""
 
 
 @pytest.fixture(autouse=True)
@@ -173,9 +174,6 @@ def test_erlang_read_request_recovers_while_elp_is_loading(tmp_path: Path, monke
         SolidLSPSettings(solidlsp_dir=str(tmp_path / "solidlsp"), project_data_path=str(tmp_path / "project-data")),
     )
     language_server.start()
-    try:
-        assert language_server.server.send_request(method, {}) == []
-        assert server.sent_payload_count == 6
-    finally:
-        # the language server's own stop, which stops the scripted server and ends the registry of its open files
-        language_server.stop()
+    _made.append(language_server)
+    assert language_server.server.send_request(method, {}) == []
+    assert server.sent_payload_count == 6

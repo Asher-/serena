@@ -277,12 +277,9 @@ class TestActivationMessageWaitsForLsInit:
             ),
             serena_config=config,
         )
-        # patch the build of the project's LS manager before activation so the backgrounded
-        # init runs our scripted body instead of spawning real language servers; the creation
-        # puts the built manager in place and sets the readiness event itself
-        project._build_language_server_manager = types.MethodType(  # type: ignore[method-assign]
-            create_manager, project
-        )
+        # patch the build of the project's LS manager before activation so the backgrounded init runs our scripted
+        # body instead of spawning real language servers; the creation installs the manager and sets readiness itself
+        project._build_language_server_manager = types.MethodType(create_manager, project)  # type: ignore[method-assign]
         config.projects = [RegisteredProject.from_project_instance(project)]
         # the agents are given the configuration, so its registry closes with the test
         end_with_test(lambda: config.projects.close())

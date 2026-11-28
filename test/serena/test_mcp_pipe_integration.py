@@ -392,9 +392,7 @@ class TestSerenaPipeFrameHandler:
         # Serena exposes no prompts; the handler must answer prompts/list with
         # the empty-list shape so hosts that capability-test prompts move on
         handler = SerenaPipeFrameHandler(agent)
-        response = asyncio.run(
-            handler.handle("session-1", {"jsonrpc": "2.0", "id": 7, "method": "prompts/list"})
-        )
+        response = asyncio.run(handler.handle("session-1", {"jsonrpc": "2.0", "id": 7, "method": "prompts/list"}))
         assert response["id"] == 7
         assert response["result"] == {"prompts": []}
 
@@ -402,18 +400,14 @@ class TestSerenaPipeFrameHandler:
         # same shape rule for resources/list -- the host must see {"resources": []}
         # rather than method-not-found, otherwise capability negotiation breaks
         handler = SerenaPipeFrameHandler(agent)
-        response = asyncio.run(
-            handler.handle("session-1", {"jsonrpc": "2.0", "id": 8, "method": "resources/list"})
-        )
+        response = asyncio.run(handler.handle("session-1", {"jsonrpc": "2.0", "id": 8, "method": "resources/list"}))
         assert response["id"] == 8
         assert response["result"] == {"resources": []}
 
     def test_handler_routes_ping(self, agent: SerenaAgent) -> None:
         # ping is the keepalive shape; the response is an empty result object
         handler = SerenaPipeFrameHandler(agent)
-        response = asyncio.run(
-            handler.handle("session-1", {"jsonrpc": "2.0", "id": 9, "method": "ping"})
-        )
+        response = asyncio.run(handler.handle("session-1", {"jsonrpc": "2.0", "id": 9, "method": "ping"}))
         assert response["id"] == 9
         assert response["result"] == {}
 
@@ -593,6 +587,12 @@ def _project_sentinel() -> MagicMock:
     mock = MagicMock()
     mock.project_root = "/tmp/test-project-sentinel"
     return mock
+
+
+def _seed_session(agent: SerenaAgent, session_key: str | int, project: MagicMock, cursor_manager: MagicMock) -> None:
+    """Put ``project`` and ``cursor_manager`` in the agent's per-session slots under ``session_key``."""
+    run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, project))  # type: ignore[arg-type]
+    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_key, cursor_manager))  # type: ignore[arg-type]
 
 
 class TestEvictPipeSession:
@@ -831,10 +831,7 @@ class TestEvictPipeSessionEndToEnd:
 
                     run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, _project_sentinel()))  # type: ignore[arg-type]
                     run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, _project_sentinel()))  # type: ignore[arg-type]
-                    pre_state = (
-                        session_id in agent._active_projects_by_session
-                        and session_id in agent._cursor_managers_by_session
-                    )
+                    pre_state = session_id in agent._active_projects_by_session and session_id in agent._cursor_managers_by_session
 
                     writer.close()
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
@@ -845,10 +842,7 @@ class TestEvictPipeSessionEndToEnd:
                     for _ in range(50):
                         await asyncio.sleep(0.01)
 
-                    post_state = (
-                        session_id in agent._active_projects_by_session
-                        and session_id in agent._cursor_managers_by_session
-                    )
+                    post_state = session_id in agent._active_projects_by_session and session_id in agent._cursor_managers_by_session
                     return pre_state, post_state
                 finally:
                     await listener.stop()
@@ -904,21 +898,23 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
     pipe will resolve to it.
     """
 
+    @pytest.fixture
+    def pipe_session(self, agent: SerenaAgent) -> tuple[str, MagicMock, MagicMock]:
+        """:return: the id of a pipe session the agent holds a project and a cursor manager for, and those two"""
+        session_id = "pipe-uuid-survive"
+        project, cursor_manager = _project_sentinel(), _project_sentinel()
+        _seed_session(agent, session_id, project, cursor_manager)
+        return session_id, project, cursor_manager
+
     def test_pipe_keyed_entries_survive_explicit_int_keyed_evict_session_state(
-        self, agent: SerenaAgent
+        self, agent: SerenaAgent, pipe_session: tuple[str, MagicMock, MagicMock]
     ) -> None:
         # populate the pipe-keyed (str) entries plus an unrelated int-keyed
         # entry; evicting the int-keyed entry must not touch the str-keyed
         # entry's membership or identity
-        pipe_session_id = "pipe-uuid-survive-direct"
-        pipe_proj = _project_sentinel()
-        pipe_cursor = _project_sentinel()
-        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
-
+        pipe_session_id, pipe_proj, pipe_cursor = pipe_session
         int_key = id(object())
-        run_on_session_owners(agent, lambda: agent._set_session_slot(int_key, _project_sentinel()))  # type: ignore[arg-type]
-        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(int_key, _project_sentinel()))  # type: ignore[arg-type]
+        _seed_session(agent, int_key, _project_sentinel(), _project_sentinel())
 
         agent._evict_session_state(int_key)
 
@@ -930,27 +926,18 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         assert agent._cursor_managers_by_session[pipe_session_id] is pipe_cursor
 
     def test_pipe_keyed_entries_survive_connection_close_driven_eviction(
-        self, agent: SerenaAgent
+        self, agent: SerenaAgent, pipe_session: tuple[str, MagicMock, MagicMock]
     ) -> None:
-        # the realistic streamable-http path: register the eviction on a
-        # connection-like object and close it; the close posts
-        # _evict_session_state(int_key) and the pipe-keyed str entries must be
-        # untouched
-
+        # the realistic streamable-http path: closing a connection-like object the eviction is registered on
+        # posts _evict_session_state(int_key), and the pipe-keyed str entries must be untouched
         class _ConnectionLike:
             def __init__(self) -> None:
                 self.exit_stack = contextlib.AsyncExitStack()
 
-        pipe_session_id = "pipe-uuid-survive-close"
-        pipe_proj = _project_sentinel()
-        pipe_cursor = _project_sentinel()
-        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
-
+        pipe_session_id, pipe_proj, pipe_cursor = pipe_session
         connection = _ConnectionLike()
         int_key = id(connection)
-        run_on_session_owners(agent, lambda: agent._set_session_slot(int_key, _project_sentinel()))  # type: ignore[arg-type]
-        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(int_key, _project_sentinel()))  # type: ignore[arg-type]
+        _seed_session(agent, int_key, _project_sentinel(), _project_sentinel())
         agent._register_session_close(connection, int_key)  # type: ignore[arg-type]
 
         asyncio.run(connection.exit_stack.aclose())
@@ -964,23 +951,18 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         assert agent._cursor_managers_by_session[pipe_session_id] is pipe_cursor
 
     def test_pipe_keyed_entries_survive_concurrent_int_keyed_evictions(
-        self, agent: SerenaAgent
+        self, agent: SerenaAgent, pipe_session: tuple[str, MagicMock, MagicMock]
     ) -> None:
         # multiple streamable-http requests can be in-flight against the
         # same daemon; their int-keyed teardowns must NOT touch the
         # pipe-keyed entry no matter how many fire in succession
-        pipe_session_id = "pipe-uuid-survive-many"
-        pipe_proj = _project_sentinel()
-        pipe_cursor = _project_sentinel()
-        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
+        pipe_session_id, pipe_proj, pipe_cursor = pipe_session
 
         # a fan of 16 fake int-keyed sessions (overlapping streamable-http
         # requests on the same daemon)
         int_keys = [id(object()) + i for i in range(16)]
         for int_key in int_keys:
-            run_on_session_owners(agent, lambda key=int_key: agent._set_session_slot(key, _project_sentinel()))  # type: ignore[misc]
-            run_on_session_owners(agent, lambda key=int_key: agent._set_session_cursor_manager(key, _project_sentinel()))  # type: ignore[misc]
+            _seed_session(agent, int_key, _project_sentinel(), _project_sentinel())
         for int_key in int_keys:
             agent._evict_session_state(int_key)
 
@@ -993,7 +975,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         assert agent._cursor_managers_by_session[pipe_session_id] is pipe_cursor
 
     def test_pipe_keyed_entries_survive_real_time_elapsed_past_request_lifetime(
-        self, agent: SerenaAgent
+        self, agent: SerenaAgent, pipe_session: tuple[str, MagicMock, MagicMock]
     ) -> None:
         # the parent plan documents the legacy path's per-request task
         # teardown timeout as ">=10s" of wall time. No timer-based
@@ -1005,11 +987,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardown:
         # timer (a 10s sleep would gate test speed without strengthening
         # the proof; the live operator runbook in T11 covers the wall-time
         # dimension)
-        pipe_session_id = "pipe-uuid-survive-time"
-        pipe_proj = _project_sentinel()
-        pipe_cursor = _project_sentinel()
-        run_on_session_owners(agent, lambda: agent._set_session_slot(pipe_session_id, pipe_proj))  # type: ignore[arg-type]
-        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(pipe_session_id, pipe_cursor))  # type: ignore[arg-type]
+        pipe_session_id, pipe_proj, pipe_cursor = pipe_session
 
         time.sleep(0.5)
         gc.collect()
@@ -1037,9 +1015,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
     cannot vacuously pass on never-evictable entries.
     """
 
-    def test_pipe_session_state_survives_streamable_http_teardown_end_to_end(
-        self, agent: SerenaAgent
-    ) -> None:
+    def test_pipe_session_state_survives_streamable_http_teardown_end_to_end(self, agent: SerenaAgent) -> None:
         """Under the project-root-as-session-id contract, pipe-keyed per-session state
         survives BOTH (a) streamable-http per-request teardown (an int-keyed eviction
         targeting a different session arrives at the daemon while the pipe stays
@@ -1074,8 +1050,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
                     # state, then verify it landed before any teardown
                     pipe_proj = _project_sentinel()
                     pipe_cursor = _project_sentinel()
-                    run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, pipe_proj))  # type: ignore[arg-type]
-                    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, pipe_cursor))  # type: ignore[arg-type]
+                    _seed_session(agent, session_id, pipe_proj, pipe_cursor)
                     pre_state = (
                         agent._active_projects_by_session.get(session_id) is pipe_proj
                         and agent._cursor_managers_by_session.get(session_id) is pipe_cursor
@@ -1119,8 +1094,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
             pre, survived_teardown, survived_disconnect = asyncio.run(_scenario_inner())
             assert pre is True, "pre-population must succeed for the test to be meaningful"
             assert survived_teardown is True, (
-                "pipe-keyed state MUST survive streamable-http per-request teardown "
-                "while the pipe remains connected"
+                "pipe-keyed state MUST survive streamable-http per-request teardown while the pipe remains connected"
             )
             assert survived_disconnect is True, (
                 "pipe-keyed state MUST also survive pipe disconnect under the "

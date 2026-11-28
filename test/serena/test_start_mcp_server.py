@@ -101,9 +101,7 @@ def daemon(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Daemon]
 
     # the doubles of the daemon's construction and of the pipe forwarder
     server = MagicMock(spec=FastMCP)
-    pipe_listener = MagicMock()
-    pipe_listener.start = AsyncMock()
-    pipe_listener.stop = AsyncMock()
+    pipe_listener = MagicMock(start=AsyncMock(), stop=AsyncMock())
     with (
         patch("serena.mcp.SerenaMCPFactory") as factory_cls,
         patch("serena.util.watchdog.start_wedge_watchdog"),
@@ -175,7 +173,9 @@ class TestFaultHandler:
 
         assert result.exit_code == 0, repr(result.exception)
         register.assert_called_once()
-        daemon.serve_over_http.assert_awaited_once_with(daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000)
+        daemon.serve_over_http.assert_awaited_once_with(
+            daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000
+        )
 
 
 class TestProjectFromCwd:
@@ -228,7 +228,9 @@ class TestDaemonServer:
         handler = daemon.server.custom_route.return_value.call_args.args[0]
         assert isinstance(handler.__self__, SessionEndRoute)
         assert handler.__self__._agent is daemon.factory_cls.return_value.agent
-        daemon.serve_over_http.assert_awaited_once_with(daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000)
+        daemon.serve_over_http.assert_awaited_once_with(
+            daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000
+        )
         daemon.build_pipe_listener.assert_not_called()
 
     def test_a_positional_project_argument_is_activated_with_a_deprecation_warning(
@@ -263,7 +265,9 @@ class TestPipeListener:
         if transport == "stdio":
             daemon.server.run_stdio_async.assert_awaited_once_with()
         else:
-            daemon.serve_over_http.assert_awaited_once_with(daemon.server, daemon.factory_cls.return_value.agent, transport, "127.0.0.1", 8000)
+            daemon.serve_over_http.assert_awaited_once_with(
+                daemon.server, daemon.factory_cls.return_value.agent, transport, "127.0.0.1", 8000
+            )
         daemon.pipe_listener.stop.assert_awaited_once_with()
         daemon.server.run.assert_not_called()
 
@@ -275,10 +279,7 @@ class TestPipeListener:
 
         # the command's own function, past the click choice that admits no such transport; outside click's runner stderr
         # may have a descriptor, so the fault handler is patched out rather than registered in the test process
-        with (
-            patch("serena.cli.faulthandler.register"),
-            pytest.raises(ValueError, match="Unsupported HTTP transport"),
-        ):
+        with patch("serena.cli.faulthandler.register"), pytest.raises(ValueError, match="Unsupported HTTP transport"):
             TopLevelCommands.start_mcp_server.callback(
                 project=None,
                 project_file_arg=None,

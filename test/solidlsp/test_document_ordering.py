@@ -61,17 +61,24 @@ def _language_server_over(root: Path, server: object) -> SolidLanguageServer:
     return language_server
 
 
-def test_a_document_whose_open_is_held_up_holds_up_no_other_document(tmp_path: Path) -> None:
-    (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
-    (tmp_path / "b.py").write_text("b = 1\n", encoding="utf-8")
-    a_uri = (tmp_path / "a.py").as_uri()
-    a_entered = threading.Event()
-    a_released = threading.Event()
+def _open_and_close(language_server: SolidLanguageServer, *documents: str) -> None:
+    """Opens each of the documents in turn and leaves it at once."""
+    for document in documents:
+        with language_server.open_file(document):
+            pass
+
+
+@pytest.fixture
+def held_open_of_a(tmp_path: Path) -> Iterator[tuple[SolidLanguageServer, list[str], threading.Event, threading.Thread]]:
+    """:return: a language server, the uris its didOpens recorded in order, the release of a.py's held-up didOpen, and a.py's holder"""
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.py").write_text(f"{name} = 1\n", encoding="utf-8")
+    a_entered, a_released = threading.Event(), threading.Event()
     opened: list[str] = []
 
     def did_open(params: dict) -> None:
         uri = params["textDocument"]["uri"]
-        if uri == a_uri:
+        if uri == (tmp_path / "a.py").as_uri():
             a_entered.set()
             assert a_released.wait(timeout=_BOUND)
         opened.append(uri)
@@ -79,22 +86,33 @@ def test_a_document_whose_open_is_held_up_holds_up_no_other_document(tmp_path: P
     notify = MagicMock()
     notify.did_open_text_document.side_effect = did_open
     language_server = _language_server(tmp_path, notify)
-
-    def open_a() -> None:
-        with language_server.open_file("a.py"):
-            pass
-
-    holder_of_a = threading.Thread(target=open_a, name="test-holder-a")
+    holder_of_a = threading.Thread(target=_open_and_close, args=(language_server, "a.py"), name="test-holder-a")
     holder_of_a.start()
     assert a_entered.wait(timeout=_BOUND)
+    yield language_server, opened, a_released, holder_of_a
+    a_released.set()
+    holder_of_a.join(timeout=_BOUND)
+
+
+def test_a_document_whose_open_is_held_up_holds_up_no_other_document(
+    tmp_path: Path, held_open_of_a: tuple[SolidLanguageServer, list[str], threading.Event, threading.Thread]
+) -> None:
+    language_server, opened, _a_released, _holder_of_a = held_open_of_a
 
     with language_server.open_file("b.py"):
         assert opened == [(tmp_path / "b.py").as_uri()]
 
+
+def test_a_held_up_open_ends_once_released_after_the_document_opened_meanwhile(
+    tmp_path: Path, held_open_of_a: tuple[SolidLanguageServer, list[str], threading.Event, threading.Thread]
+) -> None:
+    language_server, opened, a_released, holder_of_a = held_open_of_a
+    _open_and_close(language_server, "b.py")
+
     a_released.set()
     holder_of_a.join(timeout=_BOUND)
     assert not holder_of_a.is_alive()
-    assert opened[-1] == a_uri
+    assert opened == [(tmp_path / "b.py").as_uri(), (tmp_path / "a.py").as_uri()]
 
 
 def test_a_buffer_still_held_at_its_servers_stop_ends_there_and_its_holders_release_does_nothing(tmp_path: Path) -> None:
@@ -214,7 +232,9 @@ class _RecordingPeer:
         self._listener.close()
 
 
-def test_concurrent_holders_of_documents_leave_each_document_opened_and_closed_in_turn(tmp_path: Path) -> None:
+@pytest.fixture
+def concurrently_held(tmp_path: Path) -> Iterator[tuple[SolidLanguageServer, list[dict], list[str]]]:
+    """:return: a language server eight threads held four documents of, the notifications its peer got, and their uris"""
     documents = [f"m{n}.py" for n in range(4)]
     for document in documents:
         (tmp_path / document).write_text("x = 1\n", encoding="utf-8")
@@ -228,25 +248,31 @@ def test_concurrent_holders_of_documents_leave_each_document_opened_and_closed_i
     server.start()
     try:
         language_server = _language_server_over(tmp_path, server)
-
-        def hold(n: int) -> None:
-            for document in documents[n % 2 :: 2] * 4:
-                with language_server.open_file(document):
-                    pass
-
         with ThreadPoolExecutor(max_workers=8) as executor:
-            list(executor.map(hold, range(8)))
-
-        # a request answered after every notification submitted before it was read by the peer
-        assert server.send_request("test/echo", {"done": True}) == {"done": True}
+            list(executor.map(lambda n: _open_and_close(language_server, *(documents[n % 2 :: 2] * 4)), range(8)))
+        assert server.send_request("test/echo", {"done": True}) == {"done": True}  # answered after the peer read all prior notifications
+        yield language_server, peer.notifications, [(tmp_path / document).as_uri() for document in documents]
     finally:
         server.stop()
         peer.close()
 
+
+def test_concurrent_holders_of_documents_leave_each_document_opened_and_closed_in_turn(
+    concurrently_held: tuple[SolidLanguageServer, list[dict], list[str]],
+) -> None:
+    _language_server, notifications, uris = concurrently_held
+
     sequences: dict[str, list[str]] = {}
-    for note in peer.notifications:
+    for note in notifications:
         sequences.setdefault(note["params"]["textDocument"]["uri"], []).append(note["method"])
-    assert sorted(sequences) == sorted((tmp_path / document).as_uri() for document in documents)
+    assert sorted(sequences) == sorted(uris)
     for sequence in sequences.values():
         assert sequence == ["textDocument/didOpen", "textDocument/didClose"] * (len(sequence) // 2)
+
+
+def test_concurrent_holders_of_documents_leave_no_document_buffer_open(
+    concurrently_held: tuple[SolidLanguageServer, list[dict], list[str]],
+) -> None:
+    language_server, _notifications, _uris = concurrently_held
+
     assert language_server.open_file_buffers == {}

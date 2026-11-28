@@ -26,7 +26,7 @@ from starlette.testclient import TestClient
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
 from serena.cli import TopLevelCommands
-from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig
+from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.cursor import StructuralCursorState
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
@@ -34,7 +34,9 @@ from serena.project import Project
 from serena.tools import Tool
 from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
 from solidlsp.ls_config import LanguageServerId
-from test.serena.ends import end_with_test
+from test.serena.ends import registered_with_test
+from test.serena.test_session_agent_separation import _activatable_project_at, _RecordingActivationTool
+from test.serena.test_streamable_http_cc_session_key import _CursorFindingTool, _CursorPlantingTool
 
 _GATE_TIMEOUT = 10.0
 """the seconds a test waits on a bridge process's exit before failing; a bound on a hang, never the ordering under test"""
@@ -93,13 +95,7 @@ def make_go_project(agent: SerenaAgent, work_dir: Path) -> Callable[[str], Proje
         project_config = ProjectConfig(
             project_name=name, language_servers=[LanguageServerId.GO], language_backend=BuiltinLanguageBackend.LSP.get_instance()
         )
-        project = Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
-        # registered in a registry of its own, which persists nothing: an instance of no registration may not be held; the
-        # project and the registry end with the test
-        registry = ProjectRegistry()
-        registry.register(RegisteredProject.from_project_instance(project))
-        end_with_test(registry.close)
-        end_with_test(lambda: project.shutdown(timeout=0.1))
+        project = registered_with_test(Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config))
         manager = MagicMock(spec=LanguageServerManager)
         manager.stopped = threading.Event()
         manager.close.side_effect = lambda *args, **kwargs: manager.stopped.set()
@@ -517,9 +513,6 @@ class TestSessionEndRouteForAClaudeSession:
         Session S opens a cursor in a call under forwarded session id F1 and another under F2, and its agent A1 opens a third.
         After a session end naming S, calls of S and of A1 under F3 find none of them.
         """
-        from test.serena.test_session_agent_separation import _activatable_project_at, _RecordingActivationTool
-        from test.serena.test_streamable_http_cc_session_key import _CursorFindingTool, _CursorPlantingTool
-
         session = {SESSION_ID_ARGUMENT: _CLAUDE_SESSION}
         of_agent = {SESSION_ID_ARGUMENT: _CLAUDE_SESSION, AGENT_ID_ARGUMENT: "A1"}
 
@@ -535,7 +528,8 @@ class TestSessionEndRouteForAClaudeSession:
 
         # re-activating the recorded root yields the test's project, so no language server is started
         def activate(root: str, **kwargs: object) -> bool:
-            return agent._activate_project({project.project_root: project}[root], update_active_modes=False, update_active_tools=False, record_explicit=False)
+            recorded = {project.project_root: project}[root]
+            return agent._activate_project(recorded, update_active_modes=False, update_active_tools=False, record_explicit=False)
 
         monkeypatch.setattr(agent, "activate_project_from_path_or_name", activate)
         monkeypatch.setattr(agent, "record_tool_usage", lambda *args, **kwargs: None)

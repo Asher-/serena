@@ -540,11 +540,7 @@ class TestMergeLsSpecificSettings:
             language_servers=[LanguageServerId.PYTHON],
             ls_specific_settings={"cpp": {"ls_path": "/opt/clangd"}},
         )
-        project = Project(
-            project_root=str(tmp_path),
-            project_config=project_config,
-            serena_config=serena_config,
-        )
+        project = Project(project_root=str(tmp_path), project_config=project_config, serena_config=serena_config)
 
         try:
             with caplog.at_level(logging.WARNING, logger="serena.project"):

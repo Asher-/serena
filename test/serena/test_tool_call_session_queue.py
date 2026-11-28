@@ -961,15 +961,9 @@ def test_a_call_failing_for_want_of_file_descriptors_tears_down_held_projects_an
     """
     agent.serena_config.tool_timeout = 10.0
     project = _bind_project(agent, "session-a", tmp_path)
-    shutdown_timeouts: list[float] = []
-    shut_down = project.shutdown
-
-    def recorded_shutdown(timeout: float = 2.0) -> None:
-        # recorded, and still the project's own end, which ends the owners the agent's shutdown started on it
-        shutdown_timeouts.append(timeout)
-        shut_down(timeout=timeout)
-
-    monkeypatch.setattr(project, "shutdown", recorded_shutdown)
+    # recorded, and still the project's own end, which ends the owners the agent's shutdown started on it
+    project_shutdown = MagicMock(wraps=project.shutdown)
+    monkeypatch.setattr(project, "shutdown", project_shutdown)
     signals: list[tuple[int, int]] = []
     monkeypatch.setattr(os, "kill", lambda process_id, signal_number: signals.append((process_id, signal_number)))
     probe = _activated(_RaisingProbeTool(agent, OSError(errno.EMFILE, "Too many open files")), monkeypatch)
@@ -977,5 +971,5 @@ def test_a_call_failing_for_want_of_file_descriptors_tears_down_held_projects_an
     result = probe.apply_ex()
 
     assert "ran out of file descriptors" in result, result
-    assert len(shutdown_timeouts) == 1
+    assert project_shutdown.call_count == 1
     assert signals == [(os.getpid(), signal.SIGTERM)]

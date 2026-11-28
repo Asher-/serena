@@ -9,7 +9,7 @@ import errno
 import logging
 import threading
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
 
@@ -305,6 +305,30 @@ class TestHoldWhile:
         assert order == ["first:started", "second:stopped", "later"]
 
 
+def _await_changes(executor: SerialExecutor, callers: int) -> tuple[dict[int, str], list[str]]:
+    """:return: what each of ``callers`` threads got awaiting a change whose start and stop run on phase threads, and the trace"""
+    trace: list[str] = []
+    start = threading.Barrier(callers)
+
+    def change(caller: int) -> str:
+        start.wait(_WAIT)
+        done: Future[str] = Future()
+
+        def stopped(result: None, error: BaseException | None) -> None:
+            trace.append(f"stopped:{caller}")
+            done.set_result(f"changed:{caller}")
+
+        def started(result: int | None, error: BaseException | None) -> None:
+            trace.append(f"started:{caller}")
+            executor.hold_while(f"stop:{caller}", lambda: None, stopped)
+
+        executor.run(lambda: executor.hold_while(f"start:{caller}", lambda: caller, started))
+        return done.result(_WAIT)
+
+    with ThreadPoolExecutor(max_workers=callers) as submitters:
+        return dict(enumerate(submitters.map(change, range(callers)))), trace
+
+
 class TestSlotChanges:
     """
     The executor as its users drive it: submitters on threads of their own each await a change whose start and stop run
@@ -314,45 +338,26 @@ class TestSlotChanges:
     def test_changes_awaited_from_many_threads_run_whole_one_after_another(self) -> None:
         executor = SerialExecutor("test-slot-changes")
         callers = 4
-        trace: list[str] = []
-        start = threading.Barrier(callers)
-
-        def change(caller: int) -> str:
-            done: Future[str] = Future()
-
-            def stopped(result: None, error: BaseException | None) -> None:
-                trace.append(f"stopped:{caller}")
-                done.set_result(f"changed:{caller}")
-
-            def started(result: int | None, error: BaseException | None) -> None:
-                trace.append(f"started:{caller}")
-                executor.hold_while(f"stop:{caller}", lambda: None, stopped)
-
-            executor.run(lambda: executor.hold_while(f"start:{caller}", lambda: caller, started))
-            return done.result(_WAIT)
-
-        results: dict[int, str] = {}
-
-        def caller_thread(caller: int) -> None:
-            start.wait(_WAIT)
-            results[caller] = change(caller)
-
-        threads = [threading.Thread(target=caller_thread, args=(caller,)) for caller in range(callers)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(_WAIT)
-
-        owner: Future[threading.Thread] = Future()
-        executor.post(lambda: owner.set_result(threading.current_thread()))
-        executor.retire()
-        owner.result(_WAIT).join(_WAIT)
+        try:
+            results, trace = _await_changes(executor, callers)
+        finally:
+            executor.retire()
 
         assert results == {caller: f"changed:{caller}" for caller in range(callers)}
         # each change's start and stop are adjacent: no other change began between them
         pairs = [trace[index : index + 2] for index in range(0, len(trace), 2)]
         assert all(pair[0].split(":")[1] == pair[1].split(":")[1] and pair[0].startswith("started") for pair in pairs)
         assert len(trace) == 2 * callers
+
+    def test_the_retirement_queued_behind_changes_awaited_from_many_threads_ends_the_owner(self) -> None:
+        executor = SerialExecutor("test-slot-changes")
+        _await_changes(executor, 4)
+
+        owner: Future[threading.Thread] = Future()
+        executor.post(lambda: owner.set_result(threading.current_thread()))
+        executor.retire()
+        owner.result(_WAIT).join(_WAIT)
+
         assert not owner.result(_WAIT).is_alive()
 
 

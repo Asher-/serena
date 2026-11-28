@@ -34,15 +34,14 @@ def _make_project(
         web_dashboard=False,
         trusted_project_path_patterns=["**"] if trusted else [],
     )
-    project_config = ProjectConfig(
-        project_name="test-activation",
-        language_servers=[LanguageServerId.PYTHON],
-        activation_command=activation_command,
-        activation_command_timeout=activation_command_timeout,
-    )
     project = Project(
         project_root=str(project_root),
-        project_config=project_config,
+        project_config=ProjectConfig(
+            project_name="test-activation",
+            language_servers=[LanguageServerId.PYTHON],
+            activation_command=activation_command,
+            activation_command_timeout=activation_command_timeout,
+        ),
         serena_config=serena_config,
     )
     _projects.append(project)

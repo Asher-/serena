@@ -157,9 +157,7 @@ class TestTier2SurvivesTransportGC:
     evict the slot.
     """
 
-    def test_tier_2_slot_survives_mcp_ctx_session_gc(
-        self, agent: SerenaAgent
-    ) -> None:
+    def test_tier_2_slot_survives_mcp_ctx_session_gc(self, agent: SerenaAgent) -> None:
         cc_session_id = "cc-session-tier-2-survives-gc"
         project = MagicMock()
         project.project_root = "/tmp/test-tier-2-survives"
@@ -170,8 +168,7 @@ class TestTier2SurvivesTransportGC:
 
         # tier 2 must NOT have registered an mcp_ctx finalizer.
         assert cc_session_id not in agent._session_close_registrations, (
-            "tier-2 must not register a weakref.finalize; "
-            f"finalizers present: {sorted(map(str, agent._session_close_registrations))!r}"
+            f"tier-2 must not register a weakref.finalize; finalizers present: {sorted(map(str, agent._session_close_registrations))!r}"
         )
 
         # simulate the transport-level mcp_ctx.session being collected.
@@ -185,8 +182,7 @@ class TestTier2SurvivesTransportGC:
 
         # the tier-2 slot is intact (the named CC owner is still alive).
         assert cc_session_id in agent._active_projects_by_session, (
-            "tier-2 slot was evicted by mcp_ctx.session GC; the regression bug "
-            "this plan fixes has reappeared"
+            "tier-2 slot was evicted by mcp_ctx.session GC; the regression bug this plan fixes has reappeared"
         )
         assert agent._active_projects_by_session[cc_session_id] is project
         # and the id()-typed key from the transport object is NOT present.
@@ -204,24 +200,19 @@ class TestTier3CloseEvictionStillWorks:
     is tier-aware -- only tier-2's eviction-coupling is removed.
     """
 
-    def test_tier_3_id_fallback_still_evicts_on_connection_close(
-        self, agent: SerenaAgent
-    ) -> None:
+    def test_tier_3_id_fallback_still_evicts_on_connection_close(self, agent: SerenaAgent) -> None:
         # build a tier-3-style key path: id(connection) as the session_key
         connection = _FakeConnection()
         session_key = id(connection)
         run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, MagicMock()))
         agent._register_session_close(connection, session_key)  # type: ignore[arg-type]
-        assert session_key in agent._session_close_registrations, (
-            "tier-3 must continue to register its eviction"
-        )
+        assert session_key in agent._session_close_registrations, "tier-3 must continue to register its eviction"
 
         asyncio.run(connection.exit_stack.aclose())
         run_on_session_owners(agent, lambda: None)  # the eviction the close posted
 
         assert session_key not in agent._active_projects_by_session, (
-            "tier-3 must still evict at the connection's close; "
-            "removing this would regress the working direct-stdio path"
+            "tier-3 must still evict at the connection's close; removing this would regress the working direct-stdio path"
         )
 
 
@@ -238,9 +229,7 @@ class TestNoSessionSweeperThread:
     """
 
     def test_no_session_sweeper_thread_is_started(self, agent: SerenaAgent) -> None:
-        sweeper_threads = [
-            t for t in threading.enumerate() if t.name == "SerenaSessionSweeper"
-        ]
+        sweeper_threads = [t for t in threading.enumerate() if t.name == "SerenaSessionSweeper"]
         assert sweeper_threads == [], (
             "the idle-TTL sweeper was removed; no SerenaSessionSweeper thread "
             f"may run after agent construction; found: {[t.name for t in sweeper_threads]!r}"

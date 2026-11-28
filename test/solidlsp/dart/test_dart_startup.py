@@ -3,6 +3,7 @@
 import logging
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -58,37 +59,33 @@ class _FakeLanguageServerInterface(LanguageServerInterface):
         self._receive_payload({"jsonrpc": "2.0", "method": method, "params": params})
 
 
-def test_analyzer_status_notification_is_handled_after_startup(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+@contextmanager
+def _dart_server(tmp_path: Path, analysis_timeout: float) -> Iterator[tuple[DartLanguageServer, _FakeLanguageServerInterface]]:
+    """A Dart server over a fake interface, kept under patches that skip its runtime setup
+    and bound its wait for the initial analysis to ``analysis_timeout`` seconds.
+    """
     settings = SolidLSPSettings(
         solidlsp_dir=str(tmp_path / "global"),
         project_data_path=str(tmp_path / "project"),
         ls_specific_settings={LanguageServerId.DART: {}},
     )
     server_interface = _FakeLanguageServerInterface()
-
     with (
-        patch.object(
-            DartLanguageServer,
-            "_setup_runtime_dependencies",
-            return_value=str(tmp_path / "dart-sdk"),
-        ),
-        patch.object(
-            DartLanguageServer,
-            "_create_language_server_interface",
-            return_value=server_interface,
-        ),
-        # No readiness signal is ever sent here, so keep the fallback wait short.
-        patch.object(DartLanguageServer, "_TIMEOUT_FOR_INITIAL_ANALYSIS", 0.05),
+        patch.object(DartLanguageServer, "_setup_runtime_dependencies", return_value=str(tmp_path / "dart-sdk")),
+        patch.object(DartLanguageServer, "_create_language_server_interface", return_value=server_interface),
+        patch.object(DartLanguageServer, "_TIMEOUT_FOR_INITIAL_ANALYSIS", analysis_timeout, create=True),
     ):
-        server = DartLanguageServer(
-            LanguageServerConfig(ls_id=LanguageServerId.DART),
-            str(tmp_path),
-            settings,
-        )
+        server = DartLanguageServer(LanguageServerConfig(ls_id=LanguageServerId.DART), str(tmp_path), settings)
         _made.append(server)
+        yield server, server_interface
+
+
+def test_analyzer_status_notification_is_handled_after_startup(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # No readiness signal is ever sent here, so keep the fallback wait short.
+    with _dart_server(tmp_path, 0.05) as (server, server_interface):
         server.start()
 
     with caplog.at_level(logging.WARNING):
@@ -112,33 +109,7 @@ def test_start_waits_for_analysis_readiness_signal(
     """`start()` must block until the Dart analysis server reports it has finished its
     initial workspace scan, instead of returning as soon as `initialized` is sent.
     """
-    settings = SolidLSPSettings(
-        solidlsp_dir=str(tmp_path / "global"),
-        project_data_path=str(tmp_path / "project"),
-        ls_specific_settings={LanguageServerId.DART: {}},
-    )
-    server_interface = _FakeLanguageServerInterface()
-
-    with (
-        patch.object(
-            DartLanguageServer,
-            "_setup_runtime_dependencies",
-            return_value=str(tmp_path / "dart-sdk"),
-        ),
-        patch.object(
-            DartLanguageServer,
-            "_create_language_server_interface",
-            return_value=server_interface,
-        ),
-        patch.object(DartLanguageServer, "_TIMEOUT_FOR_INITIAL_ANALYSIS", 2.0, create=True),
-    ):
-        server = DartLanguageServer(
-            LanguageServerConfig(ls_id=LanguageServerId.DART),
-            str(tmp_path),
-            settings,
-        )
-        _made.append(server)
-
+    with _dart_server(tmp_path, 2.0) as (server, server_interface):
         start_thread = threading.Thread(target=server.start)
         start_thread.start()
         try:
@@ -163,33 +134,7 @@ def test_start_proceeds_after_readiness_timeout_if_no_signal_arrives(
     """If neither readiness notification ever arrives, start() must still return once
     `_TIMEOUT_FOR_INITIAL_ANALYSIS` elapses, rather than blocking forever.
     """
-    settings = SolidLSPSettings(
-        solidlsp_dir=str(tmp_path / "global"),
-        project_data_path=str(tmp_path / "project"),
-        ls_specific_settings={LanguageServerId.DART: {}},
-    )
-    server_interface = _FakeLanguageServerInterface()
-
-    with (
-        patch.object(
-            DartLanguageServer,
-            "_setup_runtime_dependencies",
-            return_value=str(tmp_path / "dart-sdk"),
-        ),
-        patch.object(
-            DartLanguageServer,
-            "_create_language_server_interface",
-            return_value=server_interface,
-        ),
-        patch.object(DartLanguageServer, "_TIMEOUT_FOR_INITIAL_ANALYSIS", 0.2, create=True),
-    ):
-        server = DartLanguageServer(
-            LanguageServerConfig(ls_id=LanguageServerId.DART),
-            str(tmp_path),
-            settings,
-        )
-        _made.append(server)
-
+    with _dart_server(tmp_path, 0.2) as (server, _server_interface):
         start_thread = threading.Thread(target=server.start)
         with caplog.at_level(logging.WARNING):
             start_thread.start()

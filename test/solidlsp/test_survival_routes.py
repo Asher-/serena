@@ -256,13 +256,13 @@ def test_a_bridge_whose_fifo_is_gone_is_replaced_and_one_deaf_to_its_terminate_s
     first = StructuralBridge(command, "deaf")
     pid = first.call("echo", value="one")["pid"]
 
-    # the first bridge left as an ended instance leaves it, its FIFO gone
+    # the first bridge left as an ended instance leaves it, its FIFO gone; its release ends its owner and stops nothing
     assert first._state is not None and first._process is not None
     first._state.instance_pid, first._state.instance_start = 1, "1.000000"
     BridgeStates(command).save(first._state)
     first._process.record.with_suffix(".in").unlink()
     left = first._process
-    first._process, first._state = None, None
+    first.release()
 
     second = StructuralBridge(command, "deaf")
     assert second.call("echo", value="two")["pid"] != pid
@@ -271,8 +271,6 @@ def test_a_bridge_whose_fifo_is_gone_is_replaced_and_one_deaf_to_its_terminate_s
     assert left.poll() is None
     left.kill()
     left.wait()
-    # the first bridge, whose process the test took, ends its owner
-    first.close()
     assert list(BridgeStates(command).kind_directory().rglob("*.json")) == []
     assert BridgeState is not None
 

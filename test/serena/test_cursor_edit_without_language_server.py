@@ -17,6 +17,7 @@ from serena.tools.cursor_tools import (
     CursorReplaceRangeVerifiedTool,
     CursorStartTool,
 )
+from test.conftest import shut_down_agent
 
 _NOTES = "# Title\n\nalpha\n\n## Second\n\nbeta\n"
 _SETTINGS = '{\n  "items": [\n    2\n  ]\n}\n'
@@ -47,9 +48,7 @@ def markdown_project(tmp_path: Path) -> Iterator[tuple[SerenaAgent, Path]]:
     try:
         yield agent, tmp_path
     finally:
-        agent.on_shutdown(timeout=5)
-        # the agent was given its configuration, so its registry ends with the fixture that made it
-        config.projects.close()
+        shut_down_agent(agent, timeout=5)
 
 
 def _apply(agent: SerenaAgent, tool_class: type, **kwargs: object) -> str:

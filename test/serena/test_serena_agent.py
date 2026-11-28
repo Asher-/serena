@@ -50,7 +50,7 @@ from test.conftest import (
     language_tests_enabled,
 )
 from test.serena.config.test_context_mode import GROK_EXCLUDED_TOOLS
-from test.serena.ends import agent_shut_down_with_test, config_closed_with_test
+from test.serena.ends import agent_shut_down_with_test, config_closed_with_test, end_with_test
 from test.solidlsp import clojure as clj
 
 
@@ -817,33 +817,37 @@ _KOTLIN_SKIP_MARKS = [
 ]
 
 
+_TEST_PROJECT_LANGUAGES = [
+    LanguageServerId.PYTHON,
+    LanguageServerId.PYTHON_TY,
+    LanguageServerId.GO,
+    LanguageServerId.JAVA,
+    LanguageServerId.KOTLIN,
+    LanguageServerId.RUST,
+    LanguageServerId.TYPESCRIPT,
+    LanguageServerId.PHP,
+    LanguageServerId.CSHARP,
+    LanguageServerId.CLOJURE,
+    LanguageServerId.FSHARP,
+    LanguageServerId.POWERSHELL,
+    LanguageServerId.CPP,
+    LanguageServerId.CPP_CCLS,
+    LanguageServerId.HAXE,
+    LanguageServerId.LEAN4,
+    LanguageServerId.MSL,
+    LanguageServerId.LATEX,
+    LanguageServerId.ASTRO,
+]
+"""the languages whose test repositories the ``serena_config`` fixture registers a project for, where the repository exists"""
+
+
 @pytest.fixture
 def serena_config(tmp_path: Path):
     config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
 
     # Create test projects for all supported languages
     test_projects = []
-    for language in [
-        LanguageServerId.PYTHON,
-        LanguageServerId.PYTHON_TY,
-        LanguageServerId.GO,
-        LanguageServerId.JAVA,
-        LanguageServerId.KOTLIN,
-        LanguageServerId.RUST,
-        LanguageServerId.TYPESCRIPT,
-        LanguageServerId.PHP,
-        LanguageServerId.CSHARP,
-        LanguageServerId.CLOJURE,
-        LanguageServerId.FSHARP,
-        LanguageServerId.POWERSHELL,
-        LanguageServerId.CPP,
-        LanguageServerId.CPP_CCLS,
-        LanguageServerId.HAXE,
-        LanguageServerId.LEAN4,
-        LanguageServerId.MSL,
-        LanguageServerId.LATEX,
-        LanguageServerId.ASTRO,
-    ]:
+    for language in _TEST_PROJECT_LANGUAGES:
         repo_path = get_repo_path(language)
         if repo_path.exists():
             if language == LanguageServerId.PYTHON_TY:
@@ -1448,12 +1452,10 @@ class TestSerenaAgent:
 
         tool = LiteralTokenTool(agent)
         monkeypatch.setattr(tool, "is_active", lambda: True)
+        end_with_test(lambda: agent.on_shutdown(timeout=5))
 
-        try:
-            result = tool.apply_ex(catch_exceptions=False, text="<|endoftext|>")
-            assert result == "<|endoftext|> <|endofprompt|>"
-        finally:
-            agent.on_shutdown(timeout=5)
+        result = tool.apply_ex(catch_exceptions=False, text="<|endoftext|>")
+        assert result == "<|endoftext|> <|endofprompt|>"
 
     @pytest.mark.python
     @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.PYTHON), reason="python tests are disabled in this environment")

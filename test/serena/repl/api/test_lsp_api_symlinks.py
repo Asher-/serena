@@ -6,7 +6,7 @@ import pytest
 
 from serena.agent import SerenaAgent
 from serena.repl.api.lsp_api import LspApi
-from test.conftest import create_default_serena_config
+from test.conftest import create_default_serena_config, shut_down_agent
 
 pytestmark = pytest.mark.python
 
@@ -72,6 +72,4 @@ def test_explicit_symbol_paths_respect_project_trust(tmp_path: Path, outside_roo
             overview = api.get_symbols_overview(requested_path)
             assert "linked_target" in overview.represent()
     finally:
-        agent.on_shutdown()
-        # the agent was given its configuration, so the registry ends with the test that made it
-        config.projects.close()
+        shut_down_agent(agent)

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from logging import Logger
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -53,11 +54,13 @@ from solidlsp.ls_types import SymbolKind
 from solidlsp.util.subprocess_util import subprocess_kwargs
 
 if TYPE_CHECKING:
+    from serena.agent import SerenaAgent
     from serena.memories.memory_manager import MemoryManager
 
 log = logging.getLogger(__name__)
 
 _MAX_CONTENT_WIDTH = 200
+_LOG_LEVEL_CHOICE = click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
 _MODES_EXPLANATION = """\b\nBuilt-in mode names or paths to custom mode YAMLs with which to 
 override the default_modes defined in the global Serena configuration or 
 the active project.
@@ -109,6 +112,70 @@ def find_project_root(root: str | Path | None = None) -> str | None:
             return str(directory)
 
     return None
+
+
+@contextmanager
+def _command_serena_config(headless: bool = False, generate_if_missing: bool = True) -> Iterator[SerenaConfig]:
+    """
+    Loads the Serena configuration that a command uses and discards at its end, so that its registrations' owners end with it.
+
+    :param headless: whether to apply the overrides for headless mode (see ``SerenaConfig.with_headless_mode_overrides``)
+    :param generate_if_missing: whether to generate a missing configuration file; if not, a missing one raises FileNotFoundError
+    """
+    serena_config = SerenaConfig.from_config_file(generate_if_missing=generate_if_missing)
+    if headless:
+        serena_config.with_headless_mode_overrides()
+    try:
+        yield serena_config
+    finally:
+        serena_config.projects.close()
+
+
+@contextmanager
+def _command_agent(**agent_kwargs: Any) -> Iterator["SerenaAgent"]:
+    """
+    Makes the agent that a command uses and discards at its end, so that its owners end with it.
+
+    :param agent_kwargs: the arguments of the ``SerenaAgent``
+    """
+    from serena.agent import SerenaAgent
+
+    agent = SerenaAgent(**agent_kwargs)
+    try:
+        yield agent
+    finally:
+        agent.on_shutdown()
+
+
+@contextmanager
+def _command_project(project_root: str, serena_config: SerenaConfig) -> Iterator[Project]:
+    """
+    Loads the project instance that a command uses and discards at its end, so that its manager and its owners end with it.
+
+    :param project_root: the path of the project's directory
+    :param serena_config: the configuration to load the project with
+    """
+    proj = Project.load(os.path.abspath(project_root), serena_config=serena_config)
+    try:
+        yield proj
+    finally:
+        proj.shutdown()
+
+
+def _resolve_language_server_ids(names: Sequence[str]) -> list[LanguageServerIdLike]:
+    """
+    :param names: the names of language servers, as the user gave them
+    :return: the identifiers of the named language servers
+    :raises click.UsageError: for a name that names no language server
+    """
+    registry = LanguageServerRegistry.get_instance()
+    ls_ids: list[LanguageServerIdLike] = []
+    for name in names:
+        try:
+            ls_ids.append(registry.resolve(name.lower()))
+        except ValueError as exc:
+            raise click.UsageError(f"Unknown language server '{name}'. Supported: {', '.join(registry.get_keys())}") from exc
+    return ls_ids
 
 
 def _open_in_editor(path: str) -> None:
@@ -269,27 +336,14 @@ class TopLevelCommands(AutoRegisteringGroup):
     def download_ls_dependencies(language_servers: tuple[str, ...]) -> None:
         """Download dependencies without starting any language server."""
         logging.configure(level=logging.INFO)
-
-        # resolve the language server names
-        registry = LanguageServerRegistry.get_instance()
-        ls_ids: list[LanguageServerIdLike] = []
-        for name in language_servers:
-            try:
-                ls_ids.append(registry.resolve(name.lower()))
-            except ValueError as exc:
-                raise click.UsageError(f"Unknown language server '{name}'. Supported: {', '.join(registry.get_keys())}") from exc
+        ls_ids = _resolve_language_server_ids(language_servers)
 
         # load the user's language server settings, if a configuration exists
         try:
-            serena_config = SerenaConfig.from_config_file(generate_if_missing=False)
+            with _command_serena_config(generate_if_missing=False) as serena_config:
+                ls_specific_settings = dict(serena_config.ls_specific_settings)
         except FileNotFoundError:
             ls_specific_settings = {}
-        else:
-            try:
-                ls_specific_settings = dict(serena_config.ls_specific_settings)
-            finally:
-                # the command discards the configuration it loaded, so its registrations' owners end with it
-                serena_config.projects.close()
 
         # download the dependencies, continuing with the remaining language servers upon failure
         failures: list[tuple[LanguageServerIdLike, Exception]] = []
@@ -412,12 +466,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         default=None,
         help="Open Serena's dashboard in your browser after MCP server startup (overriding the setting in Serena's config).",
     )
-    @click.option(
-        "--log-level",
-        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
-        default=None,
-        help="Override log level in config.",
-    )
+    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default=None, help="Override log level in config.")
     @click.option("--trace-lsp-communication", type=bool, is_flag=False, default=None, help="Whether to trace LSP communication.")
     @click.option("--tool-timeout", type=float, default=None, help="Override tool execution timeout in config.")
     @click.option(
@@ -653,8 +702,6 @@ class TopLevelCommands(AutoRegisteringGroup):
         help=_MODES_EXPLANATION,
     )
     def print_system_prompt(project: str | None, only_instructions: bool, context: str, modes: Sequence[str] | None = None) -> None:
-        from serena.agent import SerenaAgent
-
         prefix = "You will receive access to Serena's symbolic tools. Below are instructions for using them, take them into account."
         postfix = "You begin by acknowledging that you understood the above instructions and are ready to receive tasks."
 
@@ -662,26 +709,18 @@ class TopLevelCommands(AutoRegisteringGroup):
         modes_selection_def: ModeSelectionDefinition | None = None
         if modes:
             modes_selection_def = ModeSelectionDefinition(default_modes=modes)
-        serena_config = SerenaConfig.from_config_file().with_headless_mode_overrides()
-        try:
-            agent = SerenaAgent(
+        with _command_serena_config(headless=True) as serena_config:
+            with _command_agent(
                 project=os.path.abspath(project) if project is not None else None,
                 serena_config=serena_config,
                 context=context_instance,
                 modes=modes_selection_def,
-            )
-            try:
+            ) as agent:
                 instr = agent.create_system_prompt()
-            finally:
-                # the command discards the agent it made, so its owners end with it
-                agent.on_shutdown()
             if only_instructions:
                 print(instr)
             else:
                 print(f"{prefix}\n{instr}\n{postfix}")
-        finally:
-            # the command discards the configuration it loaded, so its registrations' owners end with it
-            serena_config.projects.close()
 
     @staticmethod
     @click.command(
@@ -702,12 +741,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         default=None,
         help="Listen port for the project server (default: ProjectServer.PORT).",
     )
-    @click.option(
-        "--log-level",
-        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
-        default=None,
-        help="Override log level in config.",
-    )
+    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default=None, help="Override log level in config.")
     def start_project_server(
         host: str,
         port: int | None,
@@ -922,13 +956,9 @@ class SerenaConfigCommands(AutoRegisteringGroup):
         context_settings={"max_content_width": _MAX_CONTENT_WIDTH},
     )
     def edit() -> None:
-        serena_config = SerenaConfig.from_config_file()
-        try:
+        with _command_serena_config() as serena_config:
             assert serena_config.config_file_path is not None
             _open_in_editor(serena_config.config_file_path)
-        finally:
-            # the command discards the configuration it loaded, so its registrations' owners end with it
-            serena_config.projects.close()
 
 
 class ProjectCommands(AutoRegisteringGroup):
@@ -998,27 +1028,19 @@ class ProjectCommands(AutoRegisteringGroup):
         help="Language server(s); inferred if not specified. Can be passed multiple times.",
     )
     @click.option("--index", is_flag=True, help="Index the project after creation.")
-    @click.option(
-        "--log-level",
-        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
-        default="WARNING",
-        help="Log level for indexing (only used if --index is set).",
-    )
+    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default="WARNING", help="Log level for indexing (only used if --index is set).")
     @click.option("--timeout", type=float, default=10, help="Timeout for indexing a single file (only used if --index is set).")
     def create(project_path: str, name: str | None, language: tuple[str, ...], index: bool, log_level: str, timeout: float) -> None:
-        serena_config = SerenaConfig.from_config_file()
-        try:
-            registered_project = ProjectCommands._create_project(project_path, name, language, serena_config)
-            if index:
-                click.echo("Indexing project...")
-                ProjectCommands._index_project(registered_project, serena_config, log_level, timeout=timeout)
-        except FileExistsError as e:
-            raise click.ClickException(f"Project already exists: {e}\nUse 'serena project index' to index an existing project.")
-        except ValueError as e:
-            raise click.ClickException(str(e))
-        finally:
-            # the command discards the configuration it loaded, so its registrations' owners end with it
-            serena_config.projects.close()
+        with _command_serena_config() as serena_config:
+            try:
+                registered_project = ProjectCommands._create_project(project_path, name, language, serena_config)
+                if index:
+                    click.echo("Indexing project...")
+                    ProjectCommands._index_project(registered_project, serena_config, log_level, timeout=timeout)
+            except FileExistsError as e:
+                raise click.ClickException(f"Project already exists: {e}\nUse 'serena project index' to index an existing project.")
+            except ValueError as e:
+                raise click.ClickException(str(e))
 
     @staticmethod
     @click.command(
@@ -1029,9 +1051,7 @@ class ProjectCommands(AutoRegisteringGroup):
     )
     @click.argument("project", type=PROJECT_TYPE)
     def remove(project: str) -> None:
-        serena_config = SerenaConfig.from_config_file()
-        try:
-            registered_project_names = serena_config.project_names
+        with _command_serena_config() as serena_config:
             try:
                 registered_project = serena_config.get_registered_project(project)
             except ValueError as e:
@@ -1039,15 +1059,12 @@ class ProjectCommands(AutoRegisteringGroup):
                 raise click.ClickException(str(e))
             if registered_project is None:
                 raise click.ClickException(
-                    f"No registered project found for '{project}'; registered project names: {registered_project_names}"
+                    f"No registered project found for '{project}'; registered project names: {serena_config.project_names}"
                 )
             serena_config.remove_registered_project(registered_project)
             click.echo(
                 f"Removed project '{registered_project.project_name}' ({registered_project.project_root}) from the project registry."
             )
-        finally:
-            # the command discards the configuration it loaded, so its registrations' owners end with it
-            serena_config.projects.close()
 
     @staticmethod
     @click.command(
@@ -1065,16 +1082,10 @@ class ProjectCommands(AutoRegisteringGroup):
         multiple=True,
         help="Language server(s) (only used if auto-creating project.yml). Inferred if not specified.",
     )
-    @click.option(
-        "--log-level",
-        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
-        default="WARNING",
-        help="Log level for indexing.",
-    )
+    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default="WARNING", help="Log level for indexing.")
     @click.option("--timeout", type=float, default=10, help="Timeout for indexing a single file.")
     def index(project: str, name: str | None, language: tuple[str, ...], log_level: str, timeout: float) -> None:
-        serena_config = SerenaConfig.from_config_file()
-        try:
+        with _command_serena_config() as serena_config:
             registered_project = serena_config.get_registered_project(project, autoregister=True)
             if registered_project is None:
                 # Project not found; auto-create it
@@ -1085,9 +1096,6 @@ class ProjectCommands(AutoRegisteringGroup):
                     raise click.ClickException(str(e))
 
             ProjectCommands._index_project(registered_project, serena_config, log_level, timeout=timeout)
-        finally:
-            # the command discards the configuration it loaded, so its registrations' owners end with it
-            serena_config.projects.close()
 
     @staticmethod
     def _index_project(registered_project: RegisteredProject, serena_config: SerenaConfig, log_level: str, timeout: float) -> None:
@@ -1103,12 +1111,9 @@ class ProjectCommands(AutoRegisteringGroup):
         click.echo(f"Indexing symbols in {proj} …")
         ls_mgr = proj.create_language_server_manager()
         try:
-            log_file = os.path.join(proj.path_to_serena_data_folder(), "logs", "indexing.txt")
-
             files = proj.gather_source_files()
 
-            collected_exceptions: list[Exception] = []
-            files_failed = []
+            failures: list[tuple[str, Exception]] = []
             language_file_counts: dict[LanguageServerIdLike, int] = collections.defaultdict(lambda: 0)
             last_save_time = time.monotonic()
             for i, project_file in enumerate(tqdm(files, desc="Indexing")):
@@ -1120,8 +1125,7 @@ class ProjectCommands(AutoRegisteringGroup):
                     language_file_counts[ls.ls_id] += 1
                 except Exception as e:
                     log.error(f"Failed to index {rel_path}, continuing.")
-                    collected_exceptions.append(e)
-                    files_failed.append(rel_path)
+                    failures.append((rel_path, e))
                 now = time.monotonic()
                 if now - last_save_time >= 30:
                     ls_mgr.save_all_caches()
@@ -1130,16 +1134,27 @@ class ProjectCommands(AutoRegisteringGroup):
             click.echo(f"Indexed files per language: {dict_string(reported_language_file_counts, brackets=None)}")
             ls_mgr.save_all_caches()
 
-            if len(files_failed) > 0:
-                os.makedirs(os.path.dirname(log_file), exist_ok=True)
-                with open(log_file, "w", encoding="utf-8") as f:
-                    for file, exception in zip(files_failed, collected_exceptions, strict=True):
-                        f.write(f"{file}\n")
-                        f.write(f"{exception}\n")
-                click.echo(f"Failed to index {len(files_failed)} files, see:\n{log_file}")
+            if failures:
+                ProjectCommands._report_indexing_failures(proj, failures)
         finally:
             # the command discards the project instance it made, so its manager and its owners end with it
             proj.shutdown()
+
+    @staticmethod
+    def _report_indexing_failures(proj: Project, failures: list[tuple[str, Exception]]) -> None:
+        """
+        Writes each file that failed to index, with its exception, to the project's indexing log, and names that log to the user.
+
+        :param proj: the project that was indexed
+        :param failures: the relative path of each file that failed to index, with the exception it failed with
+        """
+        log_file = os.path.join(proj.path_to_serena_data_folder(), "logs", "indexing.txt")
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        with open(log_file, "w", encoding="utf-8") as f:
+            for file, exception in failures:
+                f.write(f"{file}\n")
+                f.write(f"{exception}\n")
+        click.echo(f"Failed to index {len(failures)} files, see:\n{log_file}")
 
     @staticmethod
     @click.command(
@@ -1156,18 +1171,11 @@ class ProjectCommands(AutoRegisteringGroup):
         :param path: The path to check.
         :param project: The path to the project directory, defaults to the current working directory.
         """
-        from serena.project import Project
-
-        serena_config = SerenaConfig.from_config_file()
-        try:
-            proj = Project.load(os.path.abspath(project), serena_config=serena_config)
+        with _command_serena_config() as serena_config, _command_project(project, serena_config) as proj:
             if os.path.isabs(path):
                 path = os.path.relpath(path, start=proj.project_root)
             is_ignored = proj.is_ignored_path(path)
             click.echo(f"Path '{path}' {'IS' if is_ignored else 'IS NOT'} ignored by the project configuration.")
-        finally:
-            # the command discards the configuration it loaded, so its registrations' owners end with it
-            serena_config.projects.close()
 
     @staticmethod
     @click.command(
@@ -1185,34 +1193,22 @@ class ProjectCommands(AutoRegisteringGroup):
         :param project: path to the project directory, defaults to the current working directory.
         :param verbose: if set, prints detailed information about the indexed symbols.
         """
-        from serena.project import Project
-
-        serena_config = SerenaConfig.from_config_file()
-        try:
-            proj = Project.load(os.path.abspath(project), serena_config=serena_config)
+        with _command_serena_config() as serena_config, _command_project(project, serena_config) as proj:
             if os.path.isabs(file):
                 file = os.path.relpath(file, start=proj.project_root)
             if proj.is_ignored_path(file, ignore_non_source_files=True):
                 click.echo(f"'{file}' is ignored or declared as non-code file by the project configuration, won't index.")
                 exit(1)
-            ls_mgr = proj.create_language_server_manager()
-            try:
-                ls = ls_mgr.get_language_server(file)
-                click.echo(f"Indexing for language {ls.ls_id.get_key()} …")
-                document_symbols = ls.request_document_symbols(file)
-                symbols, _ = document_symbols.get_all_symbols_and_roots()
-                if verbose:
-                    click.echo(f"Symbols in file '{file}':")
-                    for symbol in symbols:
-                        click.echo(f"  - {symbol['name']} at line {symbol['selectionRange']['start']['line']} of kind {symbol['kind']}")
-                ls.save_cache()
-                click.echo(f"Successfully indexed file '{file}', {len(symbols)} symbols saved to cache in {ls.cache_dir}.")
-            finally:
-                # the command discards the project instance it made, so its manager and its owners end with it
-                proj.shutdown()
-        finally:
-            # the command discards the configuration it loaded, so its registrations' owners end with it
-            serena_config.projects.close()
+            ls = proj.create_language_server_manager().get_language_server(file)
+            click.echo(f"Indexing for language {ls.ls_id.get_key()} …")
+            document_symbols = ls.request_document_symbols(file)
+            symbols, _ = document_symbols.get_all_symbols_and_roots()
+            if verbose:
+                click.echo(f"Symbols in file '{file}':")
+                for symbol in symbols:
+                    click.echo(f"  - {symbol['name']} at line {symbol['selectionRange']['start']['line']} of kind {symbol['kind']}")
+            ls.save_cache()
+            click.echo(f"Successfully indexed file '{file}', {len(symbols)} symbols saved to cache in {ls.cache_dir}.")
 
     class _HealthCheckFailure(Exception):
         """
@@ -1234,16 +1230,13 @@ class ProjectCommands(AutoRegisteringGroup):
         :param project: path to the project directory, defaults to the current working directory.
         """
         # NOTE: completely written by Claude Code, only functionality was reviewed, not implementation
-        from serena.agent import SerenaAgent
         from serena.project import Project
         from serena.repl.api.lsp_api import LspApi
 
         logging.configure(level=logging.INFO)
         project_path = os.path.abspath(project)
-        serena_config = SerenaConfig.from_config_file().with_headless_mode_overrides()
-        serena_config.set_builtin_language_backend(BuiltinLanguageBackend.LSP)
-        agent: SerenaAgent | None = None
-        try:
+        with _command_serena_config(headless=True) as serena_config:
+            serena_config.set_builtin_language_backend(BuiltinLanguageBackend.LSP)
             proj = Project.load(project_path, serena_config=serena_config)
 
             # Create log file with timestamp
@@ -1262,78 +1255,62 @@ class ProjectCommands(AutoRegisteringGroup):
                     # Create SerenaAgent with dashboard disabled
                     log.info("Creating SerenaAgent with disabled dashboard...")
 
-                    agent = SerenaAgent(project=project_path, serena_config=serena_config)
-                    log.info("SerenaAgent created successfully")
+                    with _command_agent(project=project_path, serena_config=serena_config) as agent:
+                        log.info("SerenaAgent created successfully")
+                        target_rel_path = ProjectCommands._find_analyzable_file(proj)
+                        api = LspApi(agent)
 
-                    # Find first non-empty file that can be analyzed
-                    log.info("Searching for analyzable files...")
-                    files = proj.gather_source_files()
-                    target_rel_path = None
+                        # Test 1: symbols overview
+                        log.info("Testing get_symbols_overview on file: %s", target_rel_path)
+                        overview = agent.execute_task(lambda: api.get_symbols_overview(target_rel_path))
+                        log.info(f"get_symbols_overview returned: {overview.represent()}")
 
-                    for source_file in files:
-                        try:
-                            full_path = source_file.dir_entry.path
-                            if os.path.getsize(full_path) > 1000:
-                                target_rel_path = source_file.rel_path
-                                log.info("Found analyzable file: %s", target_rel_path)
-                                break
-                        except (OSError, FileNotFoundError):
-                            continue
+                        if len(overview) == 0:
+                            raise ProjectCommands._HealthCheckFailure(f"No symbols found in target file {target_rel_path}")
 
-                    if not target_rel_path:
-                        raise ProjectCommands._HealthCheckFailure("No analyzable files found")
+                        # Extract suitable symbol (prefer class or function over variables)
+                        preferred_kinds = {SymbolKind.Class, SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor}
+                        selected_symbol = next((s for s in overview.symbols if s.symbol_kind in preferred_kinds), None)
 
-                    api = LspApi(agent)
+                        # If no preferred symbol found, use first available
+                        if selected_symbol is None:
+                            selected_symbol = overview.symbols[0]
+                            log.info("No class or function found, using first available symbol")
 
-                    # Test 1: symbols overview
-                    log.info("Testing get_symbols_overview on file: %s", target_rel_path)
-                    overview = agent.execute_task(lambda: api.get_symbols_overview(target_rel_path))
-                    log.info(f"get_symbols_overview returned: {overview.represent()}")
+                        symbol_name = selected_symbol.name
+                        log.info("Using symbol for testing: %s (kind: %s)", symbol_name, selected_symbol.symbol_kind_name)
 
-                    if len(overview) == 0:
-                        raise ProjectCommands._HealthCheckFailure(f"No symbols found in target file {target_rel_path}")
-
-                    # Extract suitable symbol (prefer class or function over variables)
-                    preferred_kinds = {SymbolKind.Class, SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor}
-                    selected_symbol = next((s for s in overview.symbols if s.symbol_kind in preferred_kinds), None)
-
-                    # If no preferred symbol found, use first available
-                    if selected_symbol is None:
-                        selected_symbol = overview.symbols[0]
-                        log.info("No class or function found, using first available symbol")
-
-                    symbol_name = selected_symbol.name
-                    log.info("Using symbol for testing: %s (kind: %s)", symbol_name, selected_symbol.symbol_kind_name)
-
-                    # Test 2: find_symbol
-                    log.info("Testing find_symbol for symbol: %s", symbol_name)
-                    with LspApi.find_symbol_dict_grouper_.disabled_context():
-                        find_symbol_result = agent.execute_task(
-                            lambda: api.find_symbol(symbol_name, relative_path=target_rel_path, include_body=True).represent()
-                        )
-                    find_symbol_data = json.loads(find_symbol_result)
-                    log.info("find_symbol found %d matches for symbol %s", len(find_symbol_data), symbol_name)
-                    if not find_symbol_data:
-                        raise ProjectCommands._HealthCheckFailure("FindSymbolTool returned no results")
-
-                    # Test 3: find_referencing_symbols
-                    log.info("Testing find_referencing_symbols for symbol: %s", symbol_name)
-                    try:
-                        with LspApi.references_grouper_.disabled_context():
-                            find_refs_result = agent.execute_task(
-                                lambda: api.find_referencing_symbols(symbol_name, relative_path=target_rel_path).represent()
+                        # Test 2: find_symbol
+                        log.info("Testing find_symbol for symbol: %s", symbol_name)
+                        with LspApi.find_symbol_dict_grouper_.disabled_context():
+                            find_symbol_result = agent.execute_task(
+                                lambda: api.find_symbol(symbol_name, relative_path=target_rel_path, include_body=True).represent()
                             )
-                            find_refs_data = json.loads(find_refs_result)
-                            log.info("find_referencing_symbols found %d references for symbol %s", len(find_refs_data), symbol_name)
-                    except Exception as e:
-                        # A symbol with no references at all is a legitimate result, so the number of
-                        # references is not asserted - but a *failure* of the reference search means the
-                        # language server is not functional, which is the single thing this command is
-                        # asked to determine. Logging it as a warning let the command print
-                        # "All tools working correctly" and exit 0 after the search had already failed.
-                        raise ProjectCommands._HealthCheckFailure(f"find_referencing_symbols failed for symbol {symbol_name}: {e}") from e
+                        find_symbol_data = json.loads(find_symbol_result)
+                        log.info("find_symbol found %d matches for symbol %s", len(find_symbol_data), symbol_name)
+                        if not find_symbol_data:
+                            raise ProjectCommands._HealthCheckFailure("FindSymbolTool returned no results")
 
-                    log.info("Health check completed successfully")
+                        # Test 3: find_referencing_symbols
+                        log.info("Testing find_referencing_symbols for symbol: %s", symbol_name)
+                        try:
+                            with LspApi.references_grouper_.disabled_context():
+                                find_refs_result = agent.execute_task(
+                                    lambda: api.find_referencing_symbols(symbol_name, relative_path=target_rel_path).represent()
+                                )
+                                find_refs_data = json.loads(find_refs_result)
+                                log.info("find_referencing_symbols found %d references for symbol %s", len(find_refs_data), symbol_name)
+                        except Exception as e:
+                            # A symbol with no references at all is a legitimate result, so the number of
+                            # references is not asserted - but a *failure* of the reference search means the
+                            # language server is not functional, which is the single thing this command is
+                            # asked to determine. Logging it as a warning let the command print
+                            # "All tools working correctly" and exit 0 after the search had already failed.
+                            raise ProjectCommands._HealthCheckFailure(
+                                f"find_referencing_symbols failed for symbol {symbol_name}: {e}"
+                            ) from e
+
+                        log.info("Health check completed successfully")
 
                 # expected failures and unexpected exceptions are reported alike: both mean the project's
                 # tooling is not functional, which is the single thing this command is asked to determine
@@ -1352,11 +1329,23 @@ class ProjectCommands(AutoRegisteringGroup):
             else:
                 click.echo(f"❌ Health check failed: {failure_reason}")
                 raise SystemExit(1)
-        finally:
-            # the command discards the agent and the configuration it made, so their owners end with them
-            if agent is not None:
-                agent.on_shutdown()
-            serena_config.projects.close()
+
+    @staticmethod
+    def _find_analyzable_file(proj: Project) -> str:
+        """
+        :param proj: the project to search
+        :return: the relative path of the project's first source file of more than 1000 bytes
+        :raises ProjectCommands._HealthCheckFailure: if the project has no such file
+        """
+        log.info("Searching for analyzable files...")
+        for source_file in proj.gather_source_files():
+            try:
+                if os.path.getsize(source_file.dir_entry.path) > 1000:
+                    log.info("Found analyzable file: %s", source_file.rel_path)
+                    return source_file.rel_path
+            except (OSError, FileNotFoundError):
+                continue
+        raise ProjectCommands._HealthCheckFailure("No analyzable files found")
 
 
 class ToolCommands(AutoRegisteringGroup):
@@ -1439,16 +1428,12 @@ class MemoryCommands(AutoRegisteringGroup):
         exist at the configured location). Never auto-creates the ``.serena`` directory —
         if no project configuration is found, the user is directed at ``serena project create``.
         """
-        serena_config = SerenaConfig.from_config_file()
-        try:
+        # the memory manager reads the project's files alone, so the configuration it is found through is discarded here
+        with _command_serena_config() as serena_config:
             registered_project = serena_config.get_registered_project(project)
             if registered_project is None:
                 raise click.UsageError(f"No Serena project found for '{project}'. Create one first.")
             return registered_project.get_project_instance(serena_config).memory_manager
-        finally:
-            # the memory manager reads the project's files alone, so the configuration it was found through is discarded
-            # here and its registrations' owners end with it
-            serena_config.projects.close()
 
     @staticmethod
     @click.command(

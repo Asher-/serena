@@ -158,8 +158,7 @@ def start_ls_context(
     )
     log.info(f"Starting language server for {ls_id} {repo_path}")
     try:
-        # a start that fails stops the server too, which ends the owners it was built with
-        ls.start()
+        ls.start()  # a start that fails stops the server too, which ends the owners it was built with
         log.info(f"Language server started for {ls_id} {repo_path}")
         yield ls
     finally:
@@ -505,8 +504,7 @@ TYPESCRIPT_LANGUAGE_BACKENDS = [LanguageServerId.TYPESCRIPT, LanguageServerId.TY
 @contextmanager
 def agent_for_project_context(ls_id: LanguageServerId, repo_root_override: str | None = None) -> Iterator[SerenaAgent]:
     project_root = str(get_repo_path(ls_id)) if repo_root_override is None else repo_root_override
-    serena_config = create_default_serena_config()
-    agent = SerenaAgent(project=project_root, serena_config=serena_config)
+    agent = SerenaAgent(project=project_root, serena_config=create_default_serena_config())
 
     # wait for agent to be ready
     agent.execute_task(lambda: None)
@@ -514,9 +512,16 @@ def agent_for_project_context(ls_id: LanguageServerId, repo_root_override: str |
     try:
         yield agent
     finally:
-        agent.on_shutdown()
-        # the agent was given its configuration, so its registry ends here, with the context that made it
-        serena_config.projects.close()
+        shut_down_agent(agent)
+
+
+def shut_down_agent(agent: SerenaAgent, timeout: float = 2.0) -> None:
+    """
+    Shuts the agent down, then closes the registry of its configuration: an agent given its configuration leaves the
+    registry to whoever made the configuration.
+    """
+    agent.on_shutdown(timeout=timeout)
+    agent.serena_config.projects.close()
 
 
 is_macos = platform.system() == "Darwin"

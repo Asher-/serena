@@ -1,6 +1,6 @@
 import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,13 +31,40 @@ def project_server() -> ProjectServer:
 
 
 @pytest.fixture
-def authenticated_server(project_server: ProjectServer, monkeypatch: pytest.MonkeyPatch) -> ProjectServer:
-    # expose the real HTTP routes with a query handler that needs no language servers
+def routed_server(project_server: ProjectServer) -> ProjectServer:
+    # expose the real HTTP routes, which authenticate with the configured secret
     project_server._agent.serena_config.auth_secret = "test-shared-secret"
     project_server._app = Flask(__name__)
-    monkeypatch.setattr(project_server, "_query_project", lambda req: req.project_name)
     project_server._setup_routes()
     return project_server
+
+
+@pytest.fixture
+def authenticated_server(routed_server: ProjectServer, monkeypatch: pytest.MonkeyPatch) -> ProjectServer:
+    # the real HTTP routes with a query handler that needs no language servers
+    monkeypatch.setattr(routed_server, "_query_project", lambda req: req.project_name)
+    return routed_server
+
+
+@contextmanager
+def _serving(app: Flask) -> Iterator[int]:
+    """:return: the port of a local HTTP server, an ephemeral one, serving ``app`` until the context ends"""
+    http_server = make_server("127.0.0.1", 0, app)
+    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield http_server.server_port
+    finally:
+        http_server.shutdown()
+        thread.join(timeout=5)
+        http_server.server_close()
+
+
+def _client(auth_secret: str, port: int) -> ProjectServerClient:
+    """:return: a client of the project server at ``port``, authenticating with ``auth_secret``"""
+    serena_config = SerenaConfig()
+    serena_config.auth_secret = auth_secret
+    return ProjectServerClient(serena_config, port=port)
 
 
 @pytest.mark.parametrize("authorization", [None, "Bearer wrong-secret", "test-shared-secret", "Bearer café"])
@@ -53,15 +80,10 @@ def test_project_server_rejects_invalid_credentials(authenticated_server: Projec
 @pytest.mark.parametrize("use_wrong_password", [True, False])
 def test_project_server_client_authenticates_requests(authenticated_server: ProjectServer, use_wrong_password: bool) -> None:
     # run the authenticated endpoints on an ephemeral local port
-    http_server = make_server("127.0.0.1", 0, authenticated_server._app)
-    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with _serving(authenticated_server._app) as port:
 
         def check_client():
-            serena_config = SerenaConfig()
-            serena_config.auth_secret = "wrong-secret" if use_wrong_password else authenticated_server.get_auth_secret()
-            client = ProjectServerClient(serena_config, port=http_server.server_port)
+            client = _client("wrong-secret" if use_wrong_password else authenticated_server.get_auth_secret(), port)
             assert client.query_project("other", "find_symbol", "{}") == "other"
 
         # construction authenticates the heartbeat, raising a Connection error if using the wrong password
@@ -70,11 +92,6 @@ def test_project_server_client_authenticates_requests(authenticated_server: Proj
                 check_client()
         else:
             check_client()
-
-    finally:
-        http_server.shutdown()
-        thread.join(timeout=5)
-        http_server.server_close()
 
 
 def test_cached_project_lookup_is_not_blocked_by_unrelated_cold_load(project_server: ProjectServer) -> None:
@@ -96,10 +113,7 @@ def test_cached_project_lookup_is_not_blocked_by_unrelated_cold_load(project_ser
     cold_registration.get_project_instance.return_value = cold_project
     cold_project.create_language_server_manager.side_effect = block_cold_load
     serena_config = cast(Any, project_server._agent.serena_config)
-    serena_config.get_registered_project.side_effect = {
-        "cached": cached_registration,
-        "cold": cold_registration,
-    }.get
+    serena_config.get_registered_project.side_effect = {"cached": cached_registration, "cold": cold_registration}.get
     assert project_server._get_project("cached") is cached_project
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -214,13 +228,17 @@ class _ActiveProjectProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
         return self.project.project_name
 
 
-def test_a_query_made_while_another_is_held_and_the_held_one_each_run_in_their_own_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # a real agent and two real projects; only the load of a project and the lookup of the tool are the test's own
-    agent = agent_shut_down_with_test(
+@pytest.fixture
+def real_agent() -> SerenaAgent:
+    """:return: a real agent holding no project, shut down with the test"""
+    return agent_shut_down_with_test(
         SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
     )
+
+
+@pytest.fixture
+def projects(real_agent: SerenaAgent, tmp_path: Path) -> dict[str, Project]:
+    """:return: two real projects of the real agent's configuration, first and second, by name, registered with the test"""
     projects: dict[str, Project] = {}
     for name in ("first", "second"):
         root = tmp_path / name
@@ -229,31 +247,42 @@ def test_a_query_made_while_another_is_held_and_the_held_one_each_run_in_their_o
             project_name=name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
         )
         projects[name] = registered_with_test(
-            Project(project_root=str(root), project_config=project_config, serena_config=agent.serena_config)
+            Project(project_root=str(root), project_config=project_config, serena_config=real_agent.serena_config)
         )
+    return projects
+
+
+@pytest.fixture
+def probed(
+    project_server: ProjectServer, real_agent: SerenaAgent, projects: dict[str, Project], monkeypatch: pytest.MonkeyPatch
+) -> tuple[Callable[[str, str], str], _Gate, dict[str, threading.Event]]:
+    """
+    :return: a query of the probe tool, by project name and tool parameters, of a server of the real agent that loads the
+        projects; the gate the probe holds on; and per project an event set once a query looks the tool up in its context
+    """
     gate = _Gate()
-    tool = _activated(_ActiveProjectProbeTool(agent, gate), monkeypatch)
+    tool = _activated(_ActiveProjectProbeTool(real_agent, gate), monkeypatch)
     in_context: dict[str, threading.Event] = {name: threading.Event() for name in projects}
-
-    class _Server(ProjectServer):
-        def __init__(self) -> None:
-            self._agent = agent
-
-        def _get_project(self, project_root_or_name: str) -> Project:
-            return projects[project_root_or_name]
-
-    server = _Server()
+    project_server._agent = real_agent
+    monkeypatch.setattr(project_server, "_get_project", projects.__getitem__)
 
     def get_tool_by_name(_: str) -> Tool:
         # looked up within the request's project context, right before the call is issued
-        in_context[agent.get_active_project_or_raise().project_name].set()
+        in_context[real_agent.get_active_project_or_raise().project_name].set()
         return tool
 
-    monkeypatch.setattr(agent, "get_tool_by_name", get_tool_by_name)
-
     def query(name: str, params_json: str) -> str:
-        return server._query_project(QueryProjectRequest(project_name=name, tool_name="probe", tool_params_json=params_json))
+        return project_server._query_project(QueryProjectRequest(project_name=name, tool_name="probe", tool_params_json=params_json))
 
+    monkeypatch.setattr(real_agent, "get_tool_by_name", get_tool_by_name)
+    return query, gate, in_context
+
+
+def test_a_query_made_while_another_is_held_and_the_held_one_each_run_in_their_own_project(
+    probed: tuple[Callable[[str, str], str], _Gate, dict[str, threading.Event]],
+) -> None:
+    # a real agent and two real projects; only the load of a project and the lookup of the tool are the test's own
+    query, gate, in_context = probed
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(query, "first", '{"hold": true}')
         try:
@@ -305,13 +334,11 @@ def test_a_lookup_of_a_project_not_registered_is_refused(project_server: Project
         project_server._get_project("unknown")
 
 
-def test_a_query_sent_by_the_client_runs_its_tool_in_the_project_the_server_loads_for_it(project_server: ProjectServer) -> None:
+def test_a_query_sent_by_the_client_runs_its_tool_in_the_project_the_server_loads_for_it(routed_server: ProjectServer) -> None:
     # the real client, HTTP routes, query handling and project lookup; only the agent's tools and the project load are doubles
-    project = MagicMock()
     registration = MagicMock(project_root=Path("/project"))
-    registration.get_project_instance.return_value = project
-    agent = cast(Any, project_server._agent)
-    agent.serena_config.auth_secret = "test-shared-secret"
+    project = registration.get_project_instance.return_value
+    agent = cast(Any, routed_server._agent)
     agent.serena_config.get_registered_project.side_effect = {"project": registration}.get
     active: list[Any] = []
 
@@ -320,26 +347,13 @@ def test_a_query_sent_by_the_client_runs_its_tool_in_the_project_the_server_load
         active.append(active_project)
         yield
 
-    tool = MagicMock()
+    tool = agent.get_tool_by_name.return_value
     tool.is_readonly.return_value = True
     tool.apply_ex.side_effect = lambda **params: f"applied {params['name']}"
     agent.active_project_context.side_effect = active_project_context
-    agent.get_tool_by_name.return_value = tool
-    project_server._app = Flask(__name__)
-    project_server._setup_routes()
-    http_server = make_server("127.0.0.1", 0, project_server._app)
-    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        serena_config = SerenaConfig()
-        serena_config.auth_secret = "test-shared-secret"
-        client = ProjectServerClient(serena_config, port=http_server.server_port)
-
+    with _serving(routed_server._app) as port:
+        client = _client("test-shared-secret", port)
         answers = [client.query_project("project", "find_symbol", '{"name": "Foo"}') for _ in range(2)]
-    finally:
-        http_server.shutdown()
-        thread.join(timeout=5)
-        http_server.server_close()
 
     assert answers == ["applied Foo", "applied Foo"]
     assert active == [project, project]

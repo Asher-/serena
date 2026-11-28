@@ -166,14 +166,7 @@ class _QueuedRuns:
         if self._owner.is_owner_thread():
             return work()
         result: Future[T] = Future()
-
-        def item() -> None:
-            try:
-                result.set_result(work())
-            except BaseException as e:
-                result.set_exception(e)
-
-        self._owner.post(item, on_ended=result.set_exception)
+        self._owner.post(lambda: _settle(result, work), on_ended=result.set_exception)
         queued = self._queued.get(threading.current_thread().name)
         if queued is not None:
             queued.set()
@@ -186,19 +179,62 @@ class _QueuedRuns:
         return getattr(self._owner, name)
 
 
-def _run_concurrently(actions: list[Callable[[], None]]) -> None:
-    """Runs each action on a thread of its own, all released together, and re-raises the first failure."""
+def _settle(future: Future[T], work: Callable[[], T]) -> None:
+    """Settles ``future`` with what ``work`` returns or raises."""
+    try:
+        future.set_result(work())
+    except BaseException as e:
+        future.set_exception(e)
+
+
+class _QueuedOrder:
+    """
+    Actions queuing their work on a session's owners in an order of a test's choosing: each runs on a thread named after
+    it, starting only once the one before it has queued its work, while the owner of the first key is held behind a gate.
+    """
+
+    def __init__(self, agent: SerenaAgent, keys: list[str | None], names: list[str]) -> None:
+        self.queued = {name: threading.Event() for name in names}
+        self.outcomes: dict[str, Future[Any]] = {name: Future() for name in names}
+        """what each action returned or raised, settled as it returns"""
+        # the owners of every key the actions run on report each piece of work queued on them
+        for key in dict.fromkeys(keys):
+            agent._session_owners[key] = _QueuedRuns(agent._session_owner(key), self.queued)  # type: ignore[assignment]
+        self._held = agent._session_owner(keys[0])
+
+    def run(self, **actions: Callable[[], object]) -> None:
+        """Starts the actions in the order given, then lets the held owner run what they queued; each must end."""
+        gate = threading.Event()
+        self._held.post(lambda: gate.wait(_GATE_TIMEOUT))
+        threads = [threading.Thread(name=name, target=self._run, args=(name, action)) for name, action in actions.items()]
+        for thread in threads:
+            thread.start()
+            assert self.queued[thread.name].wait(_GATE_TIMEOUT)
+        gate.set()
+        for thread in threads:
+            thread.join(_GATE_TIMEOUT)
+            assert not thread.is_alive()
+
+    def _run(self, name: str, action: Callable[[], object]) -> None:
+        _settle(self.outcomes[name], action)
+        # an action that posts its work rather than waiting for it has queued that work once it returns
+        self.queued[name].set()
+
+
+def _run_concurrently(actions: list[Callable[[], object]]) -> list[Any]:
+    """Runs each action on a thread of its own, all released together, re-raises the first failure, else returns results."""
     barrier = threading.Barrier(len(actions))
     failures: list[BaseException] = []
+    results: list[Any] = [None] * len(actions)
 
-    def run(action: Callable[[], None]) -> None:
+    def run(index: int, action: Callable[[], object]) -> None:
         try:
             barrier.wait(_GATE_TIMEOUT)
-            action()
+            results[index] = action()
         except BaseException as failure:
             failures.append(failure)
 
-    threads = [threading.Thread(target=run, args=(action,)) for action in actions]
+    threads = [threading.Thread(target=run, args=(index, action)) for index, action in enumerate(actions)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -206,6 +242,35 @@ def _run_concurrently(actions: list[Callable[[], None]]) -> None:
         assert not thread.is_alive(), "a concurrent action did not finish"
     if failures:
         raise failures[0]
+    return results
+
+
+_MOVERS = pytest.mark.parametrize("mover", [None, "session-moving"], ids=["moved_outside_any_session", "moved_by_another_session"])
+"""the session a move of a replaced project's holders onto its replacement is made from, or none"""
+
+
+def _pin_and_replace(
+    agent: SerenaAgent, work_dir: Path, mover: str | None, pin_first: bool
+) -> tuple[Project, MagicMock, Project, _CallHold]:
+    """
+    Activates a project for a session, then has a call of the session pin its project as the move of the project's
+    holders onto a replacement, made from the session ``mover``, starts; the pin queues its work on the session's owner
+    first if ``pin_first``, else the move does.
+
+    :return: the replaced project, its manager as it was before the move, its replacement and the call's hold
+    """
+    replaced = _project(agent, work_dir / "replaced")
+    replaced_manager = replaced.language_server_manager
+    assert isinstance(replaced_manager, MagicMock)
+    replacement = _project(agent, work_dir / "replacement")
+    _activate(agent, "session-calling", replaced)
+    order = _QueuedOrder(agent, ["session-calling", mover, None], ["pin", "move"])
+    actions: dict[str, Callable[[], object]] = {
+        "pin": lambda: agent._pin_session_project_for_call("session-calling"),
+        "move": lambda: _in_session(mover, lambda: agent._move_holders_onto_replacement(replaced, replacement)),  # type: ignore[arg-type]
+    }
+    order.run(**{name: actions[name] for name in (("pin", "move") if pin_first else ("move", "pin"))})
+    return replaced, replaced_manager, replacement, order.outcomes["pin"].result()
 
 
 class TestConcurrentSessionsHoldTheirProjects:
@@ -279,59 +344,32 @@ class TestConcurrentSessionsHoldTheirProjects:
         assert held_manager.stopped.wait(_GATE_TIMEOUT)
         held_manager.close.assert_called_once()
 
-    @pytest.mark.parametrize("mover", [None, "session-moving"], ids=["moved_outside_any_session", "moved_by_another_session"])
-    @pytest.mark.parametrize("pin_first", [True, False], ids=["pin_then_move", "move_then_pin"])
-    def test_a_call_starting_as_its_project_is_replaced_keeps_the_project_it_took_up_running_in_either_order(
-        self, agent: SerenaAgent, work_dir: Path, pin_first: bool, mover: str | None
+    @_MOVERS
+    def test_a_call_pinned_just_before_its_project_is_replaced_keeps_the_project_it_took_up_running_until_it_ends(
+        self, agent: SerenaAgent, work_dir: Path, mover: str | None
     ) -> None:
-        replaced = _project(agent, work_dir / "replaced")
-        replaced_manager = replaced.language_server_manager
-        assert isinstance(replaced_manager, MagicMock)
-        replacement = _project(agent, work_dir / "replacement")
-        _activate(agent, "session-calling", replaced)
+        replaced, replaced_manager, replacement, call_hold = _pin_and_replace(agent, work_dir, mover, pin_first=True)
 
-        # the owner thread held behind a gate while the call's pin and the replacement's move queue on it in the order
-        # under test, each thread starting only once the one before it has queued its work
-        queued = {"pin": threading.Event(), "move": threading.Event()}
-        # the owners of every key the pin and the move run on, started before they are wrapped
-        for session_key in {"session-calling", mover, None}:
-            agent._session_owner(session_key)
-        agent._session_owners = {key: _QueuedRuns(owner, queued) for key, owner in agent._session_owners.items()}  # type: ignore[misc]
-        gate = threading.Event()
-        agent._session_owner("session-calling").post(lambda: gate.wait(_GATE_TIMEOUT))
-        call_holds: list[_CallHold] = []
-        pin = threading.Thread(name="pin", target=lambda: call_holds.append(agent._pin_session_project_for_call("session-calling")))
-
-        def move_holders() -> None:
-            if mover is None:
-                agent._move_holders_onto_replacement(replaced, replacement)
-            else:
-                _in_session(mover, lambda: agent._move_holders_onto_replacement(replaced, replacement))
-
-        move = threading.Thread(name="move", target=move_holders)
-        for thread in (pin, move) if pin_first else (move, pin):
-            thread.start()
-            assert queued[thread.name].wait(_GATE_TIMEOUT)
-        gate.set()
-        for thread in (pin, move):
-            thread.join(_GATE_TIMEOUT)
-            assert not thread.is_alive()
-
-        # the session is on the replacement either way; the call holds the project its session held when it was pinned
+        # the call holds the project its session held when it was pinned, which runs for as long as the call holds it
         assert _in_session("session-calling", agent.get_active_project) is replacement
-        (call_hold,) = call_holds
-        if pin_first:
-            # the project the call took up runs for as long as the call holds it, and stops once the call ends
-            assert call_hold.project is replaced
-            await_release_decisions(agent, replaced)
-            replaced_manager.close.assert_not_called()
-            agent._unpin_project_for_call(call_hold)
-            assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
-        else:
-            # the call took up the replacement, so the replaced project stops while the call runs
-            assert call_hold.project is replacement
-            assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
-            agent._unpin_project_for_call(call_hold)
+        assert call_hold.project is replaced
+        await_release_decisions(agent, replaced)
+        replaced_manager.close.assert_not_called()
+        agent._unpin_project_for_call(call_hold)
+        assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
+        replaced_manager.close.assert_called_once()
+
+    @_MOVERS
+    def test_a_call_pinned_just_after_its_project_is_replaced_takes_up_the_replacement_while_the_replaced_one_stops(
+        self, agent: SerenaAgent, work_dir: Path, mover: str | None
+    ) -> None:
+        _, replaced_manager, replacement, call_hold = _pin_and_replace(agent, work_dir, mover, pin_first=False)
+
+        # the call took up the replacement, so the replaced project stops while the call runs
+        assert _in_session("session-calling", agent.get_active_project) is replacement
+        assert call_hold.project is replacement
+        assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
+        agent._unpin_project_for_call(call_hold)
         replaced_manager.close.assert_called_once()
 
     def test_a_session_that_activates_a_project_gets_it_as_its_active_project_at_once(self, agent: SerenaAgent, work_dir: Path) -> None:
@@ -481,36 +519,52 @@ class TestConcurrentSessionCloseRegistration:
             assert _in_session(f"session-{index}", agent.get_active_project) is project
 
 
+def _session_to_evict(agent: SerenaAgent, evict: str) -> str:
+    """
+    :param evict: the kind of eviction a test makes: ``forwarded``, ``claude``, ``pipe`` or ``close``
+    :return: the key of the session that kind of eviction ends, entered in a per-session map, which the forwarded and
+        Claude evictions search
+    """
+    key = {"forwarded": "forwarded-id", "claude": "session/claude-id", "pipe": "/a/project/root", "close": "session-closed"}[evict]
+    agent._active_modes_by_session[key] = []
+    return key
+
+
+def _evict(agent: SerenaAgent, evict: str, connection: _Session | None = None) -> None:
+    """Ends the session of :func:`_session_to_evict` by the eviction ``evict`` names; ``close`` closes ``connection``."""
+    {
+        "forwarded": lambda: agent.evict_forwarded_session("forwarded-id"),
+        "claude": lambda: agent.evict_claude_session("claude-id"),
+        "pipe": lambda: agent.evict_pipe_session("/a/project/root"),
+        "close": lambda: connection.close(),  # type: ignore[union-attr]
+    }[evict]()
+
+
 class TestConcurrentTaskExecutors:
     def test_the_tasks_a_session_issues_from_many_threads_at_once_run_one_after_another(self, agent: SerenaAgent) -> None:
-        session_keys = [f"session-{index}" for index in range(4)]
-        events_by_session: dict[str, list[str]] = {session_key: [] for session_key in session_keys}
-        first_started = {session_key: threading.Event() for session_key in session_keys}
+        events_by_session: dict[str, list[str]] = {f"session-{index}": [] for index in range(4)}
+        first_started = {session_key: threading.Event() for session_key in events_by_session}
         release = threading.Event()
-        issued: list[Any] = []
 
-        def issue(session_key: str) -> None:
-            def task() -> None:
-                events_by_session[session_key].append("start")
-                first_started[session_key].set()
-                assert release.wait(_GATE_TIMEOUT)
-                events_by_session[session_key].append("end")
-
-            issued.append(_in_session(session_key, lambda: agent.issue_task(task)))
+        def task(session_key: str) -> None:
+            events_by_session[session_key].append("start")
+            first_started[session_key].set()
+            assert release.wait(_GATE_TIMEOUT)
+            events_by_session[session_key].append("end")
 
         # every task is issued while the first of its session is held, so a task that did not wait for it would start
         try:
-            _run_concurrently([lambda session_key=session_key: issue(session_key) for session_key in session_keys for _ in range(4)])
-            for session_key in session_keys:
-                assert first_started[session_key].wait(_GATE_TIMEOUT)
-            assert events_by_session == {session_key: ["start"] for session_key in session_keys}
+            issued = _run_concurrently(
+                [lambda key=key: _in_session(key, lambda: agent.issue_task(lambda: task(key))) for key in [*events_by_session] * 4]
+            )
+            for started in first_started.values():
+                assert started.wait(_GATE_TIMEOUT)
+            assert events_by_session == {session_key: ["start"] for session_key in events_by_session}
         finally:
             release.set()
         for task_execution in issued:
             task_execution.result(timeout=_GATE_TIMEOUT)
-
-        for events in events_by_session.values():
-            assert events == ["start", "end"] * 4
+        assert list(events_by_session.values()) == [["start", "end"] * 4] * 4
 
     def test_the_tasks_of_concurrent_sessions_run_side_by_side(self, agent: SerenaAgent) -> None:
         first_started = threading.Event()
@@ -531,58 +585,22 @@ class TestConcurrentTaskExecutors:
     def test_a_task_issued_between_the_steps_of_its_sessions_eviction_leaves_no_executor(
         self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, evict: str
     ) -> None:
-        key = {"forwarded": "forwarded-id", "claude": "session/claude-id", "pipe": "/a/project/root", "close": "session-closed"}[evict]
-        # the key enters a per-session map, which the forwarded and Claude evictions search
-        agent._active_modes_by_session[key] = []
+        key = _session_to_evict(agent, evict)
         connection = _Session()
         agent._register_session_close(connection, key)  # type: ignore[arg-type]
-        queued = {"evict": threading.Event(), "issue": threading.Event()}
-        owner = agent._session_owner(key)
-        agent._session_owners[key] = _QueuedRuns(owner, queued)  # type: ignore[assignment]
-        evicted = threading.Event()
-        failures: list[BaseException] = []
-
-        def close_connection() -> None:
-            connection.close()
-            queued["evict"].set()
-
-        eviction = {
-            "forwarded": lambda: agent.evict_forwarded_session("forwarded-id"),
-            "claude": lambda: agent.evict_claude_session("claude-id"),
-            "pipe": lambda: agent.evict_pipe_session(key),
-            "close": close_connection,
-        }[evict]
-
-        def run_eviction() -> None:
-            eviction()
-            evicted.set()
-
-        def issue() -> None:
-            try:
-                _in_session(key, lambda: agent.issue_task(lambda: None))
-            except SerialExecutor.Ended as e:
-                failures.append(e)
+        order = _QueuedOrder(agent, [key], ["evict", "issue"])
 
         def executor_made_once_the_eviction_returned(name: str) -> TaskExecutor:
-            assert evicted.wait(_GATE_TIMEOUT)
+            order.outcomes["evict"].result(_GATE_TIMEOUT)
             return TaskExecutor(name)
 
         monkeypatch.setattr("serena.agent.TaskExecutor", executor_made_once_the_eviction_returned)
 
         # the task's executor is asked for after the eviction's first work on the owner and before any work after it
-        gate = threading.Event()
-        owner.post(lambda: gate.wait(_GATE_TIMEOUT))
-        threads = [threading.Thread(name="evict", target=run_eviction), threading.Thread(name="issue", target=issue)]
-        for thread in threads:
-            thread.start()
-            assert queued[thread.name].wait(_GATE_TIMEOUT)
-        gate.set()
-        for thread in threads:
-            thread.join(_GATE_TIMEOUT)
+        order.run(evict=lambda: _evict(agent, evict, connection), issue=lambda: _in_session(key, lambda: agent.issue_task(lambda: None)))
 
-        assert not any(thread.is_alive() for thread in threads)
         assert key not in agent._task_executors_by_session
-        assert len(failures) == 1
+        assert isinstance(order.outcomes["issue"].exception(), SerialExecutor.Ended)
 
     def test_the_last_executed_task_is_found_across_the_executors_of_concurrent_sessions(self, agent: SerenaAgent) -> None:
         def issue(session_key: str) -> None:
@@ -618,16 +636,10 @@ class TestSessionOwners:
 
     @pytest.mark.parametrize("evict", ["forwarded", "claude", "pipe"])
     def test_a_sessions_owner_ends_at_its_eviction_and_a_later_use_starts_a_new_one(self, agent: SerenaAgent, evict: str) -> None:
-        key = {"forwarded": "forwarded-id", "claude": "session/claude-id", "pipe": "/a/project/root"}[evict]
-        # the key enters a per-session map, which the forwarded and Claude evictions search
-        agent._active_modes_by_session[key] = []
+        key = _session_to_evict(agent, evict)
         ended = _owner_thread(agent, key)
 
-        {
-            "forwarded": lambda: agent.evict_forwarded_session("forwarded-id"),
-            "claude": lambda: agent.evict_claude_session("claude-id"),
-            "pipe": lambda: agent.evict_pipe_session(key),
-        }[evict]()
+        _evict(agent, evict)
 
         ended.join(_GATE_TIMEOUT)
         assert not ended.is_alive()

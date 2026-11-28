@@ -1,7 +1,8 @@
 """
 The finalizer of a :class:`SerenaAgent`, run as the garbage collector runs it, on whichever thread it interrupts: on a
 thread that holds a logging handler's lock, it returns, since it takes no lock on that thread; on an agent whose
-construction did not finish, and at interpreter shutdown, when no thread can start, it returns without raising.
+construction did not finish, and at interpreter shutdown, when no thread can start, it returns without raising; on an
+agent already shut down, it starts no second teardown.
 """
 
 import logging
@@ -65,3 +66,17 @@ def test_an_agent_finalized_when_no_thread_can_start_returns_without_raising(mon
     monkeypatch.setattr(threading.Thread, "start", refuse)
 
     agent.__del__()
+
+
+def test_an_agent_already_shut_down_is_finalized_without_a_second_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = SerenaConfig(gui_log_window=False, web_dashboard=False)
+    agent = SerenaAgent(serena_config=config)
+    agent.on_shutdown(timeout=0.1)
+    config.projects.close()
+    started: list[str] = []
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: started.append(thread.name))
+
+    # a second teardown would start the owners of the sessions it ends anew, outliving the shutdown that ended them
+    agent.__del__()
+
+    assert started == []

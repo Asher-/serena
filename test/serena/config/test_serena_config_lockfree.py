@@ -23,7 +23,7 @@ from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from serena.util.yaml import load_yaml
 from solidlsp.ls_config import LanguageServerId
-from test.serena.ends import config_closed_with_test
+from test.serena.ends import agent_shut_down_with_test, config_closed_with_test
 from test.serena.test_project_instance_reload import _ManagerFactory, _Sessions
 
 _LOOKUPS = 100
@@ -244,27 +244,22 @@ def test_activations_of_one_new_path_made_at_the_same_time_both_succeed_with_one
     work_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(_ManagerFactory().build))
-    # the agent's version, which is read from git by several subprocesses
-    monkeypatch.setattr(serena.agent, "serena_version", lambda: "test")
-    agent = SerenaAgent(
-        serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    monkeypatch.setattr(serena.agent, "serena_version", lambda: "test")  # else read from git by several subprocesses
+    agent = agent_shut_down_with_test(
+        SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
     )
     agent.record_tool_usage = lambda *args, **kwargs: None  # type: ignore[method-assign]
     root = _new_project_root(work_dir / "fresh")
     sessions = _Sessions(agent)
 
-    def activate(session: str) -> Callable[[], Project | None]:
-        def activate_and_report() -> Project | None:
-            _PIPE_SESSION_ID_VAR.set(None)
-            sessions.activate(session, root)
-            return sessions.held(session)
+    def activate(session: str) -> Project | None:
+        _PIPE_SESSION_ID_VAR.set(None)
+        sessions.activate(session, root)
+        return sessions.held(session)
 
-        return lambda: contextvars.copy_context().run(activate_and_report)
-
-    try:
-        held, errors = _run_at_once([activate("cc-session-1"), activate("cc-session-2")])
-    finally:
-        agent.on_shutdown(timeout=0.1)
+    held, errors = _run_at_once(
+        [lambda session=session: contextvars.copy_context().run(activate, session) for session in ("cc-session-1", "cc-session-2")]
+    )
 
     assert errors == []
     assert len(held) == 2 and held[0] is not None and held[0] is held[1]

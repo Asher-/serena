@@ -12,7 +12,7 @@ from serena.agent import SerenaAgent
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
-from test.conftest import get_repo_path, language_tests_enabled
+from test.conftest import get_repo_path, language_tests_enabled, shut_down_agent
 from test.serena.ends import run_test_ends
 
 
@@ -89,9 +89,7 @@ def python_serena_agent() -> Iterator[SerenaAgent]:
     agent = SerenaAgent(project="test_repo_python", serena_config=config)
     agent.execute_task(lambda: None)
     yield agent
-    agent.on_shutdown(timeout=5)
-    # the fixture made the configuration, so its registry, which the agent leaves to whoever made it, closes with it
-    config.projects.close()
+    shut_down_agent(agent, timeout=5)
 
 
 @pytest.fixture

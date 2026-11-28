@@ -169,6 +169,37 @@ def _reset_pipe_var() -> contextvars.Token[str | None]:
     return _PIPE_SESSION_ID_VAR.set(None)
 
 
+def _activate_as_session(agent: SerenaAgent, session_key: str, project: Any, record_explicit: bool = True) -> None:
+    """Run a session-bound activation with ContextVar writes (_SESSION_KEY_VAR /
+    _ACTIVE_PROJECT_VAR) confined to an ephemeral context, so they do not bleed
+    into other tests; the agent-dict writes tests assert on persist on the agent.
+    """
+
+    def _inner() -> None:
+        _SESSION_KEY_VAR.set(session_key)
+        # the double has an owner that runs the changes to its holders
+        project.holders_owner = SerialExecutor("test-holders")
+        end_with_test(project.holders_owner.retire)
+        project.holds = ProjectHolds()
+        agent._activate_project(
+            project,
+            update_active_modes=False,
+            update_active_tools=False,
+            record_explicit=record_explicit,
+        )
+
+    contextvars.copy_context().run(_inner)
+
+
+def _double_project(root: str, name: str) -> MagicMock:
+    """:return: a project double over ``root`` named ``name``, with no language backend"""
+    project = MagicMock(name=name)
+    project.project_root = root
+    project.project_name = name
+    project.project_config.language_backend = None
+    return project
+
+
 # --- tier 2: X-Forwarded-Mcp-Session-Id header present -------------------
 
 
@@ -645,31 +676,7 @@ class TestActiveProjectSelfHeal:
         store_path = str(tmp_path / "session_project_roots.json")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
 
-        def activate(session_key: str, project: Any, record_explicit: bool) -> None:
-            def _inner() -> None:
-                _SESSION_KEY_VAR.set(session_key)
-                # the double has an owner that runs the changes to its holders
-                project.holders_owner = SerialExecutor("test-holders")
-                end_with_test(project.holders_owner.retire)
-                project.holds = ProjectHolds()
-                agent._activate_project(
-                    project,
-                    update_active_modes=False,
-                    update_active_tools=False,
-                    record_explicit=record_explicit,
-                )
-
-            # isolate ContextVar writes (_SESSION_KEY_VAR / _ACTIVE_PROJECT_VAR) to an
-            # ephemeral context so they do not bleed into other tests; the agent-dict
-            # writes we assert on persist on the shared agent.
-            contextvars.copy_context().run(_inner)
-
-        recorded_project = MagicMock(name="recorded")
-        recorded_project.project_root = "/tmp/serena-recorded-root"
-        recorded_project.project_name = "recorded"
-        recorded_project.project_config.language_backend = None
-
-        activate("cc-session-record", recorded_project, record_explicit=True)
+        _activate_as_session(agent, "cc-session-record", _double_project("/tmp/serena-recorded-root", "recorded"), record_explicit=True)
         assert agent._explicit_project_roots_by_session.get("cc-session-record") == "/tmp/serena-recorded-root", (
             "a session-bound activation must record its explicit root for later self-heal"
         )
@@ -678,12 +685,7 @@ class TestActiveProjectSelfHeal:
             "the same activation must reach the durable store, read back through a fresh instance"
         )
 
-        heal_project = MagicMock(name="heal")
-        heal_project.project_root = "/tmp/serena-heal-root"
-        heal_project.project_name = "heal"
-        heal_project.project_config.language_backend = None
-
-        activate("cc-session-norecord", heal_project, record_explicit=False)
+        _activate_as_session(agent, "cc-session-norecord", _double_project("/tmp/serena-heal-root", "heal"), record_explicit=False)
         assert "cc-session-norecord" not in agent._explicit_project_roots_by_session, (
             "record_explicit=False (the self-heal restore) must NOT record"
         )
@@ -711,35 +713,6 @@ class TestExplicitRootSurvivesDaemonRestart:
     def _fresh_agent() -> SerenaAgent:
         return SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False))
 
-    @staticmethod
-    def _activate_as_session(agent: SerenaAgent, session_key: str, project: Any, record_explicit: bool = True) -> None:
-        """Run a session-bound activation with ContextVar writes confined to an
-        ephemeral context, mirroring TestActiveProjectSelfHeal's helper.
-        """
-
-        def _inner() -> None:
-            _SESSION_KEY_VAR.set(session_key)
-            # the double has an owner that runs the changes to its holders
-            project.holders_owner = SerialExecutor("test-holders")
-            end_with_test(project.holders_owner.retire)
-            project.holds = ProjectHolds()
-            agent._activate_project(
-                project,
-                update_active_modes=False,
-                update_active_tools=False,
-                record_explicit=record_explicit,
-            )
-
-        contextvars.copy_context().run(_inner)
-
-    @staticmethod
-    def _project(root: str, name: str) -> MagicMock:
-        project = MagicMock(name=name)
-        project.project_root = root
-        project.project_name = name
-        project.project_config.language_backend = None
-        return project
-
     def test_restarted_daemon_restores_the_explicit_root_not_the_forwarded_one(
         self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -755,7 +728,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         # --- before the restart -------------------------------------------
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         monkeypatch.setattr(agent, "issue_task", lambda *a, **kw: None)
-        self._activate_as_session(agent, cc_session_id, self._project(explicit_root, "W"))
+        _activate_as_session(agent, cc_session_id, _double_project(explicit_root, "W"))
         ExplicitProjectRootStore.flush()
 
         assert ExplicitProjectRootStore(store_path).get(cc_session_id) == explicit_root, (
@@ -854,10 +827,10 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         monkeypatch.setattr(agent, "issue_task", lambda *a, **kw: None)
 
-        self._activate_as_session(
+        _activate_as_session(
             agent,
             "cc-session-norecord",
-            self._project("/tmp/serena-heal-root", "heal"),
+            _double_project("/tmp/serena-heal-root", "heal"),
             record_explicit=False,
         )
 
@@ -890,13 +863,8 @@ class TestSessionKeyOverStreamableHttp:
             assert response.status_code == 200, response.text
             headers = {**self._HEADERS, "Mcp-Session-Id": response.headers["mcp-session-id"], "X-Forwarded-Mcp-Session-Id": "cc-forwarded"}
             client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=headers)
-            call = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": tool.get_name(), "arguments": {SESSION_ID_ARGUMENT: "claude-session"}},
-            }
-            response = client.post("/mcp", json=call, headers=headers)
+            call = {"name": tool.get_name(), "arguments": {SESSION_ID_ARGUMENT: "claude-session"}}
+            response = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}, headers=headers)
             assert response.status_code == 200, response.text
 
         assert tool.observed_session_keys == ["session/claude-session"]

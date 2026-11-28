@@ -70,7 +70,10 @@ class _ProgressPeer:
 def client() -> Iterator[TCPLanguageServer]:
     peer = _ProgressPeer()
     client = TCPLanguageServer(
-        TCPConnectionInfo(port=peer.port, connection_timeout=_BOUND), LanguageServerId.PYTHON, lambda _line: logging.INFO, request_timeout=_BOUND
+        TCPConnectionInfo(port=peer.port, connection_timeout=_BOUND),
+        LanguageServerId.PYTHON,
+        lambda _line: logging.INFO,
+        request_timeout=_BOUND,
     )
     try:
         yield client
@@ -125,15 +128,9 @@ def test_typescript_readiness_follows_the_progress_the_client_dispatches(client:
     server._indexing_began.set()
     server._crash_message = None
     server._custom_settings = SolidLSPSettings.CustomLSSettings(None)
+    on_progress = {"begin": server._on_progress_begin, "end": server._on_progress_end}
 
-    def progress_handler(params: dict) -> None:
-        token = params["token"]
-        if params["value"]["kind"] == "begin":
-            server._on_progress_begin(token)
-        else:
-            server._on_progress_end(token)
-
-    client.on_notification("$/progress", progress_handler)
+    client.on_notification("$/progress", lambda params: on_progress[params["value"]["kind"]](params["token"]))
     client.start()
     server.expect_indexing()
 

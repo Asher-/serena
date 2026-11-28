@@ -35,6 +35,15 @@ _GATE_TIMEOUT = 5.0
 _CALLERS = 8
 """the number of callers that act on one language server at the same time"""
 
+_CHANGES = sorted([("kept.py", FileChangeType.Changed), ("gone.py", FileChangeType.Deleted), ("new.py", FileChangeType.Created)])
+"""the changes notified, by file name, once kept.py is edited, gone.py deleted and new.py created"""
+
+
+def _notified(server: MagicMock) -> list[tuple[str, FileChangeType]]:
+    """:return: the names of the files, and their changes, the server was last notified of, in order of name"""
+    (params,), _ = server.server.notify.did_change_watched_files.call_args
+    return sorted((change["uri"].rsplit("/", 1)[-1], change["type"]) for change in params["changes"])
+
 
 class _RecordingLanguageServerFactory(LanguageServerFactory):
     """
@@ -119,8 +128,11 @@ def _run_concurrently(target: Callable[[], object], count: int) -> None:
 class TestConcurrentRestartsOfOneLanguage:
     """verifies that concurrent restarts of one language serialise and leave exactly one server running."""
 
-    def test_concurrent_restarts_never_overlap_and_stop_every_server_but_the_held_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # a manager holding a running Python server
+    @pytest.fixture
+    def restarted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[_RecordingLanguageServerFactory, LanguageServerManager, list[SolidLanguageServer]]:
+        """:return: the factory of a manager holding a running Python server, the manager, and the servers its restarts returned"""
         factory = _RecordingLanguageServerFactory()
         manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
         factory.start_trace.clear()
@@ -137,10 +149,21 @@ class TestConcurrentRestartsOfOneLanguage:
                 assert factory.start_trace in ([], ["enter"])
             finally:
                 factory.start_gate.set()
+        return factory, manager, results
 
-        # every caller received a server, no two starts overlapped, and every created server but the held one was stopped
+    def test_concurrent_restarts_each_return_a_server_and_never_overlap(
+        self, restarted: tuple[_RecordingLanguageServerFactory, LanguageServerManager, list[SolidLanguageServer]]
+    ) -> None:
+        factory, _, results = restarted
+
         assert len(results) == _CALLERS
         assert factory.start_trace == ["enter", "leave"] * _CALLERS
+
+    def test_concurrent_restarts_stop_every_server_but_the_held_one(
+        self, restarted: tuple[_RecordingLanguageServerFactory, LanguageServerManager, list[SolidLanguageServer]]
+    ) -> None:
+        factory, manager, results = restarted
+
         held = list(manager.iter_language_servers())
         assert len(held) == 1 and held[0] in results
         for server in factory.created:
@@ -221,11 +244,7 @@ class TestConcurrentFreshnessChecks:
         # the three changes were counted and notified exactly once in all
         assert sorted(counts) == [0] * (_CALLERS - 1) + [3]
         server.server.notify.did_change_watched_files.assert_called_once()
-        (params,), _ = server.server.notify.did_change_watched_files.call_args
-        notified = sorted((change["uri"].rsplit("/", 1)[-1], change["type"]) for change in params["changes"])
-        assert notified == sorted(
-            [("kept.py", FileChangeType.Changed), ("gone.py", FileChangeType.Deleted), ("new.py", FileChangeType.Created)]
-        )
+        assert _notified(server) == _CHANGES
 
 
 class TestFreshnessBaseline:
@@ -257,8 +276,9 @@ class TestFreshnessBaseline:
 class TestFreshnessCheckOverAProjectTree:
     """verifies that a manager's freshness check over a real project's tree notifies its server of each change on disk."""
 
-    def test_changes_on_disk_since_the_manager_was_made_are_notified_to_its_server(self, tmp_path: Path) -> None:
-        # a Python project over a tree of two files, whose manager holds one language server double
+    @pytest.fixture
+    def changed(self, tmp_path: Path) -> tuple[LanguageServerManager, MagicMock]:
+        """:return: a manager of a two-file Python tree and its server double, once kept.py is edited, gone.py deleted, new.py made"""
         (tmp_path / "kept.py").write_text("KEPT = 1\n", encoding="utf-8")
         (tmp_path / "gone.py").write_text("GONE = 1\n", encoding="utf-8")
         project_config = ProjectConfig(
@@ -273,24 +293,27 @@ class TestFreshnessCheckOverAProjectTree:
         server.server = MagicMock()
         server.is_ignored_path.return_value = False
         manager = manager_closed_with_test(LanguageServerManager({LanguageServerId.PYTHON: server}, project=project))
-
-        # one file is edited later, one is deleted and one is created
         kept = tmp_path / "kept.py"
         later = kept.stat().st_mtime + 10
         os.utime(kept, (later, later))
         (tmp_path / "gone.py").unlink()
         (tmp_path / "new.py").write_text("NEW = 1\n", encoding="utf-8")
+        return manager, server
+
+    def test_changes_on_disk_since_the_manager_was_made_are_notified_to_its_server(
+        self, changed: tuple[LanguageServerManager, MagicMock]
+    ) -> None:
+        manager, server = changed
 
         # the manager's check notifies the three changes and opens the created file
         assert manager.sync_file_system_changes() == 3
-        (params,), _ = server.server.notify.did_change_watched_files.call_args
-        notified = sorted((change["uri"].rsplit("/", 1)[-1], change["type"]) for change in params["changes"])
-        assert notified == sorted(
-            [("kept.py", FileChangeType.Changed), ("gone.py", FileChangeType.Deleted), ("new.py", FileChangeType.Created)]
-        )
+        assert _notified(server) == _CHANGES
         server.notify_files_created.assert_called_once_with(["new.py"])
 
-        # a second check finds nothing new
+    def test_a_check_after_the_changes_were_notified_finds_nothing_new(self, changed: tuple[LanguageServerManager, MagicMock]) -> None:
+        manager, _ = changed
+
+        assert manager.sync_file_system_changes() == 3
         assert manager.sync_file_system_changes() == 0
 
 

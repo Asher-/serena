@@ -9,6 +9,7 @@ the timeouts below only bound how long a broken implementation can hang a test.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -235,23 +236,45 @@ class TestSlotChangedDuringRestart:
     changes that mapping while the start is held, since slot changes made through the manager wait for the start to end.
     """
 
-    def test_restart_whose_slot_took_another_server_while_starting_keeps_that_server_and_stops_its_own(self) -> None:
-        # a manager over a mapping the test keeps, whose next server start is held
+    @pytest.fixture
+    def held(self) -> tuple[_GatedLanguageServerFactory, dict[LanguageServerId, SolidLanguageServer], LanguageServerManager]:
+        """:return: a factory whose next server start is held, a mapping the test keeps, and a manager over that mapping"""
         factory = _GatedLanguageServerFactory()
         servers = {LanguageServerId.PYTHON: factory.create_language_server(LanguageServerId.PYTHON)}
         manager = manager_closed_with_test(LanguageServerManager(servers, factory))
-        other = factory.create_language_server(LanguageServerId.PYTHON)
         factory.hold_starts()
-        results: list[SolidLanguageServer] = []
+        return factory, servers, manager
 
-        # a restart holds in its replacement's start; the slot is given another server meanwhile
-        restart = threading.Thread(target=lambda: results.append(manager.restart_language_server(LanguageServerId.PYTHON)), daemon=True)
+    @staticmethod
+    def _restart_changing(
+        factory: _GatedLanguageServerFactory, manager: LanguageServerManager, change: Callable[[], object]
+    ) -> list[object]:
+        """:return: what a restart of Python on a thread of its own, held in its start while ``change`` is made, returned or raised"""
+        outcomes: list[object] = []
+
+        def restart_python() -> None:
+            try:
+                outcomes.append(manager.restart_language_server(LanguageServerId.PYTHON))
+            except BaseException as e:
+                outcomes.append(e)
+
+        restart = threading.Thread(target=restart_python, daemon=True)
         restart.start()
         assert factory.start_entered.wait(timeout=_GATE_TIMEOUT)
-        servers[LanguageServerId.PYTHON] = other
+        change()
         factory.start_gate.set()
         restart.join(timeout=_GATE_TIMEOUT)
         assert not restart.is_alive()
+        return outcomes
+
+    def test_restart_whose_slot_took_another_server_while_starting_keeps_that_server_and_stops_its_own(
+        self, held: tuple[_GatedLanguageServerFactory, dict[LanguageServerId, SolidLanguageServer], LanguageServerManager]
+    ) -> None:
+        factory, servers, manager = held
+        other = factory.create_language_server(LanguageServerId.PYTHON)
+
+        # the slot is given another server while the restart's start is held
+        results = self._restart_changing(factory, manager, lambda: servers.update({LanguageServerId.PYTHON: other}))
 
         # the caller received the server the slot took, which the manager holds, and the started replacement was stopped
         started = factory.created[2]
@@ -259,31 +282,16 @@ class TestSlotChangedDuringRestart:
         assert list(manager.iter_language_servers()) == [other]
         started.stop.assert_called_once()
 
-    def test_restart_whose_slot_was_emptied_while_starting_raises_and_stops_its_own_server(self) -> None:
-        # a manager over a mapping the test keeps, whose next server start is held
-        factory = _GatedLanguageServerFactory()
-        servers = {LanguageServerId.PYTHON: factory.create_language_server(LanguageServerId.PYTHON)}
-        manager = manager_closed_with_test(LanguageServerManager(servers, factory))
-        factory.hold_starts()
-        errors: list[BaseException] = []
+    def test_restart_whose_slot_was_emptied_while_starting_raises_and_stops_its_own_server(
+        self, held: tuple[_GatedLanguageServerFactory, dict[LanguageServerId, SolidLanguageServer], LanguageServerManager]
+    ) -> None:
+        factory, servers, manager = held
 
-        def restart_python() -> None:
-            try:
-                manager.restart_language_server(LanguageServerId.PYTHON)
-            except BaseException as e:
-                errors.append(e)
-
-        # a restart holds in its replacement's start; the slot is emptied meanwhile
-        restart = threading.Thread(target=restart_python, daemon=True)
-        restart.start()
-        assert factory.start_entered.wait(timeout=_GATE_TIMEOUT)
-        del servers[LanguageServerId.PYTHON]
-        factory.start_gate.set()
-        restart.join(timeout=_GATE_TIMEOUT)
-        assert not restart.is_alive()
+        # the slot is emptied while the restart's start is held
+        outcomes = self._restart_changing(factory, manager, lambda: servers.pop(LanguageServerId.PYTHON))
 
         # the caller was told the language was removed, and the started replacement was stopped
-        (error,) = errors
+        (error,) = outcomes
         assert isinstance(error, LanguageUnavailableError) and "removed while starting" in str(error)
         assert manager.get_active_language_server_ids() == []
         factory.created[1].stop.assert_called_once()
@@ -291,7 +299,8 @@ class TestSlotChangedDuringRestart:
 
 class TestCloseEndsTheOwners:
     """verifies decision://serena/lock_removal/manager_close_ends_slot_owners: stop_all leaves the manager usable, and close
-    stops its servers and ends the owner of each slot's changes and of the file-change baseline."""
+    stops its servers and ends the owner of each slot's changes and of the file-change baseline.
+    """
 
     def test_an_idle_stop_leaves_the_manager_usable_and_its_next_use_replaces_the_stopped_server(self) -> None:
         factory = _GatedLanguageServerFactory()

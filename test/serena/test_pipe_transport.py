@@ -79,11 +79,7 @@ class TestPipeCLI:
         ):
             result = cli_runner.invoke(
                 TopLevelCommands.start_mcp_server,
-                [
-                    "--transport", "pipe",
-                    "--daemon-url", "unix:///tmp/test.sock",
-                    "--project", str(project_dir),
-                ],
+                ["--transport", "pipe", "--daemon-url", "unix:///tmp/test.sock", "--project", str(project_dir)],
             )
         assert result.exit_code == 0, result.output
         run_pipe.assert_called_once_with(
@@ -92,9 +88,7 @@ class TestPipeCLI:
         )
         factory.assert_not_called()
 
-    def test_pipe_transport_uses_default_daemon_url_when_unspecified(
-        self, cli_runner: CliRunner, tmp_path: Path
-    ) -> None:
+    def test_pipe_transport_uses_default_daemon_url_when_unspecified(self, cli_runner: CliRunner, tmp_path: Path) -> None:
         # omitting --daemon-url with --transport pipe must fall through to the design-plan default;
         # we still need to supply --project to satisfy the project-root-as-session-id contract
         project_dir = tmp_path / "test-project-default-url"
@@ -232,9 +226,7 @@ class TestPipeListener:
                 await listener.stop()
 
         returned_session_id, registered_session_ids = asyncio.run(scenario())
-        assert returned_session_id == asserted, (
-            f"daemon must echo the asserted session_id verbatim; got {returned_session_id!r}"
-        )
+        assert returned_session_id == asserted, f"daemon must echo the asserted session_id verbatim; got {returned_session_id!r}"
         assert asserted in registered_session_ids, (
             f"listener must key the connection on the asserted session_id; registered={registered_session_ids}"
         )
@@ -296,8 +288,7 @@ class TestPipeListener:
                         await writer.wait_closed()
                     returned = PipeHandshake.session_id_from_response(response)
                     assert returned == asserted, (
-                        f"daemon failed to echo asserted session_id for client {idx}: "
-                        f"asserted={asserted!r}, returned={returned!r}"
+                        f"daemon failed to echo asserted session_id for client {idx}: asserted={asserted!r}, returned={returned!r}"
                     )
                     return returned
 
@@ -371,8 +362,6 @@ class TestPipeClient:
         with pytest.raises(ValueError):
             run_pipe_client(daemon_url="http://example.com", project_root="/tmp/test-validate-url")
 
-    
-
 
 class TestPipeHandshakeIntegration:
     """End-to-end handshake against a real listener via the pipe-side helper."""
@@ -394,10 +383,7 @@ class TestPipeHandshakeIntegration:
                 await listener.stop()
 
         session_id = asyncio.run(scenario())
-        assert session_id == asserted, (
-            f"daemon must echo the asserted session_id verbatim; got {session_id!r}"
-        )
-
+        assert session_id == asserted, f"daemon must echo the asserted session_id verbatim; got {session_id!r}"
 
 
 class _EchoFrameHandler(FrameHandler):
@@ -473,9 +459,7 @@ class _RaisingCatalogProvider(CatalogProvider):
         raise RuntimeError("intentional catalog provider failure")
 
 
-async def _client_handshake(
-    socket_path: str, project_root: str | None = None
-) -> tuple[str, asyncio.StreamReader, asyncio.StreamWriter]:
+async def _client_handshake(socket_path: str, project_root: str | None = None) -> tuple[str, asyncio.StreamReader, asyncio.StreamWriter]:
     """Connect to ``socket_path`` and complete the handshake; return the open streams.
 
     :param socket_path: Filesystem path of the listener's Unix socket.
@@ -507,6 +491,8 @@ class TestPipeFrameForwarder:
     """Daemon-side T3 forwarder: PipeListener routes envelopes through a FrameHandler."""
 
     def test_listener_invokes_handler_with_session_id_and_frame(self, socket_path: str) -> None:
+        ping = {"jsonrpc": "2.0", "id": 7, "method": "ping", "params": {}}
+
         async def scenario() -> tuple[str, list[tuple[str, dict[str, Any]]], dict[str, Any]]:
             handler = _EchoFrameHandler()
             listener = PipeListener(frame_handler=handler)
@@ -515,10 +501,7 @@ class TestPipeFrameForwarder:
                 session_id, reader, writer = await _client_handshake(socket_path)
 
                 # send one forwarded JSON-RPC frame stamped with the daemon's session_id
-                request = PipeEnvelope(
-                    meta={"session_id": session_id},
-                    frame={"jsonrpc": "2.0", "id": 7, "method": "ping", "params": {}},
-                )
+                request = PipeEnvelope(meta={"session_id": session_id}, frame=ping)
                 writer.write(request.to_bytes())
                 await writer.drain()
 
@@ -531,8 +514,8 @@ class TestPipeFrameForwarder:
                 await listener.stop()
 
         session_id, calls, response_frame = asyncio.run(scenario())
-        assert calls == [(session_id, {"jsonrpc": "2.0", "id": 7, "method": "ping", "params": {}})]
-        assert response_frame == {"jsonrpc": "2.0", "id": 7, "result": {"echoed": {"jsonrpc": "2.0", "id": 7, "method": "ping", "params": {}}}}
+        assert calls == [(session_id, ping)]
+        assert response_frame == {"jsonrpc": "2.0", "id": 7, "result": {"echoed": ping}}
 
     def test_listener_stamps_response_with_connection_session_id(self, socket_path: str) -> None:
         async def scenario() -> tuple[str, dict[str, Any]]:
@@ -540,9 +523,7 @@ class TestPipeFrameForwarder:
             await listener.start(socket_path)
             try:
                 session_id, reader, writer = await _client_handshake(socket_path)
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame={"jsonrpc": "2.0", "id": 1, "method": "x"}).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame={"jsonrpc": "2.0", "id": 1, "method": "x"}).to_bytes())
                 await writer.drain()
                 response_line = await reader.readuntil(b"\n")
                 response = PipeEnvelope.from_bytes(response_line)
@@ -752,9 +733,7 @@ class TestPipeForwarderClient:
 
             # spawn the forwarder; we feed frames into stdin_writer and read
             # the resulting envelopes out of daemon_reader
-            forwarder = asyncio.create_task(
-                _run_forwarder(session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer)
-            )
+            forwarder = asyncio.create_task(_run_forwarder(session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer))
 
             try:
                 # write two JSON-RPC frames into stdin and read the resulting
@@ -795,9 +774,7 @@ class TestPipeForwarderClient:
             daemon_in_reader, daemon_in_writer = await _make_memory_stream_pair()
 
             session_id = "abcdef0123456789abcdef0123456789"
-            forwarder = asyncio.create_task(
-                _run_forwarder(session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer)
-            )
+            forwarder = asyncio.create_task(_run_forwarder(session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer))
             try:
                 # synthesize an envelope coming back from the daemon
                 response = PipeEnvelope(
@@ -830,9 +807,7 @@ class TestPipeForwarderClient:
             daemon_reader, daemon_writer = await _make_memory_stream_pair()
             daemon_in_reader, daemon_in_writer = await _make_memory_stream_pair()
 
-            forwarder = asyncio.create_task(
-                _run_forwarder("sid", stdin_reader, stdout_writer, daemon_in_reader, daemon_writer)
-            )
+            forwarder = asyncio.create_task(_run_forwarder("sid", stdin_reader, stdout_writer, daemon_in_reader, daemon_writer))
             try:
                 # close the upstream stdin -- the forwarder must observe EOF
                 # on its readuntil and unwind both pumps
@@ -857,9 +832,7 @@ class TestPipeForwarderClient:
             daemon_in_reader, daemon_in_writer = await _make_memory_stream_pair()
 
             session_id = "0000000011111111222222223333333"
-            forwarder = asyncio.create_task(
-                _run_forwarder(session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer)
-            )
+            forwarder = asyncio.create_task(_run_forwarder(session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer))
             try:
                 # one bad line followed by one good line; the bad line must be
                 # logged and dropped, the good line must pass through
@@ -905,9 +878,7 @@ class TestPipeForwarderEnd2End:
                 # does without binding to actual stdio
                 daemon_reader, daemon_writer = await asyncio.open_unix_connection(socket_path)
                 session_id = await _handshake_on(daemon_reader, daemon_writer, "/tmp/test-round-trips-frame")
-                forwarder = asyncio.create_task(
-                    _run_forwarder(session_id, stdin_reader, stdout_writer, daemon_reader, daemon_writer)
-                )
+                forwarder = asyncio.create_task(_run_forwarder(session_id, stdin_reader, stdout_writer, daemon_reader, daemon_writer))
                 try:
                     # send a frame on the upstream side
                     stdin_writer.write(
@@ -1019,9 +990,7 @@ class TestPipeCatalogListener:
                 session_id, reader, writer = await _client_handshake(socket_path)
 
                 # send the catalog request stamped with the connection's session_id
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                 await writer.drain()
 
                 response_line = await reader.readuntil(b"\n")
@@ -1043,9 +1012,7 @@ class TestPipeCatalogListener:
             await listener.start(socket_path)
             try:
                 session_id, reader, writer = await _client_handshake(socket_path)
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                 await writer.drain()
                 # consume the response so the writer isn't torn down before
                 # the daemon flushes; the response value isn't asserted here
@@ -1065,9 +1032,7 @@ class TestPipeCatalogListener:
             await listener.start(socket_path)
             try:
                 session_id, reader, writer = await _client_handshake(socket_path)
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                 await writer.drain()
                 response_line = await reader.readuntil(b"\n")
                 response = PipeEnvelope.from_bytes(response_line)
@@ -1089,9 +1054,7 @@ class TestPipeCatalogListener:
                 session_id, reader, writer = await _client_handshake(socket_path)
 
                 # send catalog request first; the handler must NOT see it
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                 await writer.drain()
                 await reader.readuntil(b"\n")  # drain the catalog response
 
@@ -1135,9 +1098,7 @@ class TestPipeCatalogListener:
                 )
                 # follow with a real catalog request so we can read a single
                 # response and confirm it's the legitimate one
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                 await writer.drain()
 
                 response_line = await reader.readuntil(b"\n")
@@ -1159,9 +1120,7 @@ class TestPipeCatalogListener:
             await listener.start(socket_path)
             try:
                 session_id, reader, writer = await _client_handshake(socket_path)
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                 await writer.drain()
                 response_line = await reader.readuntil(b"\n")
                 response = PipeEnvelope.from_bytes(response_line)
@@ -1188,9 +1147,7 @@ class TestPipeCatalogListener:
 
                 async def one_client() -> tuple[str, dict[str, Any]]:
                     session_id, reader, writer = await _client_handshake(socket_path)
-                    writer.write(
-                        PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                    )
+                    writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                     await writer.drain()
                     response_line = await reader.readuntil(b"\n")
                     response = PipeEnvelope.from_bytes(response_line)
@@ -1219,9 +1176,7 @@ class TestPipeCatalogListener:
                 session_id, reader, writer = await _client_handshake(socket_path)
 
                 # send the doomed catalog request
-                writer.write(
-                    PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes()
-                )
+                writer.write(PipeEnvelope(meta={"session_id": session_id}, frame=PipeCatalog.request().frame).to_bytes())
                 await writer.drain()
                 # provider raised -> no response was sent; we cannot read on
                 # the catalog side. instead send a regular frame and confirm
@@ -1298,9 +1253,7 @@ class TestPipeCatalogClient:
 
             sent_session_id = "1111111111111111111111111111111"
             stamped_session_id = "2222222222222222222222222222222"
-            fetch_task = asyncio.create_task(
-                _fetch_catalog_on(server_reader, client_writer, sent_session_id)
-            )
+            fetch_task = asyncio.create_task(_fetch_catalog_on(server_reader, client_writer, sent_session_id))
             # consume the request the fetch sent
             try:
                 _ = await client_reader.readuntil(b"\n")
@@ -1330,9 +1283,7 @@ class TestPipeCatalogClient:
             session_id = "deadbeefdeadbeefdeadbeefdeadbeef"
             # spawn the fetch as a task so we can write the malformed
             # response after it has sent its request
-            fetch_task = asyncio.create_task(
-                _fetch_catalog_on(server_reader, client_writer, session_id)
-            )
+            fetch_task = asyncio.create_task(_fetch_catalog_on(server_reader, client_writer, session_id))
             # consume the catalog request the fetch sent
             try:
                 _ = await client_reader.readuntil(b"\n")
@@ -1369,9 +1320,7 @@ class TestPipeForwarderToolsListIntercept:
             catalog = [{"name": "alpha", "description": "a"}, {"name": "beta", "description": "b"}]
 
             forwarder = asyncio.create_task(
-                _run_forwarder(
-                    session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer, catalog
-                )
+                _run_forwarder(session_id, stdin_reader, stdout_writer, daemon_in_reader, daemon_writer, catalog)
             )
             try:
                 # write a tools/list request with an id; the forwarder must
@@ -1391,7 +1340,7 @@ class TestPipeForwarderToolsListIntercept:
                 try:
                     await asyncio.wait_for(daemon_reader.readuntil(b"\n"), timeout=0.1)
                     daemon_envelope_count = 1
-                except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+                except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
                     daemon_envelope_count = 0
 
                 stdin_writer.close()
@@ -1420,9 +1369,7 @@ class TestPipeForwarderToolsListIntercept:
             daemon_reader, daemon_writer = await _make_memory_stream_pair()
             daemon_in_reader, daemon_in_writer = await _make_memory_stream_pair()
 
-            forwarder = asyncio.create_task(
-                _run_forwarder("sid", stdin_reader, stdout_writer, daemon_in_reader, daemon_writer, [])
-            )
+            forwarder = asyncio.create_task(_run_forwarder("sid", stdin_reader, stdout_writer, daemon_in_reader, daemon_writer, []))
             try:
                 stdin_writer.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n").encode("utf-8"))
                 await stdin_writer.drain()
@@ -1456,9 +1403,7 @@ class TestPipeForwarderToolsListIntercept:
             try:
                 # tools/call must still be forwarded; only tools/list is
                 # answered locally
-                stdin_writer.write(
-                    (json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {}}) + "\n").encode("utf-8")
-                )
+                stdin_writer.write((json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {}}) + "\n").encode("utf-8"))
                 await stdin_writer.drain()
                 envelope_line = await daemon_reader.readuntil(b"\n")
                 envelope = PipeEnvelope.from_bytes(envelope_line)
@@ -1522,9 +1467,7 @@ class TestPipeForwarderToolsListIntercept:
             daemon_reader, daemon_writer = await _make_memory_stream_pair()
             daemon_in_reader, daemon_in_writer = await _make_memory_stream_pair()
 
-            forwarder = asyncio.create_task(
-                _run_forwarder("sid", stdin_reader, stdout_writer, daemon_in_reader, daemon_writer)
-            )
+            forwarder = asyncio.create_task(_run_forwarder("sid", stdin_reader, stdout_writer, daemon_in_reader, daemon_writer))
             try:
                 stdin_writer.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n").encode("utf-8"))
                 await stdin_writer.drain()
@@ -1781,17 +1724,16 @@ class TestPipeListenerDisconnectHandlers:
         # carry the session_id of the connection that closed -- not, e.g.,
         # the most-recently-registered connection's session_id
         async def scenario() -> tuple[set[str], set[str]]:
+            async def one_client() -> str:
+                sid, _, writer = await _client_handshake(socket_path)
+                await _drain_close(writer)
+                return sid
+
             recorded: list[str] = []
             listener = PipeListener()
             listener.add_disconnect_handler(lambda sid: recorded.append(sid))
             await listener.start(socket_path)
             try:
-
-                async def one_client() -> str:
-                    sid, _, writer = await _client_handshake(socket_path)
-                    await _drain_close(writer)
-                    return sid
-
                 expected = set(await asyncio.gather(*[one_client() for _ in range(10)]))
                 # poll for all evictions to land
                 for _ in range(100):
@@ -1803,7 +1745,7 @@ class TestPipeListenerDisconnectHandlers:
                 await listener.stop()
 
         expected, observed = asyncio.run(scenario())
-        assert observed == expected, f"each handler invocation must match its connection's session_id; expected={expected} observed={observed}"
+        assert observed == expected, f"each handler call must match its connection's session_id; expected={expected} observed={observed}"
 
 
 async def _make_memory_stream_pair() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -1826,9 +1768,7 @@ async def _make_memory_stream_pair() -> tuple[asyncio.StreamReader, asyncio.Stre
 
     # the write side wraps sock_b in a write-pipe transport so callers can
     # ``writer.write(...)`` and ``await writer.drain()`` symmetrically
-    writer_transport, writer_protocol = await loop.connect_accepted_socket(
-        lambda: asyncio.streams.FlowControlMixin(loop=loop), sock_b
-    )
+    writer_transport, writer_protocol = await loop.connect_accepted_socket(lambda: asyncio.streams.FlowControlMixin(loop=loop), sock_b)
     writer = asyncio.StreamWriter(writer_transport, writer_protocol, None, loop)
     return reader, writer
 
@@ -1836,7 +1776,8 @@ async def _make_memory_stream_pair() -> tuple[asyncio.StreamReader, asyncio.Stre
 @pytest.fixture
 def isolation_agent() -> Iterator[SerenaAgent]:
     """Build a minimal :class:`SerenaAgent` with no active project, used for isolation tests that
-    simulate parallel pipe siblings sharing a single daemon agent; it shuts down, and its registry closes, with the test."""
+    simulate parallel pipe siblings sharing a single daemon agent; it shuts down, and its registry closes, with the test.
+    """
     config = SerenaConfig(gui_log_window=False, web_dashboard=False)
     agent = SerenaAgent(serena_config=config)
     yield agent
@@ -1846,11 +1787,18 @@ def isolation_agent() -> Iterator[SerenaAgent]:
 
 def _pipe_project_stub(name: str) -> Project:
     """Return a :class:`Project`-typed mock that the daemon's per-session routing layer can store
-    and retrieve by ``project_root`` / ``project_name`` identity."""
+    and retrieve by ``project_root`` / ``project_name`` identity.
+    """
     project = MagicMock(spec=Project)
     project.project_name = name
     project.project_root = f"/tmp/{name}"
     return project
+
+
+def _seed_session(agent: SerenaAgent, session_id: str, name: str) -> None:
+    """Seed both per-session dicts under ``session_id``: a project stub ``{name}-project`` and a cursor-manager mock."""
+    run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, _pipe_project_stub(f"{name}-project")))
+    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, MagicMock(name=f"{name}-cursor-manager")))
 
 
 class TestParallelSiblingWorkerIsolation:
@@ -1874,11 +1822,10 @@ class TestParallelSiblingWorkerIsolation:
     isolation property must hold indistinguishably across keying flavours.
     """
 
-    def test_two_pipe_siblings_each_see_only_own_project_across_100_iterations(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_two_pipe_siblings_each_see_only_own_project_across_100_iterations(self, isolation_agent: SerenaAgent) -> None:
         """Two pipe siblings (str UUID keys) reading interleaved must each see exactly
-        their own project; the legacy slot's sentinel must never leak."""
+        their own project; the legacy slot's sentinel must never leak.
+        """
         # set up two sibling pipe sessions, each with its own project
         project_a = _pipe_project_stub("pipe-client-a-project")
         project_b = _pipe_project_stub("pipe-client-b-project")
@@ -1892,9 +1839,7 @@ class TestParallelSiblingWorkerIsolation:
         session_id_a = uuid.uuid4().hex
         session_id_b = uuid.uuid4().hex
 
-        def pipe_client(
-            pipe_session_id: str, project: Project, observations: list[Project | None]
-        ) -> None:
+        def pipe_client(pipe_session_id: str, project: Project, observations: list[Project | None]) -> None:
             ctx = contextvars.copy_context()
 
             def run() -> None:
@@ -1909,12 +1854,8 @@ class TestParallelSiblingWorkerIsolation:
             ctx.run(run)
 
         # interleave two pipe sessions concurrently
-        thread_a = threading.Thread(
-            target=pipe_client, args=(session_id_a, project_a, observations_a)
-        )
-        thread_b = threading.Thread(
-            target=pipe_client, args=(session_id_b, project_b, observations_b)
-        )
+        thread_a = threading.Thread(target=pipe_client, args=(session_id_a, project_a, observations_a))
+        thread_b = threading.Thread(target=pipe_client, args=(session_id_b, project_b, observations_b))
         thread_a.start()
         thread_b.start()
         thread_a.join(timeout=10)
@@ -1922,21 +1863,17 @@ class TestParallelSiblingWorkerIsolation:
 
         # each sibling sees only its own project across every iteration
         assert all(p is project_a for p in observations_a), (
-            f"Pipe sibling A observed something other than its own project: distinct ids = "
-            f"{set(id(p) for p in observations_a)}"
+            f"Pipe sibling A observed something other than its own project: distinct ids = {set(id(p) for p in observations_a)}"
         )
         assert all(p is project_b for p in observations_b), (
-            f"Pipe sibling B observed something other than its own project: distinct ids = "
-            f"{set(id(p) for p in observations_b)}"
+            f"Pipe sibling B observed something other than its own project: distinct ids = {set(id(p) for p in observations_b)}"
         )
         # the legacy slot's sentinel never leaked into either sibling's view
         assert sentinel not in observations_a and sentinel not in observations_b, (
             "Legacy slot sentinel leaked into a pipe sibling's view (IRONCLAD violation)"
         )
 
-    def test_eight_pipe_siblings_each_see_only_own_project_across_100_iterations(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_eight_pipe_siblings_each_see_only_own_project_across_100_iterations(self, isolation_agent: SerenaAgent) -> None:
         """Stress: eight concurrent pipe siblings each see only their own project; sentinel never leaks."""
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
         run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel))
@@ -1947,9 +1884,7 @@ class TestParallelSiblingWorkerIsolation:
             (uuid.uuid4().hex, _pipe_project_stub(f"pipe-client-{i}-project"), []) for i in range(n)
         ]
 
-        def pipe_client(
-            pipe_session_id: str, project: Project, observations: list[Project | None]
-        ) -> None:
+        def pipe_client(pipe_session_id: str, project: Project, observations: list[Project | None]) -> None:
             ctx = contextvars.copy_context()
 
             def run() -> None:
@@ -1975,19 +1910,14 @@ class TestParallelSiblingWorkerIsolation:
                 f"Pipe sibling {session_id[:8]} observed something other than its own project: "
                 f"distinct ids = {set(id(p) for p in observations)}"
             )
-            assert sentinel not in observations, (
-                f"Legacy slot sentinel leaked into pipe sibling {session_id[:8]}'s view"
-            )
+            assert sentinel not in observations, f"Legacy slot sentinel leaked into pipe sibling {session_id[:8]}'s view"
             for other in all_projects - {project}:
-                assert other not in observations, (
-                    f"A peer's project leaked into pipe sibling {session_id[:8]}'s view"
-                )
+                assert other not in observations, f"A peer's project leaked into pipe sibling {session_id[:8]}'s view"
 
-    def test_legacy_sentinel_never_leaks_through_concurrent_pipe_reads(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_legacy_sentinel_never_leaks_through_concurrent_pipe_reads(self, isolation_agent: SerenaAgent) -> None:
         """Sustain read pressure on the IRONCLAD guard: 4 siblings x 250 reads each, with the legacy
-        slot rewritten to a fresh sentinel mid-run. Neither sentinel value ever leaks."""
+        slot rewritten to a fresh sentinel mid-run. Neither sentinel value ever leaks.
+        """
         sentinel_v1 = _pipe_project_stub("legacy-sentinel-v1")
         sentinel_v2 = _pipe_project_stub("legacy-sentinel-v2")
         run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel_v1))
@@ -2000,9 +1930,7 @@ class TestParallelSiblingWorkerIsolation:
         # gate so all sibling threads start their read loops at roughly the same time
         ready = threading.Barrier(n + 1)
 
-        def pipe_client(
-            pipe_session_id: str, project: Project, observations: list[Project | None]
-        ) -> None:
+        def pipe_client(pipe_session_id: str, project: Project, observations: list[Project | None]) -> None:
             ctx = contextvars.copy_context()
 
             def run() -> None:
@@ -2033,15 +1961,12 @@ class TestParallelSiblingWorkerIsolation:
                 f"A legacy slot sentinel (v1 or v2) leaked into pipe sibling {session_id[:8]}'s view"
             )
 
-    def test_pipe_sibling_writes_isolate_in_per_session_dict(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_pipe_sibling_writes_isolate_in_per_session_dict(self, isolation_agent: SerenaAgent) -> None:
         """The per-session dict accumulates one entry per pipe session, each keyed by its UUID.
-        Direct dict-state assertion, complementing the read-side assertions above."""
+        Direct dict-state assertion, complementing the read-side assertions above.
+        """
         n = 5
-        siblings: list[tuple[str, Project]] = [
-            (uuid.uuid4().hex, _pipe_project_stub(f"pipe-client-{i}-project")) for i in range(n)
-        ]
+        siblings: list[tuple[str, Project]] = [(uuid.uuid4().hex, _pipe_project_stub(f"pipe-client-{i}-project")) for i in range(n)]
 
         def pipe_writer(pipe_session_id: str, project: Project) -> None:
             ctx = contextvars.copy_context()
@@ -2070,12 +1995,11 @@ class TestParallelSiblingWorkerIsolation:
                 f"Pipe sibling {pipe_session_id[:8]}'s slot was clobbered by another sibling's write"
             )
 
-    def test_concurrent_pipe_writes_do_not_clobber_each_other(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_concurrent_pipe_writes_do_not_clobber_each_other(self, isolation_agent: SerenaAgent) -> None:
         """Sustained write contention modelling concurrent cursor_replace_range calls: each sibling
         rewrites its slot 50 times, reading back after each write. Final per-sibling sequence equals
-        each sibling's own write sequence -- no cross-pollution from peers."""
+        each sibling's own write sequence -- no cross-pollution from peers.
+        """
         n = 6
         siblings: list[tuple[str, list[Project], list[Project | None]]] = []
         for i in range(n):
@@ -2138,11 +2062,10 @@ class TestConsistentResultsInParallelBatch:
     parallel calls.
     """
 
-    def test_two_parallel_calls_in_one_pipe_session_see_same_project_across_100_iterations(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_two_parallel_calls_in_one_pipe_session_see_same_project_across_100_iterations(self, isolation_agent: SerenaAgent) -> None:
         """Two parallel reads under one pipe ``session_id`` must both see exactly the
-        project the pipe client activated; the legacy slot's sentinel must never leak."""
+        project the pipe client activated; the legacy slot's sentinel must never leak.
+        """
         # ONE pipe client, ONE handshake-asserted session_id shared across the parallel batch
         pipe_session_id = uuid.uuid4().hex
         client_project = _pipe_project_stub("one-pipe-client-project")
@@ -2189,23 +2112,19 @@ class TestConsistentResultsInParallelBatch:
 
         # both parallel readers within the same pipe session see the same project across every iteration
         assert all(p is client_project for p in observations_a), (
-            f"Parallel reader A within one pipe session drifted: distinct ids = "
-            f"{set(id(p) for p in observations_a)}"
+            f"Parallel reader A within one pipe session drifted: distinct ids = {set(id(p) for p in observations_a)}"
         )
         assert all(p is client_project for p in observations_b), (
-            f"Parallel reader B within one pipe session drifted: distinct ids = "
-            f"{set(id(p) for p in observations_b)}"
+            f"Parallel reader B within one pipe session drifted: distinct ids = {set(id(p) for p in observations_b)}"
         )
         assert sentinel not in observations_a and sentinel not in observations_b, (
-            "Legacy slot sentinel leaked into a parallel batch within one pipe session "
-            "(IRONCLAD violation)"
+            "Legacy slot sentinel leaked into a parallel batch within one pipe session (IRONCLAD violation)"
         )
 
-    def test_eight_parallel_calls_in_one_pipe_session_see_same_project_across_100_iterations(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_eight_parallel_calls_in_one_pipe_session_see_same_project_across_100_iterations(self, isolation_agent: SerenaAgent) -> None:
         """Stress: eight parallel reads within one pipe session each see exactly the
-        client's project; sentinel never leaks."""
+        client's project; sentinel never leaks.
+        """
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
         run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel))
 
@@ -2238,10 +2157,7 @@ class TestConsistentResultsInParallelBatch:
 
             ctx.run(run)
 
-        threads = [
-            threading.Thread(target=parallel_read, args=(observations_per_call[i],))
-            for i in range(n)
-        ]
+        threads = [threading.Thread(target=parallel_read, args=(observations_per_call[i],)) for i in range(n)]
         for t in threads:
             t.start()
         for t in threads:
@@ -2250,20 +2166,16 @@ class TestConsistentResultsInParallelBatch:
         # every call in the batch saw the client's project; nobody saw the sentinel
         for i, observations in enumerate(observations_per_call):
             assert all(p is client_project for p in observations), (
-                f"Parallel call {i} within one pipe session drifted: "
-                f"distinct ids = {set(id(p) for p in observations)}"
+                f"Parallel call {i} within one pipe session drifted: distinct ids = {set(id(p) for p in observations)}"
             )
-            assert sentinel not in observations, (
-                f"Legacy slot sentinel leaked into parallel call {i} within one pipe session"
-            )
+            assert sentinel not in observations, f"Legacy slot sentinel leaked into parallel call {i} within one pipe session"
 
-    def test_one_pipe_session_view_unaffected_by_concurrent_sibling_session_writes(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_one_pipe_session_view_unaffected_by_concurrent_sibling_session_writes(self, isolation_agent: SerenaAgent) -> None:
         """The most-T9-specific invariant: while one pipe client is fanning out a parallel
         read-batch, SIBLING pipe sessions are concurrently activating their own (different)
         projects on their own slots. The first client's batch must reflect the same
-        project across every call, with no rotation onto a peer's project mid-flight."""
+        project across every call, with no rotation onto a peer's project mid-flight.
+        """
         # the pipe client of interest: one session_id with a fan-out of 4 parallel reads
         client_pipe_session_id = uuid.uuid4().hex
         client_project = _pipe_project_stub("client-of-interest-project")
@@ -2282,8 +2194,7 @@ class TestConsistentResultsInParallelBatch:
         # each firing 50 activate-style writes in parallel
         n_siblings = 4
         siblings: list[tuple[str, list[Project]]] = [
-            (uuid.uuid4().hex, [_pipe_project_stub(f"sibling-{i}-rev-{r}") for r in range(50)])
-            for i in range(n_siblings)
+            (uuid.uuid4().hex, [_pipe_project_stub(f"sibling-{i}-rev-{r}") for r in range(50)]) for i in range(n_siblings)
         ]
 
         # gate: client readers AND sibling writers all start their loops together so the
@@ -2291,9 +2202,7 @@ class TestConsistentResultsInParallelBatch:
         n_client_readers = 4
         ready = threading.Barrier(n_siblings + n_client_readers + 1)
 
-        observations_per_call: list[list[Project | None]] = [
-            [] for _ in range(n_client_readers)
-        ]
+        observations_per_call: list[list[Project | None]] = [[] for _ in range(n_client_readers)]
 
         def client_parallel_read(observations: list[Project | None]) -> None:
             ctx = contextvars.copy_context()
@@ -2321,13 +2230,8 @@ class TestConsistentResultsInParallelBatch:
 
             ctx.run(run)
 
-        client_threads = [
-            threading.Thread(target=client_parallel_read, args=(observations_per_call[i],))
-            for i in range(n_client_readers)
-        ]
-        sibling_threads = [
-            threading.Thread(target=sibling_writer, args=args) for args in siblings
-        ]
+        client_threads = [threading.Thread(target=client_parallel_read, args=(observations_per_call[i],)) for i in range(n_client_readers)]
+        sibling_threads = [threading.Thread(target=sibling_writer, args=args) for args in siblings]
         for t in client_threads + sibling_threads:
             t.start()
         ready.wait()
@@ -2341,22 +2245,17 @@ class TestConsistentResultsInParallelBatch:
             all_sibling_projects.update(project_seq)
         for i, observations in enumerate(observations_per_call):
             assert all(p is client_project for p in observations), (
-                f"Client parallel reader {i} drifted onto a non-client project mid-batch: "
-                f"distinct ids = {set(id(p) for p in observations)}"
+                f"Client parallel reader {i} drifted onto a non-client project mid-batch: distinct ids = {set(id(p) for p in observations)}"
             )
             for sibling in all_sibling_projects:
-                assert sibling not in observations, (
-                    f"A sibling session's project leaked into the client's parallel batch "
-                    f"(reader {i})"
-                )
+                assert sibling not in observations, f"A sibling session's project leaked into the client's parallel batch (reader {i})"
 
-    def test_parallel_writes_within_one_pipe_session_share_one_dict_slot(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_parallel_writes_within_one_pipe_session_share_one_dict_slot(self, isolation_agent: SerenaAgent) -> None:
         """N parallel writes within one pipe session all key into the same per-session
         dict slot: the dict ends up with exactly ONE entry under the shared session_id,
         holding one of the N candidate projects (whichever happens to write last by Python
-        dict overwrite semantics)."""
+        dict overwrite semantics).
+        """
         # shared session_id across N parallel writers (the parallel-batch counterpart of
         # ``test_pipe_sibling_writes_isolate_in_per_session_dict``)
         pipe_session_id = uuid.uuid4().hex
@@ -2374,9 +2273,7 @@ class TestConsistentResultsInParallelBatch:
 
             ctx.run(run)
 
-        threads = [
-            threading.Thread(target=parallel_writer, args=(p,)) for p in candidate_projects
-        ]
+        threads = [threading.Thread(target=parallel_writer, args=(p,)) for p in candidate_projects]
         for t in threads:
             t.start()
         for t in threads:
@@ -2388,8 +2285,7 @@ class TestConsistentResultsInParallelBatch:
             "Parallel writes within one pipe session did not land in the per-session dict"
         )
         assert isolation_agent._active_projects_by_session[pipe_session_id] in candidate_projects, (
-            "Parallel writes within one pipe session landed something other than one of "
-            "the N candidate projects (suggests a peer-key leak)"
+            "Parallel writes within one pipe session landed something other than one of the N candidate projects (suggests a peer-key leak)"
         )
         # no SIDE-EFFECT entries materialised under a peer key (we never bound a sibling
         # session_id, so the dict must hold only this one entry)
@@ -2398,12 +2294,11 @@ class TestConsistentResultsInParallelBatch:
             f"expected 1, got {len(isolation_agent._active_projects_by_session)}"
         )
 
-    def test_no_legacy_leak_during_one_pipe_session_parallel_reads_with_sentinel_rewrites(
-        self, isolation_agent: SerenaAgent
-    ) -> None:
+    def test_no_legacy_leak_during_one_pipe_session_parallel_reads_with_sentinel_rewrites(self, isolation_agent: SerenaAgent) -> None:
         """Sustain pressure on the IRONCLAD guard *within* one pipe session: 4 parallel
         readers under one session_id reading 250x each, with the legacy slot rewritten
-        between sentinel values mid-flight. Neither sentinel ever surfaces in the batch."""
+        between sentinel values mid-flight. Neither sentinel ever surfaces in the batch.
+        """
         sentinel_v1 = _pipe_project_stub("legacy-sentinel-v1")
         sentinel_v2 = _pipe_project_stub("legacy-sentinel-v2")
         run_on_session_owners(isolation_agent, lambda: isolation_agent._set_legacy_slot(sentinel_v1))
@@ -2438,10 +2333,7 @@ class TestConsistentResultsInParallelBatch:
 
             ctx.run(run)
 
-        threads = [
-            threading.Thread(target=parallel_read, args=(observations_per_call[i],))
-            for i in range(n_readers)
-        ]
+        threads = [threading.Thread(target=parallel_read, args=(observations_per_call[i],)) for i in range(n_readers)]
         for t in threads:
             t.start()
         ready.wait()
@@ -2456,10 +2348,8 @@ class TestConsistentResultsInParallelBatch:
                 f"Parallel reader {i} within one pipe session drifted under read pressure"
             )
             assert sentinel_v1 not in observations and sentinel_v2 not in observations, (
-                f"A legacy slot sentinel (v1 or v2) leaked into parallel reader {i}'s view "
-                f"within one pipe session"
+                f"A legacy slot sentinel (v1 or v2) leaked into parallel reader {i}'s view within one pipe session"
             )
-
 
 
 class TestPipeRestartResilience:
@@ -2485,11 +2375,10 @@ class TestPipeRestartResilience:
     disconnect path is exercised either way.
     """
 
-    def test_pipe_kill_evicts_agent_session_state_via_disconnect_handler(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_pipe_kill_evicts_agent_session_state_via_disconnect_handler(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """A pipe disconnect must drive ``evict_pipe_session``, dropping the killed pipe's
-        active-project AND cursor-manager entries from the daemon's per-session dicts."""
+        active-project AND cursor-manager entries from the daemon's per-session dicts.
+        """
 
         async def scenario() -> tuple[str, dict, dict]:
             listener = PipeListener()
@@ -2502,12 +2391,7 @@ class TestPipeRestartResilience:
                 # seed both per-session dicts under the daemon-allocated session_id;
                 # mirrors the state Tool.apply_ex would leave behind once a real
                 # activate-project tool ran on the pipe
-                run_on_session_owners(isolation_agent,
-                    lambda: isolation_agent._set_session_slot(session_id, _pipe_project_stub("project-before-kill"))
-                )
-                run_on_session_owners(isolation_agent,
-                    lambda: isolation_agent._set_session_cursor_manager(session_id, MagicMock(name="cursor-manager-before-kill"))
-                )
+                _seed_session(isolation_agent, session_id, "before-kill")
 
                 # simulate SIGKILL: the pipe writer closes, the daemon sees socket EOF,
                 # the disconnect handler fires, agent.evict_pipe_session(session_id) drops
@@ -2530,18 +2414,13 @@ class TestPipeRestartResilience:
 
         session_id, active_projects, cursor_managers = asyncio.run(scenario())
 
-        assert session_id not in active_projects, (
-            f"active-project dict retained killed pipe's entry: keys={list(active_projects)}"
-        )
-        assert session_id not in cursor_managers, (
-            f"cursor-manager dict retained killed pipe's entry: keys={list(cursor_managers)}"
-        )
+        assert session_id not in active_projects, f"active-project dict retained killed pipe's entry: keys={list(active_projects)}"
+        assert session_id not in cursor_managers, f"cursor-manager dict retained killed pipe's entry: keys={list(cursor_managers)}"
 
-    def test_new_pipe_after_kill_receives_distinct_session_id(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_new_pipe_after_kill_receives_distinct_session_id(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """A fresh pipe connecting after a kill must receive its own UUID4 ``session_id``
-        distinct from the killed pipe's id; the daemon never reuses the prior id."""
+        distinct from the killed pipe's id; the daemon never reuses the prior id.
+        """
 
         async def scenario() -> tuple[str, str]:
             listener = PipeListener()
@@ -2571,14 +2450,12 @@ class TestPipeRestartResilience:
         # the daemon must allocate a brand-new UUID4 for pipe B; never reuse A's id
         assert sid_a != sid_b, f"new pipe reused killed pipe's session_id: {sid_a}"
 
-    def test_new_pipe_view_unaffected_by_killed_pipe_prior_project(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_new_pipe_view_unaffected_by_killed_pipe_prior_project(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """After pipe A is killed and evicted, pipe B's view under its ``session_id``
         ContextVar binding returns project_b -- pipe A's project must not leak into pipe B's
         view, the legacy slot's sentinel must not leak in either, and the per-session dict
-        observed during B's read contains only B's entry."""
-
+        observed during B's read contains only B's entry.
+        """
         # seed the legacy slot with a recognisable sentinel; if it ever leaks the test fails
         # (mirrors T8's sentinel-seeding pattern in TestParallelSiblingWorkerIsolation)
         sentinel = _pipe_project_stub("legacy-sentinel-must-never-leak")
@@ -2625,28 +2502,19 @@ class TestPipeRestartResilience:
         sid_a, sid_b, snapshot_during_b = asyncio.run(scenario())
 
         # B's view returns project_b -- A's project never leaks into B's session
-        assert captured["read_under_b"] is project_b, (
-            f"under sid_b binding agent must return project_b; got {captured['read_under_b']!r}"
-        )
+        assert captured["read_under_b"] is project_b, f"under sid_b binding agent must return project_b; got {captured['read_under_b']!r}"
         # neither A's project nor the legacy sentinel ever surfaces in B's view
         assert captured["read_under_b"] is not project_a, "killed pipe A's project leaked into pipe B"
-        assert captured["read_under_b"] is not sentinel, (
-            "legacy slot sentinel leaked into pipe B's view (IRONCLAD violation)"
-        )
+        assert captured["read_under_b"] is not sentinel, "legacy slot sentinel leaked into pipe B's view (IRONCLAD violation)"
         # A's session_id is gone from the dict before B reads
-        assert sid_a not in snapshot_during_b, (
-            f"killed pipe A's session_id still present during B's read: keys={list(snapshot_during_b)}"
-        )
+        assert sid_a not in snapshot_during_b, f"killed pipe A's session_id still present during B's read: keys={list(snapshot_during_b)}"
         # only B's entry inhabits the dict during B's read
-        assert snapshot_during_b == {sid_b: project_b}, (
-            f"unexpected per-session dict during B's read: {snapshot_during_b}"
-        )
+        assert snapshot_during_b == {sid_b: project_b}, f"unexpected per-session dict during B's read: {snapshot_during_b}"
 
-    def test_repeated_kill_restart_cycles_leave_no_state_residue(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_repeated_kill_restart_cycles_leave_no_state_residue(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """5 kill/restart cycles must drain each pipe's per-session entries; after all cycles
-        the daemon's per-session dicts contain no entries from any cycle."""
+        the daemon's per-session dicts contain no entries from any cycle.
+        """
         cycles = 5
 
         async def scenario() -> tuple[list[str], dict, dict]:
@@ -2658,12 +2526,7 @@ class TestPipeRestartResilience:
                 for cycle in range(cycles):
                     # each cycle: open pipe, seed both per-session dicts, kill pipe, wait for eviction
                     sid, _, writer = await _client_handshake(socket_path)
-                    run_on_session_owners(isolation_agent,
-                        lambda: isolation_agent._set_session_slot(sid, _pipe_project_stub(f"cycle-{cycle}-project"))
-                    )
-                    run_on_session_owners(isolation_agent,
-                        lambda: isolation_agent._set_session_cursor_manager(sid, MagicMock(name=f"cycle-{cycle}-cursor-manager"))
-                    )
+                    _seed_session(isolation_agent, sid, f"cycle-{cycle}")
                     session_ids.append(sid)
                     await _drain_close(writer)
                     for _ in range(50):
@@ -2681,27 +2544,20 @@ class TestPipeRestartResilience:
         session_ids, final_active, final_cursors = asyncio.run(scenario())
 
         # all cycles received distinct UUID4 session_ids -- no reuse across the kill boundary
-        assert len(set(session_ids)) == cycles, (
-            f"daemon reused session_ids across cycles: {session_ids}"
-        )
+        assert len(set(session_ids)) == cycles, f"daemon reused session_ids across cycles: {session_ids}"
         # zero residue in either per-session dict after all cycles
         for sid in session_ids:
-            assert sid not in final_active, (
-                f"cycle's session_id {sid} retained in active-project dict: keys={list(final_active)}"
-            )
-            assert sid not in final_cursors, (
-                f"cycle's session_id {sid} retained in cursor-manager dict: keys={list(final_cursors)}"
-            )
+            assert sid not in final_active, f"cycle's session_id {sid} retained in active-project dict: keys={list(final_active)}"
+            assert sid not in final_cursors, f"cycle's session_id {sid} retained in cursor-manager dict: keys={list(final_cursors)}"
         # the dicts should be entirely empty -- nothing else seeded them in this test
         assert final_active == {}, f"unexpected leftover in active-project dict: {final_active}"
         assert final_cursors == {}, f"unexpected leftover in cursor-manager dict: {final_cursors}"
 
-    def test_concurrent_kill_of_multiple_pipes_evicts_all_their_sessions(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_concurrent_kill_of_multiple_pipes_evicts_all_their_sessions(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """N parallel pipes connect, each seeds its own per-session entries, all kill in
         parallel; the daemon must drive eviction for every session_id and leave both
-        per-session dicts empty."""
+        per-session dicts empty.
+        """
         n_pipes = 8
 
         async def scenario() -> tuple[list[str], dict, dict]:
@@ -2712,26 +2568,16 @@ class TestPipeRestartResilience:
 
                 async def open_seed_close(idx: int) -> str:
                     sid, _, writer = await _client_handshake(socket_path)
-                    run_on_session_owners(isolation_agent,
-                        lambda: isolation_agent._set_session_slot(sid, _pipe_project_stub(f"parallel-pipe-{idx}-project"))
-                    )
-                    run_on_session_owners(isolation_agent,
-                        lambda: isolation_agent._set_session_cursor_manager(sid, MagicMock(name=f"parallel-pipe-{idx}-cursor-manager"))
-                    )
+                    _seed_session(isolation_agent, sid, f"parallel-pipe-{idx}")
                     await _drain_close(writer)
                     return sid
 
-                session_ids = list(
-                    await asyncio.gather(*[open_seed_close(i) for i in range(n_pipes)])
-                )
+                session_ids = list(await asyncio.gather(*[open_seed_close(i) for i in range(n_pipes)]))
 
                 # poll until every parallel session is evicted; concurrent fan-out gets a
                 # longer bound than the single-pipe tests (range(100) instead of range(50))
                 for _ in range(100):
-                    pending = [
-                        sid for sid in session_ids
-                        if sid in isolation_agent._active_projects_by_session
-                    ]
+                    pending = [sid for sid in session_ids if sid in isolation_agent._active_projects_by_session]
                     if not pending:
                         break
                     await asyncio.sleep(0.01)
@@ -2747,18 +2593,12 @@ class TestPipeRestartResilience:
         session_ids, final_active, final_cursors = asyncio.run(scenario())
 
         # every parallel pipe received a distinct UUID4 session_id
-        assert len(set(session_ids)) == n_pipes, (
-            f"daemon issued duplicate session_ids across parallel pipes: {session_ids}"
-        )
+        assert len(set(session_ids)) == n_pipes, f"daemon issued duplicate session_ids across parallel pipes: {session_ids}"
         # every session must be evicted from both per-session dicts
         leftover_active = [sid for sid in session_ids if sid in final_active]
         leftover_cursors = [sid for sid in session_ids if sid in final_cursors]
-        assert leftover_active == [], (
-            f"sessions not evicted from active-project dict: {leftover_active}"
-        )
-        assert leftover_cursors == [], (
-            f"sessions not evicted from cursor-manager dict: {leftover_cursors}"
-        )
+        assert leftover_active == [], f"sessions not evicted from active-project dict: {leftover_active}"
+        assert leftover_cursors == [], f"sessions not evicted from cursor-manager dict: {leftover_cursors}"
 
 
 class TestProjectRootAsSessionId:
@@ -2777,7 +2617,8 @@ class TestProjectRootAsSessionId:
         """``serena start-mcp-server --transport pipe`` MUST exit non-zero with a
         clear error when the operator supplies neither ``--project`` nor a
         positional project argument nor ``--project-from-cwd``. There is no
-        anonymous-mode fallback because the project_root IS the session id."""
+        anonymous-mode fallback because the project_root IS the session id.
+        """
         from serena.cli import top_level
 
         result = cli_runner.invoke(
@@ -2785,9 +2626,7 @@ class TestProjectRootAsSessionId:
             ["start-mcp-server", "--transport", "pipe"],
         )
         # the CLI must reject the invocation; click.UsageError exits 2
-        assert result.exit_code != 0, (
-            f"start-mcp-server --transport pipe (no project) was accepted; output={result.output!r}"
-        )
+        assert result.exit_code != 0, f"start-mcp-server --transport pipe (no project) was accepted; output={result.output!r}"
         assert "--project" in result.output or "project" in result.output.lower(), (
             f"error message did not mention --project; got: {result.output!r}"
         )
@@ -2795,7 +2634,8 @@ class TestProjectRootAsSessionId:
     def test_handshake_carries_project_root(self) -> None:
         """``PipeHandshake.request(project_root)`` stamps the absolute project
         path into ``meta.session_id`` so the daemon can trust the client-asserted
-        identifier verbatim. The frame body itself stays standard JSON-RPC."""
+        identifier verbatim. The frame body itself stays standard JSON-RPC.
+        """
         envelope = PipeHandshake.request("/Users/test/Projects/example")
         assert envelope.meta == {"session_id": "/Users/test/Projects/example"}, (
             f"meta channel did not carry the project_root verbatim; got {envelope.meta!r}"
@@ -2808,7 +2648,8 @@ class TestProjectRootAsSessionId:
         """Daemon ``PipeListener._handle_connection`` MUST NOT generate any
         identifier of its own. Whatever ``meta.session_id`` the client asserts
         is what the daemon registers and echoes back — verbatim, with no
-        substitution, no rewriting, no UUID4 fallback."""
+        substitution, no rewriting, no UUID4 fallback.
+        """
         # use a deliberately non-UUID-shaped path so any silent UUID minting
         # would change the bytes in an unmistakable way
         asserted = "/Users/test/Projects/non-uuid-shaped-path-with-dashes-and-words"
@@ -2826,19 +2667,17 @@ class TestProjectRootAsSessionId:
 
         registered = asyncio.run(scenario())
         assert registered == asserted, (
-            f"daemon registered a different session_id than the client asserted; "
-            f"asserted={asserted!r}, registered={registered!r}"
+            f"daemon registered a different session_id than the client asserted; asserted={asserted!r}, registered={registered!r}"
         )
 
-    def test_socket_disconnect_does_not_evict_state(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_socket_disconnect_does_not_evict_state(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """Socket disconnect MUST NOT remove the per-session entry from
         ``_active_projects_by_session`` / ``_cursor_managers_by_session``.
         Eviction is now scoped to daemon shutdown or explicit
         ``activate_project`` to a different project; transport-level events
         (SIGKILL, broken socket, clean writer-close) are no longer eviction
-        triggers."""
+        triggers.
+        """
         from serena.mcp import build_pipe_listener
 
         project_root = "/tmp/serena-test-disconnect-preserves-state"
@@ -2853,14 +2692,7 @@ class TestProjectRootAsSessionId:
                 # connect, handshake under project_root, seed per-session state
                 session_id, _, writer = await _client_handshake(socket_path, project_root)
                 assert session_id == project_root
-                run_on_session_owners(isolation_agent,
-                    lambda: isolation_agent._set_session_slot(session_id, _pipe_project_stub("project-survives-disconnect"))
-                )
-                run_on_session_owners(isolation_agent,
-                    lambda: isolation_agent._set_session_cursor_manager(
-                        session_id, MagicMock(name="cursor-manager-survives-disconnect")
-                    )
-                )
+                _seed_session(isolation_agent, session_id, "survives-disconnect")
 
                 # simulate SIGKILL on the pipe-client; daemon sees socket EOF
                 await _drain_close(writer)
@@ -2881,13 +2713,12 @@ class TestProjectRootAsSessionId:
             "contract socket disconnect must NOT trigger eviction."
         )
 
-    def test_pipe_respawn_with_same_project_finds_activation_preserved(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_pipe_respawn_with_same_project_finds_activation_preserved(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """A pipe-client that exits and respawns into the same project_root
         re-attaches to the same daemon-side per-session entry. Activation set
         by the first instance is observed verbatim by the second instance —
-        this is the load-bearing user-visible behaviour the rewrite delivers."""
+        this is the load-bearing user-visible behaviour the rewrite delivers.
+        """
         from serena.mcp import build_pipe_listener
 
         project_root = "/tmp/serena-test-respawn-finds-activation"
@@ -2911,9 +2742,7 @@ class TestProjectRootAsSessionId:
                 await _drain_close(writer_b)
 
                 # snapshot the entry one more time after disconnect
-                snapshot_after_second_disconnect = isolation_agent._active_projects_by_session.get(
-                    project_root
-                )
+                snapshot_after_second_disconnect = isolation_agent._active_projects_by_session.get(project_root)
                 return observed_by_second, snapshot_after_second_disconnect
             finally:
                 await listener.stop()
@@ -2924,16 +2753,14 @@ class TestProjectRootAsSessionId:
             f"observed={observed!r}, expected={first_project_stub!r}"
         )
         assert after_disconnect is first_project_stub, (
-            "activation was lost after the second pipe-client's disconnect; respawn-cycle "
-            "preservation is the contract being violated"
+            "activation was lost after the second pipe-client's disconnect; respawn-cycle preservation is the contract being violated"
         )
 
-    def test_two_clients_same_project_share_state(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_two_clients_same_project_share_state(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """Two pipe-clients on the same project_root are the same logical session
         by construction — they share daemon-side per-session state via the same
-        registry key. This is intended behaviour, not collision."""
+        registry key. This is intended behaviour, not collision.
+        """
         from serena.mcp import build_pipe_listener
 
         project_root = "/tmp/serena-test-shared-project-state"
@@ -2966,12 +2793,11 @@ class TestProjectRootAsSessionId:
             f"shared-project-state contract violated; seen_by_a={seen_a!r}, seen_by_b={seen_b!r}"
         )
 
-    def test_two_clients_different_projects_isolated(
-        self, isolation_agent: SerenaAgent, socket_path: str
-    ) -> None:
+    def test_two_clients_different_projects_isolated(self, isolation_agent: SerenaAgent, socket_path: str) -> None:
         """Two pipe-clients on different project_roots have fully isolated
         daemon-side per-session entries. State written under one project_root
-        MUST NOT be visible under the other, and vice versa."""
+        MUST NOT be visible under the other, and vice versa.
+        """
         from serena.mcp import build_pipe_listener
 
         project_root_a = "/tmp/serena-test-isolated-project-a"
@@ -3004,9 +2830,5 @@ class TestProjectRootAsSessionId:
                 await listener.stop()
 
         seen_a, seen_b = asyncio.run(scenario())
-        assert seen_a is stub_a, (
-            f"project-A pipe observed the wrong stub; got={seen_a!r}, expected={stub_a!r}"
-        )
-        assert seen_b is stub_b, (
-            f"project-B pipe observed the wrong stub; got={seen_b!r}, expected={stub_b!r}"
-        )
+        assert seen_a is stub_a, f"project-A pipe observed the wrong stub; got={seen_a!r}, expected={stub_a!r}"
+        assert seen_b is stub_b, f"project-B pipe observed the wrong stub; got={seen_b!r}, expected={stub_b!r}"

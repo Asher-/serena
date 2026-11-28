@@ -284,11 +284,9 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
     go = tmp_path / "go"
     wait = f'while [ ! -e "{go}" ]; do sleep 0.01; done'
     journal = CallJournal()
-    # the journal's owners end with the test
-    request.addfinalizer(journal.close)
-    journal.receive("answered", "a_tool", {})
-    journal.receive("failing", "a_tool", {})
-    journal.receive("removed", "a_tool", {})
+    request.addfinalizer(journal.close)  # the journal's owners end with the test
+    for call_id in ("answered", "failing", "removed"):
+        journal.receive(call_id, "a_tool", {})
     continuations = supervise.Continuations()
     continuations.register("echo", _Echo())
     continuations.register("failing", _Echo(fail=True))

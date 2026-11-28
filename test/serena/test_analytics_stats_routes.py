@@ -36,31 +36,49 @@ class TestToolUsageStatsReads:
         assert stats.get_tool_stats_dict() == {}
 
 
+class _RecordingHeldBehindTheOwner:
+    """
+    Statistics holding one recording of ``find_symbol``, with a second one queued behind work that occupies the tool's
+    owner thread until ``release`` is set, so that it cannot yet apply. The owner is occupied through the stats' own
+    owner rather than one given to them: no public operation holds the owner for longer than an instant, and a
+    constructor parameter for the owner would be production surface that nothing but these tests use.
+    """
+
+    def __init__(self) -> None:
+        self.stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        self.stats.record_tool_usage("find_symbol", "hello world", "result")
+        self.first = self.stats.get_stats("find_symbol")
+        self.release = threading.Event()
+        self._entered = threading.Event()
+        threading.Thread(target=lambda: self.stats._owner("find_symbol").run(self._hold_owner), daemon=True).start()
+        assert self._entered.wait(1)
+        self.recorded: Future[None] = Future()
+        """settled once the queued recording has applied"""
+        threading.Thread(target=self._record, daemon=True).start()
+
+    def _hold_owner(self) -> None:
+        self._entered.set()
+        self.release.wait()
+
+    def _record(self) -> None:
+        self.stats.record_tool_usage("find_symbol", "held", "result")
+        self.recorded.set_result(None)
+
+
+@pytest.fixture
+def held_recording() -> Iterator[_RecordingHeldBehindTheOwner]:
+    """
+    :return: a recording held behind its busy owner, which is released after the test and applied before its stats close
+    """
+    held = _RecordingHeldBehindTheOwner()
+    yield held
+    held.release.set()
+    held.recorded.result(timeout=1)
+
+
 class TestToolUsageStatsWithItsOwnerThread:
-    def test_reads_proceed_while_the_owner_is_busy_and_recordings_accumulate(self) -> None:
-        """
-        The owner thread is occupied through the stats' own owner rather than one given to them: no public operation
-        holds the owner for longer than an instant, and a constructor parameter for the owner would be production surface
-        that nothing but this test uses.
-        """
-        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
-        stats.record_tool_usage("find_symbol", "hello world", "result")
-        first = stats.get_stats("find_symbol")
-
-        # occupy the owner thread until released, so that a recording queued behind it cannot yet apply
-        release = threading.Event()
-        entered = threading.Event()
-
-        def hold_owner() -> None:
-            entered.set()
-            release.wait()
-
-        threading.Thread(target=lambda: stats._owner("find_symbol").run(hold_owner), daemon=True).start()
-        assert entered.wait(1)
-        done: Future[None] = Future()
-        threading.Thread(
-            target=lambda: (stats.record_tool_usage("find_symbol", "held", "result"), done.set_result(None)), daemon=True
-        ).start()
+    def test_reads_proceed_while_the_owner_is_busy(self, held_recording: _RecordingHeldBehindTheOwner) -> None:
+        stats, first = held_recording.stats, held_recording.first
 
         # reads answer from the entries as they stand while the owner is busy
         assert stats.get_stats("find_symbol") == first
@@ -68,9 +86,14 @@ class TestToolUsageStatsWithItsOwnerThread:
             "find_symbol": {"num_times_called": 1, "input_tokens": first.input_tokens, "output_tokens": first.output_tokens}
         }
 
-        release.set()
-        done.result(timeout=1)
-        second = stats.get_stats("find_symbol")
+    def test_a_recording_queued_behind_the_busy_owner_accumulates_once_the_owner_is_free(
+        self, held_recording: _RecordingHeldBehindTheOwner
+    ) -> None:
+        first = held_recording.first
+
+        held_recording.release.set()
+        held_recording.recorded.result(timeout=1)
+        second = held_recording.stats.get_stats("find_symbol")
         assert second.num_times_called == 2
         assert second.output_tokens == 2 * first.output_tokens
         assert second.input_tokens > first.input_tokens

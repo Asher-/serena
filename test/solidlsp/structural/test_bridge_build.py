@@ -100,6 +100,18 @@ class _HeldBuilder(ArtifactBuilder):
         path.write_text(f"build {os.getpid()}\n")
 
 
+class _ReportWaiting(logging.Handler):
+    """Reports, as a line on the descriptor, a use that logs that it waits for the build of another process."""
+
+    def __init__(self, descriptor: int) -> None:
+        super().__init__()
+        self._descriptor = descriptor
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "is awaited" in record.msg:
+            os.write(self._descriptor, b"waiting\n")
+
+
 class _ColdStart:
     """Processes that each ensure one absent product at once, reporting the builds that start and the uses that end."""
 
@@ -109,17 +121,10 @@ class _ColdStart:
         self._done_read, done_write = os.pipe()
         self._waiting_read, waiting_write = os.pipe()
 
-        class _ReportWaiting(logging.Handler):
-            """Reports a use that logs that it waits for the build of another process."""
-
-            def emit(self, record: logging.LogRecord) -> None:
-                if "is awaited" in record.msg:
-                    os.write(waiting_write, b"waiting\n")
-
         def use() -> None:
             logger = logging.getLogger("solidlsp.structural.bridge_build")
             logger.setLevel(logging.INFO)
-            logger.addHandler(_ReportWaiting())
+            logger.addHandler(_ReportWaiting(waiting_write))
             try:
                 report = PublishedArtifact(published, _HeldBuilder(started_write, release_read)).ensure().read_text()
             except ParseError:
@@ -187,10 +192,7 @@ def test_processes_racing_a_cold_start_run_one_build_and_all_get_its_product(tmp
 
 @pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "unreaped"])
 def test_a_builder_killed_mid_build_fails_the_processes_waiting_for_it_and_the_next_use_builds(tmp_path: Path, reaped: bool) -> None:
-    """
-    A killed builder that its parent has not reaped is still reported as running; the waiting processes observe its end
-    nonetheless, and so does the next use.
-    """
+    """A killed builder its parent has not reaped still counts as running; the waiting processes and the next use see it end."""
     published = tmp_path / "product"
     cold_start = _ColdStart(published, 3)
 

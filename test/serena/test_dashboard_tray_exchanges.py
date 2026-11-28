@@ -26,9 +26,10 @@ class _TrayManager:
         self.unregistering = threading.Event()
         self.end_unregistration = threading.Event()
 
-    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> "_TrayManager":
         """
         :param monkeypatch: the test's monkeypatch, through which the tray manager's exchanges reach this stand-in
+        :return: this stand-in
         """
         monkeypatch.setattr(SerenaDashboardTrayManager, "is_current_platform_supported", classmethod(lambda cls: True))
         monkeypatch.setattr(SerenaDashboardTrayManager, "ensure_running", classmethod(lambda cls: None))
@@ -37,6 +38,7 @@ class _TrayManager:
             SerenaDashboardTrayManager, "update_project", classmethod(lambda cls, **kwargs: self.exchanges.append("update"))
         )
         monkeypatch.setattr(SerenaDashboardTrayManager, "unregister_instance", classmethod(lambda cls, **kwargs: self._unregister()))
+        return self
 
     def _register(self) -> None:
         self.exchanges.append("register")
@@ -49,8 +51,7 @@ class _TrayManager:
 
 
 def test_an_update_meeting_the_shutdown_raises_nothing_and_reaches_no_unregistered_instance(monkeypatch: pytest.MonkeyPatch) -> None:
-    tray = _TrayManager()
-    tray.install(monkeypatch)
+    tray = _TrayManager().install(monkeypatch)
     manager = DashboardManager(port=1, host_listen_address="localhost", open_dashboard_on_launch=False, mode_str="tray_manager")
     assert tray.registered.wait(_WAIT)
     shutdown = threading.Thread(target=manager.shutdown, daemon=True)

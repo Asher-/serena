@@ -372,7 +372,7 @@ class _LanguageServerIdleStop:
         stop = threading.Event()
         self._stopping[key] = stop
         in_flight = key in self._calls
-        idle =time.monotonic() - self._last_use.get(key, time.monotonic()) >= self._idle_timeout
+        idle = time.monotonic() - self._last_use.get(key, time.monotonic()) >= self._idle_timeout
         if in_flight or not idle:
             self._stopping.pop(key, None)
             stop.set()
@@ -3557,9 +3557,10 @@ class SerenaAgent:
 
     def __del__(self) -> None:
         # the teardown, on a thread of its own: the collector runs a finalizer on whichever thread it interrupts, which
-        # may hold a lock the teardown takes, such as a logging handler's; at interpreter shutdown no thread can start
+        # may hold a lock the teardown takes, such as a logging handler's; at interpreter shutdown no thread can start.
+        # An agent already shut down is not torn down again, which would start anew the session owners its shutdown ended
         is_object_initialised = "_active_projects_by_session" in self.__dict__
-        if is_object_initialised:
+        if is_object_initialised and not self.__dict__.get("_has_shut_down", False):
             try:
                 threading.Thread(target=self.on_shutdown, name="SerenaAgentFinalizer", daemon=True).start()
             except RuntimeError:
@@ -3582,6 +3583,7 @@ class SerenaAgent:
             than stopped, so each outlives the process and is the next instance's (pg://brain/daemon/restart/readoption)
         """
         log.info("SerenaAgent is shutting down ...")
+        self._has_shut_down = True
         if ending_process:
             StructuralBridge.release_every()
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)

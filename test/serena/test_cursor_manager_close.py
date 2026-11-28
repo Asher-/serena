@@ -11,6 +11,7 @@ import logging
 import queue
 import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -57,8 +58,20 @@ def agent(project: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[SerenaAgent
     a.on_shutdown(timeout=0.1)
 
 
+@pytest.fixture
+def fake_cursor_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes each cursor manager the agent builds a :class:`_FakeCursorManager`."""
+    monkeypatch.setattr("serena.cursor.CursorManager", _FakeCursorManager)
+
+
 def _on_owner(agent: SerenaAgent, session_key: str, work: Any) -> Any:
     return agent._session_owner(session_key).run(work)
+
+
+def _store_cursor_manager(agent: SerenaAgent, project: Any) -> None:
+    """Gets the cursor manager of the project as a cursor tool's call does, storing the manager it builds."""
+    with agent.active_project_context(project):
+        agent.get_cursor_manager()
 
 
 def _in_call(call: Any, work: Callable[[], Any]) -> Any:
@@ -156,9 +169,8 @@ def test_a_call_may_not_take_a_manager_that_was_dropped(agent: SerenaAgent, proj
 
 
 def test_a_call_whose_manager_is_dropped_as_it_takes_it_up_gets_a_new_one(
-    agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch
+    agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch, fake_cursor_managers: None
 ) -> None:
-    monkeypatch.setattr("serena.cursor.CursorManager", _FakeCursorManager)
     dropped = _FakeCursorManager(project)
     _on_owner(agent, "s", lambda: agent._set_session_slot("s", project))
     _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", dropped))  # type: ignore[arg-type]
@@ -207,15 +219,11 @@ def test_a_manager_for_an_instance_of_no_registration_is_refused(
     unregistered._kept_ownership = None
     unregistered.project_root = str(tmp_path)
 
-    def construct() -> None:
-        with agent.active_project_context(unregistered):
-            agent.get_cursor_manager()
-
     constructor = MagicMock()
     monkeypatch.setattr("serena.cursor.CursorManager", constructor)
 
     with pytest.raises(UnregisteredProjectInstanceError):
-        contextvars.copy_context().run(construct)
+        contextvars.copy_context().run(_store_cursor_manager, agent, unregistered)
 
     constructor.assert_not_called()
 
@@ -259,12 +267,8 @@ def test_a_late_store_gets_ended_closes_its_manager_and_starts_no_owner(
     call = agent._pin_session_project_for_call("s")
     agent.evict_pipe_session("s")
 
-    def store() -> None:
-        with agent.active_project_context(project):
-            agent.get_cursor_manager()
-
     with pytest.raises(SerialExecutor.Ended):
-        _in_call(call, store)
+        _in_call(call, lambda: _store_cursor_manager(agent, project))
 
     assert constructed[0].closed.wait(_BOUND)
     assert "s" not in agent._session_owners
@@ -272,66 +276,60 @@ def test_a_late_store_gets_ended_closes_its_manager_and_starts_no_owner(
     agent._unpin_project_for_call(call)
 
 
-def test_a_bind_and_a_store_queued_behind_a_sessions_end_get_ended_and_change_nothing(
-    agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("serena.cursor.CursorManager", _FakeCursorManager)
+class _ReportingOwner:
+    """A double of a session's owner, which reports each piece of work submitted to it once that piece is queued."""
+
+    def __init__(self, owner: SerialExecutor) -> None:
+        self._owner = owner
+        self.queued: queue.SimpleQueue[None] = queue.SimpleQueue()
+
+    def run(self, work: Callable[[], Any]) -> Any:
+        result: Future[Any] = Future()
+        self._owner.post(lambda: result.set_result(work()), on_ended=result.set_exception)
+        self.queued.put(None)
+        return result.result(_BOUND)
+
+
+@pytest.fixture
+def bind_and_store_behind_the_end(agent: SerenaAgent, project: Any, fake_cursor_managers: None) -> Iterator[list[Future[Any]]]:
+    """:return: the outcomes of a bind and a store of a call of the session ``s``, queued in turn behind its end, which waits for both"""
     call = agent._pin_session_project_for_call("s")
     owner = agent._session_owner("s")
+    call.session_owner = reporting = _ReportingOwner(owner)  # type: ignore[assignment]
     ending, go_on = threading.Event(), threading.Event()
-    queued: queue.SimpleQueue[None] = queue.SimpleQueue()
-    failures: list[BaseException] = []
 
     def end() -> None:
         ending.set()
         assert go_on.wait(_BOUND)
         agent._end_session("s")
 
-    class _Reporting:
-        """the session's owner, which reports each piece of work submitted to it"""
-
-        def run(self, work: Callable[[], Any]) -> Any:
-            outcome: list[Any] = []
-            ended = threading.Event()
-            owner.post(lambda: (outcome.append(work()), ended.set()), on_ended=lambda e: (outcome.append(e), ended.set()))  # type: ignore[arg-type,return-value]
-            queued.put(None)
-            assert ended.wait(_BOUND)
-            if isinstance(outcome[0], BaseException):
-                raise outcome[0]
-            return outcome[0]
-
-    call.session_owner = _Reporting()  # type: ignore[assignment]
-
-    def late(work: Callable[[], Any]) -> None:
-        try:
-            _in_call(call, work)
-        except BaseException as e:
-            failures.append(e)
-
-    def store() -> None:
-        with agent.active_project_context(project):
-            agent.get_cursor_manager()
-
     owner.post(end)
     assert ending.wait(_BOUND)
-    threads = [
-        threading.Thread(target=late, args=(lambda: setattr(agent, "_active_project", project),)),
-        threading.Thread(target=late, args=(store,)),
-    ]
-    for thread in threads:
-        thread.start()
-        queued.get(timeout=_BOUND)
-    go_on.set()
-    for thread in threads:
-        thread.join(_BOUND)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lates = []
+        for late in (lambda: setattr(agent, "_active_project", project), lambda: _store_cursor_manager(agent, project)):
+            lates.append(pool.submit(_in_call, call, late))
+            reporting.queued.get(timeout=_BOUND)
+        go_on.set()
+        yield lates
+    agent._unpin_project_for_call(call)
 
-    assert [type(failure) for failure in failures] == [SerialExecutor.Ended] * 2
+
+def test_a_bind_and_a_store_queued_behind_a_sessions_end_get_ended(bind_and_store_behind_the_end: list[Future[Any]]) -> None:
+    assert [type(late.exception(timeout=_BOUND)) for late in bind_and_store_behind_the_end] == [SerialExecutor.Ended] * 2
+
+
+def test_a_bind_and_a_store_queued_behind_a_sessions_end_change_nothing(
+    agent: SerenaAgent, project: Any, bind_and_store_behind_the_end: list[Future[Any]]
+) -> None:
+    for late in bind_and_store_behind_the_end:
+        late.exception(timeout=_BOUND)
+
     assert "s" not in agent._active_projects_by_session
     assert "s" not in agent._cursor_managers_by_session
     assert "s" not in agent._session_owners
     project.holders_owner.run(lambda: None)
     assert not project.holds.holds(project)
-    agent._unpin_project_for_call(call)
 
 
 def test_a_rebind_takes_the_new_project_before_it_drops_the_old(agent: SerenaAgent, project: Any) -> None:
@@ -433,8 +431,7 @@ def _state_maps(agent: SerenaAgent) -> list[Any]:
 def test_a_new_session_that_meets_an_eviction_of_its_key_without_an_owner_keeps_its_state(
     agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch, first: str
 ) -> None:
-    owners = _GatedOwners(agent._session_owners)
-    agent._session_owners = owners
+    agent._session_owners = owners = _GatedOwners(agent._session_owners)
     eviction = threading.Thread(name="evict", target=lambda: agent.evict_pipe_session("s"))
 
     # the eviction has found no owner, and goes on after the new session has one, or before
@@ -465,9 +462,7 @@ def test_an_eviction_of_a_key_without_an_owner_leaves_no_owner_and_no_state(agen
     assert SerialExecutor.unretired() == unretired
 
 
-def test_after_a_sessions_owner_has_ended_no_map_holds_its_key(
-    agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_after_a_sessions_owner_has_ended_no_map_holds_its_key(agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     manager = _FakeCursorManager(project)
     _connect(agent, project, monkeypatch)
     _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", manager))  # type: ignore[arg-type]
@@ -577,15 +572,13 @@ def test_the_shutdown_waits_for_two_closes_of_one_session_whose_failures_are_eac
         _on_owner(agent, "session-one", lambda manager=manager: agent._set_session_cursor_manager("session-one", manager))  # type: ignore[arg-type,misc]
     agent.evict_pipe_session("session-one")
     shutdown = threading.Thread(target=lambda: agent.on_shutdown(timeout=0.1))
-    closes = list(agent._cursor_manager_closes)
-    assert len(closes) == 2
+    first_close, second_close = agent._cursor_manager_closes
 
     # the shutdown waits first for one close and then for the other: each is let go on only while it still runs
     shutdown.start()
-    for manager, close in zip(reversed(managers), reversed(closes), strict=True):
+    for manager, close in zip(reversed(managers), (second_close, first_close), strict=True):
         assert manager.closing.wait(_BOUND)
-        # a shutdown that does not wait for this close ends within the join
-        shutdown.join(0.2)
+        shutdown.join(0.2)  # a shutdown that does not wait for this close ends within the join
         assert shutdown.is_alive()
         manager.released.set()
         assert isinstance(close.exception(timeout=_BOUND), ValueError)

@@ -101,7 +101,9 @@ class TestResponseToTheRequest:
             assert (failure.code, failure.args[0]) == (ErrorCodes.InternalError, "broke")
 
     def test_a_response_with_both_a_result_and_an_error_fails_the_request_as_invalid(self) -> None:
-        with _client(lambda request: [{"id": request["id"], "result": 1, "error": {"code": ErrorCodes.InternalError, "message": ""}}]) as client:
+        with _client(
+            lambda request: [{"id": request["id"], "result": 1, "error": {"code": ErrorCodes.InternalError, "message": ""}}]
+        ) as client:
             failure = _failure_of(client)
 
             assert isinstance(failure, LSPError)
@@ -155,12 +157,21 @@ _STDIO_SERVER = textwrap.dedent(
 
 
 @pytest.fixture
-def stdio_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[StdioLanguageServer, list[str]]]:
-    """A started stdio client of the stand-in server, with the records' root under the test's directory."""
+def supervised_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """The records' root, under the test's directory; every process still live under it is killed as the test ends."""
     if not os.environ.get(supervise.PROGRAM_ENV):
         pytest.skip("BRAIN_SUPERVISE names no program")
     root = tmp_path / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(root))
+    yield root
+    for path in (root / supervise.OWNER / "process").glob("*.json"):
+        if "ended_at" not in json.loads(path.read_text()):
+            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+
+
+@pytest.fixture
+def stdio_client(tmp_path: Path, supervised_root: Path) -> Iterator[tuple[StdioLanguageServer, list[str]]]:
+    """A started stdio client of the stand-in server, its records under the supervised root."""
     server = tmp_path / "server.py"
     server.write_text(_STDIO_SERVER)
     command = [sys.executable, str(server)]
@@ -178,9 +189,6 @@ def stdio_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tu
             subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(process.record)], check=False, stderr=subprocess.DEVNULL)
             process.wait(timeout=1.0)
         client.stop()
-        for path in (root / supervise.OWNER / "process").glob("*.json"):
-            if "ended_at" not in json.loads(path.read_text()):
-                subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
 
 
 def _saved_initialize_results(tmp_path: Path) -> list[Any]:

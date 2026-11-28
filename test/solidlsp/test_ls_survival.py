@@ -186,23 +186,26 @@ def _quiet() -> bool:
     return state["stdout_offset"] == Path(stdout).stat().st_size
 
 
+RUST_FIRST_INSTANCE = textwrap.dedent(
+    """
+    import sys, time
+    from test.conftest import _create_ls
+    from solidlsp.ls_config import LanguageServerId
+    ls = _create_ls(LanguageServerId.RUST, repo_path=sys.argv[1])
+    ls.start()
+    print("STARTED", ls.server.process.pid, flush=True)
+    time.sleep(300)
+    """
+)
+"""an instance that starts rust-analyzer on the repository it is given, reports the server's pid, and runs on"""
+
+
 @pytest.mark.skipif(shutil.which("rust-analyzer") is None, reason="no rust-analyzer on PATH")
 def test_a_server_adopted_after_it_went_quiet_starts_without_the_signal_it_gave_the_ended_instance(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     shutil.copytree(get_repo_path(LanguageServerId.RUST), repo)
-    first_instance = textwrap.dedent(
-        """
-        import sys, time
-        from test.conftest import _create_ls
-        from solidlsp.ls_config import LanguageServerId
-        ls = _create_ls(LanguageServerId.RUST, repo_path=sys.argv[1])
-        ls.start()
-        print("STARTED", ls.server.process.pid, flush=True)
-        time.sleep(300)
-        """
-    )
     first = subprocess.Popen(
-        [sys.executable, "-c", first_instance, str(repo)],
+        [sys.executable, "-c", RUST_FIRST_INSTANCE, str(repo)],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
