@@ -123,16 +123,13 @@ def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
     """
     A dashboard-mode viewer whose Tk root is destroyed during teardown, for a test that opens a real window and is
     therefore skipped unless :func:`_skip_unless_a_window_may_open` admits it. The interpreter's bundled Tcl and Tk
-    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them. No root an earlier test's window
-    left on its own thread stays tkinter's default root, so the images a window makes without a master bind to its own
-    root.
+    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them.
     """
     _skip_unless_a_window_may_open()
     for variable, name, marker in (("TCL_LIBRARY", "tcl", "init.tcl"), ("TK_LIBRARY", "tk", "tk.tcl")):
         library = _bundled_library(name, marker)
         if library is not None and variable not in os.environ:
             monkeypatch.setenv(variable, str(library))
-    monkeypatch.setattr(tk, "_default_root", None)
     viewer = GuiLogViewer("dashboard")
     yield viewer
     root = getattr(viewer, "root", None)
