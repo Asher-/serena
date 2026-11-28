@@ -972,7 +972,7 @@ class SolidLanguageServer(ABC):
         self._raw_document_symbols_store = self._open_raw_document_symbols_store(symbol_store_factory)
         # * high-level document symbols and the range indices built on them, held in memory for a bounded number of files
         max_cached_files = self._solidlsp_settings.document_symbols_cache_max_entries
-        self._document_symbols_cache: _PerFileCache[DocumentSymbols] = self._new_document_symbols_cache()
+        self._document_symbols_cache: _PerFileCache[DocumentSymbols] = _PerFileCache(max_cached_files)
         """maps relative file paths to the slim document symbols of their content"""
         self._symbol_range_index_cache: _PerFileCache[SymbolRangeIndex] = _PerFileCache(max_cached_files)
         """maps relative file paths to the range index of their content's document symbols"""
@@ -3828,6 +3828,7 @@ class SolidLanguageServer(ABC):
         :return: self for method chaining
         """
         log.info(f"Starting language server {self.language_server.ls_id} for {self.language_server.repository_root_path}")
+        self._document_symbols_cache = self._new_document_symbols_cache()
         self.server_started = True
         self._raw_document_symbols_store.reopen()
         try:
