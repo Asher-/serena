@@ -773,6 +773,28 @@ def test_a_value_served_since_its_put_is_kept_over_one_not_served_when_the_weigh
     assert [cache.get(f"{name}.py", f"hash-{name}") for name in "abc"] == ["aaaa", None, "cccc"]
 
 
+def test_two_puts_of_one_file_racing_into_a_weighed_cache_leave_it_holding_its_bound_of_values() -> None:
+    cache = _weighed_cache(10)
+    cache.put("a.py", "hash-a", "aaaa")
+    cache._entries = _OvertakenByAnotherThreadsPut(cache._entries, lambda: cache.put("a.py", "hash-a2", "aaaa"))
+    cache.put("a.py", "hash-a", "aaaa")
+
+    cache.put("b.py", "hash-b", "bbbb")
+
+    assert [cache.get("a.py", "hash-a"), cache.get("b.py", "hash-b")] == ["aaaa", "bbbb"]
+
+
+def test_two_puts_of_new_files_racing_into_a_weighed_cache_leave_it_holding_its_bound_of_values() -> None:
+    cache = _weighed_cache(10)
+    cache.put("a.py", "hash-a", "aaaa")
+    cache._entries = _OvertakenByAnotherThreadsPut(cache._entries, lambda: cache.put("c.py", "hash-c", "cccc"))
+    cache.put("b.py", "hash-b", "bbbb")
+
+    cache.put("d.py", "hash-d", "dd")
+
+    assert [cache.get(f"{name}.py", f"hash-{name}") for name in "abcd"] == [None, "bbbb", "cccc", "dd"]
+
+
 def test_a_files_symbols_more_than_the_symbol_budget_are_served_alike_on_every_request_and_built_each_time(tmp_path: Path) -> None:
     root = _project(tmp_path / "project", 1)
     with _running(root, max_cached_symbols=1) as server:

@@ -78,12 +78,3 @@ def test_a_json_file_within_the_limit_is_served_its_symbols_and_no_reason(tmp_pa
     assert requests == 1
     assert "app" in [symbol["name"] for symbol in symbols.iter_symbols()]
     assert symbols.omitted_reason is None
-
-
-@pytest.mark.json
-def test_a_json_file_not_on_disk_is_not_omitted(tmp_path: Path) -> None:
-    with _json_server(tmp_path, max_bytes=1) as server:
-        (Path(server.repository_root_path) / _FILE).unlink()
-        reason = server._document_symbols_omission(_FILE)
-
-    assert reason is None

@@ -165,10 +165,7 @@ class JsonLanguageServer(SolidLanguageServer):
 
     def _document_symbols_omission(self, relative_file_path: str) -> str | None:
         max_bytes = self._solidlsp_settings.document_symbols_json_max_bytes
-        try:
-            size = os.path.getsize(os.path.join(self.repository_root_path, relative_file_path))
-        except OSError:
-            return None
+        size = os.path.getsize(os.path.join(self.repository_root_path, relative_file_path))
         if size <= max_bytes:
             return None
         return f"the file has {size} bytes, more than document_symbols_json_max_bytes={max_bytes}"

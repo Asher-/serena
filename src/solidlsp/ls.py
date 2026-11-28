@@ -697,10 +697,11 @@ class _PerFileCache(Generic[_Held]):
     An in-memory map from the relative path of a file to a value derived from the file's content, holding the values of
     at most a fixed number of files and, when it has a weight bound, values of at most a fixed total weight: putting a
     value lets go of the values used least recently until both hold, and a value heavier than the whole bound is not
-    held. A value is served only for the content hash it was put for. Each operation is a single atomic step of the
-    underlying ordered map or tolerates another thread's step in between, so the map takes no lock. A put lets go of
-    values until the map is within its bounds, after it holds the value put, so once every put has returned the map is
-    within its bounds.
+    held. A value is served only for the content hash it was put for. Each operation is a step of the underlying ordered
+    map, or a snapshot of its values, that tolerates another thread's step in between, so the map takes no lock. A put
+    weighs the values held from a snapshot taken after it holds the value put and lets go of values until, by that
+    weight less the weight of each value it lets go of, the map is within its bounds; a put racing another may let go
+    of more values than needed, never of fewer, so once every put has returned the map is within its bounds.
     """
 
     def __init__(self, max_entries: int, weight_bound: _WeightBound[_Held] | None = None) -> None:
@@ -713,8 +714,6 @@ class _PerFileCache(Generic[_Held]):
         self._max_entries = max_entries
         self._weight_bound = weight_bound
         self._entries: OrderedDict[str, tuple[str, _Held, int]] = OrderedDict()
-        self._held_weight = 0
-        """the total weight of the values held"""
 
     def get(self, relative_path: str, content_hash: str) -> _Held | None:
         """
@@ -736,35 +735,29 @@ class _PerFileCache(Generic[_Held]):
         :param value: the value; one heavier than the whole weight bound is not held, and nothing is held for the file
         """
         weight = 0 if self._weight_bound is None else self._weight_bound.weigher.weigh(value)
-        self._let_go(self._entries.pop(relative_path, None))
+        self._entries.pop(relative_path, None)
         if self._weight_bound is not None and weight > self._weight_bound.max_weight:
             return
         self._entries[relative_path] = (content_hash, value, weight)
-        self._held_weight += weight
         with contextlib.suppress(KeyError):
             self._entries.move_to_end(relative_path)
 
         # values used least recently, let go of while the map holds more than its bounds
-        while self._is_over_bounds():
+        held_weight = sum(entry[2] for entry in list(self._entries.values()))
+        while self._is_over_bounds(held_weight):
             try:
-                self._let_go(self._entries.popitem(last=False)[1])
+                held_weight -= self._entries.popitem(last=False)[1][2]
             except KeyError:
                 break
 
-    def _let_go(self, entry: tuple[str, _Held, int] | None) -> None:
+    def _is_over_bounds(self, held_weight: int) -> bool:
         """
-        :param entry: an entry the map no longer holds, or None
-        """
-        if entry is not None:
-            self._held_weight -= entry[2]
-
-    def _is_over_bounds(self) -> bool:
-        """
+        :param held_weight: the total weight of the values held
         :return: whether the map holds more files than its maximum, or values heavier than its weight bound
         """
         if len(self._entries) > self._max_entries:
             return True
-        return self._weight_bound is not None and self._held_weight > self._weight_bound.max_weight
+        return self._weight_bound is not None and held_weight > self._weight_bound.max_weight
 
 
 class SolidLanguageServer(ABC):
@@ -978,11 +971,10 @@ class SolidLanguageServer(ABC):
         self._ls_specific_raw_document_symbols_cache_version = cache_version_raw_document_symbols
         self._raw_document_symbols_store = self._open_raw_document_symbols_store(symbol_store_factory)
         # * high-level document symbols and the range indices built on them, held in memory for a bounded number of files
+        max_cached_files = self._solidlsp_settings.document_symbols_cache_max_entries
         self._document_symbols_cache: _PerFileCache[DocumentSymbols] = self._new_document_symbols_cache()
         """maps relative file paths to the slim document symbols of their content"""
-        self._symbol_range_index_cache: _PerFileCache[SymbolRangeIndex] = _PerFileCache(
-            self._solidlsp_settings.document_symbols_cache_max_entries
-        )
+        self._symbol_range_index_cache: _PerFileCache[SymbolRangeIndex] = _PerFileCache(max_cached_files)
         """maps relative file paths to the range index of their content's document symbols"""
 
         self.server_started = False
