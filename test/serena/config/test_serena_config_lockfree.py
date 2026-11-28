@@ -17,9 +17,11 @@ import pytest
 
 import serena.agent
 from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
+from serena.config import serena_config
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.ls_manager import LanguageServerManager
 from serena.project import Project
+from serena.util.yaml import load_yaml
 from solidlsp.ls_config import LanguageServerId
 from test.serena.ends import config_closed_with_test
 from test.serena.test_project_instance_reload import _ManagerFactory, _Sessions
@@ -28,6 +30,7 @@ _LOOKUPS = 100
 _SMALL_REGISTRY = 1
 _LARGE_REGISTRY = 250
 _SAVING_THREADS = 5
+_SAVE_ROUNDS = 50
 _REGISTERING_THREADS = 8
 _WAIT = 5.0
 """the seconds a test waits on an event or a thread before failing; a bound on a hang, never the ordering under test"""
@@ -153,6 +156,74 @@ def test_saves_made_at_the_same_time_each_reach_the_configuration_file(work_dir:
 
     assert errors == []
     assert set(config_closed_with_test(SerenaConfig.from_config_file()).project_paths) == {str(root.resolve()) for root in roots}
+
+
+def _project_yml(directory: Path, name: str) -> str:
+    """:return: the path of a new project.yml in the directory of the given name, naming a project of no save yet"""
+    path = directory / name / "project.yml"
+    path.parent.mkdir(parents=True)
+    path.write_text("project_name: unsaved\nlanguages: []\n")
+    return str(path)
+
+
+class _ObservedWrites:
+    """The project file writes of a test, each noted as it starts and as it ends."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.writing: list[str] = []
+        self.overlaps: list[list[str]] = []
+        self.written: list[str] = []
+        self._save = serena_config.save_yaml
+        monkeypatch.setattr(serena_config, "save_yaml", self._observed)
+
+    def _observed(self, target: str, data: object) -> None:
+        self.writing.append(target)
+        if len(self.writing) > 1:
+            self.overlaps.append(list(self.writing))
+        self._save(target, data)
+        self.written.append(target)
+        self.writing.remove(target)
+
+
+def test_saves_of_one_project_file_racing_its_owners_idle_end_each_apply_alone(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _project_yml(work_dir, "one")
+    writes = _ObservedWrites(monkeypatch)
+
+    # each round's two saves come as the owner that applied the round before ends for want of work
+    for round_number in range(_SAVE_ROUNDS):
+        configs = [_project_config(f"name_{round_number}_{i}") for i in range(2)]
+        _, errors = _run_at_once([lambda config=config: config.save(path) for config in configs])
+        assert errors == []
+
+    assert writes.overlaps == []
+    assert len(writes.written) == 2 * _SAVE_ROUNDS
+    assert load_yaml(path)["project_name"] in {f"name_{_SAVE_ROUNDS - 1}_{i}" for i in range(2)}
+
+
+def test_a_save_of_one_project_file_waits_on_no_save_of_another(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    held, other = _project_yml(work_dir, "held"), _project_yml(work_dir, "other")
+    entered, release = threading.Event(), threading.Event()
+    save = serena_config.save_yaml
+
+    def held_back(target: str, data: object) -> None:
+        if target == held:
+            entered.set()
+            assert release.wait(_WAIT)
+        save(target, data)
+
+    monkeypatch.setattr(serena_config, "save_yaml", held_back)
+    blocked = threading.Thread(target=lambda: _project_config("held").save(held))
+    blocked.start()
+    try:
+        assert entered.wait(_WAIT)
+        _project_config("other").save(other)
+        assert blocked.is_alive(), "the save of the other file waited for the held one"
+    finally:
+        release.set()
+        blocked.join(_WAIT)
+
+    assert not blocked.is_alive()
+    assert (load_yaml(held)["project_name"], load_yaml(other)["project_name"]) == ("held", "other")
 
 
 def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

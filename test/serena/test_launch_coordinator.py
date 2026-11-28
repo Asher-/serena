@@ -67,7 +67,6 @@ def _launchers(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """:return: a directory of the test's own for the launchers, short enough for the name of a socket; they end with the test"""
     directory = Path(tempfile.mkdtemp(dir="/tmp" if os.path.isdir("/tmp") else None))
     monkeypatch.setattr(launcher, "_directory", lambda: directory)
-    monkeypatch.setattr(PluginServerLaunchers, "_elections", {})
     yield directory
     PluginServerLaunchers.end()
     shutil.rmtree(directory)

@@ -8,11 +8,10 @@ import atexit
 import contextvars
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import partial, wraps
-from inspect import signature
+from functools import partial
 from types import FrameType
 from typing import Any, Literal, cast
 
@@ -59,60 +58,46 @@ def configure_logging(*args, **kwargs) -> None:
 server.configure_logging = configure_logging  # type: ignore
 
 
-@contextmanager
-def uvicorn_ignore_logging_config_context() -> Iterator[None]:
+class ProcessEndingServer(uvicorn.Server):
     """
-    Temporarily suppress Uvicorn logging configuration during HTTP server execution.
-    The MCP SDK uses Uvicorn to serve the MCP server over HTTP but does not allow uvicorn's logging
-    configuration to be set. As a result, uvicorn's default configuration applies, which, unfortunately,
-    overrides any existing logging configuration.
-    This context manager temporarily replaces the uvicorn.Config constructor to ignore any logging configuration
-    options, ensuring that the existing logging configuration remains intact.
+    A Uvicorn server that marks the agent it serves as ending its process (see :meth:`SerenaAgent.mark_ending_process`)
+    when a signal ends it. Uvicorn routes SIGTERM and SIGINT through ``handle_exit`` before it closes any connection, so
+    the sessions those closes end release their kept processes rather than stopping them.
     """
-    original_config = uvicorn.Config
 
-    @wraps(original_config)
-    def create_config(*args: Any, **kwargs: Any) -> uvicorn.Config:
-        # override logging options supplied positionally, by keyword, or through defaults
-        arguments = signature(original_config).bind_partial(*args, **kwargs)
-        arguments.arguments["log_config"] = None
-        arguments.arguments["log_level"] = None
-        return original_config(*arguments.args, **arguments.kwargs)
+    def __init__(self, config: uvicorn.Config, agent: SerenaAgent) -> None:
+        """
+        :param config: the server's configuration
+        :param agent: the agent the server serves
+        """
+        super().__init__(config)
+        self._agent = agent
 
-    # restore the constructor
-    uvicorn.Config = create_config  # type: ignore
-    try:
-        yield
-    finally:
-        uvicorn.Config = original_config
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        self._agent.mark_ending_process()
+        super().handle_exit(sig, frame)
 
 
-@contextmanager
-def uvicorn_marks_agent_ending_context(agent: SerenaAgent) -> Iterator[None]:
+async def serve_over_http(mcp_server: FastMCP, agent: SerenaAgent, transport: str, host: str, port: int) -> None:
     """
-    Temporarily makes the Uvicorn server that the MCP SDK builds one that marks ``agent`` as ending its process (see
-    :meth:`SerenaAgent.mark_ending_process`) when a signal ends it. Uvicorn routes SIGTERM and SIGINT through
-    ``handle_exit`` before it closes any connection, so the sessions those closes end release their kept processes
-    rather than stopping them.
+    Serves an MCP server over HTTP on a :class:`ProcessEndingServer` until the server ends. Uvicorn is given no logging
+    configuration, so that its defaults do not replace the process's.
 
-    The MCP SDK constructs ``uvicorn.Server`` itself and accepts no server of ours, so the subclass replaces the module
-    attribute for the duration of the context only, and the original is restored on exit, whether or not it raised. Should
-    the SDK stop constructing ``uvicorn.Server``, the SIGTERM tests of test/serena/test_startup_adoption_live.py fail.
-
-    :param agent: the agent the server serves
+    :param mcp_server: the MCP server
+    :param agent: the agent the MCP server serves
+    :param transport: the HTTP transport, "sse" or "streamable-http"
+    :param host: the host to listen on
+    :param port: the port to listen on
+    :raises ValueError: for any other transport
     """
-    original_server = uvicorn.Server
-
-    class ProcessEndingServer(original_server):  # type: ignore[valid-type,misc]
-        def handle_exit(self, sig: int, frame: FrameType | None) -> None:
-            agent.mark_ending_process()
-            super().handle_exit(sig, frame)
-
-    uvicorn.Server = ProcessEndingServer  # type: ignore[misc]
-    try:
-        yield
-    finally:
-        uvicorn.Server = original_server  # type: ignore[misc]
+    if transport == "sse":
+        app = mcp_server.sse_app(host=host)
+    elif transport == "streamable-http":
+        app = mcp_server.streamable_http_app(host=host)
+    else:
+        raise ValueError(f"Unsupported HTTP transport: {transport!r}")
+    config = uvicorn.Config(app, host=host, port=port, log_config=None, log_level=None)
+    await ProcessEndingServer(config, agent).serve()
 
 
 @dataclass

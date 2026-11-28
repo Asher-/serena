@@ -238,6 +238,8 @@ class _LanguageServerIdleStop:
         # the stop of each watched project whose servers are being stopped, keyed by the project's identity, set once the
         # stop has finished; a call taking the project up waits on it
         self._stopping: dict[int, threading.Event] = {}
+        # the number of tool calls in flight holding each watched project instance, keyed by the instance's identity
+        self._calls: dict[int, int] = {}
         self._shutdown = threading.Event()
         self._thread: threading.Thread | None = None
         if idle_timeout > 0:
@@ -265,6 +267,24 @@ class _LanguageServerIdleStop:
         """
         self._last_use.pop(id(project), None)
         self._stopped.discard(id(project))
+
+    def begin_call(self, project: Project) -> None:
+        """
+        Counts a tool call that holds a project from now on. Must be called on the project's holders owner.
+
+        :param project: the project the call holds
+        """
+        self._calls[id(project)] = self._calls.get(id(project), 0) + 1
+
+    def end_call(self, project: Project) -> None:
+        """
+        Counts a tool call that no longer holds a project. Must be called on the project's holders owner.
+
+        :param project: the project the call held
+        """
+        remaining = self._calls.pop(id(project)) - 1
+        if remaining > 0:
+            self._calls[id(project)] = remaining
 
     def shutdown(self) -> None:
         """
@@ -348,8 +368,8 @@ class _LanguageServerIdleStop:
         key = id(project)
         stop = threading.Event()
         self._stopping[key] = stop
-        in_flight = any(call_hold.project is project for call_hold in list(self._agent._projects_held_by_calls.values()))
-        idle = time.monotonic() - self._last_use.get(key, time.monotonic()) >= self._idle_timeout
+        in_flight = key in self._calls
+        idle =time.monotonic() - self._last_use.get(key, time.monotonic()) >= self._idle_timeout
         if in_flight or not idle:
             self._stopping.pop(key, None)
             stop.set()
@@ -1710,8 +1730,10 @@ class SerenaAgent:
         if call_hold is None or call_hold.project is project:
             return None, False
         # the new project is taken before the old is dropped, so that at no point the call holds neither
-        self._hold(project)
+        self._hold_for_call(project)
         left_project, call_hold.project = call_hold.project, project
+        if left_project is not None:
+            left_project.holders_owner.run(lambda: self._language_server_idle_stop.end_call(left_project))
         self._unhold(left_project)
         return left_project, True
 
@@ -1799,6 +1821,22 @@ class SerenaAgent:
         if project is None:
             return
         project.holders_owner.run(lambda: project.holds.hold(project))
+
+    def _hold_for_call(self, project: Project | None) -> None:
+        """
+        Counts a tool call as one more holder of a project instance, and as a call in flight on it (see
+        :class:`_LanguageServerIdleStop`), in one change on the registration's owner, waiting for it.
+
+        :param project: the project the call took, or None
+        """
+        if project is None:
+            return
+
+        def hold() -> None:
+            project.holds.hold(project)
+            self._language_server_idle_stop.begin_call(project)
+
+        project.holders_owner.run(hold)
 
     def _unhold(self, project: Project | None) -> bool:
         """
@@ -2139,7 +2177,7 @@ class SerenaAgent:
         held_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
         pinned = _CallHold(held_project, session_key, owner)
         self._projects_held_by_calls[id(pinned)] = pinned
-        self._hold(held_project)
+        self._hold_for_call(held_project)
         return pinned
 
     def _unpin_project_for_call(self, call_hold: _CallHold) -> None:
@@ -2161,6 +2199,7 @@ class SerenaAgent:
 
         def unpin() -> None:
             self._projects_held_by_calls.pop(id(call_hold), None)
+            self._language_server_idle_stop.end_call(project)
             self._language_server_idle_stop.record_use(project)
             if not self._unhold(project):
                 self._release_project_if_unheld_soon(project)

@@ -55,7 +55,7 @@ class TestToolUsageStatsWithItsOwnerThread:
             entered.set()
             release.wait()
 
-        threading.Thread(target=lambda: stats._owner.run(hold_owner), daemon=True).start()
+        threading.Thread(target=lambda: stats._owner("find_symbol").run(hold_owner), daemon=True).start()
         assert entered.wait(1)
         done: Future[None] = Future()
         threading.Thread(
@@ -74,3 +74,26 @@ class TestToolUsageStatsWithItsOwnerThread:
         assert second.num_times_called == 2
         assert second.output_tokens == 2 * first.output_tokens
         assert second.input_tokens > first.input_tokens
+
+    def test_a_recording_of_one_tool_waits_on_no_recording_of_another(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        release, entered = threading.Event(), threading.Event()
+        after_call = ToolUsageStats.Entry.after_call
+
+        def held_for_the_first_tool(entry: ToolUsageStats.Entry, input_tokens: int, output_tokens: int) -> ToolUsageStats.Entry:
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return after_call(entry, input_tokens, output_tokens)
+
+        monkeypatch.setattr(ToolUsageStats.Entry, "after_call", held_for_the_first_tool)
+        held = threading.Thread(target=lambda: stats.record_tool_usage("find_symbol", "x", "y"), daemon=True)
+        held.start()
+        try:
+            assert entered.wait(5)
+            stats.record_tool_usage("read_file", "x", "y")
+            assert stats.get_stats("read_file").num_times_called == 1
+        finally:
+            release.set()
+            held.join(5)
+        assert stats.get_stats("find_symbol").num_times_called == 1

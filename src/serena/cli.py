@@ -447,12 +447,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         trace_lsp_communication: bool | None,
         tool_timeout: float | None,
     ) -> None:
-        from serena.mcp import (
-            SerenaMCPFactory,
-            SessionEndRoute,
-            uvicorn_ignore_logging_config_context,
-            uvicorn_marks_agent_ending_context,
-        )
+        from serena.mcp import SerenaMCPFactory, SessionEndRoute, serve_over_http
 
         # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config)
         #   * memory log handler (for use by GUI/Dashboard)
@@ -623,24 +618,21 @@ class TopLevelCommands(AutoRegisteringGroup):
                 try:
                     if transport == "stdio":
                         await server.run_stdio_async()
-                    elif transport == "sse":
-                        await server.run_sse_async(host=host, port=port)
-                    elif transport == "streamable-http":
-                        await server.run_streamable_http_async(host=host, port=port)
                     else:
-                        # 'pipe' was already handled above; any other value is a
+                        # 'pipe' was already handled above; any other value than the HTTP transports is a
                         # logic error that should be caught loudly
-                        raise ValueError(f"Unsupported transport with --pipe-socket-path: {transport!r}")
+                        await serve_over_http(server, factory.agent, transport, host, port)
                 finally:
                     await listener.stop()
 
-            with uvicorn_ignore_logging_config_context(), uvicorn_marks_agent_ending_context(factory.agent):
-                _asyncio.run(_run_with_pipe())
+            _asyncio.run(_run_with_pipe())
         elif transport == "stdio":
             server.run(transport="stdio")
         else:
-            with uvicorn_ignore_logging_config_context(), uvicorn_marks_agent_ending_context(factory.agent):
-                server.run(transport=transport, host=host, port=port)
+            import asyncio as _asyncio
+
+            assert factory.agent is not None, "create_mcp_server must populate factory.agent"
+            _asyncio.run(serve_over_http(server, factory.agent, transport, host, port))
 
     @staticmethod
     @click.command(

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
 
-from solidlsp.util.serial_executor import SerialExecutor
+from solidlsp.util.serial_executor import IdleEndingExecutor
 
 if TYPE_CHECKING:
     # Imported for annotations only: loading the anthropic package costs seconds on some
@@ -132,10 +132,13 @@ class ToolUsageStats:
         self._token_estimator_name = token_count_estimator.value
         self._tool_stats: dict[str, ToolUsageStats.Entry] = {}
         """
-        the statistics of each tool; changed only by :attr:`_owner`, each change replacing one immutable entry, so that a
-        read takes them as they stand without waiting on it
+        the statistics of each tool; each tool's entry changed only by that tool's owner (see :meth:`_owner`), each change
+        replacing one immutable entry, so that a read takes them as they stand without waiting on it
         """
-        self._owner = SerialExecutor("tool-usage-stats")
+        self._owners: dict[str, IdleEndingExecutor] = {}
+        """the owner of each tool's entry, elected by one setdefault and kept for the life of the statistics
+        (decision://serena/lock_removal/r2_b_k_permanent_owner_maps); an owner with nothing to apply holds no thread"""
+        self._closed = False
 
     @property
     def token_estimator_name(self) -> str:
@@ -178,28 +181,40 @@ class ToolUsageStats:
         output_tokens = self._estimate_token_count(output_str)
 
         def record() -> None:
-            self._tool_stats[tool_name] = self._tool_stats.get(tool_name, ToolUsageStats.Entry()).after_call(input_tokens, output_tokens)
-
-        try:
-            self._owner.run(record)
-        except SerialExecutor.Ended:
             # the statistics of a closed agent take no further call
-            return
+            if not self._closed:
+                self._tool_stats[tool_name] = self._tool_stats.get(tool_name, ToolUsageStats.Entry()).after_call(input_tokens, output_tokens)
+
+        self._owner(tool_name).run(record)
+
+    def _owner(self, tool_name: str) -> IdleEndingExecutor:
+        """
+        :param tool_name: the name of a tool
+        :return: the owner of the tool's entry, elected at the tool's first recording; the recordings of different tools
+            never wait on each other
+        """
+        owner = self._owners.get(tool_name)
+        if owner is None:
+            owner = self._owners.setdefault(tool_name, IdleEndingExecutor(f"tool-usage-stats[{tool_name}]"))
+        return owner
 
     def close(self) -> None:
         """
-        Ends the owner of the statistics once it has applied every recording submitted before; a later recording or
-        clearing does nothing. Called at the agent's shutdown.
+        Closes the statistics, which then reflect every recording that has returned; a later recording or clearing does
+        nothing. Called at the agent's shutdown.
         """
-        self._owner.retire()
+        self._closed = True
 
     def get_tool_stats_dict(self) -> dict[str, dict[str, int]]:
         # the entries as they stand, taken in one step, so that no recording changes the mapping while it is read
         return {name: asdict(entry) for name, entry in dict(self._tool_stats).items()}
 
     def clear(self) -> None:
-        try:
-            self._owner.run(self._tool_stats.clear)
-        except SerialExecutor.Ended:
-            # the statistics of a closed agent change no more
-            return
+        for tool_name, owner in list(self._owners.items()):
+
+            def clear_entry(tool_name: str = tool_name) -> None:
+                # the statistics of a closed agent change no more
+                if not self._closed:
+                    self._tool_stats.pop(tool_name, None)
+
+            owner.run(clear_entry)

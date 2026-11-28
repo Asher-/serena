@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from serena.config import serena_config
-from serena.config.serena_config import ProjectRegistry, RegisteredProject, _ProjectInstanceSlot, _SerialWorker
+from serena.config.serena_config import ProjectRegistry, RegisteredProject, _ProjectInstanceSlot
 from test.serena.ends import end_with_test
 
 
@@ -48,13 +48,6 @@ def awaiting(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
 
 
 class TestProjectRegistryGetOrRegister:
-    def test_the_configuration_worker_is_refused(self, tmp_path: Path) -> None:
-        registry = ProjectRegistry()
-        end_with_test(registry.close)
-
-        with pytest.raises(RuntimeError):
-            _SerialWorker.run(lambda: registry.get_or_register(tmp_path, lambda: registry.register(_project(tmp_path))))
-
     def test_a_registered_root_returns_its_project_without_registering(self, tmp_path: Path) -> None:
         project = _project(tmp_path)
         registry = ProjectRegistry([project])

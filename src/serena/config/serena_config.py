@@ -36,7 +36,7 @@ from serena.util.inspection import compute_language_server_support_composition
 from serena.util.text_utils import GlobMatcher
 from serena.util.yaml import YamlCommentNormalisation, load_yaml, save_yaml, transfer_yaml_comments
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
-from solidlsp.util.serial_executor import SerialExecutor
+from solidlsp.util.serial_executor import IdleEndingExecutor, SerialExecutor
 
 from ..analytics import RegisteredTokenCountEstimator
 from ..language_backend import BuiltinLanguageBackend, LanguageBackend, LanguageBackendRegistry
@@ -224,7 +224,8 @@ Uses $projectDir and $projectFolderName as placeholders.
 
 class _SerialWorker:
     """
-    The process's one owner of Serena's configuration files: a :class:`SerialExecutor` that
+    The process's one owner of Serena's own configuration files, not those of projects (see :class:`_ProjectFileOwners`): a
+    :class:`SerialExecutor` that
     applies every change to them one at a time in the order of submission, so that no change falls between the read and
     the write of another. The files themselves are replaced atomically, so that another process reads either the old
     text or the new one. A process forked from this one gets an executor of its own (see :meth:`_renew`), since it
@@ -259,13 +260,6 @@ class _SerialWorker:
         cls._current.post(action)
 
     @classmethod
-    def is_worker_thread(cls) -> bool:
-        """
-        :return: whether the calling thread is the owner thread
-        """
-        return cls._current.is_owner_thread()
-
-    @classmethod
     def _renew(cls) -> None:
         cls._current = SerialExecutor("serena-config-worker", process_lived=True)
 
@@ -287,10 +281,47 @@ def await_config_file_changes() -> None:
     _SerialWorker.run(lambda: None)
 
 
-_SerialWorker._renew()
+class _ProjectFileOwners:
+    """
+    The owners of the projects' configuration files: one :class:`IdleEndingExecutor` per resolved project.yml path,
+    elected by one setdefault and kept for the life of the process (decision://serena/lock_removal/r2_b_k_permanent_owner_maps),
+    which applies the writes of that project's files one at a time in the order of submission, so that no write falls
+    between the read and the write of another. The writes of different projects never wait on each other, and an owner
+    with no write to apply holds no thread. A process forked from this one gets owners of its own (see :meth:`_renew`),
+    since it holds none of this process's threads.
+    """
+
+    _owners: dict[str, IdleEndingExecutor]
+
+    @classmethod
+    def run(cls, project_yml_path: str, action: Callable[[], T]) -> T:
+        """
+        Applies a change to a project's configuration files on the owner of its project.yml, waiting for it to end.
+
+        :param project_yml_path: the path of the project's project.yml
+        :param action: the change
+        :return: the change's result
+        """
+        key = str(Path(project_yml_path).resolve())
+        owner = cls._owners.get(key)
+        if owner is None:
+            owner = cls._owners.setdefault(key, IdleEndingExecutor(f"serena-project-config[{key}]"))
+        return owner.run(action)
+
+    @classmethod
+    def _renew(cls) -> None:
+        cls._owners = {}
+
+
+def _renew_config_owners() -> None:
+    _SerialWorker._renew()
+    _ProjectFileOwners._renew()
+
+
+_renew_config_owners()
 if hasattr(os, "register_at_fork"):
-    # a forked child holds no worker thread, so it starts one of its own
-    os.register_at_fork(after_in_child=_SerialWorker._renew)
+    # a forked child holds no owner thread, so it starts owners of its own
+    os.register_at_fork(after_in_child=_renew_config_owners)
 
 
 class ProjectConfigAutoGenerationMode(Enum):
@@ -464,7 +495,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             project_yml_path = serena_config.get_project_yml_location(str(project_root))
             if save_to_disk:
                 log.info("Saving project configuration to %s", project_yml_path)
-                _SerialWorker.run(lambda: save_yaml(project_yml_path, config_with_comments))
+                _ProjectFileOwners.run(project_yml_path, lambda: save_yaml(project_yml_path, config_with_comments))
                 project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
                 shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
 
@@ -788,7 +819,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
                             local_config_with_comments[key] = cur_dict[key]
                     save_yaml(project_local_yml_path, local_config_with_comments)
 
-        _SerialWorker.run(write)
+        _ProjectFileOwners.run(config_path, write)
 
 
 def _project_yml_state(project_yml_path: str) -> tuple:
@@ -1387,16 +1418,12 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         Returns the project registered at the directory the given path names, registering one there first if there is none.
         Of the callers that find none at the same time, exactly one registers it, and every other one waits for it and
         receives the same project; if that registration fails, they receive its error, and a later call registers anew.
-        The worker thread must not call this, as the registration it might wait for is applied by the worker thread.
 
         :param root: the resolved project root
         :param register: the registration of the project, which registers it in this registry and returns the project
             registered at the root
         :return: the project registered at the root
         """
-        if _SerialWorker.is_worker_thread():
-            raise RuntimeError("the configuration worker cannot wait for a registration it would itself apply")
-
         key = self._root_key(root)
         registered = self._by_root.get(key)
         if registered is not None:
