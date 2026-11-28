@@ -659,6 +659,18 @@ class _LetGoByAnotherThread(OrderedDict):
         super().move_to_end(key, last=last)
 
 
+def test_a_discarded_files_value_is_no_longer_served_and_the_others_still_are() -> None:
+    cache: _PerFileCache[str] = _PerFileCache(2)
+    cache.put("a.py", "hash-a", "a")
+    cache.put("b.py", "hash-b", "b")
+
+    cache.discard("a.py")
+    cache.discard("c.py")
+
+    assert cache.get("a.py", "hash-a") is None
+    assert cache.get("b.py", "hash-b") == "b"
+
+
 def test_a_held_value_another_thread_lets_go_of_while_it_is_served_is_still_served() -> None:
     cache: _PerFileCache[str] = _PerFileCache(2)
     cache.put("a.py", "hash-a", "a")

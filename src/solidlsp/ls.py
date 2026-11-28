@@ -750,6 +750,12 @@ class _PerFileCache(Generic[_Held]):
             except KeyError:
                 break
 
+    def discard(self, relative_path: str) -> None:
+        """
+        :param relative_path: the file's relative path; the value held for the file, if any, is let go of
+        """
+        self._entries.pop(relative_path, None)
+
     def _is_over_bounds(self, held_weight: int) -> bool:
         """
         :param held_weight: the total weight of the values held
@@ -2520,11 +2526,12 @@ class SolidLanguageServer(ABC):
         :param file_buffer: an optional file buffer if the file is already opened.
         :return: the collection of symbols in the file, each with a location, children and a parent, which is None for root
             symbols. In :meth:`request_full_symbol_tree`, which also contains file symbols, it is the file symbol instead.
-            For a file whose symbols are not requested, no symbols and the reason.
+            For a file whose symbols are not requested, no symbols and the reason; nothing is then held for the file.
         """
         omitted_reason = self._document_symbols_omission(relative_file_path)
         if omitted_reason is not None:
             log.info("Serving no document symbols for %s: %s", relative_file_path, omitted_reason)
+            self._document_symbols_cache.discard(relative_file_path)
             return DocumentSymbols([], omitted_reason)
         return self._held_or_built_document_symbols(relative_file_path, file_buffer)
 

@@ -70,11 +70,30 @@ def test_a_json_file_larger_than_the_limit_is_not_asked_for_and_is_served_no_sym
 
 
 @pytest.mark.json
-def test_a_json_file_within_the_limit_is_served_its_symbols_and_no_reason(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bytes_over_size", [0, 1], ids=["at the limit", "under the limit"])
+def test_a_json_file_within_the_limit_is_served_its_symbols_and_no_reason(tmp_path: Path, bytes_over_size: int) -> None:
     size = (get_repo_path(LanguageServerId.JSON) / _FILE).stat().st_size
-    with _json_server(tmp_path, max_bytes=size) as server:
+    with _json_server(tmp_path, max_bytes=size + bytes_over_size) as server:
         symbols, requests = _requested(server)
 
     assert requests == 1
     assert "app" in [symbol["name"] for symbol in symbols.iter_symbols()]
     assert symbols.omitted_reason is None
+
+
+@pytest.mark.json
+def test_a_json_file_that_grows_past_the_limit_has_nothing_held_for_it(tmp_path: Path) -> None:
+    size = (get_repo_path(LanguageServerId.JSON) / _FILE).stat().st_size
+    with _json_server(tmp_path, max_bytes=size) as server:
+        path = Path(server.repository_root_path) / _FILE
+        content = path.read_bytes()
+        build = server._build_document_symbols_from_raw_symbols
+        with mock.patch.object(server, "_build_document_symbols_from_raw_symbols", wraps=build) as builds:
+            server.request_document_symbols(_FILE)
+            path.write_bytes(content + b"\n")
+            grown = server.request_document_symbols(_FILE)
+            path.write_bytes(content)
+            server.request_document_symbols(_FILE)
+
+    assert grown.omitted_reason is not None
+    assert builds.call_count == 2
