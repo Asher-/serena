@@ -18,11 +18,22 @@ from typing import Any
 
 import pytest
 
-from serena import gui_log_viewer
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.gui_log_viewer import GuiLogViewer
 from serena.util.logging import MemoryLogHandler
+
+
+def _skip_unless_a_window_may_open() -> None:
+    """
+    Skips the test unless it runs on Linux with a display (Xvfb in the Linux container), the one place a test may open
+    a real Tk window: on a developer's macOS desktop a window would take the foreground, and there Tk cannot run off the
+    main thread either.
+    """
+    if not sys.platform.startswith("linux"):
+        pytest.skip("a real Tk window is opened only on Linux under Xvfb; this platform's desktop is not a test display")
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        pytest.skip("no display: neither DISPLAY nor WAYLAND_DISPLAY is set (run under xvfb-run), so Tk cannot open a window")
 
 
 def _bundled_library(name: str, marker: str) -> Path | None:
@@ -93,31 +104,32 @@ The longest a test's event loop runs once the Dashboard cascade is being added.
 """
 
 
+@pytest.fixture
+def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
+    """
+    A dashboard-mode viewer whose Tk root is destroyed during teardown, for a test that opens a real window and is
+    therefore skipped unless :func:`_skip_unless_a_window_may_open` admits it. The interpreter's bundled Tcl and Tk
+    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them.
+    """
+    _skip_unless_a_window_may_open()
+    for variable, name, marker in (("TCL_LIBRARY", "tcl", "init.tcl"), ("TK_LIBRARY", "tk", "tk.tcl")):
+        library = _bundled_library(name, marker)
+        if library is not None and variable not in os.environ:
+            monkeypatch.setenv(variable, str(library))
+    viewer = GuiLogViewer("dashboard")
+    yield viewer
+    root = getattr(viewer, "root", None)
+    if root is not None:
+        root.destroy()
+
+
 class TestProcessTick:
     """
     The viewer's tick, driven by run_gui's event loop on the test's thread until the queued exit sentinel stops it,
-    and observed through the viewer's menu bar, its text widget and stderr.
+    and observed through the viewer's menu bar, its text widget and stderr. Every test opens a real window.
     """
 
     _URL = "http://localhost:1/dashboard/index.html"
-
-    @pytest.fixture
-    def viewer(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
-        """
-        A dashboard-mode viewer whose Tk root is destroyed during teardown. The interpreter's bundled Tcl and Tk
-        libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them.
-        """
-        if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            pytest.skip("no display: neither DISPLAY nor WAYLAND_DISPLAY is set, so Tk cannot open a window")
-        for variable, name, marker in (("TCL_LIBRARY", "tcl", "init.tcl"), ("TK_LIBRARY", "tk", "tk.tcl")):
-            library = _bundled_library(name, marker)
-            if library is not None and variable not in os.environ:
-                monkeypatch.setenv(variable, str(library))
-        viewer = GuiLogViewer("dashboard")
-        yield viewer
-        root = getattr(viewer, "root", None)
-        if root is not None:
-            root.destroy()
 
     @staticmethod
     def _menu_labels(viewer: GuiLogViewer) -> list[str]:
@@ -236,30 +248,6 @@ class TestProcessTick:
 
         assert "INFO after the shutdown command" in viewer.text_widget.get("1.0", "end")
 
-    def test_a_viewer_over_a_memory_log_handler_shows_its_earlier_and_later_messages(self, viewer: GuiLogViewer) -> None:
-        handler, earlier, later = MemoryLogHandler(), threading.Event(), threading.Event()
-        handler.add_emit_callback(lambda message: earlier.set())
-        handler.handle(logging.makeLogRecord({"msg": "logged before the viewer", "levelno": logging.INFO}))
-        assert earlier.wait(timeout=5.0), "the earlier message was not buffered"
-        over_handler = GuiLogViewer("dashboard", memory_log_handler=handler)
-        # runs after the viewer's own callback, which queues the message
-        handler.add_emit_callback(lambda message: later.set())
-        handler.handle(logging.makeLogRecord({"msg": "logged after the viewer", "levelno": logging.INFO}))
-        assert later.wait(timeout=5.0), "the later message was not emitted"
-        over_handler.message_queue.put(None)
-        try:
-            over_handler.run_gui()
-            text = over_handler.text_widget.get("1.0", "end")
-        finally:
-            over_handler.root.destroy()
-            # the handler's worker thread holds the viewer through its callback, so it ends here, letting the viewer's Tk
-            # objects be freed on this thread
-            handler.close()
-            handler.worker_thread.join(timeout=5.0)
-
-        assert "logged before the viewer" in text
-        assert "logged after the viewer" in text
-
     def test_an_error_viewer_has_no_menu_bar_and_shows_its_messages(self, viewer: GuiLogViewer) -> None:
         error_viewer = GuiLogViewer("error")
         error_viewer.message_queue.put("ERROR the fatal error")
@@ -272,19 +260,6 @@ class TestProcessTick:
 
         assert error_viewer.menubar is None
         assert "ERROR the fatal error" in text
-
-    def test_a_window_tk_cannot_open_is_reported_and_the_viewer_stops_running(
-        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        def refuse_window() -> tk.Tk:
-            raise tk.TclError("no display name and no $DISPLAY environment variable")
-
-        monkeypatch.setattr(tk, "Tk", refuse_window)
-
-        viewer.run_gui()
-
-        assert "Error in GUI thread: no display name" in capsys.readouterr().err
-        assert not viewer.running
 
     def test_a_logo_tk_cannot_load_is_reported_and_the_window_still_shows_messages(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -318,56 +293,106 @@ class TestProcessTick:
         assert "INFO after the failure" in viewer.text_widget.get("1.0", "end")
 
 
+class TestViewerWithoutWindow:
+    """
+    What a viewer does before and without a Tk window, observed through its message queue, stderr and its running
+    flag; none of these tests opens a window.
+    """
+
+    def test_a_viewer_over_a_memory_log_handler_queues_its_earlier_and_later_messages(self) -> None:
+        handler, earlier, later = MemoryLogHandler(), threading.Event(), threading.Event()
+        handler.add_emit_callback(lambda message: earlier.set())
+        handler.handle(logging.makeLogRecord({"msg": "logged before the viewer", "levelno": logging.INFO}))
+        assert earlier.wait(timeout=5.0), "the earlier message was not buffered"
+        viewer = GuiLogViewer("dashboard", memory_log_handler=handler)
+        # runs after the viewer's own callback, which queues the message
+        handler.add_emit_callback(lambda message: later.set())
+        handler.handle(logging.makeLogRecord({"msg": "logged after the viewer", "levelno": logging.INFO}))
+        assert later.wait(timeout=5.0), "the later message was not emitted"
+        handler.close()
+
+        queued = "\n".join(str(message) for message in viewer.message_queue.queue)
+        assert "logged before the viewer" in queued
+        assert "logged after the viewer" in queued
+
+    def test_a_viewer_without_a_memory_log_handler_queues_nothing(self) -> None:
+        assert GuiLogViewer("dashboard").message_queue.empty()
+
+    def test_a_window_tk_cannot_open_is_reported_and_the_viewer_stops_running(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def refuse_window() -> tk.Tk:
+            raise tk.TclError("no display name and no $DISPLAY environment variable")
+
+        monkeypatch.setattr(tk, "Tk", refuse_window)
+        viewer = GuiLogViewer("dashboard")
+
+        viewer.run_gui()
+
+        assert "Error in GUI thread: no display name" in capsys.readouterr().err
+        assert not viewer.running
+
+
 class TestAgentGuiLogWindow:
     """
-    The GUI log window an agent opens on construction, observed through the windows a stand-in for the window's Tk
-    thread records as started, their message queues and the agent's log.
+    The GUI log window an agent opens on construction, observed through the agent's log and the viewer's Tk thread.
+    Only the tests that open a real window are gated to Linux with a display.
     """
 
-    @pytest.fixture
-    def opened(self, monkeypatch: pytest.MonkeyPatch) -> list[GuiLogViewer]:
-        """
-        The started windows, each recorded by a stand-in for the window's Tk thread, an external boundary, instead of
-        running it. The platform is Linux unless the test patches it.
-        """
-        opened: list[GuiLogViewer] = []
-
-        class StandInWindow(GuiLogViewer):
-            def start(self) -> bool:
-                opened.append(self)
-                self.running = True
-                return True
-
-        monkeypatch.setattr(gui_log_viewer, "GuiLogViewer", StandInWindow)
-        monkeypatch.setattr(platform, "system", lambda: "Linux")
-        return opened
-
     @staticmethod
-    def _agent(gui_log_window: bool) -> SerenaAgent:
+    def _agent(gui_log_window: bool, gui_log_viewer: GuiLogViewer | None = None) -> SerenaAgent:
         """
         :param gui_log_window: whether the agent's configuration enables the GUI log window
+        :param gui_log_viewer: the viewer to give the agent, if any
         :return: an agent with no project and no dashboard
         """
-        return SerenaAgent(project=None, serena_config=SerenaConfig(gui_log_window=gui_log_window, web_dashboard=False))
+        config = SerenaConfig(gui_log_window=gui_log_window, web_dashboard=False)
+        return SerenaAgent(project=None, serena_config=config, gui_log_viewer=gui_log_viewer)
 
-    def test_an_agent_with_the_window_enabled_opens_it_and_ends_it_on_shutdown(self, opened: list[GuiLogViewer]) -> None:
-        agent = self._agent(gui_log_window=True)
-        agent.on_shutdown(timeout=0.2)
+    def test_an_agent_with_the_window_disabled_opens_none(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.DEBUG, logger="serena.agent"):
+            self._agent(gui_log_window=False).on_shutdown(timeout=0.2)
 
-        assert len(opened) == 1
-        assert None in opened[0].message_queue.queue
-
-    def test_an_agent_with_the_window_disabled_opens_none(self, opened: list[GuiLogViewer]) -> None:
-        self._agent(gui_log_window=False).on_shutdown(timeout=0.2)
-
-        assert opened == []
+        assert "GUI window is disabled" in caplog.text
+        assert "Opening GUI window" not in caplog.text
 
     def test_an_agent_on_macos_opens_no_window_and_logs_that_it_is_unsupported(
-        self, opened: list[GuiLogViewer], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         monkeypatch.setattr(platform, "system", lambda: "Darwin")
         with caplog.at_level(logging.WARNING):
             self._agent(gui_log_window=True).on_shutdown(timeout=0.2)
 
-        assert opened == []
         assert "GUI log window is not supported on macOS" in caplog.text
+
+    def test_an_agent_with_the_window_enabled_opens_it(self, viewer: GuiLogViewer, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.INFO, logger="serena.agent"):
+            agent = self._agent(gui_log_window=True)
+        try:
+            windows = [thread for thread in threading.enumerate() if thread.name.endswith("(run_gui)")]
+        finally:
+            agent.on_shutdown(timeout=0.2)
+
+        assert "Opening GUI window" in caplog.text
+        assert len(windows) == 1
+
+    def test_an_agent_shut_down_ends_the_window_it_posts_to(self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch) -> None:
+        shown = threading.Event()
+        add_cascade = tk.Menu.add_cascade
+
+        def add_cascade_shown(menubar: tk.Menu, cnf: dict[str, Any] | None = None, **kw: Any) -> None:
+            add_cascade(menubar, cnf or {}, **kw)
+            if kw.get("label") == "Dashboard":
+                shown.set()
+
+        monkeypatch.setattr(tk.Menu, "add_cascade", add_cascade_shown)
+        viewer.post_dashboard_url("http://localhost:1/dashboard/index.html")
+        agent = self._agent(gui_log_window=False, gui_log_viewer=viewer)
+        viewer.start()
+        assert shown.wait(timeout=5.0), "the window did not show the posted URL"
+
+        agent.on_shutdown(timeout=0.2)
+
+        assert viewer.log_thread is not None
+        viewer.log_thread.join(timeout=5.0)
+        assert not viewer.log_thread.is_alive()
