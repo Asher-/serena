@@ -1098,6 +1098,18 @@ class TestAgentDashboard:
             tray.registration_released.set()
             inactive.agent.on_shutdown(timeout=5)
 
+    def test_a_manager_with_no_active_project_registers_no_project_with_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        tray.registration_released.set()
+
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        try:
+            assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
+            assert tray.projects == {SerenaDashboardAPI.BASE_PORT: None}
+        finally:
+            manager.shutdown()
+
     @staticmethod
     def _agent_with_registered_project(interface: str = "browser") -> _InactiveAgent:
         """
