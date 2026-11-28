@@ -116,7 +116,7 @@ class GuiLogViewer:
         def copy_url():
             self.root.clipboard_clear()
             self.root.clipboard_append(url)
-            log.info(f"Copied dashboard URL to clipboard: {url}")
+            threading.Thread(target=log.info, args=("Copied dashboard URL to clipboard: %s", url), daemon=True).start()
 
         if self.menubar is not None:
             dashboard_menu = tk.Menu(self.menubar, tearoff=0)

@@ -6,6 +6,7 @@ an agent opens.
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
 import os
 import platform
@@ -123,18 +124,25 @@ def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
     """
     A dashboard-mode viewer whose Tk root is destroyed during teardown, for a test that opens a real window and is
     therefore skipped unless :func:`_skip_unless_a_window_may_open` admits it. The interpreter's bundled Tcl and Tk
-    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them.
+    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them. Garbage is collected only on
+    the test's thread, which made the Tk objects of earlier tests, and not automatically during the test. A collection
+    on another thread, such as a log thread, would ask a Tk root whose event loop has ended to delete them.
     """
     _skip_unless_a_window_may_open()
     for variable, name, marker in (("TCL_LIBRARY", "tcl", "init.tcl"), ("TK_LIBRARY", "tk", "tk.tcl")):
         library = _bundled_library(name, marker)
         if library is not None and variable not in os.environ:
             monkeypatch.setenv(variable, str(library))
+    gc.collect()
+    gc.disable()
     viewer = GuiLogViewer("dashboard")
-    yield viewer
-    root = getattr(viewer, "root", None)
-    if root is not None:
-        root.destroy()
+    try:
+        yield viewer
+    finally:
+        root = getattr(viewer, "root", None)
+        if root is not None:
+            root.destroy()
+        gc.enable()
 
 
 class TestProcessTick:
@@ -222,6 +230,25 @@ class TestProcessTick:
 
         assert logged.thread != threading.get_ident()
         assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
+
+    def test_the_copy_url_command_copies_the_url_and_logs_it_off_the_tk_thread(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def copy_url(menubar: tk.Menu) -> None:
+            # runs on the Tk thread, as a click on Dashboard → Copy URL does
+            menubar.nametowidget(menubar.entrycget("Dashboard", "menu")).invoke("Copy URL")
+            viewer.message_queue.put(None)
+
+        logged = _LoggedMessage("Copied dashboard URL to clipboard")
+        _on_dashboard_shown(monkeypatch, viewer, copy_url, _EVENT_LOOP_BOUND_MS)
+        viewer.post_dashboard_url(self._URL)
+        with caplog.at_level(logging.INFO, logger="serena.gui_log_viewer"), logged.attached():
+            # run_gui runs Tk on the test's thread
+            viewer.run_gui()
+            assert logged.emitted.wait(timeout=5.0), "the copied URL was not logged"
+
+        assert logged.thread != threading.get_ident()
+        assert viewer.root.clipboard_get() == self._URL
 
     def test_the_shutdown_command_returns_while_the_shutdown_it_starts_is_held(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
