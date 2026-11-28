@@ -24,6 +24,7 @@ from mcp.server.mcpserver import MCPServer as FastMCP
 from serena.cli import TopLevelCommands
 from serena.config.serena_config import SerenaPaths
 from serena.mcp import SessionEndRoute
+from serena.mcp import serve_over_http as _serve_over_http
 
 _OPERATOR_LOG_CEILING = 100 * 1024 * 1024
 """the size in bytes above which start-mcp-server sets a pre-existing operator log aside as legacy"""
@@ -259,8 +260,10 @@ class TestPipeListener:
         assert result.exit_code == 0, repr(result.exception)
         daemon.build_pipe_listener.assert_called_once_with(daemon.factory_cls.return_value.agent, openai_tool_compatible=False)
         daemon.pipe_listener.start.assert_awaited_once_with(socket_path)
-        listener_address = {} if transport == "stdio" else {"host": "127.0.0.1", "port": 8000}
-        getattr(daemon.server, serve).assert_awaited_once_with(**listener_address)
+        if transport == "stdio":
+            daemon.server.run_stdio_async.assert_awaited_once_with()
+        else:
+            daemon.serve_over_http.assert_awaited_once_with(daemon.server, daemon.factory_cls.return_value.agent, transport, "127.0.0.1", 8000)
         daemon.pipe_listener.stop.assert_awaited_once_with()
         daemon.server.run.assert_not_called()
 
@@ -268,12 +271,13 @@ class TestPipeListener:
         self, daemon: _Daemon, work_dir: Path
     ) -> None:
         socket_path = str(work_dir / "daemon.sock")
+        daemon.serve_over_http.side_effect = _serve_over_http
 
         # the command's own function, past the click choice that admits no such transport; outside click's runner stderr
         # may have a descriptor, so the fault handler is patched out rather than registered in the test process
         with (
             patch("serena.cli.faulthandler.register"),
-            pytest.raises(ValueError, match="Unsupported transport with --pipe-socket-path"),
+            pytest.raises(ValueError, match="Unsupported HTTP transport"),
         ):
             TopLevelCommands.start_mcp_server.callback(
                 project=None,
