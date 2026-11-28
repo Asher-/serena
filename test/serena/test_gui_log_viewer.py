@@ -109,9 +109,7 @@ class TestProcessTick:
 
         assert self._menu_labels(viewer) == ["Server"]
 
-    def test_an_agent_starting_its_dashboard_manager_posts_the_url_to_its_viewer(
-        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_an_agent_starting_its_dashboard_manager_posts_the_url_to_its_viewer(self, viewer: GuiLogViewer) -> None:
         config = SerenaConfig(
             gui_log_window=False,
             web_dashboard=False,
@@ -121,16 +119,12 @@ class TestProcessTick:
             web_dashboard_listen_address="0.0.0.0",
             log_level=logging.ERROR,
         )
-        agent = SerenaAgent(project=None, serena_config=config)
-        # the agent opens no GUI log window on macOS, so the viewer is given to it directly
-        monkeypatch.setattr(agent, "_gui_log_viewer", viewer)
+        agent = SerenaAgent(project=None, serena_config=config, gui_log_viewer=viewer)
         try:
             url = agent.start_dashboard_manager(1)
-
             viewer.message_queue.put(None)
             viewer.run_gui()
         finally:
-            monkeypatch.setattr(agent, "_gui_log_viewer", None)
             agent.on_shutdown(timeout=5)
 
         assert self._menu_labels(viewer) == ["Server", "Dashboard"]

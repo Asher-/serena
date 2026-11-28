@@ -667,6 +667,30 @@ class DashboardManager:
             else:
                 return True
 
+        @classmethod
+        def resolve(cls, mode_str: str | None) -> "DashboardManager.Mode":
+            """
+            :param mode_str: the requested mode's value, or None for the platform default
+            :return: the requested mode if it is valid and supported on the current platform, else the platform default;
+                a fallback from an invalid or unsupported request is logged as a warning
+            """
+            if mode_str is None:
+                return cls.from_platform()
+            try:
+                mode = cls(mode_str)
+            except ValueError:
+                mode = cls.from_platform()
+                log.warning(f"Invalid dashboard interface mode '{mode_str}' specified; falling back to platform default '{mode.value}'.")
+                return mode
+            if not mode.is_supported():
+                fallback_mode = cls.from_platform()
+                log.warning(
+                    f"Dashboard interface mode '{mode.value}' is not supported on the current platform; "
+                    f"falling back to '{fallback_mode.value}'."
+                )
+                return fallback_mode
+            return mode
+
     def __init__(
         self,
         port: int,
@@ -675,26 +699,9 @@ class DashboardManager:
         active_project: Callable[[], Project | None] = lambda: None,
         mode_str: str | None = None,
     ):
-        # determine requested mode
-        if mode_str is not None:
-            try:
-                mode = self.Mode(mode_str)
-            except ValueError:
-                mode = self.Mode.from_platform()
-                log.warning(f"Invalid dashboard interface mode '{mode_str}' specified; falling back to platform default '{mode.value}'.")
-        else:
-            mode = self.Mode.from_platform()
-
-        # check for mode compatibility
-        if not mode.is_supported():
-            fallback_mode = self.Mode.from_platform()
-            log.warning(
-                f"Dashboard interface mode '{mode.value}' is not supported on the current platform; "
-                f"falling back to '{fallback_mode.value}'."
-            )
-            mode = fallback_mode
-
-        self._port, self._mode, self._active_project = port, mode, active_project
+        self._port = port
+        self._mode = self.Mode.resolve(mode_str)
+        self._active_project = active_project
         self._dashboard_viewer_process: supervise.Popen | None = None
         self._tray_manager_lock = threading.Lock()
 
@@ -789,10 +796,6 @@ class DashboardManager:
         Ensure the tray manager is running and register this dashboard instance with it, showing the project active at
         registration.
 
-        If the current platform supports the native tray manager, this method starts
-        the manager (if not already running) and registers the instance. Otherwise,
-        it falls back to opening the dashboard in the default web browser.
-
         :param open_on_launch: whether the dashboard should be opened immediately
         """
         with LogTime("Dashboard tray manager initialisation"):
@@ -875,7 +878,10 @@ class _AgentDashboardServingListener(DashboardServingListener):
         self._ended.set()
 
     def on_failed(self, error: Exception) -> None:
-        log.error("Serena web dashboard could not be started: %s", error)
+        if isinstance(error, DashboardShutDownError):
+            log.info("Serena web dashboard stopped before it served: %s", error)
+        else:
+            log.error("Serena web dashboard could not be started: %s", error)
         self._error = error
         self._ended.set()
 
@@ -916,6 +922,7 @@ class SerenaAgent:
         modes: ModeSelectionDefinition | None = None,
         memory_log_handler: MemoryLogHandler | None = None,
         on_language_servers_idle_stopped: Callable[[Project], None] = lambda project: None,
+        gui_log_viewer: Optional["GuiLogViewer"] = None,
     ):
         """
         :param project: the project to load immediately or None to not load any project; may be a path to the project or a name of
@@ -931,6 +938,8 @@ class SerenaAgent:
             if necessary.
         :param on_language_servers_idle_stopped: called with each project after each idle-stop attempt for it, whether the
             attempt stopped its language servers, found it holding no language server manager, or its stop_all raised
+        :param gui_log_viewer: a GUI log viewer for the agent to post to, which the caller runs; if None, the agent opens
+            its own GUI log window if the configuration enables it.
         """
         self._project_activation_callback = project_activation_callback
         self._project_activation_error: str | None = project_activation_error
@@ -1033,25 +1042,8 @@ class SerenaAgent:
                 Logger.root.addHandler(memory_log_handler)
             return memory_log_handler
 
-        # open GUI log window if enabled
-        if self.serena_config.gui_log_window:
-            log.info("Opening GUI window")
-            if platform.system() == "Darwin":
-                log.warning("GUI log window is not supported on macOS")
-            else:
-                # even importing on macOS may fail if tkinter dependencies are unavailable (depends on Python interpreter installation
-                # which uv used as a base, unfortunately)
-                from serena.gui_log_viewer import GuiLogViewer
-
-                self._gui_log_viewer = GuiLogViewer(
-                    "dashboard",
-                    title="Serena Logs",
-                    memory_log_handler=get_memory_log_handler(),
-                    shutdown_handler=lambda: self.shutdown(),
-                )
-                self._gui_log_viewer.start()
-        else:
-            log.debug("GUI window is disabled")
+        # use the given GUI log viewer, or open the GUI log window if enabled
+        self._gui_log_viewer = gui_log_viewer or self._open_gui_log_window(get_memory_log_handler)
 
         # set the agent context
         if context is None:
@@ -1194,6 +1186,28 @@ class SerenaAgent:
                 trusted_hosts=self.serena_config.web_dashboard_trusted_hosts,
             )
             self._dashboard_serving = _AgentDashboardServingListener(self)
+
+    def _open_gui_log_window(self, get_memory_log_handler: Callable[[], MemoryLogHandler]) -> Optional["GuiLogViewer"]:
+        """
+        Opens and starts the GUI log window if the configuration enables it and the platform supports it.
+
+        :param get_memory_log_handler: returns the handler whose log messages the window shows
+        :return: the started GUI log viewer, or None if no window is opened
+        """
+        if not self.serena_config.gui_log_window:
+            log.debug("GUI window is disabled")
+            return None
+        log.info("Opening GUI window")
+        if platform.system() == "Darwin":
+            log.warning("GUI log window is not supported on macOS")
+            return None
+        # even importing on macOS may fail if tkinter dependencies are unavailable (depends on Python interpreter installation
+        # which uv used as a base, unfortunately)
+        from serena.gui_log_viewer import GuiLogViewer
+
+        viewer = GuiLogViewer("dashboard", title="Serena Logs", memory_log_handler=get_memory_log_handler(), shutdown_handler=self.shutdown)
+        viewer.start()
+        return viewer
 
     def _send_usage_info(self) -> None:
         if os.getenv("CI") == "true" or os.getenv("GITHUB_ACTIONS") == "true" or os.getenv("SERENA_USAGE_REPORTING") == "false":
@@ -1481,9 +1495,8 @@ class SerenaAgent:
 
     def start_dashboard_manager(self, port: int) -> str:
         """
-        Starts the dashboard frontend manager for the dashboard serving on the port and posts the dashboard URL to the
-        GUI log viewer, if any, which applies it on its own thread. The manager reads the agent's active project each
-        time it pushes it.
+        Starts the dashboard frontend manager for the dashboard serving on the port, which reads the agent's active
+        project each time it pushes it, and posts the URL to the GUI log viewer, if any, which applies it on its thread.
 
         :param port: the port the dashboard serves on
         :return: the URL of the dashboard
@@ -1496,25 +1509,35 @@ class SerenaAgent:
             lambda: self._active_project,
             mode_str=self.serena_config.web_dashboard_interface,
         )
-        self._dashboard_manager = manager
-        # the stop sets its flag before it reads the manager, so a stop this read misses shuts the manager down itself
-        if self._dashboard_stopped.is_set():
-            self._dashboard_manager = None
-            manager.shutdown()
-            raise DashboardShutDownError(f"the dashboard was shut down while starting its manager on port {port}")
+        self._install_dashboard_manager(manager)
         log.info("Serena web dashboard started at %s", manager.url)
         viewer = self._gui_log_viewer
         if viewer is not None:
             viewer.post_dashboard_url(manager.url)
         return manager.url
 
+    def _install_dashboard_manager(self, manager: DashboardManager) -> None:
+        """
+        Installs the manager unless the dashboard's stop has begun. The stop sets its flag before it reads the manager,
+        so a stop that this read misses shuts the installed manager down itself.
+
+        :param manager: the manager to install
+        :raises DashboardShutDownError: if the stop has begun, once the manager is unset and shut down
+        """
+        self._dashboard_manager = manager
+        if self._dashboard_stopped.is_set():
+            self._dashboard_manager = None
+            manager.shutdown()
+            raise DashboardShutDownError(f"the dashboard was shut down while starting its manager at {manager.url}")
+
     def get_dashboard_url(self) -> str | None:
         """
-        :return: the URL of the web dashboard, or None if the dashboard is not running
+        :return: the URL of the web dashboard, or None if the dashboard is not running or its stop has begun
         """
-        if self._dashboard_manager is None:
+        manager = self._dashboard_manager
+        if manager is None or self._dashboard_stopped.is_set():
             return None
-        return self._dashboard_manager.url
+        return manager.url
 
     def wait_for_dashboard_url(self) -> str | None:
         """

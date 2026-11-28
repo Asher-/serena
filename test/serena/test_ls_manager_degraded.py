@@ -19,7 +19,6 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,7 +26,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import SerenaAgent
+from serena.agent import DashboardManager, SerenaAgent
 from serena.config.serena_config import (
     ProjectConfig,
     RegisteredProject,
@@ -855,13 +854,12 @@ class TestLanguageServerStatus:
 
 class _StandInTray:
     """
-    A stand-in for the tray manager process the dashboard manager registers with: it holds, per dashboard port, the
-    project the tray shows. A project update for a port not yet registered is dropped, since the tray has no instance
-    to show it for. The manager's registration, which runs on a thread of its own, sets :attr:`registration_entered`
-    on entry and is held until :attr:`registration_released` is set.
+    A stand-in for the tray manager process, an external boundary the dashboard manager registers with
+    (decision://serena/project_activation_language_walk/audit_8f3b432a_rulings H2): it holds, per dashboard port, the
+    project the tray shows. A project update for a port not yet registered is dropped, since the tray has no instance to
+    show it for. Making sure the tray is running sets :attr:`registration_entered` and is held until
+    :attr:`registration_released` is set.
     """
-
-    _REGISTRATION_DESCRIPTION = "Dashboard tray manager initialisation"
 
     def __init__(self) -> None:
         self.projects: dict[int, str | None] = {}
@@ -877,19 +875,14 @@ class _StandInTray:
         """
         tray_manager = "serena.agent.SerenaDashboardTrayManager"
         monkeypatch.setattr(f"{tray_manager}.is_current_platform_supported", staticmethod(lambda: True))
-        monkeypatch.setattr(f"{tray_manager}.ensure_running", staticmethod(lambda: None))
+        monkeypatch.setattr(f"{tray_manager}.ensure_running", staticmethod(self._ensure_running))
         monkeypatch.setattr(f"{tray_manager}.register_instance", staticmethod(self._register_instance))
         monkeypatch.setattr(f"{tray_manager}.update_project", staticmethod(self._update_project))
         monkeypatch.setattr(f"{tray_manager}.unregister_instance", staticmethod(self._unregister_instance))
-        # the registration's timing span is the one point of the registration thread ahead of the manager's tray lock
-        monkeypatch.setattr("serena.agent.LogTime", self._timing_span)
 
-    @contextmanager
-    def _timing_span(self, description: str, *args: Any, **kwargs: Any) -> Iterator[None]:
-        if description == self._REGISTRATION_DESCRIPTION:
-            self.registration_entered.set()
-            assert self.registration_released.wait(timeout=TestAgentDashboard._TIMEOUT_SECONDS), "the registration was not released"
-        yield
+    def _ensure_running(self) -> None:
+        self.registration_entered.set()
+        assert self.registration_released.wait(timeout=TestAgentDashboard._TIMEOUT_SECONDS), "the registration was not released"
 
     def _register_instance(self, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool) -> None:
         self.projects[port] = project
@@ -901,6 +894,35 @@ class _StandInTray:
 
     def _unregister_instance(self, port: int) -> None:
         self.projects.pop(port, None)
+
+
+class TestDashboardManagerModeResolution:
+    """
+    The dashboard interface mode a requested mode resolves to, observed through the resolved mode and the log.
+    """
+
+    def test_no_requested_mode_resolves_to_the_platform_default(self) -> None:
+        assert DashboardManager.Mode.resolve(None) == DashboardManager.Mode.from_platform()
+
+    def test_a_supported_requested_mode_is_kept(self) -> None:
+        assert DashboardManager.Mode.resolve("browser") == DashboardManager.Mode.BROWSER
+
+    def test_an_invalid_requested_mode_falls_back_to_the_platform_default(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.WARNING):
+            mode = DashboardManager.Mode.resolve("no such mode")
+
+        assert mode == DashboardManager.Mode.from_platform()
+        assert "Invalid dashboard interface mode 'no such mode'" in caplog.text
+
+    def test_an_unsupported_requested_mode_falls_back_to_the_platform_default(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: False))
+        with caplog.at_level(logging.WARNING):
+            mode = DashboardManager.Mode.resolve("app")
+
+        assert mode == DashboardManager.Mode.from_platform()
+        assert "is not supported on the current platform" in caplog.text
 
 
 class TestAgentDashboard:
@@ -973,7 +995,7 @@ class TestAgentDashboard:
         monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
         monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
         monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
-        shutdown_timeout = 1.0
+        shutdown_timeout = 0.2
         agent = self._agent("127.0.0.1")
         assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the dashboard's bind was not entered"
         try:
@@ -986,6 +1008,25 @@ class TestAgentDashboard:
 
         with pytest.raises(DashboardShutDownError):
             agent.wait_for_dashboard_url()
+        assert agent.get_dashboard_url() is None
+
+    def test_an_agent_shut_down_during_its_dashboard_bind_logs_no_start_failure(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
+        monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
+        monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
+        with caplog.at_level(logging.ERROR):
+            agent = self._agent("127.0.0.1")
+            assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the dashboard's bind was not entered"
+            try:
+                agent.on_shutdown(timeout=0.2)
+            finally:
+                _BindHoldingSocket.bind_released.set()
+            with pytest.raises(DashboardShutDownError):
+                agent.wait_for_dashboard_url()
+
+        assert not self._dashboard_failure_logged(caplog), "an ordinary shutdown was logged as a failed start"
         assert agent.get_dashboard_url() is None
 
     def test_an_agent_without_a_dashboard_has_no_dashboard_url_to_wait_for(self) -> None:
@@ -1040,16 +1081,19 @@ class TestAgentDashboard:
         tray = _StandInTray()
         tray.install(monkeypatch)
         inactive = self._agent_with_registered_project(interface="tray_manager")
+        name = inactive.project.project_name
         try:
-            # the manager registers with the tray on a thread of its own, held here until a project has been activated
             assert tray.registration_entered.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not register"
-            url = inactive.agent.wait_for_dashboard_url()
-            inactive.agent.activate_project_from_path_or_name(inactive.project.project_name)
+            # the activation changes the active project while the tray holds the manager's registration
+            activation = threading.Thread(target=inactive.agent.activate_project_from_path_or_name, args=(name,), daemon=True)
+            activation.start()
             tray.registration_released.set()
-
+            activation.join(timeout=self._TIMEOUT_SECONDS)
+            assert not activation.is_alive(), "the activation did not return"
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
-            port = urllib.parse.urlsplit(url).port
-            assert tray.projects == {port: inactive.project.project_name}
+            port = urllib.parse.urlsplit(inactive.agent.wait_for_dashboard_url()).port
+
+            assert tray.projects == {port: name}
         finally:
             tray.registration_released.set()
             inactive.agent.on_shutdown(timeout=5)
@@ -1058,9 +1102,8 @@ class TestAgentDashboard:
     def _agent_with_registered_project(interface: str = "browser") -> _InactiveAgent:
         """
         :param interface: the dashboard interface mode
-        :return: an inactive agent whose dashboard listens on the loopback address and opens nothing on launch, with a
-            registered project whose tool timeout below the minimum makes its manager's construction fail before any
-            server starts
+        :return: an inactive agent whose dashboard listens on the loopback address and opens nothing on launch, with the
+            project of :meth:`_register_project`
         """
         config = SerenaConfig(
             gui_log_window=False,
@@ -1071,6 +1114,16 @@ class TestAgentDashboard:
             log_level=logging.ERROR,
             language_backend=BuiltinLanguageBackend.LSP.get_instance(),
         )
+        project = TestAgentDashboard._register_project(config)
+        return _InactiveAgent(agent=SerenaAgent(project=None, serena_config=config), project=project)
+
+    @staticmethod
+    def _register_project(config: SerenaConfig) -> Project:
+        """
+        :param config: the configuration to register the project in
+        :return: the registered project, whose tool timeout below the minimum makes its manager's construction fail
+            before any server starts
+        """
         config.tool_timeout = 5
         project_config = ProjectConfig(
             project_name="dashboard_test",
@@ -1079,7 +1132,7 @@ class TestAgentDashboard:
         )
         project = Project(project_root=str(get_repos_dir("python") / "test_repo"), project_config=project_config, serena_config=config)
         config.projects = [RegisteredProject.from_project_instance(project)]
-        return _InactiveAgent(agent=SerenaAgent(project=None, serena_config=config), project=project)
+        return project
 
     @staticmethod
     def _dashboard_failure_logged(caplog: pytest.LogCaptureFixture) -> bool:
