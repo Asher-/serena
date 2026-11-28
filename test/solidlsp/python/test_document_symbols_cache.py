@@ -659,6 +659,11 @@ class _LetGoByAnotherThread(OrderedDict):
         super().move_to_end(key, last=last)
 
 
+def test_document_symbols_carry_no_reason_unless_one_is_given_and_then_carry_it() -> None:
+    assert DocumentSymbols([]).omitted_reason is None
+    assert DocumentSymbols([], "the file is too large").omitted_reason == "the file is too large"
+
+
 def test_a_discarded_files_value_is_no_longer_served_and_the_others_still_are() -> None:
     cache: _PerFileCache[str] = _PerFileCache(2)
     cache.put("a.py", "hash-a", "a")
