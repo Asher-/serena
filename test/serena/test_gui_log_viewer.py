@@ -4,14 +4,18 @@ Tests of the GUI log viewer's queue-processing tick on a real Tk root, run on th
 
 from __future__ import annotations
 
+import logging
 import os
-import queue
 import sys
-from collections.abc import Iterator
+import tkinter as tk
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from serena.agent import SerenaAgent
+from serena.config.serena_config import SerenaConfig
 from serena.gui_log_viewer import GuiLogViewer
 
 
@@ -27,22 +31,30 @@ def _bundled_library(name: str, marker: str) -> Path | None:
     return None
 
 
-class _SentinelAfterFirstTickQueue(queue.Queue):
+def _intercept_dashboard_cascade(monkeypatch: pytest.MonkeyPatch, on_dashboard: Callable[[tk.Menu], None]) -> None:
     """
-    A message queue that is empty at the first tick and holds only the exit sentinel from the second tick on.
+    Makes the menu bar call ``on_dashboard`` with itself, on the Tk thread, as the Dashboard cascade is added; any other
+    cascade is added as before. The menu bar first schedules the end of the event loop after
+    :data:`_EVENT_LOOP_BOUND_MS`, so a tick chain that breaks ends run_gui instead of hanging the test.
+
+    :param monkeypatch: the test's monkeypatch
+    :param on_dashboard: called with the menu bar before the Dashboard cascade is added; may raise
     """
+    add_cascade = tk.Menu.add_cascade
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.empty_checks = 0
+    def add_cascade_intercepted(menubar: tk.Menu, cnf: dict[str, Any] | None = None, **kw: Any) -> None:
+        if kw.get("label") == "Dashboard":
+            menubar.after(_EVENT_LOOP_BOUND_MS, menubar.quit)
+            on_dashboard(menubar)
+        add_cascade(menubar, cnf or {}, **kw)
 
-    def empty(self) -> bool:
-        self.empty_checks += 1
-        if self.empty_checks == 1:
-            return True
-        if self.empty_checks == 2:
-            self.put(None)
-        return super().empty()
+    monkeypatch.setattr(tk.Menu, "add_cascade", add_cascade_intercepted)
+
+
+_EVENT_LOOP_BOUND_MS = 5000
+"""
+The longest a test's event loop runs once the Dashboard cascade is being added.
+"""
 
 
 class TestProcessTick:
@@ -97,13 +109,60 @@ class TestProcessTick:
 
         assert self._menu_labels(viewer) == ["Server"]
 
-    def test_a_tick_finding_the_queue_empty_schedules_the_next_tick(self, viewer: GuiLogViewer) -> None:
-        messages = _SentinelAfterFirstTickQueue()
-        viewer.message_queue = messages
+    def test_an_agent_starting_its_dashboard_manager_posts_the_url_to_its_viewer(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=False,
+            web_dashboard_open_on_launch=False,
+            web_dashboard_interface="browser",
+            # a dashboard listening on all addresses is reached through localhost, as _URL names it
+            web_dashboard_listen_address="0.0.0.0",
+            log_level=logging.ERROR,
+        )
+        agent = SerenaAgent(project=None, serena_config=config)
+        # the agent opens no GUI log window on macOS, so the viewer is given to it directly
+        monkeypatch.setattr(agent, "_gui_log_viewer", viewer)
+        try:
+            url = agent.start_dashboard_manager(1)
+
+            viewer.message_queue.put(None)
+            viewer.run_gui()
+        finally:
+            monkeypatch.setattr(agent, "_gui_log_viewer", None)
+            agent.on_shutdown(timeout=5)
+
+        assert self._menu_labels(viewer) == ["Server", "Dashboard"]
+        assert url == self._URL
+
+    def test_a_tick_finding_the_queue_empty_schedules_the_next_tick(self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch) -> None:
+        def log_once_idle(menubar: tk.Menu) -> None:
+            # runs on the Tk thread once the tick that applies the URL, and finds no message, has returned
+            menubar.after_idle(lambda: (viewer.message_queue.put("INFO logged after an empty tick"), viewer.message_queue.put(None)))
+
+        _intercept_dashboard_cascade(monkeypatch, log_once_idle)
+        viewer.post_dashboard_url(self._URL)
 
         viewer.run_gui()
 
-        assert messages.empty_checks >= 2
+        assert "INFO logged after an empty tick" in viewer.text_widget.get("1.0", "end")
+
+    def test_a_url_that_fails_to_apply_is_logged_and_the_next_tick_continues(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def refuse(menubar: tk.Menu) -> None:
+            raise tk.TclError("the menu bar refused the Dashboard cascade")
+
+        _intercept_dashboard_cascade(monkeypatch, refuse)
+        viewer.post_dashboard_url(self._URL)
+        viewer.message_queue.put("INFO after the refused URL")
+        viewer.message_queue.put(None)
+
+        viewer.run_gui()
+
+        assert "the menu bar refused the Dashboard cascade" in caplog.text
+        assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
 
     def test_a_message_that_fails_to_render_is_reported_and_the_next_tick_continues(
         self, viewer: GuiLogViewer, capsys: pytest.CaptureFixture[str]

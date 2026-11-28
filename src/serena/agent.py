@@ -44,7 +44,7 @@ from serena.config.serena_config import (
     SerenaPaths,
     ToolInclusionDefinition,
 )
-from serena.dashboard.dashboard_api import DashboardServingListener, SerenaDashboardAPI
+from serena.dashboard.dashboard_api import DashboardServingListener, DashboardShutDownError, SerenaDashboardAPI
 from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
@@ -672,7 +672,7 @@ class DashboardManager:
         port: int,
         host_listen_address: str,
         open_dashboard_on_launch: bool,
-        active_project: Project | None = None,
+        active_project: Callable[[], Project | None] = lambda: None,
         mode_str: str | None = None,
     ):
         # determine requested mode
@@ -694,8 +694,7 @@ class DashboardManager:
             )
             mode = fallback_mode
 
-        self._port = port
-        self._mode = mode
+        self._port, self._mode, self._active_project = port, mode, active_project
         self._dashboard_viewer_process: supervise.Popen | None = None
         self._tray_manager_lock = threading.Lock()
 
@@ -709,7 +708,7 @@ class DashboardManager:
             case self.Mode.WEBVIEW:
                 self._start_dashboard_viewer(minimized=not open_dashboard_on_launch)
             case self.Mode.TRAY_MANAGER:
-                init_fn = lambda: self._tray_manager_register(open_on_launch=open_dashboard_on_launch, active_project=active_project)
+                init_fn = lambda: self._tray_manager_register(open_on_launch=open_dashboard_on_launch)
                 threading.Thread(target=init_fn, name="init-DashboardTrayManager", daemon=True).start()
             case self.Mode.BROWSER:
                 if open_dashboard_on_launch:
@@ -785,9 +784,10 @@ class DashboardManager:
         """
         return self._dashboard_viewer_process
 
-    def _tray_manager_register(self, open_on_launch: bool, active_project: Project | None) -> None:
+    def _tray_manager_register(self, open_on_launch: bool) -> None:
         """
-        Ensure the tray manager is running and register this dashboard instance with it.
+        Ensure the tray manager is running and register this dashboard instance with it, showing the project active at
+        registration.
 
         If the current platform supports the native tray manager, this method starts
         the manager (if not already running) and registers the instance. Otherwise,
@@ -801,7 +801,7 @@ class DashboardManager:
                 SerenaDashboardTrayManager.ensure_running()
 
                 # determine the current project name (if any)
-                project_name = active_project.project_name if active_project is not None else None
+                project_name = self._active_project_name()
 
                 # register this instance with the tray manager
                 SerenaDashboardTrayManager.register_instance(
@@ -825,16 +825,21 @@ class DashboardManager:
             with self._tray_manager_lock:
                 SerenaDashboardTrayManager.unregister_instance(port=self._port)
 
-    def update_active_project(self, active_project: Project | None) -> None:
+    def update_active_project(self) -> None:
         """
-        Updates the active project (where applicable).
-
-        :param active_project: the currently active project or None if no project is active
+        Pushes the project active now (where applicable), read under the tray lock, so the last push always shows the
+        current project whichever of two concurrent pushes runs last.
         """
         if self._mode == self.Mode.TRAY_MANAGER:
             with self._tray_manager_lock:
-                project_name = active_project.project_name if active_project is not None else None
-                SerenaDashboardTrayManager.update_project(port=self._port, project=project_name)
+                SerenaDashboardTrayManager.update_project(port=self._port, project=self._active_project_name())
+
+    def _active_project_name(self) -> str | None:
+        """
+        :return: the name of the project active now, or None if no project is active
+        """
+        project = self._active_project()
+        return project.project_name if project is not None else None
 
 
 class _ShutdownOnDescriptorExhaustion(DescriptorExhaustion.Responder):
@@ -886,6 +891,17 @@ class _AgentDashboardServingListener(DashboardServingListener):
             raise self._error
         assert self._url is not None
         return self._url
+
+    def get_log_inspection_instructions(self) -> str:
+        """
+        :return: without waiting, where the dashboard's live logs can be inspected: its URL once it serves, that it is
+            starting while its bind is in flight, or the error that prevented it from serving
+        """
+        if self._error is not None:
+            return f"The web dashboard could not be started ({self._error}), so its live logs are not available."
+        if self._url is not None:
+            return f"Live logs can be inspected via the dashboard at {self._url}"
+        return "The web dashboard is starting; its live logs can be inspected there once it serves."
 
 
 class SerenaAgent:
@@ -1137,18 +1153,7 @@ class SerenaAgent:
         self._config_active_tools = self._derive_active_tools(self._config_active_modes, None)
 
         # create the dashboard backend (if enabled), which will register callback.
-        self._dashboard_api: SerenaDashboardAPI | None = None
-        self._dashboard_serving: _AgentDashboardServingListener | None = None
-        if self.serena_config.web_dashboard:
-            self._dashboard_api = SerenaDashboardAPI(
-                get_memory_log_handler(),
-                tool_names,
-                agent=self,
-                tool_usage_stats=self._tool_usage_stats,
-                host=self.serena_config.web_dashboard_listen_address,
-                trusted_hosts=self.serena_config.web_dashboard_trusted_hosts,
-            )
-            self._dashboard_serving = _AgentDashboardServingListener(self)
+        self._create_dashboard(get_memory_log_handler, tool_names)
 
         # propagate the initial config/state to listeners, particularly to the dashboard API.
         # Note: The only ongoing task can be the LS initialisation, which does not change the config
@@ -1160,11 +1165,35 @@ class SerenaAgent:
         # This should be the last thing to happen in the initialization since the dashboard
         # may access various parts of the agent
         if self._dashboard_api is not None and self._dashboard_serving is not None:
-            self._dashboard_api.run_in_thread(self._dashboard_serving)
+            self._dashboard_serving_thread = self._dashboard_api.run_in_thread(self._dashboard_serving)
 
         DescriptorExhaustion.install(self._descriptor_exhaustion_responder)
 
         self._send_usage_info()
+
+    def _create_dashboard(self, get_memory_log_handler: Callable[[], MemoryLogHandler], tool_names: list[str]) -> None:
+        """
+        Creates the web dashboard's backend and its serving listener if the dashboard is enabled; otherwise the agent
+        has neither. Nothing is served until the backend is started.
+
+        :param get_memory_log_handler: returns the handler whose log messages the dashboard shows
+        :param tool_names: the names of the agent's tools
+        """
+        self._dashboard_api: SerenaDashboardAPI | None = None
+        self._dashboard_serving: _AgentDashboardServingListener | None = None
+        self._dashboard_serving_thread: threading.Thread | None = None
+        # set once the dashboard's stop has begun; a manager started at or after that is shut down at once
+        self._dashboard_stopped = threading.Event()
+        if self.serena_config.web_dashboard:
+            self._dashboard_api = SerenaDashboardAPI(
+                get_memory_log_handler(),
+                tool_names,
+                agent=self,
+                tool_usage_stats=self._tool_usage_stats,
+                host=self.serena_config.web_dashboard_listen_address,
+                trusted_hosts=self.serena_config.web_dashboard_trusted_hosts,
+            )
+            self._dashboard_serving = _AgentDashboardServingListener(self)
 
     def _send_usage_info(self) -> None:
         if os.getenv("CI") == "true" or os.getenv("GITHUB_ACTIONS") == "true" or os.getenv("SERENA_USAGE_REPORTING") == "false":
@@ -1415,8 +1444,8 @@ class SerenaAgent:
         return existing
 
     def get_log_inspection_instructions(self) -> str:
-        if self.serena_config.web_dashboard:
-            return f"Live logs can be inspected via the dashboard at {self.get_dashboard_url()}"
+        if self._dashboard_serving is not None:
+            return self._dashboard_serving.get_log_inspection_instructions()
         else:
             log_path = SerenaPaths().last_returned_log_file_path
             if log_path is not None:
@@ -1453,24 +1482,30 @@ class SerenaAgent:
     def start_dashboard_manager(self, port: int) -> str:
         """
         Starts the dashboard frontend manager for the dashboard serving on the port and posts the dashboard URL to the
-        GUI log viewer, if any, which applies it on its own thread.
+        GUI log viewer, if any, which applies it on its own thread. The manager reads the agent's active project each
+        time it pushes it.
 
         :param port: the port the dashboard serves on
         :return: the URL of the dashboard
+        :raises DashboardShutDownError: if the dashboard's stop has begun, in which case the manager is shut down again
         """
         manager = DashboardManager(
             port,
             self.serena_config.web_dashboard_listen_address,
             self.serena_config.is_dashboard_opened_on_launch(),
-            self._active_project,
+            lambda: self._active_project,
             mode_str=self.serena_config.web_dashboard_interface,
         )
         self._dashboard_manager = manager
-        # a project activated while the manager was being built updated no manager, so the active project is read again
-        manager.update_active_project(self._active_project)
+        # the stop sets its flag before it reads the manager, so a stop this read misses shuts the manager down itself
+        if self._dashboard_stopped.is_set():
+            self._dashboard_manager = None
+            manager.shutdown()
+            raise DashboardShutDownError(f"the dashboard was shut down while starting its manager on port {port}")
         log.info("Serena web dashboard started at %s", manager.url)
-        if self._gui_log_viewer is not None:
-            self._gui_log_viewer.post_dashboard_url(manager.url)
+        viewer = self._gui_log_viewer
+        if viewer is not None:
+            viewer.post_dashboard_url(manager.url)
         return manager.url
 
     def get_dashboard_url(self) -> str | None:
@@ -2636,8 +2671,8 @@ class SerenaAgent:
                 else:
                     self._language_backend.init_active_project(self)
 
-        # initialise the project's language backend in the background; readiness is signalled on the project's
-        # :attr:`Project._lsm_readiness`, which only tool-call read paths
+        # initialise the project's language backend in the background; the end of the construction is signalled
+        # through the project's :attr:`Project._lsm_readiness`, which only tool-call read paths
         # (:meth:`Project.get_language_server_manager_or_raise`) wait on. The signal lives on the project rather than on a
         # per-agent task handle so concurrent activations in other sessions cannot overwrite it. With a session in scope,
         # this activation runs inside a task of the session's own queue, and that task's read path waits for the signal
@@ -2653,7 +2688,7 @@ class SerenaAgent:
 
         # notify the dashboard manager of the project change (if applicable)
         if self._dashboard_manager:
-            self._dashboard_manager.update_active_project(self._active_project)
+            self._dashboard_manager.update_active_project()
 
         return True
 
@@ -2889,16 +2924,23 @@ class SerenaAgent:
             except RuntimeError:
                 pass
 
-    def _stop_dashboard(self) -> None:
+    def _stop_dashboard(self, timeout: float) -> None:
         """
-        Stops the web dashboard, if any: first its server, which lets a bind in flight end, then its frontend manager,
-        which that bind may have started.
+        Stops the web dashboard, if any: posts the stop, which a bind in flight reads when it ends, stops the server,
+        shuts down the frontend manager that a bind may have started, and waits at most ``timeout`` for the serving
+        thread to release the port.
+
+        :param timeout: the longest time to wait for the serving thread to end, in seconds
         """
+        self._dashboard_stopped.set()
         if self._dashboard_api is not None:
             self._dashboard_api.shutdown()
-        if self._dashboard_manager is not None:
-            self._dashboard_manager.shutdown()
+        manager = self._dashboard_manager
+        if manager is not None:
             self._dashboard_manager = None
+            manager.shutdown()
+        if self._dashboard_serving_thread is not None:
+            self._dashboard_serving_thread.join(timeout=timeout)
 
     def on_shutdown(self, timeout: float = 2.0) -> None:
         """
@@ -2915,7 +2957,7 @@ class SerenaAgent:
             log.info("Stopping the GUI log window ...")
             self._gui_log_viewer.stop()
             self._gui_log_viewer = None
-        self._stop_dashboard()
+        self._stop_dashboard(timeout)
         # collect every project instance held in any slot, deduplicated by project root
         projects: list[Project] = []
         seen_roots: set[str] = set()

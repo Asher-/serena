@@ -165,8 +165,8 @@ class Project(ToStringMixin):
         # :meth:`create_language_server_manager`'s ``finally`` once construction has been
         # attempted at least once (success or failure). Read-path callers
         # (:meth:`get_language_server_manager_or_raise`) block on this rather than racing
-        # the in-flight construction and observing a transient ``None`` slot. The signal
-        # lives on Project (not SerenaAgent) so multi-session daemons share one event
+        # the in-flight construction and observing a transient ``None`` slot. The readiness
+        # lives on Project (not SerenaAgent) so multi-session daemons share one readiness
         # per project across all activating sessions.
         self._lsm_readiness = _ManagerReadiness()
         # the instance of the same root this instance replaces, dropped once its language servers have stopped; until

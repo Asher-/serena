@@ -19,23 +19,24 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import DashboardManager, SerenaAgent
+from serena.agent import SerenaAgent
 from serena.config.serena_config import (
     ProjectConfig,
     RegisteredProject,
     SerenaConfig,
 )
-from serena.dashboard.dashboard_api import DashboardServingListener, SerenaDashboardAPI
+from serena.dashboard.dashboard_api import DashboardServingListener, DashboardShutDownError, SerenaDashboardAPI
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
-from serena.project import Project, ReadinessWaitListener
+from serena.project import Project, ReadinessWaitListener, _ManagerReadiness
 from serena.tools.config_tools import GetLanguageServerStatusTool
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
@@ -353,6 +354,57 @@ class _ReadinessWaitSignal(ReadinessWaitListener):
 
     def on_readiness_wait(self, project: Project) -> None:
         self.waiting.set()
+
+
+class TestManagerReadiness:
+    """
+    The readiness of a project's language server manager, as observed by a caller of
+    :meth:`_ManagerReadiness.await_construction` and by its wait listeners.
+    """
+
+    @staticmethod
+    def _readiness() -> tuple[_ManagerReadiness, _ReadinessWaitSignal]:
+        """
+        :return: a readiness with no construction yet, and the wait listener added to it
+        """
+        readiness = _ManagerReadiness()
+        signal = _ReadinessWaitSignal()
+        readiness.add_wait_listener(signal)
+        return readiness, signal
+
+    def test_begin_makes_a_caller_wait_on_the_construction_in_flight(self) -> None:
+        readiness, signal = self._readiness()
+
+        readiness.begin()
+        readiness.await_construction(MagicMock(), timeout=0.0)
+
+        assert signal.waiting.is_set()
+
+    def test_end_lets_a_caller_through_without_waiting(self) -> None:
+        readiness, signal = self._readiness()
+        readiness.begin()
+        waiter = threading.Thread(target=readiness.await_construction, args=(MagicMock(), None), daemon=True)
+        waiter.start()
+        assert signal.waiting.wait(timeout=5.0), "the caller did not wait on the construction in flight"
+
+        readiness.end()
+
+        waiter.join(timeout=5.0)
+        assert not waiter.is_alive(), "end did not wake the waiting caller"
+        signal.waiting.clear()
+        readiness.await_construction(MagicMock(), timeout=None)
+        assert not signal.waiting.is_set()
+
+    def test_reset_makes_the_next_construction_waited_on_again(self) -> None:
+        readiness, signal = self._readiness()
+        readiness.begin()
+        readiness.end()
+
+        readiness.reset()
+        readiness.begin()
+        readiness.await_construction(MagicMock(), timeout=0.0)
+
+        assert signal.waiting.is_set()
 
 
 class TestActivationMessageDoesNotWaitForLsInit:
@@ -801,26 +853,54 @@ class TestLanguageServerStatus:
         assert {language: str(cause) for language, cause in unavailable.items()} == {LanguageServerId.SCALA: "metals crashed"}
 
 
-class _HeldDashboardManager(DashboardManager):
+class _StandInTray:
     """
-    A dashboard manager whose construction sets :attr:`constructing` and is then held until :attr:`release` is set.
-    Each built manager is listed in :attr:`built` and records the names of the active projects pushed to it.
+    A stand-in for the tray manager process the dashboard manager registers with: it holds, per dashboard port, the
+    project the tray shows. A project update for a port not yet registered is dropped, since the tray has no instance
+    to show it for. The manager's registration, which runs on a thread of its own, sets :attr:`registration_entered`
+    on entry and is held until :attr:`registration_released` is set.
     """
 
-    constructing: ClassVar[threading.Event] = threading.Event()
-    release: ClassVar[threading.Event] = threading.Event()
-    built: ClassVar[list["_HeldDashboardManager"]] = []
+    _REGISTRATION_DESCRIPTION = "Dashboard tray manager initialisation"
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self.pushed_project_names: list[str | None] = []
-        type(self).constructing.set()
-        type(self).release.wait()
-        super().__init__(*args, **kwargs)
-        type(self).built.append(self)
+    def __init__(self) -> None:
+        self.projects: dict[int, str | None] = {}
+        self.registration_entered = threading.Event()
+        self.registration_released = threading.Event()
+        self.registered = threading.Event()
 
-    def update_active_project(self, active_project: Project | None) -> None:
-        self.pushed_project_names.append(None if active_project is None else active_project.project_name)
-        super().update_active_project(active_project)
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """
+        Puts the stand-in in place of the tray manager process for the test.
+
+        :param monkeypatch: the test's monkeypatch
+        """
+        tray_manager = "serena.agent.SerenaDashboardTrayManager"
+        monkeypatch.setattr(f"{tray_manager}.is_current_platform_supported", staticmethod(lambda: True))
+        monkeypatch.setattr(f"{tray_manager}.ensure_running", staticmethod(lambda: None))
+        monkeypatch.setattr(f"{tray_manager}.register_instance", staticmethod(self._register_instance))
+        monkeypatch.setattr(f"{tray_manager}.update_project", staticmethod(self._update_project))
+        monkeypatch.setattr(f"{tray_manager}.unregister_instance", staticmethod(self._unregister_instance))
+        # the registration's timing span is the one point of the registration thread ahead of the manager's tray lock
+        monkeypatch.setattr("serena.agent.LogTime", self._timing_span)
+
+    @contextmanager
+    def _timing_span(self, description: str, *args: Any, **kwargs: Any) -> Iterator[None]:
+        if description == self._REGISTRATION_DESCRIPTION:
+            self.registration_entered.set()
+            assert self.registration_released.wait(timeout=TestAgentDashboard._TIMEOUT_SECONDS), "the registration was not released"
+        yield
+
+    def _register_instance(self, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool) -> None:
+        self.projects[port] = project
+        self.registered.set()
+
+    def _update_project(self, port: int, project: str | None) -> None:
+        if port in self.projects:
+            self.projects[port] = project
+
+    def _unregister_instance(self, port: int) -> None:
+        self.projects.pop(port, None)
 
 
 class TestAgentDashboard:
@@ -856,6 +936,7 @@ class TestAgentDashboard:
             assert url is not None
             with urllib.request.urlopen(url, timeout=self._TIMEOUT_SECONDS) as response:
                 assert response.status == 200
+            assert url in agent.get_log_inspection_instructions()
         finally:
             agent.on_shutdown(timeout=5)
 
@@ -886,6 +967,27 @@ class TestAgentDashboard:
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=self._TIMEOUT_SECONDS).close()
 
+    def test_an_agent_shut_down_during_its_dashboard_bind_returns_within_its_timeout_and_starts_no_manager(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
+        monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
+        monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
+        shutdown_timeout = 1.0
+        agent = self._agent("127.0.0.1")
+        assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the dashboard's bind was not entered"
+        try:
+            stopping = threading.Thread(target=agent.on_shutdown, kwargs={"timeout": shutdown_timeout}, daemon=True)
+            stopping.start()
+            stopping.join(timeout=shutdown_timeout + 1.0)
+            assert not stopping.is_alive(), "the agent's shutdown waited on the dashboard's bind"
+        finally:
+            _BindHoldingSocket.bind_released.set()
+
+        with pytest.raises(DashboardShutDownError):
+            agent.wait_for_dashboard_url()
+        assert agent.get_dashboard_url() is None
+
     def test_an_agent_without_a_dashboard_has_no_dashboard_url_to_wait_for(self) -> None:
         config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
         agent = SerenaAgent(project=None, serena_config=config)
@@ -894,28 +996,68 @@ class TestAgentDashboard:
         finally:
             agent.on_shutdown(timeout=5)
 
-    def test_a_project_activated_while_the_dashboard_manager_is_built_reaches_the_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(_HeldDashboardManager, "constructing", threading.Event())
-        monkeypatch.setattr(_HeldDashboardManager, "release", threading.Event())
-        monkeypatch.setattr(_HeldDashboardManager, "built", [])
-        monkeypatch.setattr("serena.agent.DashboardManager", _HeldDashboardManager)
-        inactive = self._agent_with_registered_project()
-        try:
-            # the activation runs while the serving thread is held inside the manager's construction
-            assert _HeldDashboardManager.constructing.wait(timeout=self._TIMEOUT_SECONDS), "no dashboard manager was built"
-            inactive.agent.activate_project_from_path_or_name(inactive.project.project_name)
-            _HeldDashboardManager.release.set()
-            inactive.agent.wait_for_dashboard_url()
+    def test_a_dashboard_manager_started_after_the_agent_shut_down_is_refused_and_left_unset(self) -> None:
+        config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
+        agent = SerenaAgent(project=None, serena_config=config)
+        agent.on_shutdown(timeout=5)
 
-            (manager,) = _HeldDashboardManager.built
-            assert manager.pushed_project_names[-1:] == [inactive.project.project_name]
+        with pytest.raises(DashboardShutDownError):
+            agent.start_dashboard_manager(SerenaDashboardAPI.BASE_PORT)
+
+        assert agent.get_dashboard_url() is None
+
+    def test_the_log_inspection_instructions_say_the_dashboard_is_starting_while_its_bind_is_in_flight(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
+        monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
+        monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
+        agent = self._agent("127.0.0.1")
+        try:
+            assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the dashboard's bind was not entered"
+            instructions = agent.get_log_inspection_instructions()
         finally:
-            _HeldDashboardManager.release.set()
+            _BindHoldingSocket.bind_released.set()
+            agent.on_shutdown(timeout=5)
+
+        assert "None" not in instructions
+        assert "starting" in instructions
+
+    def test_the_log_inspection_instructions_give_the_bind_error_after_the_dashboard_failed(self) -> None:
+        # 203.0.113.1 (TEST-NET-3) is assigned to no local interface, so every bind to it fails
+        agent = self._agent("203.0.113.1")
+        try:
+            with pytest.raises(OSError) as bind_error:
+                agent.wait_for_dashboard_url()
+            instructions = agent.get_log_inspection_instructions()
+        finally:
+            agent.on_shutdown(timeout=5)
+
+        assert "None" not in instructions
+        assert str(bind_error.value) in instructions
+
+    def test_the_tray_is_given_the_project_active_when_the_manager_registers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        inactive = self._agent_with_registered_project(interface="tray_manager")
+        try:
+            # the manager registers with the tray on a thread of its own, held here until a project has been activated
+            assert tray.registration_entered.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not register"
+            url = inactive.agent.wait_for_dashboard_url()
+            inactive.agent.activate_project_from_path_or_name(inactive.project.project_name)
+            tray.registration_released.set()
+
+            assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
+            port = urllib.parse.urlsplit(url).port
+            assert tray.projects == {port: inactive.project.project_name}
+        finally:
+            tray.registration_released.set()
             inactive.agent.on_shutdown(timeout=5)
 
     @staticmethod
-    def _agent_with_registered_project() -> _InactiveAgent:
+    def _agent_with_registered_project(interface: str = "browser") -> _InactiveAgent:
         """
+        :param interface: the dashboard interface mode
         :return: an inactive agent whose dashboard listens on the loopback address and opens nothing on launch, with a
             registered project whose tool timeout below the minimum makes its manager's construction fail before any
             server starts
@@ -924,7 +1066,7 @@ class TestAgentDashboard:
             gui_log_window=False,
             web_dashboard=True,
             web_dashboard_open_on_launch=False,
-            web_dashboard_interface="browser",
+            web_dashboard_interface=interface,
             web_dashboard_listen_address="127.0.0.1",
             log_level=logging.ERROR,
             language_backend=BuiltinLanguageBackend.LSP.get_instance(),
@@ -966,6 +1108,21 @@ class _PortRefusingServingSignal(_DashboardServingSignal):
         raise _PortRefused(port)
 
 
+class _ShutDownOnServingSignal(_DashboardServingSignal):
+    """
+    A serving signal that shuts its dashboard down as the bound port is reported, so the stop is posted after the
+    report and before the serving thread serves.
+    """
+
+    def __init__(self, dashboard: SerenaDashboardAPI) -> None:
+        super().__init__()
+        self._dashboard = dashboard
+
+    def on_serving(self, port: int) -> None:
+        self._dashboard.shutdown()
+        super().on_serving(port)
+
+
 class _BasePortRefusingSocket(socket.socket):
     """
     A socket whose bind to the dashboard's base port is refused with a permission error, as the operating system
@@ -976,6 +1133,42 @@ class _BasePortRefusingSocket(socket.socket):
         if isinstance(address, tuple) and address[1] == SerenaDashboardAPI.BASE_PORT:
             raise PermissionError(errno.EACCES, "the port is reserved")
         super().bind(address)
+
+
+class _BasePortListenRefusingSocket(socket.socket):
+    """
+    A socket that binds the dashboard's base port but refuses to listen on it, as a port the operating system
+    withdraws between the bind and the listen.
+    """
+
+    def listen(self, *args: Any) -> None:
+        if self.getsockname()[1] == SerenaDashboardAPI.BASE_PORT:
+            raise OSError(errno.EADDRINUSE, "the port was taken between bind and listen")
+        super().listen(*args)
+
+
+class _BindHoldingSocket(socket.socket):
+    """
+    A socket whose bind is held: it sets :attr:`bind_entered` and binds only once :attr:`bind_released` is set, as a
+    bind still in flight when the dashboard is shut down. A test sets both events on the class before use.
+    """
+
+    bind_entered: threading.Event
+    bind_released: threading.Event
+
+    def bind(self, address: Any) -> None:
+        type(self).bind_entered.set()
+        assert type(self).bind_released.wait(timeout=TestDashboardServing._TIMEOUT_SECONDS), "the held bind was not released"
+        super().bind(address)
+
+
+def _refuse_to_start(thread: threading.Thread) -> None:
+    """
+    Refuses to start the thread, as the interpreter does when it can start no more threads.
+
+    :param thread: the thread asked to start
+    """
+    raise RuntimeError(f"cannot start {thread.name}")
 
 
 class TestDashboardServing:
@@ -1020,6 +1213,63 @@ class TestDashboardServing:
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", serving.port), timeout=self._TIMEOUT_SECONDS).close()
         self._assert_shutdown_returns(dashboard)
+
+    def test_a_dashboard_whose_base_port_refuses_to_listen_serves_on_a_later_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(socket, "socket", _BasePortListenRefusingSocket)
+        dashboard = self._dashboard()
+        serving = _DashboardServingSignal()
+
+        dashboard.run_in_thread(serving)
+
+        try:
+            assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
+            assert serving.port is not None and serving.port != SerenaDashboardAPI.BASE_PORT
+        finally:
+            dashboard.shutdown()
+
+    def test_a_dashboard_whose_serving_thread_fails_to_start_shuts_down_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        dashboard = self._dashboard()
+        monkeypatch.setattr(threading.Thread, "start", _refuse_to_start)
+
+        with pytest.raises(RuntimeError, match="cannot start"):
+            dashboard.run_in_thread(_DashboardServingSignal())
+        monkeypatch.undo()
+
+        self._assert_shutdown_returns(dashboard)
+
+    def test_a_dashboard_shut_down_during_its_bind_returns_at_once_and_never_reports_serving(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
+        monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
+        monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
+        dashboard = self._dashboard()
+        serving = _DashboardServingSignal()
+
+        serving_thread = dashboard.run_in_thread(serving)
+        assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the bind was not entered"
+        try:
+            self._assert_shutdown_returns(dashboard)
+        finally:
+            _BindHoldingSocket.bind_released.set()
+
+        assert serving.failed.wait(timeout=self._TIMEOUT_SECONDS), "the bind ending after the shutdown was not reported"
+        serving_thread.join(timeout=self._TIMEOUT_SECONDS)
+        assert not serving_thread.is_alive(), "the serving thread did not end"
+        assert not serving.served.is_set(), "a bind ending after the shutdown was reported as serving"
+        assert not dashboard.wait_until_serving(timeout=0.0)
+
+    def test_a_dashboard_shut_down_once_its_port_is_reported_never_serves_and_releases_the_port(self) -> None:
+        dashboard = self._dashboard()
+        serving = _ShutDownOnServingSignal(dashboard)
+
+        serving_thread = dashboard.run_in_thread(serving)
+
+        assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
+        serving_thread.join(timeout=self._TIMEOUT_SECONDS)
+        assert not serving_thread.is_alive(), "the serving thread did not end"
+        assert not dashboard.wait_until_serving(timeout=0.0)
+        assert serving.port is not None
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", serving.port), timeout=self._TIMEOUT_SECONDS).close()
 
     @classmethod
     def _assert_shutdown_returns(cls, dashboard: SerenaDashboardAPI) -> None:

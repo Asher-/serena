@@ -224,8 +224,8 @@ class DashboardServingListener(ABC):
     @abstractmethod
     def on_serving(self, port: int) -> None:
         """
-        Notifies the listener that the server is bound. The server accepts connections once this returns; if this
-        raises, the server is closed and the error is reported through :meth:`on_failed`.
+        Notifies the listener that the server is bound and listening. Requests are served once this returns; if this
+        raises, the server is closed without serving and the error is reported through :meth:`on_failed`.
 
         :param port: the port the server is bound to
         """
@@ -238,6 +238,13 @@ class DashboardServingListener(ABC):
 
         :param error: the error that prevented serving
         """
+
+
+class DashboardShutDownError(RuntimeError):
+    """
+    The failure reported for a dashboard whose bind ended after its shutdown began: the bound server is closed and the
+    dashboard never serves.
+    """
 
 
 class _DashboardServing:
@@ -258,6 +265,8 @@ class _DashboardServing:
         self._base_port = base_port
         self._server: BaseWSGIServer | None = None
         self._bind_ended = threading.Event()
+        # posted by shutdown; the serving thread reads it and stops its own server
+        self._stopping = threading.Event()
 
     def start(self, listener: DashboardServingListener) -> threading.Thread:
         """
@@ -270,9 +279,9 @@ class _DashboardServing:
 
     def _serve(self, listener: DashboardServingListener) -> None:
         """
-        Binds the server, reports the bound port to the listener and serves until :meth:`shutdown`. A failed bind, or
-        a listener raising on the bound port, is reported to the listener as a failure. The bind ends only once the
-        listener has been notified, so no notification follows a :meth:`shutdown` that has returned.
+        Binds the server, reports the bound port to the listener and serves until :meth:`shutdown`, then closes the
+        server. A failed bind, a listener raising on the bound port, or a bind ending after :meth:`shutdown` began, is
+        reported to the listener as a failure; the server is then closed and never serves.
 
         :param listener: the listener notified of the bound port or of the failure to serve
         """
@@ -285,7 +294,10 @@ class _DashboardServing:
             return
         self._server = server
         self._bind_ended.set()
-        server.serve_forever()
+        # a shutdown that read no server posted its stop before this read, so the server is not served
+        if not self._stopping.is_set():
+            server.serve_forever()
+        server.server_close()
 
     def _report_serving(self, listener: DashboardServingListener, server: BaseWSGIServer) -> None:
         """
@@ -293,9 +305,13 @@ class _DashboardServing:
 
         :param listener: the listener to notify
         :param server: the bound server
+        :raises DashboardShutDownError: if :meth:`shutdown` began before the report, in which case the server is closed
+            and the listener is not notified of the port
         """
         log.info("Dashboard bound (listen_address=%s, port=%d)", self._host, server.port)
         try:
+            if self._stopping.is_set():
+                raise DashboardShutDownError(f"the dashboard was shut down while binding port {server.port}")
             listener.on_serving(server.port)
         except Exception:
             server.server_close()
@@ -303,39 +319,48 @@ class _DashboardServing:
 
     def _bind_first_free_port(self) -> BaseWSGIServer:
         """
-        :return: a server bound to the first port from the base port on that accepts the bind
-        :raises OSError: the error of the last port tried, if no port accepts the bind
+        :return: a server bound to the first port from the base port on that can be bound and listened on
+        :raises OSError: the error of the last port tried, if no port can be bound and listened on
         """
         error = OSError(errno.EINVAL, f"no port from {self._base_port} on exists")
         for port in range(self._base_port, 65536):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                sock.bind((self._host, port))
+                return self._bind_port(port)
             except OSError as e:
-                sock.close()
                 error = e
-                continue
-            # the server takes over a duplicate of the bound socket's descriptor, so werkzeug binds nothing itself
-            with sock:
-                sock.listen()
-                return make_server(self._host, port, self._app, threaded=True, fd=sock.fileno())
         raise error
+
+    def _bind_port(self, port: int) -> BaseWSGIServer:
+        """
+        :param port: the port to bind
+        :return: a server bound to the port and listening on it
+        :raises OSError: if the port cannot be bound or listened on
+        """
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((self._host, port))
+            sock.listen()
+            # the server takes over a duplicate of the bound socket's descriptor, so werkzeug binds nothing itself
+            return make_server(self._host, port, self._app, threaded=True, fd=sock.fileno())
 
     def wait_until_serving(self, timeout: float | None) -> bool:
         """
         :param timeout: the longest time to wait for the bind to end, in seconds; None to wait without bound
-        :return: whether the server accepts connections; False if the bind did not end within the timeout
+        :return: whether the server accepts connections; False if the bind did not end within the timeout or
+            :meth:`shutdown` began
         """
-        return self._bind_ended.wait(timeout) and self._server is not None
+        return self._bind_ended.wait(timeout) and self._server is not None and not self._stopping.is_set()
 
     def shutdown(self) -> None:
         """
-        Stops serving once the bind has ended and releases the port; the serving thread then ends.
+        Posts the stop to the serving thread and returns without waiting. The serving thread stops its own server and
+        releases the port, then ends; a bind still in flight is closed when it ends and never serves.
         """
-        self._bind_ended.wait()
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
+        self._stopping.set()
+        server = self._server
+        if server is not None:
+            # socketserver's own stop request, read by serve_forever; BaseServer.shutdown sets it and then waits for the
+            # serving loop to end, which this must not
+            server._BaseServer__shutdown_request = True  # type: ignore[attr-defined]
 
 
 class SerenaDashboardAPI:
@@ -1001,8 +1026,10 @@ class SerenaDashboardAPI:
         :param listener: the listener notified, on the serving thread, of the bound port or of the failure to serve
         :return: the serving thread
         """
-        self._serving = _DashboardServing(self._app, self._host, self.BASE_PORT)
-        return self._serving.start(listener)
+        serving = _DashboardServing(self._app, self._host, self.BASE_PORT)
+        thread = serving.start(listener)
+        self._serving = serving
+        return thread
 
     def wait_until_serving(self, timeout: float | None = None) -> bool:
         """
@@ -1015,8 +1042,9 @@ class SerenaDashboardAPI:
 
     def shutdown(self) -> None:
         """
-        Stops the dashboard started by :meth:`run_in_thread` once its bind has ended, and releases its port; its serving
-        thread then ends. A dashboard never started is left as it is.
+        Stops the dashboard started by :meth:`run_in_thread` without waiting: its serving thread stops the server,
+        releases its port and then ends, and a bind still in flight never serves. A dashboard never started is left as
+        it is.
         """
         if self._serving is not None:
             self._serving.shutdown()

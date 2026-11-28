@@ -159,10 +159,14 @@ class GuiLogViewer:
     def _process_tick(self) -> None:
         """
         One tick of the viewer's queue processing on its own thread: applies the dashboard URLs posted since the last
-        tick, then processes the queued log messages, which schedules the next tick.
+        tick, logging any that Tk refuses, then processes the queued log messages, which schedules the next tick.
         """
         while not self._dashboard_url_queue.empty():
-            self.set_dashboard_url(self._dashboard_url_queue.get_nowait())
+            url = self._dashboard_url_queue.get_nowait()
+            try:
+                self.set_dashboard_url(url)
+            except tk.TclError as e:
+                log.error("Could not apply the dashboard URL %s: %s", url, e)
         self._process_queue()
 
     def _process_queue(self):
