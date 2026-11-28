@@ -705,6 +705,8 @@ class DashboardManager:
         self._active_project = active_project
         self._dashboard_viewer_process: supervise.Popen | None = None
         self._tray_manager_lock = threading.Lock()
+        # whether shutdown() has run; read and set under the tray lock
+        self._stopped = False
 
         dashboard_host = host_listen_address
         if dashboard_host == "0.0.0.0":
@@ -714,21 +716,24 @@ class DashboardManager:
     def start(self) -> None:
         """
         Starts the dashboard's interface for the resolved mode: the dashboard viewer, the registration with the tray
-        manager (on a thread of its own, giving the project active when it registers) or the browser.
+        manager (on a thread of its own, giving the project active when it registers) or the browser. A manager that has
+        been shut down starts none of them; the registration, which may run after a shutdown, checks that itself.
         """
         open_on_launch = self._open_dashboard_on_launch
-        match self._mode:
-            case self.Mode.WEBVIEW:
+        if self._mode == self.Mode.TRAY_MANAGER:
+            init_fn = lambda: self._tray_manager_register(open_on_launch=open_on_launch)
+            threading.Thread(target=init_fn, name="init-DashboardTrayManager", daemon=True).start()
+            return
+        with self._tray_manager_lock:
+            if self._stopped:
+                return
+            if self._mode == self.Mode.WEBVIEW:
                 self._start_dashboard_viewer(minimized=not open_on_launch)
-            case self.Mode.TRAY_MANAGER:
-                init_fn = lambda: self._tray_manager_register(open_on_launch=open_on_launch)
-                threading.Thread(target=init_fn, name="init-DashboardTrayManager", daemon=True).start()
-            case self.Mode.BROWSER:
-                if open_on_launch:
-                    if not system_has_usable_display():
-                        log.info("Not opening the Serena dashboard because no usable display was detected.")
-                    else:
-                        self.open_dashboard_in_browser()
+            elif open_on_launch:
+                if not system_has_usable_display():
+                    log.info("Not opening the Serena dashboard because no usable display was detected.")
+                else:
+                    self.open_dashboard_in_browser()
 
     def open_dashboard_in_browser(self) -> None:
         open_url_in_browser(self.url, use_subprocess=True)
@@ -806,6 +811,8 @@ class DashboardManager:
         """
         with LogTime("Dashboard tray manager initialisation"):
             with self._tray_manager_lock:
+                if self._stopped:
+                    return
                 # ensure the singleton tray manager process is running
                 SerenaDashboardTrayManager.ensure_running()
 
@@ -823,15 +830,15 @@ class DashboardManager:
 
     def shutdown(self) -> None:
         """
-        Frees resources, terminating the dashboard viewer process (if any) and unregistering from the tray manager (if applicable).
+        Terminates the viewer process (if any) and unregisters from the tray manager (if applicable); nothing starts after.
         """
-        if self._dashboard_viewer_process is not None:
-            log.info("Stopping the dashboard viewer process ...")
-            self._dashboard_viewer_process.terminate()
-            self._dashboard_viewer_process = None
-
-        if self._mode == self.Mode.TRAY_MANAGER:
-            with self._tray_manager_lock:
+        with self._tray_manager_lock:
+            self._stopped = True
+            if self._dashboard_viewer_process is not None:
+                log.info("Stopping the dashboard viewer process ...")
+                self._dashboard_viewer_process.terminate()
+                self._dashboard_viewer_process = None
+            if self._mode == self.Mode.TRAY_MANAGER:
                 SerenaDashboardTrayManager.unregister_instance(port=self._port)
 
     def update_active_project(self) -> None:

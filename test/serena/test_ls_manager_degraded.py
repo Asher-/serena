@@ -967,6 +967,20 @@ class TestDashboardManagerStartup:
 
         assert "Not opening the Serena dashboard because no usable display was detected" in caplog.text
 
+    @pytest.mark.parametrize("mode_str", ["app", "browser"])
+    def test_a_manager_shut_down_before_it_is_started_starts_no_interface(
+        self, mode_str: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str=mode_str)
+        manager.shutdown()
+        with caplog.at_level(logging.INFO):
+            # as a stop that lands between the agent's install of the manager and its start
+            manager.start()
+
+        assert "no usable display was detected" not in caplog.text
+        assert manager.viewer_process is None
+
 
 class TestAgentDashboard:
     """
@@ -1205,6 +1219,31 @@ class TestAgentDashboard:
             assert tray.projects == {port: "dashboard_test"}
         finally:
             manager.shutdown()
+
+    def test_a_tray_registration_that_waits_on_a_shutdown_registers_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        tray.registration_released.set()
+        unregistering, unregistered = threading.Event(), threading.Event()
+
+        def unregister_held(port: int) -> None:
+            unregistering.set()
+            assert unregistered.wait(timeout=self._TIMEOUT_SECONDS), "the unregistration was not released"
+
+        monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.unregister_instance", staticmethod(unregister_held))
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        stopping = threading.Thread(target=manager.shutdown, daemon=True)
+        stopping.start()
+        assert unregistering.wait(timeout=self._TIMEOUT_SECONDS), "the shutdown did not unregister"
+        # the registration starts while the shutdown holds the tray, and runs once the shutdown has ended
+        manager.start()
+        unregistered.set()
+        stopping.join(timeout=self._TIMEOUT_SECONDS)
+        for registration in [thread for thread in threading.enumerate() if thread.name == "init-DashboardTrayManager"]:
+            registration.join(timeout=self._TIMEOUT_SECONDS)
+
+        assert not tray.registration_entered.is_set()
+        assert tray.projects == {}
 
     def test_a_browser_manager_update_pushes_nothing_to_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
