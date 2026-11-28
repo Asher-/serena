@@ -1,11 +1,13 @@
 """
-Tests of the GUI log viewer's queue-processing tick on a real Tk root, run on the test's own thread.
+Tests of the GUI log viewer's queue-processing tick on a real Tk root, run on the test's own thread, and of the window
+an agent opens.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import platform
 import sys
 import tkinter as tk
 from collections.abc import Callable, Iterator
@@ -14,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from serena import gui_log_viewer
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.gui_log_viewer import GuiLogViewer
@@ -169,3 +172,58 @@ class TestProcessTick:
 
         assert "Error processing message queue" in capsys.readouterr().err
         assert "INFO after the failure" in viewer.text_widget.get("1.0", "end")
+
+
+class TestAgentGuiLogWindow:
+    """
+    The GUI log window an agent opens on construction, observed through the windows a stand-in for the window's Tk
+    thread records as started, their message queues and the agent's log.
+    """
+
+    @pytest.fixture
+    def opened(self, monkeypatch: pytest.MonkeyPatch) -> list[GuiLogViewer]:
+        """
+        The started windows, each recorded by a stand-in for the window's Tk thread, an external boundary, instead of
+        running it. The platform is Linux unless the test patches it.
+        """
+        opened: list[GuiLogViewer] = []
+
+        class StandInWindow(GuiLogViewer):
+            def start(self) -> bool:
+                opened.append(self)
+                self.running = True
+                return True
+
+        monkeypatch.setattr(gui_log_viewer, "GuiLogViewer", StandInWindow)
+        monkeypatch.setattr(platform, "system", lambda: "Linux")
+        return opened
+
+    @staticmethod
+    def _agent(gui_log_window: bool) -> SerenaAgent:
+        """
+        :param gui_log_window: whether the agent's configuration enables the GUI log window
+        :return: an agent with no project and no dashboard
+        """
+        return SerenaAgent(project=None, serena_config=SerenaConfig(gui_log_window=gui_log_window, web_dashboard=False))
+
+    def test_an_agent_with_the_window_enabled_opens_it_and_ends_it_on_shutdown(self, opened: list[GuiLogViewer]) -> None:
+        agent = self._agent(gui_log_window=True)
+        agent.on_shutdown(timeout=0.2)
+
+        assert len(opened) == 1
+        assert None in opened[0].message_queue.queue
+
+    def test_an_agent_with_the_window_disabled_opens_none(self, opened: list[GuiLogViewer]) -> None:
+        self._agent(gui_log_window=False).on_shutdown(timeout=0.2)
+
+        assert opened == []
+
+    def test_an_agent_on_macos_opens_no_window_and_logs_that_it_is_unsupported(
+        self, opened: list[GuiLogViewer], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(platform, "system", lambda: "Darwin")
+        with caplog.at_level(logging.WARNING):
+            self._agent(gui_log_window=True).on_shutdown(timeout=0.2)
+
+        assert opened == []
+        assert "GUI log window is not supported on macOS" in caplog.text

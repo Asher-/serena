@@ -32,6 +32,7 @@ from serena.config.serena_config import (
     RegisteredProject,
     SerenaConfig,
 )
+from serena.config.serena_paths import SerenaPaths
 from serena.dashboard.dashboard_api import DashboardServingListener, DashboardShutDownError, SerenaDashboardAPI
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
@@ -959,6 +960,25 @@ class TestAgentDashboard:
             with urllib.request.urlopen(url, timeout=self._TIMEOUT_SECONDS) as response:
                 assert response.status == 200
             assert url in agent.get_log_inspection_instructions()
+            assert agent.get_dashboard_url() == url
+        finally:
+            agent.on_shutdown(timeout=5)
+
+    def test_an_agent_without_a_dashboard_points_to_the_log_file_being_written(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        paths = SerenaPaths()
+        monkeypatch.setattr(paths, "last_returned_log_file_path", None)
+        log_path = paths.get_next_log_file_path("test")
+        agent = SerenaAgent(project=None, serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+        try:
+            assert log_path in agent.get_log_inspection_instructions()
+        finally:
+            agent.on_shutdown(timeout=5)
+
+    def test_an_agent_without_a_dashboard_or_a_log_file_says_its_logs_are_not_available(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(SerenaPaths(), "last_returned_log_file_path", None)
+        agent = SerenaAgent(project=None, serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+        try:
+            assert "logs are not available" in agent.get_log_inspection_instructions()
         finally:
             agent.on_shutdown(timeout=5)
 
