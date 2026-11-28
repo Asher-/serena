@@ -2532,7 +2532,8 @@ class SolidLanguageServer(ABC):
         """
         :param relative_file_path: the relative path of the file
         :param file_buffer: the file's buffer, if it is already opened
-        :return: the symbols held for the file's current content, else the symbols built for it, which are then held
+        :return: the symbols held for the file's current content, else the symbols built for it, which are then put
+            into the cache if not empty
         """
         with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
             content_hash = file_data.content_hash
