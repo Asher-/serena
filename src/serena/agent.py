@@ -222,29 +222,24 @@ class _LanguageServerIdleStop:
     holding it, so the next call that asks the manager for a server gets that server restarted.
     """
 
-    def __init__(self, agent: "SerenaAgent", idle_timeout: float) -> None:
+    def __init__(self, idle_timeout: float) -> None:
         """
-        :param agent: the agent whose held projects are watched
         :param idle_timeout: the seconds without a tool call after which a project's language servers are stopped; a value
             of 0 or less stops none
         """
-        self._agent = agent
         self._idle_timeout = idle_timeout
         # what the watch knows of a project is changed on that project's holders owner alone (see Project.holders_owner)
         # the monotonic time each watched project instance was last in use, keyed by the instance's identity
         self._last_use: dict[int, float] = {}
-        # the identities of the watched projects whose servers were stopped since their last use
-        self._stopped: set[int] = set()
         # the stop of each watched project whose servers are being stopped, keyed by the project's identity, set once the
         # stop has finished; a call taking the project up waits on it
         self._stopping: dict[int, threading.Event] = {}
         # the number of tool calls in flight holding each watched project instance, keyed by the instance's identity
         self._calls: dict[int, int] = {}
+        # the idle deadline of each watched project no call is in flight on, keyed by the project's identity: armed at its
+        # last use, cancelled as a call takes it up, and firing the project's stop
+        self._deadlines: dict[int, threading.Timer] = {}
         self._shutdown = threading.Event()
-        self._thread: threading.Thread | None = None
-        if idle_timeout > 0:
-            self._thread = threading.Thread(target=self._run, name="LanguageServerIdleStop", daemon=True)
-            self._thread.start()
 
     def record_use(self, project: Project) -> None:
         """
@@ -255,7 +250,7 @@ class _LanguageServerIdleStop:
 
         def record() -> None:
             self._last_use[id(project)] = time.monotonic()
-            self._stopped.discard(id(project))
+            self._arm(project)
 
         project.holders_owner.run(record)
 
@@ -266,7 +261,7 @@ class _LanguageServerIdleStop:
         :param project: the project
         """
         self._last_use.pop(id(project), None)
-        self._stopped.discard(id(project))
+        self._cancel(project)
 
     def begin_call(self, project: Project) -> None:
         """
@@ -275,6 +270,7 @@ class _LanguageServerIdleStop:
         :param project: the project the call holds
         """
         self._calls[id(project)] = self._calls.get(id(project), 0) + 1
+        self._cancel(project)
 
     def end_call(self, project: Project) -> None:
         """
@@ -284,49 +280,58 @@ class _LanguageServerIdleStop:
         :param project: the project the call held
         """
         remaining = self._calls.pop(id(project)) - 1
+        self._last_use[id(project)] = time.monotonic()
         if remaining > 0:
             self._calls[id(project)] = remaining
-        self._last_use[id(project)] = time.monotonic()
-        self._stopped.discard(id(project))
+        else:
+            self._arm(project)
 
     def shutdown(self) -> None:
         """
-        Ends the thread that stops idle projects' language servers.
+        Cancels every idle deadline; no deadline armed from now on stops a project's servers.
         """
         self._shutdown.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
+        for deadline in list(self._deadlines.values()):
+            deadline.cancel()
 
-    def _run(self) -> None:
-        interval = min(60.0, self._idle_timeout / 4)
-        while not self._shutdown.wait(interval):
-            try:
-                for project in self._idle_projects(time.monotonic()):
-                    self._stop(project)
-            except Exception as exception:
-                log.error(f"Error stopping the language servers of idle projects: {exception}", exc_info=exception)
-
-    def _idle_projects(self, now: float) -> list[Project]:
+    def _arm(self, project: Project) -> None:
         """
-        :param now: the current monotonic time
-        :return: the projects a session's slot or the legacy slot holds, on which no tool call is in flight, whose servers
-            have not been stopped since their last use, and whose last use was at least the idle timeout before ``now``
+        Arms a project's idle deadline anew, which stops the project's servers once the idle timeout has passed. Must be
+        called on the project's holders owner.
+
+        :param project: the project last used now
         """
-        agent = self._agent
+        self._cancel(project)
+        if self._idle_timeout <= 0 or self._shutdown.is_set():
+            return
+        deadline = threading.Timer(self._idle_timeout, lambda: self._expire(project))
+        deadline.name = "LanguageServerIdleDeadline"
+        deadline.daemon = True
+        self._deadlines[id(project)] = deadline
+        deadline.start()
 
-        # the projects held by a slot, each once, and those a call in flight holds
-        held: dict[int, Project] = {}
-        for project in [*list(agent._active_projects_by_session.values()), agent._legacy_active_project]:
-            if project is not None:
-                held[id(project)] = project
-        in_flight = {id(call_hold.project) for call_hold in list(agent._projects_held_by_calls.values()) if call_hold.project is not None}
+    def _cancel(self, project: Project) -> None:
+        """
+        Cancels a project's idle deadline, if one is armed. Must be called on the project's holders owner.
 
-        def is_idle(key: int) -> bool:
-            last_use = self._last_use.setdefault(key, now)
-            return key not in in_flight and key not in self._stopped and now - last_use >= self._idle_timeout
+        :param project: the project
+        """
+        deadline = self._deadlines.pop(id(project), None)
+        if deadline is not None:
+            deadline.cancel()
 
-        # the held projects idle for the timeout, each judged on its own owner
-        return [project for key, project in held.items() if project.holders_owner.run(lambda key=key: is_idle(key))]
+    def _expire(self, project: Project) -> None:
+        """
+        Stops the servers of a project whose idle deadline has passed. Runs on the deadline's own thread.
+
+        :param project: the project
+        """
+        if self._shutdown.is_set():
+            return
+        try:
+            self._stop(project)
+        except Exception as exception:
+            log.error(f"Error stopping the language servers of idle project '{project.project_name}': {exception}", exc_info=exception)
 
     def wait_for_stop(self, project: Project) -> None:
         """
@@ -400,8 +405,7 @@ class _LanguageServerIdleStop:
 
     def _end_stop(self, project: Project, stop: threading.Event, error: BaseException | None = None) -> None:
         """
-        Ends a stop: records on the project's holders owner that its servers were stopped, and lets the calls waiting for
-        the stop go on.
+        Ends a stop: withdraws it on the project's holders owner, and lets the calls waiting for the stop go on.
 
         :param project: the idle project
         :param stop: the stop under way
@@ -410,11 +414,7 @@ class _LanguageServerIdleStop:
         if error is not None:
             log.warning(f"Error stopping the language servers of project '{project.project_name}': {error}", exc_info=error)
 
-        def finish() -> None:
-            self._stopping.pop(id(project), None)
-            self._stopped.add(id(project))
-
-        project.holders_owner.post(finish)
+        project.holders_owner.post(lambda: self._stopping.pop(id(project), None))
         stop.set()
 
 
@@ -1106,7 +1106,7 @@ class SerenaAgent:
         self.serena_config = serena_config or SerenaConfig.from_config_file()
         self._owns_serena_config = serena_config is None
         """whether the agent loaded its configuration itself, and so closes its project registry at its shutdown"""
-        self._language_server_idle_stop = _LanguageServerIdleStop(self, self.serena_config.language_server_idle_timeout)
+        self._language_server_idle_stop = _LanguageServerIdleStop(self.serena_config.language_server_idle_timeout)
         # the process's answer to running out of file descriptors, installed once construction is complete
         self._descriptor_exhaustion_responder = _ShutdownOnDescriptorExhaustion(self)
 
