@@ -9,8 +9,8 @@ import importlib
 import logging
 import os
 import re
-import threading
 from collections.abc import Iterable, Iterator
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import cache
@@ -1116,10 +1116,10 @@ class LanguageServerRegistry:
     """
 
     _instance = None
-    _constructions: "dict[type[LanguageServerRegistry], threading.Event]" = {}
+    _constructions: "dict[type[LanguageServerRegistry], Future[LanguageServerRegistry]]" = {}
     """
-    the event set once the singleton has been constructed, keyed by the class; the caller whose event a single setdefault
-    stores constructs the singleton, and every other caller waits for that event
+    the singleton's construction, keyed by the class; the caller whose future a single setdefault stores constructs the
+    singleton, and every other caller receives that future's singleton or failure
     """
 
     @classmethod
@@ -1128,32 +1128,32 @@ class LanguageServerRegistry:
         if instance is not None:
             return instance
 
-        # elect the constructing caller
-        constructed = threading.Event()
-        elected = cls._constructions.setdefault(LanguageServerRegistry, constructed)
-        if elected is not constructed:
-            elected.wait()
-            return cls.get_instance()
-        return cls._construct(constructed)
+        # elect the constructing caller, or receive the elected caller's singleton or failure
+        construction: Future[LanguageServerRegistry] = Future()
+        elected = cls._constructions.setdefault(LanguageServerRegistry, construction)
+        if elected is not construction:
+            return elected.result()
+        return cls._construct(construction)
 
     @classmethod
-    def _construct(cls, constructed: threading.Event) -> "LanguageServerRegistry":
+    def _construct(cls, construction: "Future[LanguageServerRegistry]") -> "LanguageServerRegistry":
         """
         Constructs the singleton, which registration entry points already reach during discovery, for the elected caller;
-        a construction that fails withdraws the election, so that a later caller constructs anew.
+        a construction that fails reaches every caller waiting on it, and one that fails before the singleton exists
+        withdraws the election, so that only a later caller constructs anew.
 
-        :param constructed: the election's event, set once the construction has ended
+        :param construction: the elected caller's future, set to the singleton or to the failure
         :return: the singleton
         """
         try:
             cls._instance = cls(True)
             cls._discover_language_server_registrations_from_entry_points()
-        except BaseException:
+        except BaseException as e:
             if cls._instance is None:
                 del cls._constructions[LanguageServerRegistry]
+            construction.set_exception(e)
             raise
-        finally:
-            constructed.set()
+        construction.set_result(cls._instance)
         return cls._instance
 
     def __init__(self, _singleton: bool):

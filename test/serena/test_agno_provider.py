@@ -1,8 +1,8 @@
 """
 The agno agent provider's creation of its one agent: an agent created is returned to every later caller, of callers
-asking at once exactly one creates it while the others wait for it, and a failed creation withdraws the election, so
-that a caller waiting on it, or a later one, creates anew. The agent's real creation, which loads a Serena agent, is
-replaced in a subclass of the provider.
+asking at once exactly one creates it while the others wait for it, and a failed creation reaches every caller waiting
+on it and withdraws the election, so that only a later caller creates anew. The agent's real creation, which loads a
+Serena agent, is replaced in a subclass of the provider.
 """
 
 import threading
@@ -19,16 +19,16 @@ from serena.agno import SerenaAgnoAgentProvider
 _MODEL: Any = object()
 
 
-class _ObservedEvent(threading.Event):
-    """an event that tells when a caller first waits on it"""
+class _ObservedFuture(Future):
+    """a future that tells when a caller first waits on it"""
 
     def __init__(self) -> None:
         super().__init__()
         self.waiting = threading.Event()
 
-    def wait(self, timeout: float | None = None) -> bool:
+    def result(self, timeout: float | None = None) -> Any:
         self.waiting.set()
-        return super().wait(timeout)
+        return super().result(timeout)
 
 
 def _in_thread(call: Callable[[], Any]) -> Future:
@@ -47,13 +47,28 @@ def _in_thread(call: Callable[[], Any]) -> Future:
 @pytest.fixture(autouse=True)
 def elections(monkeypatch: pytest.MonkeyPatch) -> dict:
     """
-    The provider's elections, empty for each test, and its events observed. The module's threading is replaced rather
-    than the event given to the provider: a parameter for it would be production surface that nothing but these tests uses.
+    The provider's elections, empty for each test, and their futures observed. The module's Future is replaced rather
+    than the future given to the provider: a parameter for it would be production surface that nothing but these tests uses.
     """
     creations: dict = {}
     monkeypatch.setattr(SerenaAgnoAgentProvider, "_creations", creations)
-    monkeypatch.setattr(agno, "threading", SimpleNamespace(Event=_ObservedEvent))
+    monkeypatch.setattr(agno, "Future", _ObservedFuture)
     return creations
+
+
+def _creator_and_waiter(provider: type[SerenaAgnoAgentProvider], creating: threading.Event, elections: dict) -> tuple[Future, Future]:
+    """
+    :param provider: the provider to ask for its agent.
+    :param creating: the event its creation sets once it has begun.
+    :param elections: the provider's elections.
+    :return: the outcomes of a caller that creates the agent and of a caller that, asking once the creation has begun,
+        waits for it.
+    """
+    creator = _in_thread(lambda: provider.get_agent(_MODEL))
+    assert creating.wait(1)
+    waiter = _in_thread(lambda: provider.get_agent(_MODEL))
+    assert elections[SerenaAgnoAgentProvider].waiting.wait(1)
+    return creator, waiter
 
 
 def _provider(create: Callable[[Any], Any]) -> type[SerenaAgnoAgentProvider]:
@@ -93,12 +108,7 @@ def test_of_callers_asking_at_once_one_creates_the_agent_and_the_other_waits_and
         created.append(SimpleNamespace())
         return created[-1]
 
-    provider = _provider(create)
-    creator = _in_thread(lambda: provider.get_agent(_MODEL))
-    assert creating.wait(1)
-    waiter = _in_thread(lambda: provider.get_agent(_MODEL))
-    assert elections[SerenaAgnoAgentProvider].waiting.wait(1)
-
+    creator, waiter = _creator_and_waiter(_provider(create), creating, elections)
     release.set()
 
     assert creator.result(timeout=1) is created[0]
@@ -106,7 +116,9 @@ def test_of_callers_asking_at_once_one_creates_the_agent_and_the_other_waits_and
     assert len(created) == 1
 
 
-def test_a_failed_creation_reaches_its_caller_and_the_caller_waiting_on_it_creates_anew(elections: dict) -> None:
+def test_a_failed_creation_reaches_its_caller_and_the_caller_waiting_on_it_and_only_a_later_caller_creates_anew(
+    elections: dict,
+) -> None:
     creating, release = threading.Event(), threading.Event()
     error = RuntimeError("the language server failed to start")
     created: list[Any] = []
@@ -120,14 +132,11 @@ def test_a_failed_creation_reaches_its_caller_and_the_caller_waiting_on_it_creat
         return created[-1]
 
     provider = _provider(create)
-    failing = _in_thread(lambda: provider.get_agent(_MODEL))
-    assert creating.wait(1)
-    waiter = _in_thread(lambda: provider.get_agent(_MODEL))
-    assert elections[SerenaAgnoAgentProvider].waiting.wait(1)
-
+    failing, waiter = _creator_and_waiter(provider, creating, elections)
     release.set()
 
     assert failing.exception(timeout=1) is error
-    assert waiter.result(timeout=1) is created[0]
+    assert waiter.exception(timeout=1) is error
+    assert created == []
     assert provider.get_agent(_MODEL) is created[0]
     assert len(created) == 1

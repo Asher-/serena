@@ -3,7 +3,7 @@
 import argparse
 import logging
 import os
-import threading
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -50,10 +50,10 @@ class SerenaAgnoToolkit(Toolkit):
 
 class SerenaAgnoAgentProvider:
     _agent: Agent | None = None
-    _creations: "dict[type[SerenaAgnoAgentProvider], threading.Event]" = {}
+    _creations: "dict[type[SerenaAgnoAgentProvider], Future[Agent]]" = {}
     """
-    the event set once the agent's creation has ended, keyed by the class; the caller whose event a single setdefault
-    stores creates the agent, and every other caller waits for that event
+    the agent's creation, keyed by the class; the caller whose future a single setdefault stores creates the agent, and
+    every other caller receives that future's agent or failure
     """
 
     @classmethod
@@ -71,32 +71,32 @@ class SerenaAgnoAgentProvider:
         if agent is not None:
             return agent
 
-        # elect the creating caller
-        created = threading.Event()
-        elected = cls._creations.setdefault(SerenaAgnoAgentProvider, created)
-        if elected is not created:
-            elected.wait()
-            return cls.get_agent(model)
-        return cls._create_as_elected(model, created)
+        # elect the creating caller, or receive the elected caller's agent or failure
+        creation: Future[Agent] = Future()
+        elected = cls._creations.setdefault(SerenaAgnoAgentProvider, creation)
+        if elected is not creation:
+            return elected.result()
+        return cls._create_as_elected(model, creation)
 
     @classmethod
-    def _create_as_elected(cls, model: Model, created: threading.Event) -> Agent:
+    def _create_as_elected(cls, model: Model, creation: "Future[Agent]") -> Agent:
         """
-        Creates the agent as the caller elected to; a creation that fails withdraws the election, so that a later caller
-        creates anew.
+        Creates the agent as the caller elected to; a creation that fails reaches every caller waiting on it and withdraws
+        the election, so that only a later caller creates anew.
 
         :param model: the large language model to use for the agent
-        :param created: the elected caller's event, set once the creation has ended
+        :param creation: the elected caller's future, set to the agent or to the failure
         :return: the agent
         """
         try:
-            cls._agent = cls._create_agent(model)
-        except BaseException:
+            agent = cls._create_agent(model)
+        except BaseException as e:
             del cls._creations[SerenaAgnoAgentProvider]
+            creation.set_exception(e)
             raise
-        finally:
-            created.set()
-        return cls._agent
+        cls._agent = agent
+        creation.set_result(agent)
+        return agent
 
     @classmethod
     def _create_agent(cls, model: Model) -> Agent:

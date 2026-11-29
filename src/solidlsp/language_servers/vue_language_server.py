@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future, wait
 from pathlib import Path, PurePath
 from time import sleep
 from typing import Any
@@ -183,53 +184,56 @@ class VueLanguageServer(SolidLanguageServer):
         self._vue_files_indexed = False
         self._indexed_vue_file_uris: list[str] = []
         self._ls_operational_ready_event = threading.Event()
-        # the current start's warm-up attempts by number: each attempt's event, set once the attempt has ended,
-        # successfully or not; a single setdefault elects the caller that starts an attempt
-        self._ls_operational_attempts: dict[int, threading.Event] = {}
+        # the current start's warm-up attempts by number: each attempt's future, set to its outcome once the attempt has
+        # ended; a single setdefault elects the caller that starts an attempt
+        self._ls_operational_attempts: dict[int, Future[None]] = {}
         # the number of the current start's latest warm-up attempt
         self._ls_operational_attempt = 0
 
-    def _begin_ls_operational_warm_up(self, attempt: int) -> threading.Event:
+    def _begin_ls_operational_warm_up(self, attempt: int) -> Future[None]:
         """
         Starts the given warm-up attempt unless another caller already has.
 
         :param attempt: the number of the attempt
-        :return: the event set once the attempt has ended
+        :return: the attempt's future, set to its outcome once the attempt has ended
         """
         # elect the starting caller
-        settled = threading.Event()
+        settled: Future[None] = Future()
         elected = self._ls_operational_attempts.setdefault(attempt, settled)
         if elected is not settled:
             return elected
 
-        # start the attempt
+        # start the attempt; an attempt whose thread cannot start fails with the start's error
         self._ls_operational_attempt = attempt
-        threading.Thread(
-            target=self._warm_up_ls_operational_state,
-            args=(settled,),
-            name=f"vue-ls-operational-warmup-{attempt}",
-            daemon=True,
-        ).start()
+        name = f"vue-ls-operational-warmup-{attempt}"
+        thread = threading.Thread(target=self._warm_up_ls_operational_state, args=(settled,), name=name, daemon=True)
+        try:
+            thread.start()
+        except BaseException as e:
+            settled.set_exception(e)
+            raise
         return settled
 
-    def _warm_up_ls_operational_state(self, settled: threading.Event) -> None:
+    def _warm_up_ls_operational_state(self, settled: Future[None]) -> None:
         """
         Warms up the Vue language server's operational state; the warm-up thread is the sole executor of the
         warm-up sequence.
 
-        :param settled: the event to set once the warm-up has ended, successfully or not
+        :param settled: the attempt's future, set to its outcome once the warm-up has ended
         """
         try:
             self._run_ls_operational_warm_up()
-        except SolidLSPException:
+        except SolidLSPException as e:
             if not self.server_started:
                 log.debug("Skipping Vue language server operational warm-up because the server is stopping")
-                return
+            else:
+                log.exception("Error while warming up Vue language server operational state")
+            settled.set_exception(e)
+        except Exception as e:
             log.exception("Error while warming up Vue language server operational state")
-        except Exception:
-            log.exception("Error while warming up Vue language server operational state")
-        finally:
-            settled.set()
+            settled.set_exception(e)
+        else:
+            settled.set_result(None)
 
     def _run_ls_operational_warm_up(self) -> None:
         """
@@ -248,9 +252,10 @@ class VueLanguageServer(SolidLanguageServer):
 
     def _ensure_ls_operational(self) -> None:
         """
-        Waits for the current start's operational warm-up to end, retrying once with a fresh attempt if it failed.
+        Waits for the current start's latest operational warm-up attempt to end and receives its outcome; a request that
+        finds that attempt already failed starts a fresh attempt and receives the fresh attempt's outcome.
 
-        :raises SolidLSPException: if the server is not started or the fresh warm-up attempt failed as well
+        :raises SolidLSPException: if the server is not started or the attempt the request waited for failed
         """
         # short-circuit completed warm-up
         if self._ls_operational_ready_event.is_set():
@@ -260,17 +265,15 @@ class VueLanguageServer(SolidLanguageServer):
         settled = self._ls_operational_attempts.get(attempt := self._ls_operational_attempt)
         if not self.server_started or settled is None:
             raise SolidLSPException("Language Server not started")
-
-        # wait for the latest attempt
-        settled.wait()
-        if self._ls_operational_ready_event.is_set():
-            return
-
-        # retry once with a fresh attempt
-        if not self.server_started:
-            raise SolidLSPException("Language Server not started")
-        if not (self._begin_ls_operational_warm_up(attempt + 1).wait() and self._ls_operational_ready_event.is_set()):
-            raise SolidLSPException("Vue language server operational warm-up failed")
+        # start a fresh attempt after a failed one, then receive the outcome of the attempt waited for
+        if settled.done() and settled.exception() is not None:
+            settled = self._begin_ls_operational_warm_up(attempt + 1)
+        try:
+            settled.result()
+        except SolidLSPException:
+            raise
+        except Exception as e:
+            raise SolidLSPException("Vue language server operational warm-up failed") from e
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -894,7 +897,7 @@ class VueLanguageServer(SolidLanguageServer):
         self.server_started = False
         settled = self._ls_operational_attempts.get(self._ls_operational_attempt)
         if settled is not None:
-            settled.wait()
+            wait([settled])
         self._ls_operational_ready_event.clear()
         self._cleanup_indexed_vue_files()
         self._stop_typescript_server()
