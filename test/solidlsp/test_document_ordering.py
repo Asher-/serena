@@ -58,6 +58,8 @@ def _language_server_over(root: Path, server: object) -> SolidLanguageServer:
     language_server._encoding = "utf-8"
     language_server.language_id = "python"
     language_server.server = server
+    language_server._raw_document_symbols_store = MagicMock()
+    language_server._solidlsp_settings = MagicMock(document_symbols_cache_max_entries=1, document_symbols_cache_max_symbols=1)
     return language_server
 
 

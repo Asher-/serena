@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 
+import contextlib
 import dataclasses
 import hashlib
 import itertools
@@ -10,22 +11,19 @@ import pathlib
 import shutil
 import threading
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from time import monotonic, perf_counter, sleep
-from typing import Any, Self, Union, cast
+from typing import Any, Generic, Self, TypeVar, Union, cast
 
-import pathspec
-from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString
 from sensai.util.helper import mark_used
-from sensai.util.pickle import getstate
 from sensai.util.string import ToStringMixin
 
-from serena.util.file_system import match_path
+from serena.util.file_system import match_path, walk_following_links
 from serena.util.text_utils import MatchedConsecutiveLines
 from solidlsp import ls_types
 from solidlsp.dependency_provider import (
@@ -60,9 +58,9 @@ from solidlsp.lsp_protocol_handler.server import (
     StringDict,
 )
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.util.cache import load_cache, save_cache
 from solidlsp.util.pickle_util import SafePickleLoader
 from solidlsp.util.serial_executor import IdleEndingExecutor, SerialExecutor
+from solidlsp.util.symbol_store import SymbolStore
 
 RawDocumentSymbol = Union[DocumentSymbol, SymbolInformation]
 """
@@ -342,7 +340,15 @@ class SymbolBody(ToStringMixin):
     i.e. a core representation of only about 40 bytes per body.
     """
 
-    def __init__(self, lines: list[str], start_line: int, start_col: int, end_line: int, end_col: int) -> None:
+    def __init__(self, lines: list[str] | None, start_line: int, start_col: int, end_line: int, end_col: int) -> None:
+        """
+        :param lines: the lines of the file the body is in, or None for a body that holds only its range, whose text
+            cannot be extracted until it is bound to the lines with :meth:`bound_to`
+        :param start_line: the body's first line
+        :param start_col: the column at which the body starts in its first line
+        :param end_line: the body's last line
+        :param end_col: the column at which the body ends in its last line
+        """
         self._lines = lines
         self._start_line = start_line
         self._start_col = start_col
@@ -352,27 +358,22 @@ class SymbolBody(ToStringMixin):
     def _tostring_excludes(self) -> list[str]:
         return ["_lines"]
 
+    def unbound(self) -> "SymbolBody":
+        """
+        :return: a body of the same range that holds none of the file's lines
+        """
+        return SymbolBody(None, self._start_line, self._start_col, self._end_line, self._end_col)
+
+    def bound_to(self, lines: list[str]) -> "SymbolBody":
+        """
+        :param lines: the lines of the file the body's range is in
+        :return: a body of the same range whose text is extracted from the given lines
+        """
+        return SymbolBody(lines, self._start_line, self._start_col, self._end_line, self._end_col)
+
     def get_text(self) -> str:
-        end_line = self._end_line
-        end_col = self._end_col
-        if end_line >= len(self._lines):
-            if end_line == len(self._lines) and end_col == 0:
-                # LSP convention: a range covering whole lines through EOF sometimes ends
-                # at the start of the following, non-existent line (exactly one line past
-                # the last valid index, at column 0). That is well-defined: it means
-                # "through EOF", so treat it as ending at the end of the actual last line.
-                end_line = len(self._lines) - 1
-                end_col = len(self._lines[end_line])
-            else:
-                # Any other out-of-range end position (further past EOF, or exactly one
-                # line past EOF but not at column 0) is not the well-defined convention
-                # above; applying the same correction there would silently assume that
-                # a column meant for a nonexistent line still applies to the corrected
-                # one, which can produce a garbage body. Reject it instead of guessing.
-                raise InvalidTextLocationError(
-                    f"Symbol range end (line {self._end_line}, col {self._end_col}) is out of bounds "
-                    f"for a file with {len(self._lines)} lines"
-                )
+        assert self._lines is not None, "the text of a body holding only its range cannot be extracted"
+        end_line, end_col = self._resolved_end(self._lines)
 
         # extract relevant lines
         symbol_body = "\n".join(self._lines[self._start_line : end_line + 1])
@@ -387,6 +388,23 @@ class SymbolBody(ToStringMixin):
             symbol_body = symbol_body[: -(len(last_line) - end_col)]
 
         return symbol_body
+
+    def _resolved_end(self, lines: list[str]) -> tuple[int, int]:
+        """
+        :param lines: the lines of the file the body is in
+        :return: the line and column the body ends at. A range ending at column 0 of the line one past the last, which
+            LSP servers send for a range through EOF, ends at the end of the last line.
+        """
+        if self._end_line < len(lines):
+            return self._end_line, self._end_col
+        if self._end_line == len(lines) and self._end_col == 0:
+            return len(lines) - 1, len(lines[-1])
+
+        # any other end past EOF is no convention; applying the correction above to it would assume that a column meant
+        # for a nonexistent line still applies to the last one, which can produce a garbage body
+        raise InvalidTextLocationError(
+            f"Symbol range end (line {self._end_line}, col {self._end_col}) is out of bounds for a file with {len(lines)} lines"
+        )
 
 
 class SymbolBodyFactory:
@@ -412,15 +430,109 @@ class SymbolBodyFactory:
         return SymbolBody(self._lines, start_line, start_col, end_line, end_col)
 
 
-class DocumentSymbols:
-    # IMPORTANT: Instances of this class are persisted in the high-level document symbol cache
+class SymbolTreeCopy:
+    """
+    A copy of a symbol and the symbols below it that shares no dictionary and no list with the original: each copy is
+    linked to copies of its children, whose parent is the copy of their parent. The parent of the root copy is None.
+    """
 
-    def __init__(self, root_symbols: list[ls_types.UnifiedSymbolInformation]):
+    def __init__(
+        self, root: ls_types.UnifiedSymbolInformation, adapt: Callable[[ls_types.UnifiedSymbolInformation], None] | None = None
+    ) -> None:
+        """
+        :param root: the symbol to copy
+        :param adapt: a function changing a copied symbol in place, applied to every copy
+        """
+        self._adapt = adapt
+        self._copies: dict[int, ls_types.UnifiedSymbolInformation] = {}
+        """maps the identity of an original to its copy"""
+        self.root = self._copy(root, None)
+
+    def copy_of(self, symbol: ls_types.UnifiedSymbolInformation) -> ls_types.UnifiedSymbolInformation:
+        """
+        :param symbol: a symbol reached from the copied root through children
+        :return: the copy of the symbol
+        """
+        return self._copies[id(symbol)]
+
+    def _copy(
+        self, symbol: ls_types.UnifiedSymbolInformation, parent: ls_types.UnifiedSymbolInformation | None
+    ) -> ls_types.UnifiedSymbolInformation:
+        values = {key: self._copy_value(value) for key, value in symbol.items() if key not in ("parent", "children")}
+        copied = cast(ls_types.UnifiedSymbolInformation, values)
+        copied["parent"] = parent
+        if self._adapt is not None:
+            self._adapt(copied)
+        if "children" in symbol:
+            copied["children"] = [self._copy(child, copied) for child in symbol["children"]]
+        self._copies[id(symbol)] = copied
+        return copied
+
+    @classmethod
+    def _copy_value(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: cls._copy_value(element) for key, element in value.items()}
+        if isinstance(value, list):
+            return [cls._copy_value(element) for element in value]
+        return value
+
+
+class DocumentSymbols:
+    def __init__(self, root_symbols: list[ls_types.UnifiedSymbolInformation], omitted_reason: str | None = None):
+        """
+        :param root_symbols: the root symbols of the file
+        :param omitted_reason: why the file's symbols were not requested and none are given, or None if they were
+        """
         self.root_symbols = root_symbols
+        self.omitted_reason = omitted_reason
         self._all_symbols: list[ls_types.UnifiedSymbolInformation] | None = None
 
-    def __getstate__(self) -> dict:
-        return getstate(DocumentSymbols, self, transient_properties=["_all_symbols"])
+    def slim(self) -> "DocumentSymbols":
+        """
+        :return: a copy of the symbol tree that holds none of the file's text and none of its paths but the relative
+            one: each body holds only its range, and each location lacks ``absolutePath`` and ``uri``. The dictionaries
+            and lists of the copy are new; the other values they hold are shared with this tree.
+        """
+
+        def slim_symbol(symbol: ls_types.UnifiedSymbolInformation) -> None:
+            body = symbol.get("body")
+            if isinstance(body, SymbolBody):
+                symbol["body"] = body.unbound()
+            location = symbol.get("location")
+            if location is not None:
+                slim_location = dict(location)
+                slim_location.pop("absolutePath", None)
+                slim_location.pop("uri", None)
+                symbol["location"] = cast(ls_types.Location, slim_location)
+
+        return DocumentSymbols(self._copy_tree(slim_symbol), self.omitted_reason)
+
+    def bound(self, lines: list[str], absolute_path: str, uri: str) -> "DocumentSymbols":
+        """
+        :param lines: the lines of the file the symbols are in
+        :param absolute_path: the absolute path of the file
+        :param uri: the URI of the file
+        :return: a copy of the symbol tree whose bodies extract their text from the given lines and whose locations
+            carry the given absolute path and URI. The dictionaries and lists of the copy are new; the other values
+            they hold are shared with this tree.
+        """
+
+        def bind_symbol(symbol: ls_types.UnifiedSymbolInformation) -> None:
+            body = symbol.get("body")
+            if isinstance(body, SymbolBody):
+                symbol["body"] = body.bound_to(lines)
+            location = symbol.get("location")
+            if location is not None:
+                symbol["location"] = ls_types.Location(**{**location, "absolutePath": absolute_path, "uri": uri})  # type: ignore[typeddict-item]
+
+        return DocumentSymbols(self._copy_tree(bind_symbol), self.omitted_reason)
+
+    def _copy_tree(self, adapt: Callable[[ls_types.UnifiedSymbolInformation], None]) -> list[ls_types.UnifiedSymbolInformation]:
+        """
+        :param adapt: a function changing a copied symbol in place, applied to every copy
+        :return: copies of the root symbols, each linked to copies of its children
+        """
+        return [SymbolTreeCopy(root_symbol, adapt).root for root_symbol in self.root_symbols]
 
     def iter_symbols(self) -> Iterator[ls_types.UnifiedSymbolInformation]:
         """
@@ -473,77 +585,225 @@ class SymbolRangeIndex:
     _CONTAINER_KIND_PRIORITY = 0
     _VARIABLE_KIND_PRIORITY = 1
 
+    @dataclass(frozen=True)
+    class Container:
+        """
+        A container symbol found for a position, with the root symbol it was reached from through children.
+        """
+
+        symbol: ls_types.UnifiedSymbolInformation
+        root: ls_types.UnifiedSymbolInformation
+        """the root symbol of the document whose tree, descended through children, holds the symbol"""
+
     def __init__(
         self,
         document_symbols: "DocumentSymbols",
         container_symbol_kinds: set[ls_types.SymbolKind],
     ) -> None:
-        candidates: list[tuple[int, int, int, int, int, ls_types.UnifiedSymbolInformation]] = []
+        candidates: list[tuple[int, int, int, int, int, ls_types.UnifiedSymbolInformation, ls_types.UnifiedSymbolInformation]] = []
 
-        # collect container-kind candidates that span more than one line plus all variables;
-        # one-line entries of container kinds are excluded to avoid matching imports.
-        for symbol in document_symbols.iter_symbols():
-            kind = symbol["kind"]
-            s_range = symbol["location"]["range"]  # type: ignore[typeddict-item]
-            start = s_range["start"]
-            end = s_range["end"]
-            start_line = start["line"]
-            end_line = end["line"]
-            if kind in container_symbol_kinds and start_line != end_line:
-                priority = self._CONTAINER_KIND_PRIORITY
-            elif kind in {ls_types.SymbolKind.Variable, ls_types.SymbolKind.Constant}:
-                priority = self._VARIABLE_KIND_PRIORITY
-            else:
-                continue
-            candidates.append((start_line, start["character"], end_line, end["character"], priority, symbol))
+        # collect the candidates, each with the root it was reached from
+        for root in document_symbols.root_symbols:
+            for symbol in DocumentSymbols([root]).iter_symbols():
+                candidate = self._candidate(symbol, root, container_symbol_kinds)
+                if candidate is not None:
+                    candidates.append(candidate)
 
         # sort by start_line ascending, then priority so containers precede variables at ties;
         # preserves the original two-pass iteration order that seeded ``max`` tie-breaking.
         candidates.sort(key=lambda c: (c[0], c[4], c[1]))
         self._candidates = candidates
 
-    def find_innermost_container(self, line: int, column: int | None, strict: bool) -> "ls_types.UnifiedSymbolInformation | None":
+    @classmethod
+    def _candidate(
+        cls,
+        symbol: ls_types.UnifiedSymbolInformation,
+        root: ls_types.UnifiedSymbolInformation,
+        container_symbol_kinds: set[ls_types.SymbolKind],
+    ) -> tuple[int, int, int, int, int, ls_types.UnifiedSymbolInformation, ls_types.UnifiedSymbolInformation] | None:
+        """
+        :return: the symbol's range, priority, the symbol and its root, if it is a container-kind symbol spanning more
+            than one line or a variable or constant; else None. One-line container-kind symbols are excluded so that
+            imports are not matched.
+        """
+        s_range = symbol["location"]["range"]  # type: ignore[typeddict-item]
+        start = s_range["start"]
+        end = s_range["end"]
+        if symbol["kind"] in container_symbol_kinds and start["line"] != end["line"]:
+            priority = cls._CONTAINER_KIND_PRIORITY
+        elif symbol["kind"] in {ls_types.SymbolKind.Variable, ls_types.SymbolKind.Constant}:
+            priority = cls._VARIABLE_KIND_PRIORITY
+        else:
+            return None
+        return start["line"], start["character"], end["line"], end["character"], priority, symbol, root
+
+    def find_innermost_container(self, line: int, column: int | None, strict: bool) -> "SymbolRangeIndex.Container | None":
         """
         Return the innermost candidate whose range contains ``(line, column)``.
-
-        Matches the containment semantics previously expressed by the
-        ``is_position_in_range`` closure inside ``request_containing_symbol``:
-        in non-strict mode the range is inclusive on both ends; in strict mode
-        the start line is excluded.
 
         :param line: 0-indexed target line.
         :param column: 0-indexed target column; ``None`` uses line-only
             containment.
         :param strict: if ``True``, require the position to lie strictly inside
             the candidate range (start line excluded).
-        :return: the matching symbol or ``None`` if no candidate matches.
+        :return: the matching symbol with the root it was reached from, or ``None`` if no candidate matches.
         """
-        best: ls_types.UnifiedSymbolInformation | None = None
+        best: SymbolRangeIndex.Container | None = None
         best_start_line = -1
 
-        # candidates are sorted by start_line ascending so we can terminate once past the target.
-        for start_line, start_char, end_line, _end_char, _priority, symbol in self._candidates:
+        # candidates are sorted by start_line ascending so we can terminate once past the target;
+        # innermost = greatest start_line, and equality preserves first-encountered (sort order).
+        for start_line, start_char, end_line, _end_char, _priority, symbol, root in self._candidates:
             if start_line > line:
                 break
-
-            # containment check mirrors the original is_position_in_range helper
-            if strict:
-                if not (end_line >= line > start_line):
-                    continue
-                if column is not None and line == start_line and not (column > start_char):
-                    continue
-            else:
-                if not (end_line >= line >= start_line):
-                    continue
-                if column is not None and line == start_line and not (column >= start_char):
-                    continue
-
-            # innermost = greatest start_line; equality preserves first-encountered (sort order).
-            if start_line > best_start_line:
-                best = symbol
+            if self._contains(start_line, start_char, end_line, line, column, strict) and start_line > best_start_line:
+                best = self.Container(symbol, root)
                 best_start_line = start_line
 
         return best
+
+    @staticmethod
+    def _contains(start_line: int, start_char: int, end_line: int, line: int, column: int | None, strict: bool) -> bool:
+        """
+        :return: whether the range contains the position: inclusive on both ends, or with the start line excluded when
+            strict; a column given is compared with the start character on the start line only
+        """
+        if strict:
+            if not (end_line >= line > start_line):
+                return False
+            return column is None or line != start_line or column > start_char
+        if not (end_line >= line >= start_line):
+            return False
+        return column is None or line != start_line or column >= start_char
+
+
+_Held = TypeVar("_Held")
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldEntry(Generic[_Held]):
+    """
+    A value a per-file cache holds for a file.
+    """
+
+    content_hash: str
+    """the hash of the file content the value derives from"""
+    value: _Held
+    """the value"""
+    weight: int
+    """the value's weight under the cache's weight bound, or 0 for a cache without one"""
+
+
+class _Weigher(Generic[_Held], ABC):
+    """
+    Weighs a value a per-file cache holds, in the unit of the cache's maximum weight.
+    """
+
+    @abstractmethod
+    def weigh(self, value: _Held) -> int:
+        """
+        :param value: the value
+        :return: its weight, at least 0
+        """
+
+
+class _SymbolCountWeigher(_Weigher["DocumentSymbols"]):
+    """
+    Weighs document symbols by the number of symbols in their tree, every root symbol and every descendant.
+    """
+
+    def weigh(self, value: "DocumentSymbols") -> int:
+        return sum(1 for _ in value.iter_symbols())
+
+
+class _WeightBound(Generic[_Held]):
+    """
+    The total weight of the values a per-file cache holds at most, and how a value is weighed.
+    """
+
+    def __init__(self, weigher: _Weigher[_Held], max_weight: int) -> None:
+        """
+        :param weigher: weighs each value put
+        :param max_weight: the total weight of the values held at most; at least 1
+        """
+        if max_weight < 1:
+            raise ValueError(f"A per-file cache must hold a weight of at least 1, not {max_weight}")
+        self.weigher = weigher
+        self.max_weight = max_weight
+
+
+class _PerFileCache(Generic[_Held]):
+    """
+    An in-memory map from the relative path of a file to a value derived from the file's content, holding the values of
+    at most a fixed number of files and, when it has a weight bound, values of at most a fixed total weight: putting a
+    value lets go of the values used least recently until both hold, and a value heavier than the whole bound is not
+    held. A value is served only for the content hash it was put for. Each operation is a step of the underlying ordered
+    map, or a snapshot of its values, that tolerates another thread's step in between, so the map takes no lock. A put
+    weighs the values held from a snapshot taken after it holds the value put and lets go of values until, by that
+    weight less the weight of each value it lets go of, the map is within its bounds; a put racing another may let go
+    of more values than needed, never of fewer, so once every put has returned the map is within its bounds.
+    """
+
+    def __init__(self, max_entries: int, weight_bound: _WeightBound[_Held] | None = None) -> None:
+        """
+        :param max_entries: the number of files whose values are held at most; at least 1
+        :param weight_bound: the total weight of the values held at most, or None to bound only the number of files
+        """
+        if max_entries < 1:
+            raise ValueError(f"A per-file cache must hold at least one file's value, not {max_entries}")
+        self._max_entries = max_entries
+        self._weight_bound = weight_bound
+        self._entries: OrderedDict[str, _HeldEntry[_Held]] = OrderedDict()
+
+    def get(self, relative_path: str, content_hash: str) -> _Held | None:
+        """
+        :param relative_path: the file's relative path
+        :param content_hash: the hash of the file's current content
+        :return: the value held for the file, if it was put for that content, marked as used most recently; else None
+        """
+        entry = self._entries.get(relative_path)
+        if entry is None or entry.content_hash != content_hash:
+            return None
+        with contextlib.suppress(KeyError):
+            self._entries.move_to_end(relative_path)
+        return entry.value
+
+    def put(self, relative_path: str, content_hash: str, value: _Held) -> None:
+        """
+        :param relative_path: the file's relative path
+        :param content_hash: the hash of the file content the value derives from
+        :param value: the value; one heavier than the whole weight bound is not held, and nothing is held for the file
+        """
+        weight = 0 if self._weight_bound is None else self._weight_bound.weigher.weigh(value)
+        self._entries.pop(relative_path, None)
+        if self._weight_bound is not None and weight > self._weight_bound.max_weight:
+            return
+        self._entries[relative_path] = _HeldEntry(content_hash, value, weight)
+        with contextlib.suppress(KeyError):
+            self._entries.move_to_end(relative_path)
+
+        # values used least recently, let go of while the map holds more than its bounds
+        held_weight = sum(entry.weight for entry in list(self._entries.values()))
+        while self._is_over_bounds(held_weight):
+            try:
+                held_weight -= self._entries.popitem(last=False)[1].weight
+            except KeyError:
+                break
+
+    def discard(self, relative_path: str) -> None:
+        """
+        :param relative_path: the file's relative path; the value held for the file, if any, is let go of
+        """
+        self._entries.pop(relative_path, None)
+
+    def _is_over_bounds(self, held_weight: int) -> bool:
+        """
+        :param held_weight: the total weight of the values held
+        :return: whether the map holds more files than its maximum, or values heavier than its weight bound
+        """
+        if len(self._entries) > self._max_entries:
+            return True
+        return self._weight_bound is not None and held_weight > self._weight_bound.max_weight
 
 
 class SolidLanguageServer(ABC):
@@ -552,22 +812,17 @@ class SolidLanguageServer(ABC):
     """
 
     CACHE_FOLDER_NAME = "cache"
-    RAW_DOCUMENT_SYMBOLS_CACHE_VERSION = 1
+    RAW_DOCUMENT_SYMBOLS_CACHE_VERSION = 2
     """
     global version identifier for raw symbol caches; an LS-specific version is defined separately and combined with this.
     This should be incremented whenever there is a change in the way raw document symbols are stored.
     If the result of a language server changes in a way that affects the raw document symbols,
     the LS-specific version should be incremented instead.
     """
-    RAW_DOCUMENT_SYMBOL_CACHE_FILENAME = "raw_document_symbols.pkl"
-    DOCUMENT_SYMBOL_CACHE_VERSION = 5
-    """
-    defines the version of the high-level document symbol format.
-    This should be incremented whenever there is a change in the way document symbols are stored.
-    For changes that affect the symbols of a particular language server implementation (subclass),
-    change :meth:`_document_symbols_cache_fingerprint` instead.
-    """
-    DOCUMENT_SYMBOL_CACHE_FILENAME = "document_symbols.pkl"
+    RAW_DOCUMENT_SYMBOL_STORE_FILENAME = "raw_document_symbols.sqlite"
+    """the name, in the cache directory, of the store of the raw document symbols of the project's files"""
+    _LEGACY_CACHE_FILENAMES = ("raw_document_symbols.pkl", "document_symbols.pkl")
+    """the names of the whole-file caches of former versions, which are removed without being read"""
 
     # Directories that should always be ignored regardless of language:
     # VCS internals, virtual environments, caches, and serena's own data.
@@ -591,16 +846,8 @@ class SolidLanguageServer(ABC):
         }
     )
 
-    _SYMBOL_CACHE_TYPES = [DocumentSymbols, SymbolBody, SymbolKind]
-    """
-    data types used in document symbol caches 
-    """
-    _LS_SPECIFIC_SETTINGS_TYPES = [SingleQuotedScalarString, DoubleQuotedScalarString]
-    """
-    types that may appear in LS-specific settings read from YAML files and which therefore
-    may appear in persisted cache keys.
-    """
-    _cache_loader = SafePickleLoader(allowed_classes=[*_SYMBOL_CACHE_TYPES, *_LS_SPECIFIC_SETTINGS_TYPES])
+    _cache_loader = SafePickleLoader()
+    """the loader of the entries of the raw document symbols store, which hold only built-in types"""
 
     # To be overridden and extended by subclasses
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -701,6 +948,7 @@ class SolidLanguageServer(ABC):
         language_id: str,
         solidlsp_settings: SolidLSPSettings,
         cache_version_raw_document_symbols: Hashable = 1,
+        symbol_store_factory: Callable[[Path, Hashable, SafePickleLoader], SymbolStore] = SymbolStore,
     ):
         """
         Initializes a LanguageServer instance.
@@ -722,6 +970,7 @@ class SolidLanguageServer(ABC):
             from this specific language server. This should be incremented by subclasses calling this constructor
             whenever the format of the raw document symbols changes (typically because the language server
             improves/fixes its output).
+        :param symbol_store_factory: the factory of the store the raw document symbols are persisted in
         """
         self.config = config
         self._solidlsp_settings = solidlsp_settings
@@ -757,17 +1006,16 @@ class SolidLanguageServer(ABC):
         # initialise symbol caches
         self.cache_dir = Path(self._solidlsp_settings.project_data_path) / self.CACHE_FOLDER_NAME / self.ls_id.get_key()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        # * raw document symbols cache
+        self._remove_legacy_caches()
+        # * raw document symbols, persisted one file at a time
         self._ls_specific_raw_document_symbols_cache_version = cache_version_raw_document_symbols
-        self._raw_document_symbols_cache: dict[str, tuple[str, list[DocumentSymbol] | list[SymbolInformation] | None]] = {}
-        """maps relative file paths to a tuple of (file_content_hash, raw_root_symbols)"""
-        self._raw_document_symbols_cache_is_modified: bool = False
-        self._load_raw_document_symbols_cache()
-        # * high-level document symbols cache
-        self._document_symbols_cache: dict[str, tuple[str, DocumentSymbols]] = {}
-        """maps relative file paths to a tuple of (file_content_hash, document_symbols)"""
-        self._document_symbols_cache_is_modified: bool = False
-        self._load_document_symbols_cache()
+        self._raw_document_symbols_store = self._open_raw_document_symbols_store(symbol_store_factory)
+        # * high-level document symbols and the range indices built on them, held in memory for a bounded number of files
+        max_cached_files = self._solidlsp_settings.document_symbols_cache_max_entries
+        self._document_symbols_cache: _PerFileCache[DocumentSymbols] = self._new_document_symbols_cache()
+        """maps relative file paths to the slim document symbols of their content"""
+        self._symbol_range_index_cache: _PerFileCache[SymbolRangeIndex] = _PerFileCache(max_cached_files)
+        """maps relative file paths to the range index of their content's document symbols"""
 
         self.server_started = False
         if config.trace_lsp_communication:
@@ -786,9 +1034,6 @@ class SolidLanguageServer(ABC):
         the low-level language server interface
         """
         self.server.on_any_notification(self._observe_server_notification)
-
-        # create a pathspec matcher from the given patterns
-        self._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, config.ignored_paths)
 
         self._has_waited_for_cross_file_references = False
 
@@ -821,6 +1066,16 @@ class SolidLanguageServer(ABC):
         self._published_diagnostics_generations = itertools.count(1)
         self._published_diagnostics_arrivals: dict[str, threading.Event] = {}
         """maps canonical URIs to the event that the next publication for the URI sets, shared by all who await it"""
+
+    def _open_raw_document_symbols_store(self, factory: Callable[[Path, Hashable, SafePickleLoader], SymbolStore]) -> SymbolStore:
+        """
+        :param factory: the factory of the store, called with its database file, the version of its entries and the loader
+            they are unpickled with
+        :return: the store mapping relative file paths to (file_content_hash, raw_root_symbols)
+        """
+        return factory(
+            self.cache_dir / self.RAW_DOCUMENT_SYMBOL_STORE_FILENAME, self._raw_document_symbols_cache_version(), self._cache_loader
+        )
 
     @property
     def custom_settings(self) -> SolidLSPSettings.CustomLSSettings:
@@ -1449,19 +1704,6 @@ class SolidLanguageServer(ABC):
         """
         self.server.set_request_timeout(timeout)
 
-    def get_ignore_spec(self) -> pathspec.PathSpec:
-        """
-        Returns the pathspec matcher for the paths that were configured to be ignored through
-        the language server configuration.
-
-        This is a subset of the full language-specific ignore spec that determines
-        which files are relevant for the language server.
-
-        This matcher is useful for operations outside of the language server,
-        such as when searching for relevant non-language files in the project.
-        """
-        return self._ignore_spec
-
     def get_source_fn_matcher(self) -> FilenameMatcher:
         """
         :return: the source filename matcher for this language server, which must positively match all files that
@@ -1602,7 +1844,9 @@ class SolidLanguageServer(ABC):
             if not fn_matcher.is_relevant_filename(project_entry.get_abs_path()):
                 return True
 
-        return match_path(relative_path, self.get_ignore_spec(), root_path=self.repository_root_path, is_dir=project_entry.is_dir())
+        return match_path(
+            relative_path, self.config.ignore_spec_of(relative_path), root_path=self.repository_root_path, is_dir=project_entry.is_dir()
+        )
 
     @contextmanager
     def start_server_context(self) -> Iterator["SolidLanguageServer"]:
@@ -2272,28 +2516,8 @@ class SolidLanguageServer(ABC):
         :param file_data: the file data buffer, if already opened. If None, the file will be opened in this method.
         :return: the list of root symbols in the file
         """
-
-        def get_cached_raw_document_symbols(cache_key: str, fd: LSPFileBuffer) -> list[SymbolInformation] | list[DocumentSymbol] | None:
-            file_hash_and_result = self._raw_document_symbols_cache.get(cache_key)
-            if file_hash_and_result is None:
-                log.debug("No cache hit for raw document symbols in %s", relative_file_path)
-                log.debug("perf: raw_document_symbols_cache MISS path=%s", relative_file_path)
-                return None
-
-            file_hash, result = file_hash_and_result
-            if file_hash == fd.content_hash:
-                log.debug("Returning cached raw document symbols for %s", relative_file_path)
-                log.debug("perf: raw_document_symbols_cache HIT path=%s", relative_file_path)
-                return result
-
-            log.debug("Document content for %s has changed (raw symbol cache is not up-to-date)", relative_file_path)
-            log.debug("perf: raw_document_symbols_cache STALE path=%s", relative_file_path)
-            return None
-
         with self._open_file_context(relative_file_path, file_buffer=file_data, open_in_ls=False) as fd:
-            # check for cached result
-            cache_key = relative_file_path
-            response = get_cached_raw_document_symbols(cache_key, fd)
+            response = self._get_cached_raw_document_symbols(relative_file_path, fd)
             if response is not None:
                 return response
 
@@ -2304,10 +2528,30 @@ class SolidLanguageServer(ABC):
             # has not yet finished indexing or building the project (e.g. Lean 4 before `lake build`),
             # and caching it would permanently serve stale data even after the project is ready.
             if response:
-                self._raw_document_symbols_cache[cache_key] = (fd.content_hash, response)
-                self._raw_document_symbols_cache_is_modified = True
-
+                self._raw_document_symbols_store.put(relative_file_path, fd.content_hash, response)
             return response
+
+    def _get_cached_raw_document_symbols(
+        self, relative_file_path: str, fd: LSPFileBuffer
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
+        """
+        :return: the raw document symbols the cache holds for the content of the file's buffer, or None
+        """
+        file_hash_and_result = self._raw_document_symbols_store.get(relative_file_path)
+        if file_hash_and_result is None:
+            log.debug("No cache hit for raw document symbols in %s", relative_file_path)
+            log.debug("perf: raw_document_symbols_cache MISS path=%s", relative_file_path)
+            return None
+
+        file_hash, result = file_hash_and_result
+        if file_hash == fd.content_hash:
+            log.debug("Returning cached raw document symbols for %s", relative_file_path)
+            log.debug("perf: raw_document_symbols_cache HIT path=%s", relative_file_path)
+            return result
+
+        log.debug("Document content for %s has changed (raw symbol cache is not up-to-date)", relative_file_path)
+        log.debug("perf: raw_document_symbols_cache STALE path=%s", relative_file_path)
+        return None
 
     def _request_raw_document_symbols(
         self, relative_file_path: str, file_data: LSPFileBuffer | None
@@ -2339,9 +2583,6 @@ class SolidLanguageServer(ABC):
         Normalizes the name of the given symbol, e.g. by removing parameter lists from method symbols.
 
         Override this method in subclasses to implement language-specific normalization logic.
-        NOTE: When changing the override of this method after the initial LS implementation,
-              be sure to also override `_document_symbols_cache_fingerprint` in order to ensure that
-              the caches are invalidated appropriately.
         NOTE: The returned name must not contain '/', which separates the components of a name path
               (see :class:`serena.symbol.NamePathMatcher`). A symbol whose name contains it cannot be
               addressed by any tool taking an exact name path, not even via the name path that is
@@ -2362,46 +2603,49 @@ class SolidLanguageServer(ABC):
 
         :param relative_file_path: The relative path of the file that has the symbols
         :param file_buffer: an optional file buffer if the file is already opened.
-        :return: the collection of symbols in the file.
-            All contained symbols will have a location, children, and a parent attribute,
-            where the parent attribute is None for root symbols.
-            Note that this is slightly different from the call to request_full_symbol_tree,
-            where the parent attribute will be the file symbol which in turn may have a package symbol as parent.
-            If you need a symbol tree that contains file symbols as well, you should use `request_full_symbol_tree` instead.
+        :return: the collection of symbols in the file, each with a location, children and a parent, which is None for root
+            symbols. In :meth:`request_full_symbol_tree`, which also contains file symbols, it is the file symbol instead.
+            For a file whose symbols are not requested, no symbols and the reason; nothing is then held for the file.
+        """
+        omitted_reason = self._document_symbols_omission(relative_file_path)
+        if omitted_reason is not None:
+            log.info("Serving no document symbols for %s: %s", relative_file_path, omitted_reason)
+            self._document_symbols_cache.discard(relative_file_path)
+            return DocumentSymbols([], omitted_reason)
+        return self._held_or_built_document_symbols(relative_file_path, file_buffer)
+
+    def _held_or_built_document_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer | None) -> DocumentSymbols:
+        """
+        :param relative_file_path: the relative path of the file
+        :param file_buffer: the file's buffer, if it is already opened
+        :return: the symbols held for the file's current content, else the symbols built for it, which are then put
+            into the cache if not empty
         """
         with self._open_file_context(relative_file_path, file_buffer, open_in_ls=False) as file_data:
-            # check if the desired result is cached
-            cache_key = relative_file_path
-            file_hash_and_result = self._document_symbols_cache.get(cache_key)
-            if file_hash_and_result is None:
-                log.debug("No cache hit for document symbols in %s", relative_file_path)
-            else:
-                file_hash, document_symbols = file_hash_and_result
-                if file_hash == file_data.content_hash:
-                    log.debug("Returning cached document symbols for %s (hash=%s)", relative_file_path, file_hash)
-                    return document_symbols
-
-                log.debug("Cached document symbol content for %s has changed (old hash=%s)", relative_file_path, file_hash)
-
-            # no cached result: get the raw root symbols from the language server
-            document_symbols = self._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer=file_data)
-
-            # update cache (only cache non-empty results to avoid permanently caching unindexed responses)
             content_hash = file_data.content_hash
-            if document_symbols.root_symbols:
-                log.debug("Updating cached document symbols for %s (hash=%s)", relative_file_path, content_hash)
-                self._document_symbols_cache[cache_key] = (content_hash, document_symbols)
-                self._document_symbols_cache_is_modified = True
+            held = self._document_symbols_cache.get(relative_file_path, content_hash)
+            if held is None:
+                # the slim copy, whose parent links lead to its roots whatever links the build left
+                held = self._build_document_symbols_from_raw_symbols(relative_file_path, file_buffer=file_data).slim()
+                # only cache non-empty results to avoid permanently caching unindexed responses
+                if held.root_symbols:
+                    log.debug("Updating cached document symbols for %s (hash=%s)", relative_file_path, content_hash)
+                    self._document_symbols_cache.put(relative_file_path, content_hash, held)
+            absolute_path = os.path.join(self.repository_root_path, relative_file_path)
+            return held.bound(file_data.split_lines(), absolute_path, pathlib.Path(absolute_path).as_uri())
 
-            return document_symbols
+    def _document_symbols_omission(self, relative_file_path: str) -> str | None:
+        """
+        :param relative_file_path: the relative path of a file
+        :return: why the file's document symbols are not requested from the language server, or None if they are
+        """
+        return None
 
     def _build_document_symbols_from_raw_symbols(self, relative_file_path: str, file_buffer: LSPFileBuffer) -> DocumentSymbols:
         """
         Requests the raw symbols from the language server and builds the collection of (high-level) symbols from them.
 
         NOTE: This method can be overridden in subclasses to post-process the results.
-              When doing so after the initial LS implementation, be sure to also override `_document_symbols_cache_fingerprint`
-              to ensure that the caches are invalidated appropriately.
               DO NOT override this method to modify symbol names; override `_normalize_symbol_name` instead.
 
         :param relative_file_path: the relative path of the file
@@ -2512,7 +2756,9 @@ class SolidLanguageServer(ABC):
         All symbols except the root packages will have a parent attribute.
         Will ignore directories starting with '.', language-specific defaults
         and user-configured directories (e.g. from .gitignore).
-        Ignore rules apply to unresolved paths. Discovered symbolic links are followed only in trusted projects.
+        Ignore rules apply to unresolved paths. Discovered symbolic links are followed only in trusted projects, and each
+        real directory is entered at most once (see :func:`walk_following_links`), so a link back into the project adds
+        no file twice.
 
         :param within_relative_path: pass a relative path to only consider symbols within this path.
             If a file is passed, only the symbols within this file will be considered.
@@ -2520,8 +2766,11 @@ class SolidLanguageServer(ABC):
         :return: A list of root symbols representing the top-level packages/modules in the project.
         """
 
-        # Helper function to recursively process directories
-        def process_directory(abs_dir_path: str) -> list[ls_types.UnifiedSymbolInformation]:
+        # Helper function to recursively process directories; the directories passed through admit (see
+        # walk_following_links) are those discovery enters, each link deferred with the package symbol holding it
+        def process_directory(
+            abs_dir_path: str, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]]
+        ) -> list[ls_types.UnifiedSymbolInformation]:
             rel_dir_path: str | None
             try:
                 rel_dir_path = str(Path(abs_dir_path).relative_to(self.repository_root_path))
@@ -2533,7 +2782,9 @@ class SolidLanguageServer(ABC):
 
             result = []
             try:
-                contained_dir_or_file_entries = os.scandir(abs_dir_path)
+                # in name order, so that which link names a directory does not depend on the file system's listing order
+                with os.scandir(abs_dir_path) as scanner:
+                    contained_dir_or_file_entries = sorted(scanner, key=lambda entry: entry.name)
             except OSError:
                 return []
 
@@ -2580,10 +2831,11 @@ class SolidLanguageServer(ABC):
                     continue
 
                 if is_dir:
-                    child_symbols = process_directory(contained_dir_or_file_abs_path)
-                    package_symbol["children"].extend(child_symbols)
-                    for child in child_symbols:
-                        child["parent"] = package_symbol
+                    for admitted_dir in admit([contained_dir_or_file_entry], package_symbol):
+                        child_symbols = process_directory(admitted_dir.path, admit)
+                        package_symbol["children"].extend(child_symbols)
+                        for child in child_symbols:
+                            child["parent"] = package_symbol
 
                 elif contained_dir_or_file_entry.is_file():
                     with self._open_file_context(contained_dir_or_file_rel_path, open_in_ls=False) as file_data:
@@ -2617,6 +2869,18 @@ class SolidLanguageServer(ABC):
 
             return result
 
+        def follow_link(
+            link: os.DirEntry,
+            holding_package: ls_types.UnifiedSymbolInformation,
+            admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]],
+        ) -> list[ls_types.UnifiedSymbolInformation]:
+            # the followed link's directory linked into the package holding the link; it adds no root symbol
+            child_symbols = process_directory(link.path, admit)
+            holding_package["children"].extend(child_symbols)
+            for child in child_symbols:
+                child["parent"] = holding_package
+            return []
+
         if within_relative_path:
             within_abs_path = os.path.join(self.repository_root_path, within_relative_path)
             if not os.path.exists(within_abs_path):
@@ -2628,12 +2892,16 @@ class SolidLanguageServer(ABC):
                 return root_nodes
             else:
                 self.PathWorkspaceStatus.from_abs_resolved_path(Path(within_abs_path).resolve(), self).check_within_workspace_or_raise()
-                return process_directory(within_abs_path)
+                return list(walk_following_links([within_abs_path], lambda admit: process_directory(within_abs_path, admit), follow_link))
         else:
-            full_result = []
-            for root in self.config.get_absolute_workspace_folders(self.repository_root_path):
-                full_result.extend(process_directory(root))
-            return full_result
+            workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
+            return list(
+                walk_following_links(
+                    workspace_roots,
+                    lambda admit: [symbol for root in workspace_roots for symbol in process_directory(root, admit)],
+                    follow_link,
+                )
+            )
 
     @staticmethod
     def _get_range_from_file_content(file_content: str) -> ls_types.Range:
@@ -3073,53 +3341,42 @@ class SolidLanguageServer(ABC):
 
     def _get_symbol_range_index(self, relative_file_path: str, file_data: LSPFileBuffer) -> SymbolRangeIndex:
         """
-        ... return a cached :py:class:`SymbolRangeIndex` for the file, rebuilding on content change.
-
-        The cache is lazy-initialised on the first lookup to avoid adding a
-        new attribute to ``__init__`` (which is customised by every
-        language-server subclass). Staleness is detected via the same
-        ``content_hash`` comparison used by
-        :py:attr:`_document_symbols_cache`, so content mutations signalled via
-        ``didChange`` invalidate the entry on next access.
-
-        :param relative_file_path: path of the file whose symbols to index.
-        :param file_data: already-opened buffer for the file, used for the
-            content-hash lookup and to avoid re-reading the file from disk.
-        :return: the cached or newly built ``SymbolRangeIndex`` for the file.
+        :param relative_file_path: the path of the file whose symbols to index
+        :param file_data: the opened buffer of the file, whose content hash decides whether the cached index is current
+        :return: the cached or newly built index of the file
         """
-        # lazy-init the cache dict so this method is safe to add without touching __init__
-        cache: dict[str, tuple[str, SymbolRangeIndex]] = self.__dict__.setdefault("_symbol_range_index_cache", {})
-
-        # cache lookup: same hash → return cached index, else rebuild
-        entry = cache.get(relative_file_path)
-        if entry is not None:
-            cached_hash, cached_index = entry
-            if cached_hash == file_data.content_hash:
-                return cached_index
+        cached_index = self._symbol_range_index_cache.get(relative_file_path, file_data.content_hash)
+        if cached_index is not None:
+            return cached_index
 
         # cache miss: rebuild after normalising each symbol's location to the current workspace path
         document_symbols = self.request_document_symbols(relative_file_path, file_buffer=file_data)
-        absolute_file_path = str(PurePath(self.repository_root_path, relative_file_path))
         for symbol in document_symbols.iter_symbols():
-            if "location" not in symbol:
-                symbol_range = symbol["range"]
-                symbol["location"] = ls_types.Location(
-                    uri=f"file:/{absolute_file_path}",
-                    range=symbol_range,
-                    absolutePath=absolute_file_path,
-                    relativePath=relative_file_path,
-                )
-            else:
-                location = symbol["location"]
-                assert "range" in location
-                location["absolutePath"] = absolute_file_path
-                location["relativePath"] = relative_file_path
-                location["uri"] = Path(absolute_file_path).as_uri()
+            self._normalise_location(symbol, relative_file_path)
 
         container_symbol_kinds = {kind for kind in ls_types.SymbolKind if SymbolKind.is_container(kind)}
         index = SymbolRangeIndex(document_symbols, container_symbol_kinds)
-        cache[relative_file_path] = (file_data.content_hash, index)
+        self._symbol_range_index_cache.put(relative_file_path, file_data.content_hash, index)
         return index
+
+    def _normalise_location(self, symbol: ls_types.UnifiedSymbolInformation, relative_file_path: str) -> None:
+        """
+        Sets the symbol's location to the current workspace path.
+        """
+        absolute_file_path = str(PurePath(self.repository_root_path, relative_file_path))
+        if "location" not in symbol:
+            symbol["location"] = ls_types.Location(
+                uri=f"file:/{absolute_file_path}",
+                range=symbol["range"],
+                absolutePath=absolute_file_path,
+                relativePath=relative_file_path,
+            )
+        else:
+            location = symbol["location"]
+            assert "range" in location
+            location["absolutePath"] = absolute_file_path
+            location["relativePath"] = relative_file_path
+            location["uri"] = Path(absolute_file_path).as_uri()
 
     def request_containing_symbol(
         self,
@@ -3131,53 +3388,37 @@ class SolidLanguageServer(ABC):
         body_factory: SymbolBodyFactory | None = None,
     ) -> ls_types.UnifiedSymbolInformation | None:
         """
-        Finds the first symbol containing the position for the given file.
-        Container symbols are those with kinds corresponding to functions, methods, classes, structs
-        and interfaces, as well as variables and constants (which may be one-liners, e.g. members
-        of a Go ``const`` group).
-
-        The method operates as follows:
-          - Request the document symbols for the file.
-          - Filter symbols to those that start at or before the given line.
-          - From these, first look for symbols whose range contains the (line, column).
-          - If one or more symbols contain the position, return the one with the greatest starting position
-            (i.e. the innermost container).
-          - If none (strictly) contain the position, return the symbol with the greatest starting position
-            among those above the given line.
-          - If no container candidates are found, return None.
-
-        :param relative_file_path: The relative path to the file.
-        :param line: The 0-indexed line number.
-        :param column: The 0-indexed column (also called character). If not passed, the lookup will be based
-            only on the line.
-        :param strict: If True, the position must be strictly within the range of the symbol.
-            Setting to True is useful for example for finding the parent of a symbol, as with strict=False,
-            and the line pointing to a symbol itself, the containing symbol will be the symbol itself
-            (and not the parent).
-        :param include_body: Whether to include the body of the symbol in the result.
-        :return: The container symbol (if found) or None.
+        :param relative_file_path: the relative path to the file
+        :param line: the 0-indexed line number
+        :param column: the 0-indexed column; if not passed, the lookup is based only on the line
+        :param strict: whether the position must be strictly within the symbol's range, as for finding a symbol's parent
+        :param include_body: whether to include the body of the symbol in the result
+        :return: the innermost function, method, class, struct, interface, variable or constant containing the position,
+            as a copy with the symbols around it; None if none does
         """
-        # checking if the line is empty, unfortunately ugly and duplicating code, but I don't want to refactor
         with self.open_file(relative_file_path) as file_data:
-            absolute_file_path = os.path.join(self.repository_root_path, relative_file_path)
-            if self._path_contains_dots(relative_file_path):
-                absolute_file_path = str(pathlib.Path(absolute_file_path).resolve())
-            content = FileUtils.read_file(absolute_file_path, self._encoding)
-            if content.split("\n")[line].strip() == "":
-                log.error(f"Passing empty lines to request_container_symbol is currently not supported, {relative_file_path=}, {line=}")
-                return None
+            symbol = self._find_container(relative_file_path, file_data, line, column, strict)
+            if symbol is not None and include_body:
+                symbol["body"] = self.create_symbol_body(symbol, factory=body_factory)
+            return symbol
 
-            # delegate the lookup to the cached per-file range index (O(candidates-up-to-line) per call)
-            index = self._get_symbol_range_index(relative_file_path, file_data)
-            containing_symbol = index.find_innermost_container(line, column, strict)
-            if containing_symbol is None:
-                return None
+    def _find_container(
+        self, relative_file_path: str, file_data: LSPFileBuffer, line: int, column: int | None, strict: bool
+    ) -> ls_types.UnifiedSymbolInformation | None:
+        """
+        :return: a copy of the container symbol of the position with the symbols around it, None if there is none
+        """
+        absolute_file_path = os.path.join(self.repository_root_path, relative_file_path)
+        if self._path_contains_dots(relative_file_path):
+            absolute_file_path = str(pathlib.Path(absolute_file_path).resolve())
+        content = FileUtils.read_file(absolute_file_path, self._encoding)
+        if content.split("\n")[line].strip() == "":
+            log.error(f"Passing empty lines to request_container_symbol is currently not supported, {relative_file_path=}, {line=}")
+            return None
 
-            # symbol-body materialisation happens under the open-file context so the underlying
-            # buffer is still readable for SymbolBodyFactory.
-            if include_body:
-                containing_symbol["body"] = self.create_symbol_body(containing_symbol, factory=body_factory)
-            return containing_symbol
+        container = self._get_symbol_range_index(relative_file_path, file_data).find_innermost_container(line, column, strict)
+        # a copy, so that no change of the caller's reaches the symbols the cached index holds
+        return None if container is None else SymbolTreeCopy(container.root).copy_of(container.symbol)
 
     def request_container_of_symbol(
         self, symbol: ls_types.UnifiedSymbolInformation, include_body: bool = False
@@ -3472,60 +3713,6 @@ class SolidLanguageServer(ABC):
 
         return result
 
-    def _document_symbols_cache_fingerprint(self) -> Hashable | None:
-        """
-        Returns a fingerprint of any language server-specific aspects that result in changes
-        to the high-level document symbol information.
-
-        Language servers must implement this method/change the return value if
-        the `_build_document_symbols_from_raw_symbols` implementation (or any of the methods called by it)
-        are changed to modify the returned content.
-
-        Whenever the value changes, the high-level document symbols cache will be invalidated and re-populated.
-
-        Note: For aspects that change the values returned by the language server itself,
-        change `_raw_document_symbols_cache_fingerprint` instead.
-
-        The value must be hashable and safe for inclusion in cache version tuples.
-        E.g. use an integer, a string or a tuple of integers/strings.
-
-        For example, if there is a single aspect being considered, use an integer to reflect the version
-        of this aspect (incrementing it whenever the implementation changes).
-        If multiple versioned aspects exist, use a tuple of versions, etc.
-        """
-        return None
-
-    def _document_symbols_cache_version(self) -> Hashable:
-        """
-        Return the version for the document symbols cache.
-
-        Incorporates cache fingerprints if provided by the language server.
-        """
-        version: list[Hashable] = [self.DOCUMENT_SYMBOL_CACHE_VERSION]
-        high_level_fingerprint = self._document_symbols_cache_fingerprint()
-        if high_level_fingerprint is not None:
-            version.append(high_level_fingerprint)
-        version.append(self._raw_document_symbols_cache_version())
-        return tuple(version)
-
-    def _save_raw_document_symbols_cache(self) -> None:
-        cache_file = self.cache_dir / self.RAW_DOCUMENT_SYMBOL_CACHE_FILENAME
-
-        if not self._raw_document_symbols_cache_is_modified:
-            log.debug("No changes to raw document symbols cache, skipping save")
-            return
-
-        log.info("Saving updated raw document symbols cache to %s", cache_file)
-        try:
-            save_cache(str(cache_file), self._raw_document_symbols_cache_version(), self._raw_document_symbols_cache)
-            self._raw_document_symbols_cache_is_modified = False
-        except Exception as e:
-            log.error(
-                "Failed to save raw document symbols cache to %s: %s. Note: this may have resulted in a corrupted cache file.",
-                cache_file,
-                e,
-            )
-
     def _raw_document_symbols_cache_fingerprint(self) -> Hashable | None:
         """
         Returns a fingerprint of any language server-specific aspects that result in changes
@@ -3556,61 +3743,34 @@ class SolidLanguageServer(ABC):
             return (*base_version, fingerprint)
         return base_version
 
-    def _load_raw_document_symbols_cache(self) -> None:
-        cache_file = self.cache_dir / self.RAW_DOCUMENT_SYMBOL_CACHE_FILENAME
-        if cache_file.exists():
-            log.info("Loading document symbols cache from %s", cache_file)
+    def _remove_legacy_caches(self) -> None:
+        """
+        Removes the whole-file caches of former versions from the cache directory without reading them, logging each
+        removal with the file's size; a file that cannot be removed is logged and left.
+        """
+        for file_name in self._LEGACY_CACHE_FILENAMES:
+            legacy_file = self.cache_dir / file_name
             try:
-                saved_cache = load_cache(str(cache_file), self._raw_document_symbols_cache_version(), loader=self._cache_loader)
-                if saved_cache is not None:
-                    self._raw_document_symbols_cache = saved_cache
-                    log.info(f"Loaded {len(self._raw_document_symbols_cache)} entries from raw document symbols cache.")
-            except Exception as e:
-                # cache can become corrupt, so just skip loading it
-                log.warning(
-                    "Failed to load raw document symbols cache from %s (%s); Ignoring cache.",
-                    cache_file,
-                    e,
-                )
-
-    def _save_document_symbols_cache(self) -> None:
-        cache_file = self.cache_dir / self.DOCUMENT_SYMBOL_CACHE_FILENAME
-
-        if not self._document_symbols_cache_is_modified:
-            log.debug("No changes to document symbols cache, skipping save")
-            return
-
-        log.info("Saving updated document symbols cache to %s", cache_file)
-        try:
-            save_cache(str(cache_file), self._document_symbols_cache_version(), self._document_symbols_cache)
-            self._document_symbols_cache_is_modified = False
-        except Exception as e:
-            log.error(
-                "Failed to save document symbols cache to %s: %s. Note: this may have resulted in a corrupted cache file.",
-                cache_file,
-                e,
-            )
-
-    def _load_document_symbols_cache(self) -> None:
-        cache_file = self.cache_dir / self.DOCUMENT_SYMBOL_CACHE_FILENAME
-        if cache_file.exists():
-            log.info("Loading document symbols cache from %s", cache_file)
-            try:
-                saved_cache = load_cache(str(cache_file), self._document_symbols_cache_version(), loader=self._cache_loader)
-                if saved_cache is not None:
-                    self._document_symbols_cache = saved_cache
-                    log.info(f"Loaded {len(self._document_symbols_cache)} entries from document symbols cache.")
-            except Exception as e:
-                # cache can become corrupt, so just skip loading it
-                log.warning(
-                    "Failed to load document symbols cache from %s (%s); Ignoring cache.",
-                    cache_file,
-                    e,
-                )
+                size = legacy_file.stat().st_size
+                legacy_file.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                log.warning("Failed to remove the former cache file %s: %s", legacy_file, e)
+                continue
+            log.info("Removed the former cache file %s (%d bytes) without reading it", legacy_file, size)
 
     def save_cache(self) -> None:
-        self._save_raw_document_symbols_cache()
-        self._save_document_symbols_cache()
+        """
+        Saves the raw document symbols served since the last save. While the server runs, they are handed to the
+        cache's writer and this returns without waiting for them to be written. Once it is stopped, the rows that were
+        dirty or accepted for writing when this began are written before this returns, except rows that a database held
+        by another connection keeps from being written, which stay dirty for the next save.
+        """
+        if self.server_started and self.is_running():
+            self._raw_document_symbols_store.submit()
+        else:
+            self._raw_document_symbols_store.close()
 
     def request_workspace_symbol(self, query: str) -> list[ls_types.UnifiedSymbolInformation] | None:
         """
@@ -3755,6 +3915,7 @@ class SolidLanguageServer(ABC):
         """
         log.info(f"Starting language server {self.language_server.ls_id} for {self.language_server.repository_root_path}")
         self.server_started = True
+        self._raw_document_symbols_store.reopen()
         try:
             self._start_server()
         except Exception:
@@ -3771,7 +3932,10 @@ class SolidLanguageServer(ABC):
 
     def stop(self, shutdown_timeout: float = 2.0) -> None:
         """
-        Stops the language server process.
+        Stops the language server process and writes the raw document symbols that were dirty or accepted for writing
+        when the stop began, waiting for the writes to end, which ends the cache's writer; rows that a database held by
+        another connection keeps from being written stay dirty for the next save. Then releases the symbols held in
+        memory.
         This function never raises an exception (any exceptions during shutdown are logged).
 
         :param shutdown_timeout: time, in seconds, to wait for the server to shutdown gracefully before killing it
@@ -3782,14 +3946,21 @@ class SolidLanguageServer(ABC):
             log.warning(f"Exception while shutting down language server: {e}")
         finally:
             self.server_started = False
-            # a buffer still held at the stop ends here, as its server has; its holder's release finds it unregistered.
-            # The registry ends with its buffers; a stop after one that ended it finds nothing left to end
-            try:
-                self._open_files.run(self._end_open_file_buffers)
-            except SerialExecutor.Ended:
-                pass
-            else:
-                self._open_files.retire()
+            self._release_symbol_caches()
+            self._end_open_files()
+
+    def _end_open_files(self) -> None:
+        """
+        Ends the registry of open files with the buffers it still holds, as their server has stopped.
+        """
+        # a buffer still held at the stop ends here, as its server has; its holder's release finds it unregistered.
+        # The registry ends with its buffers; a stop after one that ended it finds nothing left to end
+        try:
+            self._open_files.run(self._end_open_file_buffers)
+        except SerialExecutor.Ended:
+            pass
+        else:
+            self._open_files.retire()
 
     def _end_open_file_buffers(self) -> None:
         """
@@ -3799,6 +3970,29 @@ class SolidLanguageServer(ABC):
         for fb in list(self.open_file_buffers.values()):
             fb.end()
         self.open_file_buffers.clear()
+
+    def _release_symbol_caches(self) -> None:
+        """
+        Writes the raw document symbols that were dirty or accepted for writing when this began, waiting for the writes
+        to end; rows that a database held by another connection keeps from being written stay dirty for the next save.
+        Then releases the high-level document symbols and range indices held in memory.
+        """
+        try:
+            self._raw_document_symbols_store.close()
+        except Exception as e:
+            log.error(f"Failed to save the raw document symbols cache to {self.cache_dir}: {e}", exc_info=e)
+        self._document_symbols_cache = self._new_document_symbols_cache()
+        self._symbol_range_index_cache = _PerFileCache(self._solidlsp_settings.document_symbols_cache_max_entries)
+
+    def _new_document_symbols_cache(self) -> _PerFileCache[DocumentSymbols]:
+        """
+        :return: an empty cache of high-level document symbols, bounded by the configured number of files and number of
+            symbols
+        """
+        return _PerFileCache(
+            self._solidlsp_settings.document_symbols_cache_max_entries,
+            _WeightBound(_SymbolCountWeigher(), self._solidlsp_settings.document_symbols_cache_max_symbols),
+        )
 
     @property
     def language_server(self) -> Self:
@@ -3815,6 +4009,12 @@ class SolidLanguageServer(ABC):
 
     def is_running(self) -> bool:
         return self.server.is_running()
+
+    def process_id(self) -> int | None:
+        """
+        :return: the id of the language server process this server started, or None if it started none
+        """
+        return self.server.process_id()
 
     def _create_initialize_params_builder(self) -> InitializeParamsBuilder:
         return DefaultInitializeParamsBuilder(self)

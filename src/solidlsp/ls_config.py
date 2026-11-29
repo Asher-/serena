@@ -9,13 +9,15 @@ import importlib
 import logging
 import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, Self
+
+from pathspec import PathSpec
 
 if TYPE_CHECKING:
     from solidlsp import SolidLanguageServer
@@ -108,9 +110,6 @@ class LanguageServerIdLike(Protocol):
         pass
 
     def get_ls_class(self) -> type["SolidLanguageServer"]:
-        pass
-
-    def get_priority(self) -> int:
         pass
 
     def supports_implementation_request(self) -> bool:
@@ -431,19 +430,6 @@ class LanguageServerId(Enum):
             self.LUA_EMMYLUA,
         }
 
-    def is_superset_language(self) -> bool:
-        """
-        Check if the language server is a superset of another language (e.g. Vue/Svelte are supersets of TypeScript/JavaScript).
-        This is used to assign lower priority to these languages when breaking ties between languages.
-        """
-        return self in {
-            self.VUE,  # superset of TypeScript/JavaScript
-            self.SVELTE,  # superset of TypeScript/JavaScript
-            self.ASTRO,  # superset of TypeScript/JavaScript
-            self.VBNET,  # also matches .cs so mixed VB/C# solutions share one Roslyn instance; C# takes precedence on ties
-            self.ANGULAR,  # superset of TypeScript/JavaScript
-        }
-
     def is_programming_language(self) -> bool:
         """Whether the supported language should be considered a programming language.
         Solidlsp supports languages like markdown or json, this method returns False for them.
@@ -452,22 +438,6 @@ class LanguageServerId(Enum):
 
     def __str__(self) -> str:
         return self.value
-
-    def get_priority(self) -> int:
-        """
-        :return: priority of the language for breaking ties between languages; higher is more important.
-        """
-        # experimental, secondary and non-programming languages have the lowest priority
-        # (Serena will not auto-enable them, and they will only be used if explicitly requested by the user)
-        if self.is_experimental() or self.is_secondary() or not self.is_programming_language():
-            return 0
-        # We assign lower priority to languages that are supersets of others, such that
-        # the "larger" language is only chosen when it matches more strongly
-        if self.is_superset_language():
-            return 1
-        # regular languages
-        else:
-            return 2
 
     def supports_implementation_request(self) -> bool:
         """
@@ -1074,11 +1044,10 @@ class ExternalLanguageServerId(LanguageServerIdLike):
     Represents an identifier for a language server that is externally provided and registered.
     """
 
-    def __init__(self, key: str, matcher: FilenameMatcher, implementation: type["SolidLanguageServer"], priority: int = 0):
+    def __init__(self, key: str, matcher: FilenameMatcher, implementation: type["SolidLanguageServer"]):
         self._key = key
         self._matcher = matcher
         self._implementation = implementation
-        self._priority = priority
 
     def get_key(self) -> str:
         return self._key
@@ -1088,20 +1057,6 @@ class ExternalLanguageServerId(LanguageServerIdLike):
 
     def get_ls_class(self) -> type["SolidLanguageServer"]:
         return self._implementation
-
-    def get_priority(self) -> int:
-        """
-        Gets the priority of the language server for determining which languages are considered for
-        auto-detection and for breaking ties between languages.
-        Specifically, 0 used for experimentaL/secondary/non-programming languages, which are not
-        considered for auto-detection and only used if explicitly requested by the user.
-        1 used for superset languages, which are considered for auto-detection but have lower priority than regular languages
-        (such that they will be selected only if the match a greater number of files than the other language).
-        2 used for regular languages.
-
-        :return: the priority (higher is more important)
-        """
-        return self._priority
 
 
 class LanguageServerRegistry:
@@ -1229,6 +1184,17 @@ class LanguageServerRegistry:
         return sorted(self._registered_language_servers.keys())
 
 
+_NO_IGNORE_SPEC = PathSpec([])
+
+
+def ignore_nothing(relative_path: str) -> PathSpec:
+    """
+    :param relative_path: a path relative to the repository root
+    :return: the ignore spec of a language server configured to ignore nothing, which matches no path
+    """
+    return _NO_IGNORE_SPEC
+
+
 @dataclass(frozen=True)
 class LanguageServerConfig:
     """
@@ -1253,10 +1219,10 @@ class LanguageServerConfig:
     """
     trace_lsp_communication: bool = False
     start_independent_lsp_process: bool = True
-    ignored_paths: list[str] = field(default_factory=list)
+    ignore_spec_of: Callable[[str], PathSpec] = field(default=ignore_nothing)
     """
-    list of ordered ignore patterns (same syntax as .gitignore; only forward slashes) to be used by the language server
-    for filtering out files and folders from indexing and analysis.
+    the ignore spec governing a path relative to the repository root, used by the language server for filtering out
+    files and folders from indexing and analysis; asked about one path at a time.
     """
     encoding: str = "utf-8"
     """File encoding to use when reading source files"""

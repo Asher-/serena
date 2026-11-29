@@ -9,11 +9,14 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable, Iterator
 from enum import Enum
+from typing import Any
 
 import psutil
 from overrides import override
 
+from serena.util.file_system import walk_following_links
 from solidlsp.initialize_params import DefaultInitializeParamsBuilder, InitializeParamsBuilder
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
@@ -298,28 +301,35 @@ def find_build_roots(repository_root_path: str, max_depth: int = DEFAULT_PROJECT
     if _is_build_root(repository_root_path):
         return [repository_root_path]
 
-    roots: list[str] = []
-    visited: set[str] = set()
+    # symlinks to directories are followed, as Metals' own search does, each real directory entered or found as a build
+    # root at most once (see walk_following_links); a directory found as a build root counts as entered
 
-    def scan(directory: str, depth: int) -> None:
-        # symlinks are followed, as Metals' own search does, so guard against cycles
-        real_path = os.path.realpath(directory)
-        if depth > max_depth or real_path in visited:
+    def visit(entry: os.DirEntry, depth: int, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]]) -> Iterator[str]:
+        # a subdirectory the scan of the given depth admitted: a build root found, or a directory entered
+        if _is_build_root(entry.path):
+            yield entry.path
+        elif entry.name not in BUILD_ROOT_SCAN_SKIP_DIRS:
+            yield from scan(entry.path, depth + 1, admit)
+
+    def scan(directory: str, depth: int, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]]) -> Iterator[str]:
+        if depth > max_depth:
             return
-        visited.add(real_path)
         try:
             entries = sorted(os.scandir(directory), key=lambda e: e.name)
         except OSError:
             return
-        for entry in entries:
-            if entry.name.startswith(".") or not entry.is_dir():
-                continue
-            if _is_build_root(entry.path):
-                roots.append(entry.path)
-            elif entry.name not in BUILD_ROOT_SCAN_SKIP_DIRS:
-                scan(entry.path, depth + 1)
+        # the subdirectories found as build roots, and those the scan enters
+        subdirectories = [
+            entry
+            for entry in entries
+            if not entry.name.startswith(".")
+            and entry.is_dir()
+            and (_is_build_root(entry.path) or (entry.name not in BUILD_ROOT_SCAN_SKIP_DIRS and depth + 1 <= max_depth))
+        ]
+        for entry in admit(subdirectories, depth):
+            yield from visit(entry, depth, admit)
 
-    scan(repository_root_path, 1)
+    roots = list(walk_following_links([repository_root_path], lambda admit: scan(repository_root_path, 1, admit), visit))
     return roots or [repository_root_path]
 
 

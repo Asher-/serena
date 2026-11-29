@@ -9,6 +9,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
+from pathspec import PathSpec
 from sensai.util.logging import LogTime
 
 from serena.config.serena_config import ProjectConfig, SerenaPaths
@@ -59,7 +60,7 @@ class LanguageServerFactory:
         project_config: ProjectConfig,
         project_data_path: str,
         encoding: str,
-        ignored_patterns: list[str],
+        ignore_spec_of: Callable[[str], PathSpec],
         ls_timeout: float | None = None,
         ls_specific_settings: dict | None = None,
         trace_lsp_communication: bool = False,
@@ -69,7 +70,7 @@ class LanguageServerFactory:
         self.project_config = project_config
         self.project_data_path = project_data_path
         self.encoding = encoding
-        self.ignored_patterns = ignored_patterns
+        self.ignore_spec_of = ignore_spec_of
         self.ls_timeout = ls_timeout
         self.ls_specific_settings = ls_specific_settings
         self.trace_lsp_communication = trace_lsp_communication
@@ -80,7 +81,7 @@ class LanguageServerFactory:
             workspace_folders=self.project_config.ls_workspace_folders,
             additional_workspace_folders=self.project_config.ls_additional_workspace_folders,
             ls_id=ls_id,
-            ignored_paths=self.ignored_patterns,
+            ignore_spec_of=self.ignore_spec_of,
             trace_lsp_communication=self.trace_lsp_communication,
             encoding=self.encoding,
             is_project_trusted=self.is_project_trusted,
@@ -370,7 +371,31 @@ class LanguageServerManager:
             done.set_result(started)
             return
         stopped = functools.partial(self._end_stop, ls_id, kept, done)
-        self._slot_owner(ls_id).hold_while(f"StopLS:{ls_id.get_key()}", not_kept.stop, lambda result, error: stopped(error))
+        self._slot_owner(ls_id).hold_while(f"StopLS:{ls_id.get_key()}", self._stop_of(not_kept, started), lambda _, error: stopped(error))
+
+    def _stop_of(self, not_kept: SolidLanguageServer, started: SolidLanguageServer) -> Callable[[], None]:
+        """
+        :param not_kept: a server a slot change did not keep
+        :param started: the server the slot change started
+        :return: the stop of the server not kept: for the server a restart replaced, the save of its caches and then its
+            stop (see :meth:`_save_and_stop_replaced`); for the started server, its stop
+        """
+        return not_kept.stop if not_kept is started else functools.partial(self._save_and_stop_replaced, not_kept)
+
+    @staticmethod
+    def _save_and_stop_replaced(replaced: SolidLanguageServer) -> None:
+        """
+        Saves the caches of a server a restart replaced, which it holds in memory whether or not its process still runs,
+        then stops it, now that its replacement holds the slot; a save that raises is logged and does not keep it from
+        being stopped. The replacement may have loaded a cache older than the one saved here.
+
+        :param replaced: the replaced server
+        """
+        try:
+            replaced.save_cache()
+        except Exception as exception:
+            log.error(f"Failed to save the cache of the replaced language server for {replaced.ls_id}: {exception}", exc_info=exception)
+        replaced.stop()
 
     @staticmethod
     def _stop_after_close(servers: list[SolidLanguageServer], done: "Future[SolidLanguageServer]") -> None:
@@ -569,9 +594,12 @@ class LanguageServerManager:
 
     @staticmethod
     def _stop_language_server(ls: SolidLanguageServer, save_cache: bool = False, timeout: float = 2.0) -> None:
-        if ls.is_running():
+        # a server whose process has ended still holds its caches in memory, so it is saved and stopped all the same; a
+        # save that raises does not keep it from being stopped
+        try:
             if save_cache:
                 ls.save_cache()
+        finally:
             log.info(f"Stopping language server for language {ls.ls_id} ...")
             ls.stop(shutdown_timeout=timeout)
 
@@ -587,7 +615,8 @@ class LanguageServerManager:
         save that raises does not keep its server from being stopped; when no stop raised, the first such exception
         is raised instead.
 
-        :param save_cache: whether to save the cache of each running server before stopping it
+        :param save_cache: whether to save the cache of each server, running or not (a crashed server's cache is still
+            held in memory), before stopping it
         :param timeout: timeout for shutdown of each language server
         """
         save_failure: Exception | None = None
@@ -595,8 +624,7 @@ class LanguageServerManager:
         for ls in list(self._language_servers.values()):
             if save_cache:
                 try:
-                    if ls.is_running():
-                        ls.save_cache()
+                    ls.save_cache()
                 except Exception as exception:
                     log.error(f"Failed to save the cache of the language server for language {ls.ls_id}: {exception}", exc_info=exception)
                     if save_failure is None:

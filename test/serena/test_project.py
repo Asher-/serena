@@ -28,7 +28,7 @@ def _create_test_project(
         ignored_paths=project_ignored_paths or [],
         ignore_all_files_in_gitignore=False,
     )
-    serena_config = SerenaConfig(ignored_paths=global_ignored_paths).with_headless_mode_overrides()
+    serena_config = SerenaConfig(ignored_paths=global_ignored_paths or []).with_headless_mode_overrides()
     return Project(
         project_root=str(project_root),
         project_config=config,
@@ -162,6 +162,40 @@ class TestProjectRespectsGlobalIgnoredPaths:
         assert not os.path.exists(nonexistent)
         assert not project.is_ignored_path(nonexistent)
 
+    def test_construction_lists_nothing_and_keeps_an_existing_data_gitignore(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Constructing a project lists no directory of it; it writes the data folder's .gitignore only when absent."""
+        (self.project_path / ".gitignore").write_text("*.log\n")
+        listed: list[str] = []
+        for name in ("scandir", "listdir", "walk"):
+            real = getattr(os, name)
+
+            def record(path=".", *args, _real=real, **kwargs):
+                listed.append(os.path.realpath(path))
+                return _real(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, name, record)
+        data_gitignore = self.project_path / ".serena" / ".gitignore"
+
+        _create_test_project(self.project_path)
+        assert data_gitignore.read_text().startswith("/")
+        data_gitignore.write_text("# kept\n")
+        _create_test_project(self.project_path)
+
+        assert data_gitignore.read_text() == "# kept\n"
+        root = os.path.realpath(self.project_path)
+        assert not [path for path in listed if path == root or path.startswith(root + os.sep)]
+
+    def test_project_root_is_never_ignored_and_non_source_files_are_ignored_on_request(self) -> None:
+        """The project root is not ignored even by a pattern matching it; a file that is no source file of the
+        project's languages is ignored when non-source files are asked to be ignored, and not otherwise.
+        """
+        (self.project_path / "README.md").write_text("readme\n")
+        project = _create_test_project(self.project_path, global_ignored_paths=["/.*/"])
+        assert not project.is_ignored_path(".")
+        assert not project.is_ignored_path("")
+        assert project.is_ignored_path("README.md", ignore_non_source_files=True)
+        assert not project.is_ignored_path("README.md")
+
     def test_nonexistent_path_with_ignore_patterns(self) -> None:
         """Non-existent paths matching ignore patterns still return False (cannot check)."""
         project = _create_test_project(
@@ -242,8 +276,11 @@ class TestProjectIgnoreRulesWithGlobalPathsAndGitignore:
                 ),
                 serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, ignored_paths=[]),
             )
-            assert r"a\[bc\]/drop.txt" in project._ignored_patterns
-            assert "build/cache/**/*.tmp" not in project._ignored_patterns
+            parser = project._ignore_specs._gitignore_parser
+            assert r"a\[bc\]/drop.txt" in parser.specs_of("a[bc]/drop.txt")[-1].patterns
+            # the configured "build\cache\" prunes the chain: build/cache/.gitignore is never read, so only the
+            # root's rules govern a path below it
+            assert parser.specs_of("build/cache/drop.tmp") == parser.specs_of("drop.txt")
             assert project.is_ignored_path("a[bc]/drop.txt")
             assert not project.is_ignored_path("ab/drop.txt")
             assert project.is_ignored_path("build/cache/drop.txt")
@@ -311,14 +348,14 @@ class TestProjectIgnoreRulesWithGlobalPathsAndGitignore:
                 gui_log_window=False, web_dashboard=False, ignored_paths=configured if configuration == "global" else []
             ),
         )
-        assert project._ignored_patterns[-2:] == configured
-        assert "build/keep/**/*.tmp" not in project._ignored_patterns
-        assert self.project_path / "build" not in entered
-        assert self.project_path / "build/keep" not in entered
+        # the excluded parent prunes the chain: build/keep/.gitignore is never read
+        governing = [Path(spec.file_path) for spec in project._ignore_specs._gitignore_parser.specs_of("build/keep/a.tmp")]
+        assert self.project_path / "build/keep/.gitignore" not in governing
         assert project.is_ignored_path("build/")
         assert project.is_ignored_path("build/other.txt")
         assert not project.is_ignored_path("build/keep/readme.md")
         assert not project.is_ignored_path("build/keep/a.tmp")
+        assert not [path for path in entered if path == self.project_path or self.project_path in path.parents]
 
     def test_configured_directories_prune_nested_negations(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """An excluded parent cannot be reopened by a nested gitignore negation."""

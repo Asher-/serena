@@ -136,6 +136,30 @@ class TestRestartStopsReplacedServer:
         assert replacement is factory.created[1]
         assert list(manager.iter_language_servers()) == [replacement]
 
+    def test_replacement_of_a_server_whose_save_fails_stops_it_and_holds_the_replacement(self) -> None:
+        factory = _GatedLanguageServerFactory()
+        manager = _python_manager(factory)
+        replaced = factory.created[0]
+        replaced.is_running.return_value = False
+        replaced.save_cache.side_effect = OSError("disk full")  # type: ignore[attr-defined]
+
+        replacement = manager.restart_language_server(LanguageServerId.PYTHON)
+
+        replaced.stop.assert_called_once()  # type: ignore[attr-defined]
+        assert list(manager.iter_language_servers()) == [replacement]
+
+    def test_removing_a_language_whose_save_fails_stops_its_server(self) -> None:
+        factory = _GatedLanguageServerFactory()
+        manager = _python_manager(factory)
+        removed = factory.created[0]
+        removed.save_cache.side_effect = OSError("disk full")  # type: ignore[attr-defined]
+
+        with pytest.raises(OSError):
+            manager.remove_language_server(LanguageServerId.PYTHON, save_cache=True)
+
+        removed.stop.assert_called_once()  # type: ignore[attr-defined]
+        assert manager.get_active_language_server_ids() == []
+
     def test_replacement_of_a_server_found_not_running_stops_it(self) -> None:
         # a caller finds the held server not running
         factory = _GatedLanguageServerFactory()
@@ -371,7 +395,7 @@ class TestStopAllStartsNoServer:
         assert raised.value is failure
         second.stop.assert_called_once()
 
-    def test_stop_all_saving_caches_saves_the_running_server_s_cache_and_not_the_stopped_one_s(self) -> None:
+    def test_stop_all_saving_caches_saves_the_cache_of_a_running_and_of_a_stopped_server(self) -> None:
         # one held server runs, the other reports not running
         factory = _GatedLanguageServerFactory()
         manager = manager_closed_with_test(
@@ -382,9 +406,9 @@ class TestStopAllStartsNoServer:
 
         manager.stop_all(save_cache=True)
 
-        # the running server's cache was saved and both were stopped
+        # both servers' caches were saved, a stopped server's caches being still held in memory, and both were stopped
         running.save_cache.assert_called_once()
-        stopped.save_cache.assert_not_called()
+        stopped.save_cache.assert_called_once()
         running.stop.assert_called_once()
         stopped.stop.assert_called_once()
 

@@ -10,7 +10,6 @@ import os
 import re
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -21,8 +20,9 @@ from serena.symbol import LanguageServerSymbol, LanguageServerSymbolLocation, La
 from serena.util.file_lifecycle import AtomicFileWriter, WritePrecondition
 from serena.util.line_numbers import format_line_range, to_display_line, to_internal_line
 from serena.util.staleness import check_stale, read_file_version
-from serena.util.text_utils import MatchedConsecutiveLines, expand_braces
+from serena.util.text_utils import MatchedConsecutiveLines, TextLine, expand_braces
 from serena.util.windowing import InvalidContinuation, WindowRequest, decode_continuation, window_body
+from solidlsp.ls import DocumentSymbols, SymbolRangeIndex
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import (
@@ -473,13 +473,144 @@ def _gist_from_body(body: str | None) -> str | None:
     return None
 
 
+class _FileSymbolTree:
+    """The document-symbol tree of one file, resolving the symbol that encloses any line of that file.
+
+    A line's enclosing symbol is the innermost container or variable whose range holds the line's first
+    non-whitespace column. A line no such symbol holds -- a blank line, or the declaration line of a single-line
+    top-level symbol, which the container index leaves out -- is enclosed by the root symbol of narrowest line span
+    that covers it, and by no symbol when no root symbol covers it.
+    """
+
+    def __init__(self, document_symbols: DocumentSymbols) -> None:
+        """
+        :param document_symbols: the file's document symbols.
+        """
+        container_kinds = {symbol["kind"] for symbol in document_symbols.iter_symbols() if SymbolKind.is_container(symbol["kind"])}
+        self._index = SymbolRangeIndex(document_symbols, container_kinds)
+        self._root_symbols = [LanguageServerSymbol(symbol) for symbol in document_symbols.root_symbols]
+
+    def enclosing_symbol(self, line: TextLine) -> LanguageServerSymbol | None:
+        """
+        :param line: a line of the file.
+        :return: the symbol enclosing the line, or ``None`` for a line outside every symbol.
+        """
+        container = self._innermost_container(line)
+        return container if container is not None else self._narrowest_root_symbol(line.line_number)
+
+    def _innermost_container(self, line: TextLine) -> LanguageServerSymbol | None:
+        """
+        :param line: a line of the file.
+        :return: the innermost container or variable holding the line's first non-whitespace column, or ``None`` for
+            a blank line and for a line no indexed symbol holds.
+        """
+        content = line.line_content or ""
+        code = content.lstrip()
+        if not code.strip():
+            return None
+        container = self._index.find_innermost_container(line.line_number, len(content) - len(code), strict=False)
+        return LanguageServerSymbol(container.symbol) if container is not None else None
+
+    def _narrowest_root_symbol(self, line_number: int) -> LanguageServerSymbol | None:
+        """
+        :param line_number: a 0-based line of the file.
+        :return: the root symbol of narrowest line span covering the line (the first of equally narrow ones), or
+            ``None`` when no root symbol covers it.
+        """
+        best: LanguageServerSymbol | None = None
+        best_span: int | None = None
+        for symbol in self._root_symbols:
+            start = symbol.get_body_start_position()
+            end = symbol.get_body_end_position()
+            if start is None or end is None or not start.line <= line_number <= end.line:
+                continue
+            if best_span is None or end.line - start.line < best_span:
+                best = symbol
+                best_span = end.line - start.line
+        return best
+
+
+@dataclass(frozen=True)
+class _PatternSearch:
+    """A regex search over a scope of the project, with each parameter as :meth:`CursorGrepTool.apply` describes it.
+
+    The pattern has the semantics of ``search_for_pattern``. An absent or empty relative path searches every non-ignored
+    file of the project. Matches whose context windows share a line form one hit block. The globs are kept as the caller
+    sent them.
+    """
+
+    pattern: str
+    relative_path: str | None
+    include_glob: str
+    exclude_glob: str
+    context_lines_before: int
+    context_lines_after: int
+
+    @property
+    def scope(self) -> str:
+        """
+        :return: the search scope relative to the project root, the empty path for the whole project.
+        """
+        return self.relative_path or ""
+
+
+class _EnclosingSymbolGroups:
+    """Grep hits grouped in discovery order: under their enclosing symbol, or per file when no symbol encloses them.
+
+    A hit no symbol encloses -- in a file no language server reads, or in a comment, import or blank line of one --
+    keeps its matched line, line number and context in its file's block (spec-v2 §5.1/§5.3) rather than being reduced to a count.
+    The first symbol found for a ``(relative_path, name_path)`` anchors that group.
+    """
+
+    def __init__(self) -> None:
+        self._anchors: dict[tuple[str, str], LanguageServerSymbol] = {}
+        self._symboled: dict[tuple[str, str], list[MatchedConsecutiveLines]] = {}
+        self._unsymboled: dict[str, list[MatchedConsecutiveLines]] = {}
+
+    def add(self, relative_path: str, symbol: LanguageServerSymbol | None, hit: MatchedConsecutiveLines) -> None:
+        """
+        :param relative_path: the file the hit is in.
+        :param symbol: the symbol enclosing the hit, or ``None`` when no symbol encloses it.
+        :param hit: the hit.
+        """
+        if symbol is None:
+            self._unsymboled.setdefault(relative_path, []).append(hit)
+            return
+        key = (relative_path, symbol.get_name_path())
+        self._anchors.setdefault(key, symbol)
+        self._symboled.setdefault(key, []).append(hit)
+
+    def result(
+        self,
+    ) -> tuple[list[tuple[LanguageServerSymbol, list[MatchedConsecutiveLines]]], list[tuple[str, list[MatchedConsecutiveLines]]]]:
+        """
+        :return: the symbol-anchored groups and the per-file blocks, each in discovery order, with hits whose context
+            windows share a line merged into one block.
+        """
+        return (
+            [(self._anchors[key], MatchedConsecutiveLines.merge_overlapping(hits)) for key, hits in self._symboled.items()],
+            [(path, MatchedConsecutiveLines.merge_overlapping(hits)) for path, hits in self._unsymboled.items()],
+        )
+
+
 class CursorManager:
     """
     Manages cursor state and resolves LSP graph edges for navigation.
 
     Each cursor is identified by a string ID and tracks its current symbol,
-    trail of visited symbols, and configured edge types.
+    trail of visited symbols, and configured edge types. The manager holds at
+    most :attr:`MAX_CURSORS` cursors; starting one more evicts the cursor used
+    least recently, and using an evicted cursor's ID reports its eviction.
     """
+
+    MAX_CURSORS = 512
+    """the most cursors a manager holds"""
+
+    MAX_STRUCTURAL_FILES = 256
+    """the most files whose structural walk a manager keeps; the one used least recently is dropped beyond it"""
+
+    _GENERATED_ID = re.compile(r"c([1-9][0-9]*)")
+    """the form of the cursor IDs a manager generates, capturing the number"""
 
     def __init__(
         self,
@@ -496,6 +627,7 @@ class CursorManager:
             pass a custom registry to isolate from backend imports.
         """
         self._project = project
+        # the held cursors, least recently used first
         self._cursors: dict[str, AnyCursorState] = {}
         self._next_cursor_id = 1
         # lazy default so test overrides and production both go through one path
@@ -528,9 +660,48 @@ class CursorManager:
         return cursor_id
 
     def get_cursor(self, cursor_id: str) -> AnyCursorState:
-        if cursor_id not in self._cursors:
-            raise ValueError(f"No cursor with id '{cursor_id}'. Active cursors: {list(self._cursors.keys())}")
-        return self._cursors[cursor_id]
+        """
+        :param cursor_id: the cursor's ID
+        :return: the held cursor, now the most recently used one
+        :raises ValueError: if the cursor is not held; for an ID this manager generated, the message says the cursor was
+            closed or evicted for the cap, and for any other ID that it is an unknown or evicted cursor
+        """
+        # a held cursor, reinserted as the most recently used one
+        state = self._cursors.pop(cursor_id, None)
+        if state is not None:
+            self._cursors[cursor_id] = state
+            return state
+        if self._is_generated_id(cursor_id):
+            raise ValueError(
+                f"Cursor '{cursor_id}' was closed or evicted: a session holds at most {CursorManager.MAX_CURSORS} cursors, and "
+                "starting another one evicts the least recently used one. Start a new cursor at the position you need."
+            )
+        raise ValueError(f"No cursor with id '{cursor_id}': unknown or evicted cursor. Active cursors: {list(self._cursors.keys())}")
+
+    def _hold_cursor(self, cursor_id: str, state: AnyCursorState) -> None:
+        """
+        Holds a new cursor as the most recently used one, evicting the least recently used cursor on the insert that
+        crosses :attr:`MAX_CURSORS`.
+
+        :param cursor_id: the cursor's ID, which no held cursor has
+        :param state: the cursor
+        """
+        self._cursors[cursor_id] = state
+        if len(self._cursors) > CursorManager.MAX_CURSORS:
+            del self._cursors[next(iter(self._cursors))]
+
+    def _is_generated_id(self, cursor_id: str) -> bool:
+        """
+        :param cursor_id: a cursor ID
+        :return: whether the ID is one this manager has generated: ``c`` followed by a number without a leading zero
+            that is below the next number the manager generates
+        """
+        match = self._GENERATED_ID.fullmatch(cursor_id)
+        if match is None:
+            return False
+        # the numbers compared as digit strings, so that an overlong number is never converted
+        number, next_number = match.group(1), str(self._next_cursor_id)
+        return len(number) < len(next_number) or (len(number) == len(next_number) and number < next_number)
 
     def get_lsp_cursor(self, cursor_id: str) -> CursorState:
         """Return the cursor strictly as an LSP :class:`CursorState`.
@@ -624,7 +795,7 @@ class CursorManager:
                     raise lsp_error
                 floor_id = cursor_id if cursor_id is not None else self._generate_cursor_id()
                 plain_state = PlaintextCursorState(cursor_id=floor_id, relative_path=relative_path)
-                self._cursors[floor_id] = plain_state
+                self._hold_cursor(floor_id, plain_state)
                 return floor_id, plain_state
             assigned_id = cursor_id if cursor_id is not None else self._generate_cursor_id()
             struct_state = StructuralCursorState(
@@ -633,7 +804,7 @@ class CursorManager:
                 name_path=structural.name_path,
                 kind=structural.kind,
             )
-            self._cursors[assigned_id] = struct_state
+            self._hold_cursor(assigned_id, struct_state)
             return assigned_id, struct_state
 
         location = symbol.location
@@ -646,7 +817,7 @@ class CursorManager:
             current_location=location,
             active_edge_types=edge_types if edge_types is not None else DEFAULT_EDGE_TYPES,
         )
-        self._cursors[assigned_id] = state
+        self._hold_cursor(assigned_id, state)
         return assigned_id, state
 
     def move_cursor(
@@ -717,8 +888,7 @@ class CursorManager:
 
     def close_cursor(self, cursor_id: str) -> None:
         """Close and remove a cursor."""
-        if cursor_id in self._cursors:
-            del self._cursors[cursor_id]
+        self._cursors.pop(cursor_id, None)
 
     def resolve_neighbors(self, cursor_id: str, depth: int = 1) -> list[NeighborSymbol]:
         """
@@ -1854,213 +2024,167 @@ class CursorManager:
         context_lines_after: int = 0,
         skipped_links: list[str] | None = None,
     ) -> tuple[list[tuple[LanguageServerSymbol, list[MatchedConsecutiveLines]]], list[tuple[str, list[MatchedConsecutiveLines]]]]:
-        """Find regex matches grouped by their enclosing LSP symbol.
+        """Find regex matches grouped by enclosing symbol, each search parameter as :class:`_PatternSearch` describes
+        it, ``restrict_to_code_files`` and ``skipped_links`` as :meth:`_find_pattern` does.
 
-        Each match is associated with the smallest LSP symbol that contains
-        its hit line. Matches that fall outside any addressable LSP symbol
-        -- a hit in a non-LSP file (yaml/LICENSE/...) or in a genuine
-        non-symbol region (comment/import/blank line) of an LSP file -- are
-        NOT dropped: they are surfaced as file-level blocks carrying their
-        matched line + number + context (spec-v2 §5.1/§5.3), so the cursor
-        surface serves the read itself instead of deferring to another tool.
-
-        :param substring_pattern: regular expression compiled with
-            ``re.DOTALL``; mirrors :class:`~serena.tools.file_tools.SearchForPatternTool`
-            semantics.
-        :param relative_path: search root relative to the project. ``None``
-            (the default) searches every non-ignored file.
-        :param paths_include_glob: glob pattern restricting the file set,
-            matched against each file's path relative to ``relative_path``
-            when that is a directory, and relative to the project root
-            otherwise. Empty disables include filtering.
-        :param paths_exclude_glob: glob pattern excluding files, matched like
-            ``paths_include_glob``; takes precedence over it. Empty disables
-            exclude.
-        :param restrict_to_code_files: when ``True`` (the default), the
-            search is confined to files an analyser can address
-            symbolically -- the only files where enclosing-symbol grouping
-            is meaningful.
-        :param context_lines_before: extra lines rendered alongside each
-            hit's matched line in the returned display strings.
-        :param context_lines_after: extra lines rendered alongside each
-            hit's matched line in the returned display strings.
-        :param skipped_links: a list to which the project-relative path of
-            every symbolic link to a directory the search did not enter is
-            appended.
-        :return: a 2-tuple ``(groups, unsymboled)``. ``groups`` is a list
-            of ``(enclosing_symbol, hit_blocks)`` tuples in discovery order --
-            one tuple per unique enclosing symbol (each anchors a cursor).
-            ``unsymboled`` is a list of ``(relative_path, hit_blocks)`` tuples
-            in discovery order -- one per file with matches outside any
-            addressable LSP symbol; their matched lines are surfaced verbatim
-            rather than reduced to a count. Within a tuple, matches whose
-            context windows share a line form one hit block.
-        :raises FileNotFoundError: when ``relative_path`` does not exist
-            on disk.
-        :raises ValueError: when ``restrict_to_code_files`` is set and
-            ``relative_path`` names a file that is not a code file.
+        Returns ``(groups, unsymboled)`` as :meth:`_group_by_enclosing_symbol` does. Raises FileNotFoundError for a
+        missing scope, and ValueError for a non-code-file scope, a malformed glob, or matches outside code files only.
         """
-        # locate and validate the search scope
-        rel = relative_path or ""
-        abs_path = os.path.join(self._project.project_root, rel)
+        search = _PatternSearch(
+            substring_pattern, relative_path, paths_include_glob, paths_exclude_glob, context_lines_before, context_lines_after
+        )
+        return self._find_pattern(search, restrict_to_code_files, skipped_links)
+
+    def _find_pattern(
+        self, search: _PatternSearch, restrict_to_code_files: bool, skipped_links: list[str] | None
+    ) -> tuple[list[tuple[LanguageServerSymbol, list[MatchedConsecutiveLines]]], list[tuple[str, list[MatchedConsecutiveLines]]]]:
+        """
+        :param search: the search.
+        :param restrict_to_code_files: whether only code files are searched.
+        :param skipped_links: a list receiving the project-relative path of every symbolic link to a directory the search
+            did not enter.
+        :return: the matches grouped as :meth:`_group_by_enclosing_symbol` groups them.
+        """
+        abs_path = self._validated_search_scope(search, restrict_to_code_files)
+        if restrict_to_code_files:
+            matches = self._search_code_files(search, abs_path, skipped_links)
+        else:
+            matches = self._search_all_files(search, abs_path, skipped_links)
+        if restrict_to_code_files and not matches and os.path.isdir(abs_path):
+            self._refuse_matches_outside_code_files(search)
+        return self._group_by_enclosing_symbol(matches)
+
+    def _validated_search_scope(self, search: _PatternSearch, restrict_to_code_files: bool) -> str:
+        """
+        :param search: the search.
+        :param restrict_to_code_files: whether only code files are searched.
+        :return: the absolute path of the search scope.
+        :raises FileNotFoundError: when the scope does not exist.
+        :raises ValueError: when code files only are searched and the scope is a file that is not one, or when a glob
+            is malformed (naming it as the caller sent it).
+        """
+        abs_path = os.path.join(self._project.project_root, search.scope)
         if not os.path.exists(abs_path):
-            raise FileNotFoundError(f"Relative path '{rel}' does not exist.")
+            raise FileNotFoundError(f"Relative path '{search.scope}' does not exist.")
         if (
             restrict_to_code_files
             and os.path.isfile(abs_path)
-            and not self._project.gather_project_files(relative_path=rel, code_files_only=True, skip_ignored_files=True)
+            and not self._project.gather_project_files(relative_path=search.scope, code_files_only=True, skip_ignored_files=True)
         ):
-            raise ValueError(f"'{rel}' is not a code file of this project; set restrict_to_code_files=False to search it.")
-
-        # a malformed glob is refused naming it as the caller sent it, before it is rewritten below
-        for sent_glob in (paths_include_glob.strip(), paths_exclude_glob.strip()):
+            raise ValueError(f"'{search.scope}' is not a code file of this project; set restrict_to_code_files=False to search it.")
+        for sent_glob in (search.include_glob.strip(), search.exclude_glob.strip()):
             if sent_glob:
                 expand_braces(sent_glob)
+        return abs_path
 
-        # globs are written relative to a directory scope; the search machinery matches project-relative paths
-        include_glob = self._scope_glob(rel, abs_path, paths_include_glob.strip())
-        exclude_glob = self._scope_glob(rel, abs_path, paths_exclude_glob.strip())
-
-        # delegate the regex pass to the project search machinery so the
-        # result set matches what SearchForPatternTool would surface
-        if restrict_to_code_files:
-            matches = self._project.search_project_files_for_pattern(
-                pattern=substring_pattern,
-                relative_path=rel,
-                context_lines_before=context_lines_before,
-                context_lines_after=context_lines_after,
-                paths_include_glob=include_glob,
-                paths_exclude_glob=exclude_glob,
-                skipped_links=skipped_links,
-            )
-        else:
-            from serena.util.file_system import scan_directory
-            from serena.util.text_utils import search_files
-
-            if os.path.isfile(abs_path):
-                rel_paths_to_search = [rel]
-            else:
-                _dirs, rel_paths_to_search = scan_directory(
-                    path=abs_path,
-                    recursive=True,
-                    is_ignored_dir=self._project.is_ignored_path,
-                    is_ignored_file=self._project.is_ignored_path,
-                    relative_to=self._project.project_root,
-                    skipped_links=skipped_links,
-                )
-            matches = search_files(
-                relative_file_paths=rel_paths_to_search,
-                pattern=substring_pattern,
-                context_lines_before=context_lines_before,
-                context_lines_after=context_lines_after,
-                file_reader=self._project.read_file,
-                root_path=self._project.project_root,
-                paths_include_glob=include_glob,
-                paths_exclude_glob=exclude_glob,
-            )
-
-        # a miss among the code files of a directory that its other files would answer names the restriction
-        if restrict_to_code_files and not matches and os.path.isdir(abs_path):
-            other_groups, other_unsymboled = self.find_pattern_with_enclosing_symbols(
-                substring_pattern=substring_pattern,
-                relative_path=relative_path,
-                paths_include_glob=paths_include_glob,
-                paths_exclude_glob=paths_exclude_glob,
-                restrict_to_code_files=False,
-            )
-            if other_groups or other_unsymboled:
-                raise ValueError(
-                    f"'{substring_pattern}' matches only files under '{rel}' that are not code files of this project; "
-                    "set restrict_to_code_files=False to search them."
-                )
-
-        # resolve enclosing LSP symbol per match; first occurrence per
-        # (rel_path, name_path) becomes the group's anchor symbol so the
-        # caller can register a cursor at it
-        retriever = self._retriever
-        groups: dict[tuple[str, str], LanguageServerSymbol] = {}
-        hits_per_group: dict[tuple[str, str], list[MatchedConsecutiveLines]] = {}
-        group_order: list[tuple[str, str]] = []
-        # non-symbol hits are SURFACED as file-level blocks rather than dropped
-        # (spec-v2 §5.1/§5.3): a hit in a non-LSP file (yaml/LICENSE/...) or in a
-        # genuine non-symbol region (comment/import/blank) of an LSP file keeps
-        # its matched line+number+context instead of being reduced to a count.
-        unsymboled: dict[str, list[MatchedConsecutiveLines]] = {}
-        unsymboled_order: list[str] = []
-
-        def _record_unsymboled(path: str, hit: MatchedConsecutiveLines) -> None:
-            if path not in unsymboled:
-                unsymboled[path] = []
-                unsymboled_order.append(path)
-            unsymboled[path].append(hit)
-
-        # the language server's open document of the file whose matches are being resolved, held across all of
-        # that file's matches: each resolution opens the file, and a file nothing else holds open would be sent to
-        # the server whole once per match
-        with ExitStack() as held_file:
-            held_path: str | None = None
-            for match in matches:
-                assert match.source_file_path is not None
-                rel_path = match.source_file_path
-                # MatchedConsecutiveLines.line_number is already 0-indexed --
-                # same convention as the LSP query, so no conversion is needed
-                matched_line = match.matched_lines[0]
-                line_0idx = matched_line.line_number
-                # query at the first non-whitespace column so the LSP's
-                # innermost-container lookup lands on actual code -- column 0
-                # of an indented line falls in the leading-whitespace gutter
-                # and some LSP implementations return None for it
-                line_content = matched_line.line_content or ""
-                stripped = line_content.lstrip()
-                col_0idx = len(line_content) - len(stripped) if stripped else 0
-                # rung check via the ONE ladder resolver: only the LSP rung can
-                # anchor a hit to an enclosing symbol. A structural/plaintext file
-                # still surfaces its matched line as a file-level hit (spec §5.1/§5.3).
-                if self.resolve_read_rung(rel_path, retriever=retriever) is not ReadRung.LSP:
-                    _record_unsymboled(rel_path, match)
-                    continue
-                try:
-                    ls = retriever.get_language_server(rel_path)
-                    if held_path != rel_path:
-                        held_file.close()
-                        held_file.enter_context(ls.open_file(rel_path))
-                        held_path = rel_path
-                    sym_dict = ls.request_containing_symbol(rel_path, line_0idx, col_0idx, strict=False)
-                except Exception as e:
-                    # rendering is best-effort: when the LSP cannot answer the
-                    # containment query for one file, skip the hit rather than
-                    # fail the whole search
-                    DescriptorExhaustion.report(e, f"resolving the containing symbol of {rel_path}:{line_0idx}")
-                    log.debug(f"Could not resolve containing symbol for {rel_path}:{line_0idx}: {e}")
-                    sym_dict = None
-                if sym_dict is None:
-                    # request_containing_symbol(strict=False) returns None for a hit on a
-                    # top-level symbol's OWN declaration line: it is not inside any deeper
-                    # container. Recover that symbol from the file overview so the hit
-                    # attaches to it instead of being counted as unsymboled.
-                    # bug://serena/cursor-grep-skips-package-level-symbol-declarations
-                    sym = self._top_level_symbol_covering_line(rel_path, line_0idx)
-                    if sym is None:
-                        # genuine non-symbol region inside an LSP file (comment,
-                        # import, blank line): surface the matched line, don't drop it
-                        _record_unsymboled(rel_path, match)
-                        continue
-                else:
-                    sym = LanguageServerSymbol(sym_dict)
-                name_path = sym.get_name_path()
-                key = (rel_path, name_path)
-                if key not in groups:
-                    groups[key] = sym
-                    hits_per_group[key] = []
-                    group_order.append(key)
-                hits_per_group[key].append(match)
-
-        # build the ordered results preserving discovery order for both the
-        # symbol-anchored groups and the file-level non-symbol blocks
-        return (
-            [(groups[k], MatchedConsecutiveLines.merge_overlapping(hits_per_group[k])) for k in group_order],
-            [(p, MatchedConsecutiveLines.merge_overlapping(unsymboled[p])) for p in unsymboled_order],
+    def _scoped_globs(self, search: _PatternSearch, abs_path: str) -> tuple[str | None, str | None]:
+        """
+        :param search: the search.
+        :param abs_path: the absolute path of the search scope.
+        :return: the include and exclude globs rewritten to match project-relative paths, ``None`` for an empty one.
+        """
+        return self._scope_glob(search.scope, abs_path, search.include_glob.strip()), self._scope_glob(
+            search.scope, abs_path, search.exclude_glob.strip()
         )
+
+    def _search_code_files(self, search: _PatternSearch, abs_path: str, skipped_links: list[str] | None) -> list[MatchedConsecutiveLines]:
+        """
+        :param search: the search.
+        :param abs_path: the absolute path of the search scope.
+        :param skipped_links: a list receiving the path of every symbolic link to a directory the search does not enter.
+        :return: the matches in the scope's code files, as the project search machinery (and so SearchForPatternTool)
+            finds them.
+        """
+        include_glob, exclude_glob = self._scoped_globs(search, abs_path)
+        return self._project.search_project_files_for_pattern(
+            pattern=search.pattern,
+            relative_path=search.scope,
+            context_lines_before=search.context_lines_before,
+            context_lines_after=search.context_lines_after,
+            paths_include_glob=include_glob,
+            paths_exclude_glob=exclude_glob,
+            skipped_links=skipped_links,
+        )
+
+    def _search_all_files(self, search: _PatternSearch, abs_path: str, skipped_links: list[str] | None) -> list[MatchedConsecutiveLines]:
+        """
+        :param search: the search.
+        :param abs_path: the absolute path of the search scope.
+        :param skipped_links: a list receiving the path of every symbolic link to a directory the search does not enter.
+        :return: the matches in every non-ignored file of the scope.
+        """
+        from serena.util.text_utils import search_files
+
+        include_glob, exclude_glob = self._scoped_globs(search, abs_path)
+        return search_files(
+            relative_file_paths=self._files_in_scope(search, abs_path, skipped_links),
+            pattern=search.pattern,
+            context_lines_before=search.context_lines_before,
+            context_lines_after=search.context_lines_after,
+            file_reader=self._project.read_file,
+            root_path=self._project.project_root,
+            paths_include_glob=include_glob,
+            paths_exclude_glob=exclude_glob,
+        )
+
+    def _files_in_scope(self, search: _PatternSearch, abs_path: str, skipped_links: list[str] | None) -> list[str]:
+        """
+        :param search: the search.
+        :param abs_path: the absolute path of the search scope.
+        :param skipped_links: a list receiving the path of every symbolic link to a directory the walk does not enter.
+        :return: the project-relative paths of the scope's non-ignored files: the scope itself when it is a file.
+        """
+        from serena.util.file_system import scan_directory
+
+        if os.path.isfile(abs_path):
+            return [search.scope]
+        _dirs, files = scan_directory(
+            path=abs_path,
+            recursive=True,
+            is_ignored_dir=self._project.is_ignored_path,
+            is_ignored_file=self._project.is_ignored_path,
+            relative_to=self._project.project_root,
+            skipped_links=skipped_links,
+        )
+        return files
+
+    def _refuse_matches_outside_code_files(self, search: _PatternSearch) -> None:
+        """
+        :param search: a search whose pattern matches no code file of its scope.
+        :raises ValueError: when the pattern matches files of the scope that are not code files, naming the restriction.
+        """
+        other_groups, other_unsymboled = self.find_pattern_with_enclosing_symbols(
+            substring_pattern=search.pattern,
+            relative_path=search.relative_path,
+            paths_include_glob=search.include_glob,
+            paths_exclude_glob=search.exclude_glob,
+            restrict_to_code_files=False,
+        )
+        if other_groups or other_unsymboled:
+            raise ValueError(
+                f"'{search.pattern}' matches only files under '{search.scope}' that are not code files of this project; "
+                "set restrict_to_code_files=False to search them."
+            )
+
+    def _group_by_enclosing_symbol(
+        self, matches: list[MatchedConsecutiveLines]
+    ) -> tuple[list[tuple[LanguageServerSymbol, list[MatchedConsecutiveLines]]], list[tuple[str, list[MatchedConsecutiveLines]]]]:
+        """
+        :param matches: the matches of a search.
+        :return: ``(groups, unsymboled)``: one ``(enclosing_symbol, hit_blocks)`` per enclosing symbol, which anchors a
+            cursor, and one ``(relative_path, hit_blocks)`` per file with matches no symbol encloses, their lines
+            surfaced verbatim; both in discovery order. Each file's symbol tree is requested once.
+        """
+        groups = _EnclosingSymbolGroups()
+        trees: dict[str, _FileSymbolTree | None] = {}
+        for match in matches:
+            assert match.source_file_path is not None
+            rel_path = match.source_file_path
+            if rel_path not in trees:
+                trees[rel_path] = self._file_symbol_tree(rel_path)
+            tree = trees[rel_path]
+            groups.add(rel_path, tree.enclosing_symbol(match.matched_lines[0]) if tree is not None else None, match)
+        return groups.result()
 
     @staticmethod
     def _scope_glob(relative_path: str, abs_path: str, glob: str) -> str | None:
@@ -2079,43 +2203,26 @@ class CursorManager:
         literal_scope = re.sub(r"[][{}*?]", lambda m: f"[{m.group()}]", scope)
         return f"{literal_scope}/{glob.lstrip('/')}"
 
-    def _top_level_symbol_covering_line(self, relative_path: str, line_0idx: int) -> LanguageServerSymbol | None:
-        """Recover the top-level symbol whose extent covers a 0-based line.
+    def _file_symbol_tree(self, relative_path: str) -> "_FileSymbolTree | None":
+        """Request a file's symbol tree from its language server.
 
-        ``request_containing_symbol(strict=False)`` returns ``None`` for a regex hit
-        landing on a package-level (top-level) symbol's own declaration line -- the
-        line is the symbol's own extent, not the interior of any deeper container, so
-        the LSP reports no *containing* symbol. This fallback consults the file
-        overview and returns the narrowest top-level symbol whose body extent contains
-        the line, letting :meth:`find_pattern_with_enclosing_symbols` anchor a cursor
-        on a top-level var/const/type declaration instead of dropping the hit.
-
-        :param relative_path: the file the hit is in (relative to the project root).
-        :param line_0idx: the 0-based line of the hit.
-        :return: the covering top-level symbol, or ``None`` when none covers the line
-            (a genuine non-symbol region such as a comment or import).
+        :param relative_path: the file, relative to the project root.
+        :return: the file's symbol tree, or ``None`` when the file is not read on the LSP rung or its language
+            server cannot report its symbols. Only the LSP rung can anchor a hit to an enclosing symbol.
         """
-        try:
-            overview = self._retriever.get_symbol_overview(relative_path)
-        except Exception as e:
-            # best-effort, mirroring the containment-query handling in the caller
-            DescriptorExhaustion.report(e, f"the symbol overview of {relative_path}")
-            log.debug(f"Could not load symbol overview for {relative_path}: {e}")
+        retriever = self._retriever
+        if self.resolve_read_rung(relative_path, retriever=retriever) is not ReadRung.LSP:
             return None
-        best: LanguageServerSymbol | None = None
-        best_span: int | None = None
-        for symbols in overview.values():
-            for sym in symbols:
-                start = sym.get_body_start_position()
-                end = sym.get_body_end_position()
-                if start is None or end is None:
-                    continue
-                if start.line <= line_0idx <= end.line:
-                    span = end.line - start.line
-                    if best is None or (best_span is not None and span < best_span):
-                        best = sym
-                        best_span = span
-        return best
+        try:
+            ls = retriever.get_language_server(relative_path)
+            with ls.open_file(relative_path) as file_buffer:
+                return _FileSymbolTree(ls.request_document_symbols(relative_path, file_buffer=file_buffer))
+        except Exception as e:
+            # best-effort: a file whose symbols cannot be reported surfaces its hits as file-level hits rather than
+            # failing the whole search
+            DescriptorExhaustion.report(e, f"the document symbols of {relative_path}")
+            log.debug(f"Could not request the document symbols of {relative_path}: {e}")
+            return None
 
     def register_cursor_at_symbol(
         self,
@@ -2146,7 +2253,7 @@ class CursorManager:
             current_location=location,
             active_edge_types=edge_types if edge_types is not None else DEFAULT_EDGE_TYPES,
         )
-        self._cursors[cursor_id] = state
+        self._hold_cursor(cursor_id, state)
         return cursor_id, state
 
     def resolve_structural_name_path(
@@ -2226,9 +2333,10 @@ class CursorManager:
             self._structural_nodes_cache.pop(relative_path, None)
             return None
 
-        # hit the cache when the file has not changed since the last walk
-        cached = self._structural_nodes_cache.get(relative_path)
+        # hit the cache when the file has not changed since the last walk, making it the most recently used
+        cached = self._structural_nodes_cache.pop(relative_path, None)
         if cached is not None and cached.mtime_ns == mtime_ns:
+            self._structural_nodes_cache[relative_path] = cached
             return cached
 
         # miss or stale: re-read, re-parse, and re-index by canonical name path
@@ -2244,6 +2352,9 @@ class CursorManager:
 
         entry = _StructuralNodeCacheEntry(mtime_ns=mtime_ns, nodes_by_path=nodes_by_path)
         self._structural_nodes_cache[relative_path] = entry
+        # the walk of the file used least recently, beyond the cap; an evicted file is read again when next used
+        if len(self._structural_nodes_cache) > CursorManager.MAX_STRUCTURAL_FILES:
+            del self._structural_nodes_cache[next(iter(self._structural_nodes_cache))]
         return entry
 
     def _validate_container_edit_positioning(

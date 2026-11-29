@@ -6,13 +6,14 @@ import logging
 import os
 import platform
 import threading
-from collections.abc import Hashable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
 from overrides import override
 
 from serena.util.dotnet import DotNETUtil
+from serena.util.file_system import walk_following_links
 from solidlsp.dependency_provider import DownloadedDependency, DownloadedDependencyHashDatabase
 from solidlsp.ls import LanguageServerDependencyProvider, LSPFileBuffer, RawDocumentSymbol, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
@@ -104,22 +105,32 @@ _RUNTIME_DEPENDENCIES = [
 def breadth_first_file_scan(root_dir: str) -> Iterable[str]:
     """
     Perform a breadth-first scan of files in the given directory.
-    Yields file paths in breadth-first order.
+    Yields file paths in breadth-first order. Links to directories are followed, each real directory entered at most
+    once (see :func:`walk_following_links`).
     """
-    queue = [root_dir]
-    while queue:
-        current_dir = queue.pop(0)
-        try:
-            for item in os.listdir(current_dir):
-                if item.startswith("."):
+
+    def scan(start: str, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]]) -> Iterator[str]:
+        # the files below start, breadth first
+        queue = [start]
+        while queue:
+            current_dir = queue.pop(0)
+            try:
+                with os.scandir(current_dir) as scanner:
+                    # in name order, so that which link names a directory does not depend on the file system's listing order
+                    entries = sorted(scanner, key=lambda entry: entry.name)
+            except (PermissionError, OSError):
+                continue
+            subdirectories = []
+            for entry in entries:
+                if entry.name.startswith("."):
                     continue
-                item_path = os.path.join(current_dir, item)
-                if os.path.isdir(item_path):
-                    queue.append(item_path)
-                elif os.path.isfile(item_path):
-                    yield item_path
-        except (PermissionError, OSError):
-            pass
+                if entry.is_dir():
+                    subdirectories.append(entry)
+                elif entry.is_file():
+                    yield entry.path
+            queue.extend(subdirectory.path for subdirectory in admit(subdirectories, None))
+
+    yield from walk_following_links([root_dir], lambda admit: scan(root_dir, admit), lambda link, _, admit: scan(link.path, admit))
 
 
 def find_solution_or_project_file(root_dir: str) -> str | None:
@@ -193,10 +204,6 @@ class VBNetLanguageServer(SolidLanguageServer):
                 contents["value"] = prefix + contents["value"]
 
         return hover
-
-    def _document_symbols_cache_fingerprint(self) -> Hashable | None:
-        normalize_symbol_name_version = 1
-        return normalize_symbol_name_version
 
     def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str) -> str:
         original_name = symbol.get("name") or ""

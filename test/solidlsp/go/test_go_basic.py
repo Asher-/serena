@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -259,101 +260,37 @@ class TestGoBuildTags:
 
     def test_disk_cache_is_invalidated_on_build_context_switch(self, tmp_path: Path) -> None:
         """Go build context switches must not reuse persisted SolidLSP document-symbol caches."""
-        import pickle
-
-        from test.conftest import start_ls_context
+        from solidlsp.language_servers.gopls import Gopls
+        from test.solidlsp.util.scripted_process import function_symbol, scripted_process
 
         repo_path = self._copy_go_fixture(tmp_path)
+        ls_settings_foo = {LanguageServerId.GO: {"gopls_settings": {"buildFlags": ["-tags=foo"]}}}
 
-        ls_settings_foo = {
-            LanguageServerId.GO: {
-                "gopls_settings": {
-                    "buildFlags": ["-tags=foo"],
-                },
-            },
-        }
+        with scripted_process(Gopls, lambda _path: [function_symbol("main")]) as requested:
+            # Run 1 (default context): the symbols are asked of the language server and persisted at the stop.
+            assert self._requests_of_a_new_server(requested, repo_path, tmp_path) == 1
 
-        main_go = os.path.join("main.go")
+            # Run 2 (default context again): the persisted symbols are served without asking the language server.
+            assert self._requests_of_a_new_server(requested, repo_path, tmp_path) == 0
 
-        def _assert_caches_loaded_and_clean(ls: SolidLanguageServer) -> None:
-            # White-box assertions: SolidLanguageServer currently has no public API to verify that
-            # caches were loaded from disk vs created lazily on first request.
-            assert ls._raw_document_symbols_cache, "Expected raw document-symbol cache to load from disk"
-            assert ls._document_symbols_cache, "Expected document-symbol cache to load from disk"
-            assert not ls._raw_document_symbols_cache_is_modified
-            assert not ls._document_symbols_cache_is_modified
+            # Run 3 (foo context): the persisted symbols of the default context are not served.
+            assert self._requests_of_a_new_server(requested, repo_path, tmp_path, ls_settings_foo) == 1
 
-        def _assert_caches_empty(ls: SolidLanguageServer) -> None:
-            assert ls._raw_document_symbols_cache == {}
-            assert ls._document_symbols_cache == {}
+    @staticmethod
+    def _requests_of_a_new_server(
+        requested: mock.Mock, repo_path: Path, solidlsp_dir: Path, ls_specific_settings: dict | None = None
+    ) -> int:
+        """
+        :return: how many times a new server asks the language server for main.go's symbols to serve them
+        """
+        from test.conftest import start_ls_context
 
-        def _assert_caches_modified(ls: SolidLanguageServer) -> None:
-            assert ls._raw_document_symbols_cache_is_modified
-            assert ls._document_symbols_cache_is_modified
-
-        # Run 1 (default context): populate caches and persist them to disk.
-        with start_ls_context(LanguageServerId.GO, repo_path=str(repo_path), solidlsp_dir=tmp_path) as ls_default:
-            _ = ls_default.request_document_symbols(main_go)
-
-            default_raw_cache_version = ls_default._raw_document_symbols_cache_version()
-            default_doc_cache_version = ls_default._document_symbols_cache_version()
-
-            ls_default.save_cache()
-            cache_dir = ls_default.cache_dir
-
-            cache_files = [p for p in cache_dir.rglob("*") if p.is_file()]
-            assert cache_files, f"Expected SolidLSP to create cache artifacts under {cache_dir}"
-
-            versioned_cache_files: list[tuple[Path, object]] = []
-            for p in cache_files:
-                try:
-                    with p.open("rb") as f:
-                        data = pickle.load(f)
-                except Exception:
-                    continue
-                if isinstance(data, dict) and "__cache_version" in data:
-                    versioned_cache_files.append((p, data["__cache_version"]))
-
-            assert versioned_cache_files, f"Expected at least one SolidLSP cache file with a __cache_version under {cache_dir}"
-            saved_versions = {v for _, v in versioned_cache_files}
-            assert default_raw_cache_version in saved_versions or default_doc_cache_version in saved_versions, (
-                "Expected at least one persisted cache to match the default-context cache version"
-            )
-
-        # Run 2 (default context again): prove that persisted caches are actually loaded and used.
-        with start_ls_context(LanguageServerId.GO, repo_path=str(repo_path), solidlsp_dir=tmp_path) as ls_default_again:
-            assert ls_default_again.cache_dir == cache_dir
-
-            _assert_caches_loaded_and_clean(ls_default_again)
-
-            _ = ls_default_again.request_document_symbols(main_go)
-
-            # A cache hit should not mark caches as modified.
-            assert not ls_default_again._raw_document_symbols_cache_is_modified
-            assert not ls_default_again._document_symbols_cache_is_modified
-
-        # Run 3 (foo context): the same on-disk cache directory exists, but MUST be treated as stale.
+        before = requested.call_count
         with start_ls_context(
-            LanguageServerId.GO,
-            repo_path=str(repo_path),
-            ls_specific_settings=ls_settings_foo,
-            solidlsp_dir=tmp_path,
-        ) as ls_foo:
-            assert ls_foo.cache_dir == cache_dir
-
-            foo_raw_cache_version = ls_foo._raw_document_symbols_cache_version()
-            foo_doc_cache_version = ls_foo._document_symbols_cache_version()
-
-            assert foo_raw_cache_version != default_raw_cache_version
-            assert foo_doc_cache_version != default_doc_cache_version
-
-            # Different build context => persisted caches must not be loaded.
-            _assert_caches_empty(ls_foo)
-
-            _ = ls_foo.request_document_symbols(main_go)
-
-            # A cache miss should repopulate and mark caches modified.
-            _assert_caches_modified(ls_foo)
+            LanguageServerId.GO, repo_path=str(repo_path), ls_specific_settings=ls_specific_settings, solidlsp_dir=solidlsp_dir
+        ) as ls:
+            ls.request_document_symbols("main.go")
+        return requested.call_count - before
 
     @pytest.mark.parametrize("language_server", [LanguageServerId.GO], indirect=True)
     def test_bare_symbol_names(self, language_server) -> None:

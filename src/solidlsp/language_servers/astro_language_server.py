@@ -424,6 +424,8 @@ class AstroLanguageServer(SolidLanguageServer):
     def _stop_typescript_server(self) -> None:
         if self._ts_server is not None:
             self._cleanup_indexed_astro_files()
+            # the companion holds its symbol caches in memory; they are saved before it is stopped and dropped
+            self._ts_server.save_cache()
             try:
                 log.info("Stopping companion AstroTypeScriptServer")
                 self._ts_server.stop()

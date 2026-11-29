@@ -443,6 +443,8 @@ class SvelteLanguageServer(SolidLanguageServer):
         """Shut down the companion TypeScript server if running."""
         if self._ts_server is not None:
             self._cleanup_indexed_svelte_files()
+            # the companion holds its symbol caches in memory; they are saved before it is stopped and dropped
+            self._ts_server.save_cache()
             try:
                 log.info("Stopping companion SvelteTypeScriptServer")
                 self._ts_server.stop()

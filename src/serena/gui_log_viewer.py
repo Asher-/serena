@@ -7,9 +7,10 @@ import threading
 import tkinter as tk
 import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 from serena import constants
 from serena.util.logging import MemoryLogHandler
@@ -25,12 +26,73 @@ class LogLevel(Enum):
     DEFAULT = auto()
 
 
+@dataclass(frozen=True)
+class _LogMessage:
+    """
+    A message to log as the Tk thread gives it, before any record is built.
+    """
+
+    level: int
+    msg: str
+    args: tuple[object, ...]
+
+
+class _OffTkThreadLog:
+    """
+    Logs on behalf of a viewer's Tk thread from a listener thread of its own, since building and handling a record may
+    format the message and write a file: the Tk thread only queues each raw message, and the listener, running from
+    :meth:`start` to :meth:`stop`, builds its record and hands it to this module's logger.
+    """
+
+    def __init__(self) -> None:
+        self._messages: queue.Queue[_LogMessage | None] = queue.Queue()
+
+    def start(self) -> None:
+        """
+        Starts a fresh listener thread with a queue of its own; called on the Tk thread, as it starts.
+        """
+        self._messages = queue.Queue()
+        threading.Thread(target=self._hand_over, args=(self._messages,), name="GuiLogViewer-log", daemon=True).start()
+
+    def log(self, level: int, msg: str, *args: object) -> None:
+        """
+        Logs the message at the level, as this module's logger would, but from the listener's thread; called on the
+        Tk thread only, between :meth:`start` and :meth:`stop`.
+        """
+        self._messages.put_nowait(_LogMessage(level, msg, args))
+
+    def stop(self) -> None:
+        """
+        Ends the listener thread once it has handed the messages queued so far to the logger, without waiting for it;
+        called once per :meth:`start`, on the Tk thread.
+        """
+        self._messages.put_nowait(None)
+
+    @staticmethod
+    def _hand_over(messages: "queue.Queue[_LogMessage | None]") -> None:
+        """
+        :param messages: the queue whose messages to log at the levels the logger is enabled for, until its end is queued
+        """
+        while (message := messages.get()) is not None:
+            if log.isEnabledFor(message.level):
+                log.handle(log.makeRecord(log.name, message.level, __file__, 0, message.msg, message.args, None))
+
+
 class GuiLogViewer:
     """
     A class that creates a Tkinter GUI for displaying log messages in a separate thread.
     The log viewer supports coloring based on log levels (DEBUG, INFO, WARNING, ERROR).
     It can also highlight tool names in boldface when they appear in log messages.
     """
+
+    # colors for the different log levels
+    log_colors: ClassVar[dict[LogLevel, str]] = {
+        LogLevel.DEBUG: "#808080",  # Gray
+        LogLevel.INFO: "#000000",  # Black
+        LogLevel.WARNING: "#FF8C00",  # Dark Orange
+        LogLevel.ERROR: "#FF0000",  # Red
+        LogLevel.DEFAULT: "#000000",  # Black
+    }
 
     def __init__(
         self,
@@ -55,20 +117,13 @@ class GuiLogViewer:
         self.width = width
         self.height = height
         self.message_queue = queue.Queue()
+        self._dashboard_url_queue: queue.Queue[str] = queue.Queue()
         self.running = False
         self.log_thread = None
         self.menubar: tk.Menu | None = None
         self.tool_names = []  # List to store tool names for highlighting
         self.shutdown_handler = shutdown_handler
-
-        # Define colors for different log levels
-        self.log_colors = {
-            LogLevel.DEBUG: "#808080",  # Gray
-            LogLevel.INFO: "#000000",  # Black
-            LogLevel.WARNING: "#FF8C00",  # Dark Orange
-            LogLevel.ERROR: "#FF0000",  # Red
-            LogLevel.DEFAULT: "#000000",  # Black
-        }
+        self._off_tk_log = _OffTkThreadLog()
 
         if memory_log_handler is not None:
             for msg in memory_log_handler.get_log_messages().messages:
@@ -102,11 +157,20 @@ class GuiLogViewer:
         """
         self.tool_names = tool_names
 
+    def post_dashboard_url(self, url: str) -> None:
+        """
+        Hands the dashboard URL to the viewer from any thread; the viewer's own thread applies it through
+        :meth:`set_dashboard_url` on its next queue-processing tick.
+
+        :param url: the URL of the dashboard
+        """
+        self._dashboard_url_queue.put(url)
+
     def set_dashboard_url(self, url: str) -> None:
         def copy_url():
             self.root.clipboard_clear()
             self.root.clipboard_append(url)
-            log.info(f"Copied dashboard URL to clipboard: {url}")
+            self._off_tk_log.log(logging.INFO, "Copied dashboard URL to clipboard: %s", url)
 
         if self.menubar is not None:
             dashboard_menu = tk.Menu(self.menubar, tearoff=0)
@@ -145,6 +209,24 @@ class GuiLogViewer:
             return LogLevel.ERROR
         else:
             return LogLevel.DEFAULT
+
+    def _process_tick(self) -> None:
+        """
+        One tick of the viewer's queue processing on its own thread: applies the dashboard URLs posted since the last
+        tick, firing ``<<DashboardMenuShown>>`` on the root for each Dashboard menu it builds and logging any URL that Tk
+        refuses from a thread of its own, since a log handler may write a file, then processes the queued log messages,
+        which schedules the next tick.
+        """
+        while not self._dashboard_url_queue.empty():
+            url = self._dashboard_url_queue.get_nowait()
+            try:
+                self.set_dashboard_url(url)
+                if self.menubar is not None:
+                    self.root.event_generate("<<DashboardMenuShown>>")
+            except tk.TclError as e:
+                # the error's text, so that no traceback carries this thread's frames and their Tk objects to the listener
+                self._off_tk_log.log(logging.ERROR, "Could not apply the dashboard URL %s: %s", url, str(e))
+        self._process_queue()
 
     def _process_queue(self):
         """Process messages from the queue and update the text widget."""
@@ -218,17 +300,18 @@ class GuiLogViewer:
 
             # Schedule to check the queue again
             if self.running:
-                self.root.after(100, self._process_queue)
+                self.root.after(100, self._process_tick)
 
         except Exception as e:
             print(f"Error processing message queue: {e}", file=sys.stderr)
             if self.running:
-                self.root.after(100, self._process_queue)
+                self.root.after(100, self._process_tick)
 
     def run_gui(self):
         """Run the GUI"""
         self.running = True
         try:
+            self._off_tk_log.start()
             # Set app id (avoid app being lumped together with other Python-based apps in Windows taskbar)
             if sys.platform == "win32":
                 import ctypes
@@ -251,7 +334,7 @@ class GuiLogViewer:
             try:
                 # construct path relative to path of this file
                 image_path = dashboard_path / "serena-logs.png"
-                self.logo_image = tk.PhotoImage(file=image_path)
+                self.logo_image = tk.PhotoImage(master=self.root, file=image_path)
 
                 # Create a label to display the logo
                 self.logo_label = tk.Label(self.root, image=self.logo_image)
@@ -292,7 +375,7 @@ class GuiLogViewer:
             self.text_widget.tag_configure("TOOL_NAME", background="#ffff00")
 
             # Set up the queue processing
-            self.root.after(100, self._process_queue)
+            self.root.after(100, self._process_tick)
 
             # Handle window close event depending on mode
             if self.mode == "dashboard":
@@ -309,22 +392,24 @@ class GuiLogViewer:
                 self.root.config(menu=self.menubar)
 
             # Configure icons
-            icon_16 = tk.PhotoImage(file=dashboard_path / "serena-icon-16.png")
-            icon_32 = tk.PhotoImage(file=dashboard_path / "serena-icon-32.png")
-            icon_48 = tk.PhotoImage(file=dashboard_path / "serena-icon-48.png")
+            icon_16 = tk.PhotoImage(master=self.root, file=dashboard_path / "serena-icon-16.png")
+            icon_32 = tk.PhotoImage(master=self.root, file=dashboard_path / "serena-icon-32.png")
+            icon_48 = tk.PhotoImage(master=self.root, file=dashboard_path / "serena-icon-48.png")
             self.root.iconphoto(False, icon_48, icon_32, icon_16)
 
-            # Start the Tkinter event loop
             self.root.mainloop()
-
         except Exception as e:
             print(f"Error in GUI thread: {e}", file=sys.stderr)
         finally:
+            self._off_tk_log.stop()
             self.running = False
 
     def _shutdown_server(self) -> None:
+        """
+        Starts the shutdown handler on a thread of its own, so the Tk thread returns to its event loop at once.
+        """
         if self.shutdown_handler is not None:
-            self.shutdown_handler()
+            threading.Thread(target=self.shutdown_handler, name="GuiLogViewer-shutdown", daemon=True).start()
 
 
 class GuiLogViewerHandler(logging.Handler):

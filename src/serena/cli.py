@@ -1011,7 +1011,6 @@ class ProjectCommands(AutoRegisteringGroup):
             serena_config=serena_config,
             project_name=name,
             languages=languages if languages else None,
-            interactive=True,
         )
         languages_str = (
             ", ".join([lang.get_key() for lang in generated_conf.language_servers]) if generated_conf.language_servers else "N/A"
@@ -1034,7 +1033,7 @@ class ProjectCommands(AutoRegisteringGroup):
         "language",
         type=str,
         multiple=True,
-        help="Language server(s); inferred if not specified. Can be passed multiple times.",
+        help="Language server(s). Without it, a linked git worktree takes the language servers of its registered main checkout, and any other project gets none. Can be passed multiple times.",
     )
     @click.option("--index", is_flag=True, help="Index the project after creation.")
     @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default="WARNING", help="Log level for indexing (only used if --index is set).")

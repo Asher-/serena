@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
 
 from overrides import override
 
+from serena.util.file_system import walk_following_links
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
@@ -32,28 +34,35 @@ DEFAULT_RAZOR_OMNISHARP_VERSION = "7.0.0-preview.23363.1"
 
 def breadth_first_file_scan(root: str) -> Iterable[str]:
     """
-    This function was obtained from https://stackoverflow.com/questions/49654234/is-there-a-breadth-first-search-option-available-in-os-walk-or-equivalent-py
-    It traverses the directory tree in breadth first order.
+    Traverses the directory tree in breadth first order. Links to directories are followed, each real directory
+    entered at most once (see :func:`walk_following_links`).
     """
-    dirs = [root]
-    # while we has dirs to scan
-    while dirs:
-        next_dirs = []
-        for parent in dirs:
-            # scan each dir
-            for f in os.listdir(parent):
-                # if there is a dir, then save for next ittr
-                # if it  is a file then yield it (we'll return later)
-                ff = os.path.join(parent, f)
-                if os.path.isdir(ff):
-                    next_dirs.append(ff)
-                else:
-                    yield ff
 
-        # once we've done all the current dirs then
-        # we set up the next itter as the child dirs
-        # from the current itter.
-        dirs = next_dirs
+    def scan(start: str, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]]) -> Iterator[str]:
+        # the files below start, breadth first
+        dirs = [start]
+        # while we has dirs to scan
+        while dirs:
+            next_dirs = []
+            for parent in dirs:
+                # scan each dir: files are yielded, the admitted subdirectories are scanned in the next iteration
+                with os.scandir(parent) as scanner:
+                    # in name order, so that which link names a directory does not depend on the file system's listing order
+                    entries = sorted(scanner, key=lambda entry: entry.name)
+                subdirectories = []
+                for entry in entries:
+                    if entry.is_dir():
+                        subdirectories.append(entry)
+                    else:
+                        yield entry.path
+                next_dirs.extend(subdirectory.path for subdirectory in admit(subdirectories, None))
+
+            # once we've done all the current dirs then
+            # we set up the next itter as the child dirs
+            # from the current itter.
+            dirs = next_dirs
+
+    yield from walk_following_links([root], lambda admit: scan(root, admit), lambda link, _, admit: scan(link.path, admit))
 
 
 def find_least_depth_sln_file(root_dir: str) -> str | None:

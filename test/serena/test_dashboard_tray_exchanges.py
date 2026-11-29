@@ -52,8 +52,10 @@ class _TrayManager:
 
 def test_an_update_meeting_the_shutdown_raises_nothing_and_reaches_no_unregistered_instance(monkeypatch: pytest.MonkeyPatch) -> None:
     tray = _TrayManager().install(monkeypatch)
-    manager = DashboardManager(port=1, host_listen_address="localhost", open_dashboard_on_launch=False, mode_str="tray_manager")
-    assert tray.registered.wait(_WAIT)
+    manager = DashboardManager(open_dashboard_on_launch=False, mode_str="tray_manager")
+    manager.serve_on(1, "localhost")
+    registration = manager.start()
+    assert registration is not None and tray.registered.wait(_WAIT)
     shutdown = threading.Thread(target=manager.shutdown, daemon=True)
     shutdown.start()
     assert tray.unregistering.wait(_WAIT)
@@ -70,7 +72,8 @@ def test_an_update_meeting_the_shutdown_raises_nothing_and_reaches_no_unregister
     tray.end_unregistration.set()
     shutdown.join(_WAIT)
     updater.join(_WAIT)
+    registration.join(_WAIT)
 
-    assert not shutdown.is_alive() and not updater.is_alive()
+    assert not shutdown.is_alive() and not updater.is_alive() and not registration.is_alive()
     assert failures == []
     assert tray.exchanges[-1] == "unregister"

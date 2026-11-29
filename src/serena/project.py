@@ -4,13 +4,12 @@ import functools
 import logging
 import os
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
-import pathspec
-from sensai.util.logging import LogTime
 from sensai.util.string import TextBuilder, ToStringMixin
 
 from serena.config.serena_config import (
@@ -25,8 +24,7 @@ from serena.language_backend import LanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
 from serena.util.file_proxy import FileCollection, FileProxy
-from serena.util.file_system import GitignoreParser, ScanResult, dir_entry_from_path, match_path, walk_dir_entries
-from serena.util.inspection import compute_language_server_support_composition
+from serena.util.file_system import IgnoreSpecs, ScanResult, dir_entry_from_path, match_path, walk_dir_entries
 from serena.util.text_utils import MatchedConsecutiveLines, search_files
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerIdLike
@@ -68,10 +66,68 @@ def merge_ls_specific_settings(global_settings: dict, project_settings: dict) ->
     return merged_settings
 
 
-class UnconfiguredLanguageServersError(Exception):
+class ReadinessWaitListener(ABC):
     """
-    Error raised for a project that is configured for no language server while its tree contains recognised source files.
+    A listener for the start of a wait on an in-flight construction of a project's language server manager.
     """
+
+    @abstractmethod
+    def on_readiness_wait(self, project: "Project") -> None:
+        """
+        Notifies the listener, on the waiting thread, that a caller is about to wait on an in-flight construction.
+
+        :param project: the project whose manager is waited for
+        """
+
+
+class ManagerReadiness:
+    """
+    The readiness of a project's language server manager: whether a construction is in flight, the signal that it has
+    ended, and the listeners notified when a caller is about to wait on a construction in flight.
+    """
+
+    def __init__(self) -> None:
+        self._ended = threading.Event()
+        self._in_flight = False
+        self._wait_listeners: list[ReadinessWaitListener] = []
+
+    def add_wait_listener(self, listener: ReadinessWaitListener) -> None:
+        """
+        :param listener: the listener to notify whenever a caller is about to wait on a construction in flight
+        """
+        self._wait_listeners.append(listener)
+
+    def begin(self) -> None:
+        """
+        Marks a construction as in flight. Runs as work on the project's language server manager.
+        """
+        self._in_flight = True
+
+    def end(self) -> None:
+        """
+        Marks the construction as ended, successful or not, and wakes every caller waiting on it.
+        """
+        self._in_flight = False
+        self._ended.set()
+
+    def reset(self) -> None:
+        """
+        Makes callers wait again until a construction ends, as before the first construction.
+        """
+        self._ended.clear()
+
+    def await_construction(self, project: "Project", timeout: float | None) -> None:
+        """
+        Waits for the construction to end, first notifying each wait listener if a construction is in flight and has not
+        ended.
+
+        :param project: the project whose manager is waited for
+        :param timeout: the longest time to wait, in seconds; None to wait without bound
+        """
+        if self._in_flight and not self._ended.is_set():
+            for listener in tuple(self._wait_listeners):
+                listener.on_readiness_wait(project)
+        self._ended.wait(timeout=timeout)
 
 
 class UnregisteredProjectInstanceError(RuntimeError):
@@ -127,12 +183,7 @@ class Project(ToStringMixin):
         self.is_newly_created = is_newly_created
         self._agent: Optional["SerenaAgent"] = None
         self._ensure_data_folder_gitignore()
-
-        # prepare ignore spec asynchronously, ensuring immediate project activation.
-        self.__ignored_patterns: list[str] | None = None
-        self.__ignore_spec: pathspec.PathSpec | None = None
-        self._ignore_spec_available = threading.Event()
-        threading.Thread(name=f"gather-ignorespec[{self.project_config.project_name}]", target=self._gather_ignorespec, daemon=True).start()
+        self._init_ignore_specs()
 
     def _init_language_server_manager_state(self, replaced_project: Optional["Project"]) -> None:
         """
@@ -141,9 +192,9 @@ class Project(ToStringMixin):
         """
         self.language_server_manager: LanguageServerManager | None = None
         self._language_server_manager_init_error: Exception | None = None
-        # set once a construction of the manager has been attempted, so that get_language_server_manager_or_raise waits on it
-        # rather than read a transient None; kept per project, so the sessions of one daemon share it
-        self._lsm_ready_event = threading.Event()
+        # ended once a construction of the manager has been attempted, so that get_language_server_manager_or_raise waits on
+        # it rather than read a transient None; kept per project, so the sessions of one daemon share it
+        self._lsm_readiness = ManagerReadiness()
         # the instance of the same root this instance replaces, dropped once its language servers have stopped; until
         # then this instance creates no language server manager, so that two instances of one root never both run
         # language servers over its tree (pg://serena/session/project/instance/uniqueness)
@@ -170,50 +221,17 @@ class Project(ToStringMixin):
                 f.write(f"/{SolidLanguageServer.CACHE_FOLDER_NAME}\n")
                 f.write(f"/{ProjectConfig.SERENA_LOCAL_PROJECT_FILE}\n")
 
-    def _gather_ignorespec(self) -> None:
-        with LogTime(f"Gathering ignore spec for project {self.project_config.project_name}", logger=log):
-            # gather ignored paths from the global configuration, project configuration, and gitignore files
-            try:
-                # extend the ignored paths from the global config with ".git" to ensure that .git folders (anywhere in the project)
-                # are always ignored
-                global_ignored_paths = [".git"] + self.serena_config.ignored_paths
-
-                # Only configured paths need separator normalization; gitignore patterns already use POSIX syntax and escapes.
-                configured_patterns = [
-                    pattern.replace(os.path.sep, "/") for pattern in [*global_ignored_paths, *self.project_config.ignored_paths]
-                ]
-
-                ignored_patterns = list(configured_patterns)
-                if len(global_ignored_paths) > 0:
-                    log.info(f"Using {len(global_ignored_paths)} ignored paths from the global configuration.")
-                    log.debug(f"Global ignored paths: {list(global_ignored_paths)}")
-                if len(self.project_config.ignored_paths) > 0:
-                    log.info(f"Using {len(self.project_config.ignored_paths)} ignored paths from the project configuration.")
-                    log.debug(f"Project ignored paths: {self.project_config.ignored_paths}")
-                log.debug(f"Combined ignored patterns: {ignored_patterns}")
-                if self.project_config.ignore_all_files_in_gitignore:
-                    # Directories excluded by the configured patterns are never entered by the .gitignore
-                    # discovery walk (the configured patterns have the final say, see below, so nested
-                    # .gitignore rules under such a directory could never change a verdict anyway).
-                    prune_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, configured_patterns)
-                    gitignore_parser = GitignoreParser(self.project_root, prune_spec=prune_spec)
-                    for spec in gitignore_parser.get_ignore_specs():
-                        log.debug(f"Adding {len(spec.patterns)} patterns from {spec.file_path} to the ignored paths.")
-                        ignored_patterns.extend(spec.patterns)
-                    # Explicit configuration has the final say, in its configured order: re-appending it after
-                    # the .gitignore patterns means neither a .gitignore negation can re-include a configured
-                    # exclusion nor a .gitignore rule can narrow a configured re-inclusion. This is what keeps
-                    # discovery pruning (by configuration) and the final verdict consistent by construction.
-                    ignored_patterns.extend(configured_patterns)
-                self.__ignored_patterns = ignored_patterns
-
-                # Set up the pathspec matcher for the ignored paths
-                log.debug(f"Processing {len(ignored_patterns)} ignored paths")
-                self.__ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ignored_patterns)
-            except Exception as e:
-                log.error(f"Error while gathering ignore spec for project {self.project_config.project_name}: {e}", exc_info=e)
-
-        self._ignore_spec_available.set()
+    def _init_ignore_specs(self) -> None:
+        """
+        Creates the ignore spec governing each path; nothing is read until a path is asked about. ".git" is always
+        ignored, and only configured paths need separator normalization (gitignore patterns already use POSIX syntax).
+        """
+        configured_patterns = [
+            pattern.replace(os.path.sep, "/") for pattern in [".git", *self.serena_config.ignored_paths, *self.project_config.ignored_paths]
+        ]
+        self._ignore_specs = IgnoreSpecs(
+            self.project_root, configured_patterns, read_gitignore_files=self.project_config.ignore_all_files_in_gitignore
+        )
 
     def _tostring_includes(self) -> list[str]:
         return []
@@ -282,39 +300,6 @@ class Project(ToStringMixin):
         """
         return FileProxy.from_project_relative_path(self, relative_path).get_contents()
 
-    @property
-    def _ignore_spec(self) -> pathspec.PathSpec:
-        """
-        :return: the pathspec matcher for the paths that were configured to be ignored,
-            either explicitly or implicitly through .gitignore files, with explicit configuration taking precedence.
-        """
-        if not self._ignore_spec_available.is_set():
-            log.info("Waiting for ignore spec to become available ...")
-            self._ignore_spec_available.wait()
-            if self.__ignore_spec is not None:
-                log.info("Ignore spec is now available for project; proceeding")
-        if self.__ignore_spec is None:
-            raise ValueError(
-                "The ignore spec could not be computed; please check the log for errors and report here: https://github.com/oraios/serena/issues"
-            )
-        return self.__ignore_spec
-
-    @property
-    def _ignored_patterns(self) -> list[str]:
-        """
-        :return: the list of ignored path patterns
-        """
-        if not self._ignore_spec_available.is_set():
-            log.info("Waiting for ignored patterns to become available ...")
-            self._ignore_spec_available.wait()
-            if self.__ignored_patterns is not None:
-                log.info("Ignored patterns are now available for project; proceeding")
-        if self.__ignored_patterns is None:
-            raise ValueError(
-                "The ignored patterns could not be computed; please check the log for errors and report here: https://github.com/oraios/serena/issues"
-            )
-        return self.__ignored_patterns
-
     def _is_ignored_relative_path(
         self, relative_path: str | Path, ignore_non_source_files: bool = True, is_file: bool | None = None
     ) -> bool:
@@ -351,7 +336,8 @@ class Project(ToStringMixin):
                     return True
 
         is_dir = None if is_file is None else not is_file
-        return match_path(str(relative_path), self._ignore_spec, root_path=self.project_root, is_dir=is_dir)
+        ignore_spec = self._ignore_specs.spec_of(str(relative_path), is_dir=is_dir)
+        return match_path(str(relative_path), ignore_spec, root_path=self.project_root, is_dir=is_dir)
 
     def is_ignored_path(self, path: str | Path, ignore_non_source_files: bool = False, is_file: bool | None = None) -> bool:
         """
@@ -755,32 +741,6 @@ class Project(ToStringMixin):
             source_file_path=relative_file_path,
         )
 
-    def verify_language_servers_configured(self) -> None:
-        """
-        Verifies that the project is configured for at least one language server, unless its tree contains no recognised
-        source file (as determined by :func:`compute_language_server_support_composition` for its default languages).
-
-        :raises UnconfiguredLanguageServersError: if the project is configured for no language server while its tree
-            contains recognised source files
-        """
-        self.project_config.await_asynchronous_completion()
-        if self.project_config.language_servers:
-            return
-
-        # the languages of the recognised source files, the most frequent first
-        composition = compute_language_server_support_composition(self.project_root)
-        if not composition:
-            return
-        detected_keys = [ls_id.get_key() for ls_id, _ in sorted(composition.items(), key=lambda item: item[1], reverse=True)]
-
-        project_yml_path = self.serena_config.get_project_yml_location(self.project_root)
-        raise UnconfiguredLanguageServersError(
-            f"Cannot activate project '{self.project_name}': it is configured for no language server "
-            f"(language_servers: [], legacy key: languages), but its tree contains source files of: {', '.join(detected_keys)}. "
-            f"Every symbolic tool would fail for this project. Set the languages in {project_yml_path}, "
-            f"e.g. language_servers: [{', '.join(detected_keys)}], and activate the project again."
-        )
-
     def create_language_server_manager(self, force_recreate: bool = False) -> LanguageServerManager:
         """
         Returns the project's language server manager, creating it lazily on first call.
@@ -799,8 +759,8 @@ class Project(ToStringMixin):
         the previous one is torn down only after the swap, so concurrent readers always
         observe a healthy manager (either the previous one or the new one), never ``None``.
 
-        On every exit from the construction body — success or failure — this method sets
-        :attr:`_lsm_ready_event` so read-path callers blocked in
+        On every exit from the construction body — success or failure — this method ends the
+        construction in :attr:`_lsm_readiness` so read-path callers blocked in
         :meth:`get_language_server_manager_or_raise` wake up and re-check the manager slot.
 
         :param force_recreate: when True, replace any existing manager with a freshly built
@@ -835,6 +795,7 @@ class Project(ToStringMixin):
         if self.language_server_manager is not None and not force_recreate:
             created.set_result(self.language_server_manager)
             return
+        self._lsm_readiness.begin()
         self._language_server_manager_init_error = None
         self._language_server_manager_work.hold_while(
             f"CreateLanguageServerManager[{self.project_name}]",
@@ -857,7 +818,7 @@ class Project(ToStringMixin):
         previous_manager = self.language_server_manager
         self.language_server_manager = new_manager
         self._language_servers_stopped.clear()
-        self._lsm_ready_event.set()
+        self._lsm_readiness.end()
         if previous_manager is None:
             created.set_result(new_manager)
             return
@@ -898,9 +859,6 @@ class Project(ToStringMixin):
         """
         :return: a new language server manager for the project, its servers started; the project does not hold it yet
         """
-        # ensure that the project configuration, particularly the list of languages is complete,
-        # despite asynchronous first-time project configuration generation (which may not have completed yet)
-        self.project_config.await_asynchronous_completion()
         ls_timeout = self._ls_timeout()
 
         log.info(f"Creating language server manager for {self.project_root}")
@@ -911,7 +869,7 @@ class Project(ToStringMixin):
             project_config=self.project_config,
             project_data_path=self._serena_data_folder,
             encoding=self.project_config.encoding,
-            ignored_patterns=self._ignored_patterns,
+            ignore_spec_of=self._ignore_specs.spec_of,
             ls_timeout=ls_timeout,
             ls_specific_settings=ls_specific_settings,
             trace_lsp_communication=self.serena_config.trace_lsp_communication,
@@ -930,7 +888,7 @@ class Project(ToStringMixin):
         assert error is not None
         if isinstance(error, Exception):
             self._language_server_manager_init_error = error
-        self._lsm_ready_event.set()
+        self._lsm_readiness.end()
         created.set_exception(error)
 
     @staticmethod
@@ -996,7 +954,7 @@ class Project(ToStringMixin):
 
         :return: the removed manager, or None if the project had none
         """
-        self._lsm_ready_event.clear()
+        self._lsm_readiness.reset()
         manager = self.language_server_manager
         self.language_server_manager = None
         return manager
@@ -1136,7 +1094,7 @@ class Project(ToStringMixin):
         if self.language_server_manager is None:
             tool_timeout = self.serena_config.tool_timeout
             wait_timeout = None if (tool_timeout is None or tool_timeout < 0) else tool_timeout
-            self._lsm_ready_event.wait(timeout=wait_timeout)
+            self._lsm_readiness.await_construction(self, wait_timeout)
 
         # this error path fires only when the entire manager could not be constructed, which is distinct from
         # the (now expected) case where the manager came up with partial coverage. Per-language startup failures
@@ -1158,6 +1116,15 @@ class Project(ToStringMixin):
             )
             raise Exception(msg.build())
         return self.language_server_manager
+
+    def add_readiness_wait_listener(self, listener: ReadinessWaitListener) -> None:
+        """
+        Registers a listener that is notified each time :meth:`get_language_server_manager_or_raise` begins waiting
+        on an in-flight construction of the language server manager.
+
+        :param listener: the listener to notify
+        """
+        self._lsm_readiness.add_wait_listener(listener)
 
     def add_language_server(self, ls_id: LanguageServerIdLike) -> None:
         """

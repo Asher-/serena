@@ -9,7 +9,7 @@ import platform
 import shutil
 import tempfile
 import threading
-from collections.abc import Callable, Hashable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -17,7 +17,7 @@ from typing import Any, cast
 from overrides import override
 
 from serena.util.dotnet import DotNETUtil
-from serena.util.file_system import match_path
+from serena.util.file_system import match_path, walk_following_links
 from solidlsp.ls import (
     LanguageServerDependencyProvider,
     LSPFileBuffer,
@@ -147,25 +147,33 @@ def breadth_first_file_scan(root_dir: str, is_ignored_path: Callable[[str], bool
 
     :param root_dir: the directory to scan
     :param is_ignored_path: predicate on paths relative to ``root_dir``; ignored directories are not traversed
-        and ignored files are not yielded
+        and ignored files are not yielded. Links to directories are followed, each real directory entered at most once
+        (see :func:`walk_following_links`).
     """
-    queue = [root_dir]
-    while queue:
-        current_dir = queue.pop(0)
-        try:
-            for item in os.listdir(current_dir):
-                if item.startswith("."):
+
+    def scan(start: str, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]]) -> Iterator[str]:
+        # the files below start, breadth first
+        queue = [start]
+        while queue:
+            current_dir = queue.pop(0)
+            try:
+                with os.scandir(current_dir) as scanner:
+                    # in name order, so that which link names a directory does not depend on the file system's listing order
+                    entries = sorted(scanner, key=lambda entry: entry.name)
+            except (PermissionError, OSError):
+                # Skip directories we can't access
+                continue
+            subdirectories = []
+            for entry in entries:
+                if entry.name.startswith(".") or is_ignored_path(os.path.relpath(entry.path, root_dir)):
                     continue
-                item_path = os.path.join(current_dir, item)
-                if is_ignored_path(os.path.relpath(item_path, root_dir)):
-                    continue
-                if os.path.isdir(item_path):
-                    queue.append(item_path)
-                elif os.path.isfile(item_path):
-                    yield item_path
-        except (PermissionError, OSError):
-            # Skip directories we can't access
-            pass
+                if entry.is_dir():
+                    subdirectories.append(entry)
+                elif entry.is_file():
+                    yield entry.path
+            queue.extend(subdirectory.path for subdirectory in admit(subdirectories, None))
+
+    yield from walk_following_links([root_dir], lambda admit: scan(root_dir, admit), lambda link, _, admit: scan(link.path, admit))
 
 
 def find_solution_or_project_file(root_dir: str) -> str | None:
@@ -265,10 +273,6 @@ class CSharpLanguageServer(SolidLanguageServer):
                 contents["value"] = prefix + contents["value"]
 
         return hover
-
-    def _document_symbols_cache_fingerprint(self) -> Hashable | None:
-        normalize_symbol_name_version = 2
-        return normalize_symbol_name_version
 
     def _normalize_symbol_name(self, symbol: RawDocumentSymbol, relative_file_path: str) -> str:
         # Roslyn 5.5.0+ returns symbol names with type annotations:
@@ -754,7 +758,7 @@ class CSharpLanguageServer(SolidLanguageServer):
         """
 
         def is_ignored_path(relative_path: str) -> bool:
-            return match_path(relative_path, self.get_ignore_spec(), root_path=self.repository_root_path)
+            return match_path(relative_path, self.config.ignore_spec_of(relative_path), root_path=self.repository_root_path)
 
         # Find solution file (.sln or .slnx)
         solution_file = None

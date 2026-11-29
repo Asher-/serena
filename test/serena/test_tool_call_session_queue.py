@@ -165,8 +165,8 @@ class _DaemonWideQueueProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
 
 class _ActivatingProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
     """
-    A tool whose call activates a project for its session, as ``activate_project`` and the self-heal do, and then waits
-    for the project's language server manager, as the activation message does.
+    A tool whose call activates a project for its session, as the self-heal does, and then waits for the project's
+    language server manager, as the read path of the healed tool's body does.
     """
 
     def __init__(self, agent: SerenaAgent, project: Project) -> None:
@@ -179,8 +179,10 @@ class _ActivatingProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
 
         :return: a fixed marker, once the language server manager is ready
         """
-        self.agent._activate_project(self._project, update_active_modes=False, update_active_tools=False, record_explicit=False)
-        self._project._lsm_ready_event.wait()
+        self.agent.activate_project_from_path_or_name(
+            self._project.project_name, update_active_modes=False, update_active_tools=False, record_explicit=False
+        )
+        self._project.get_language_server_manager_or_raise()
         return "language server ready"
 
 
@@ -316,6 +318,22 @@ def _project(root: Path, agent: SerenaAgent) -> Project:
     registry = ProjectRegistry()
     registry.register(RegisteredProject.from_project_instance(project))
     end_with_test(registry.close)
+    return project
+
+
+def _registered_project(root: Path, agent: SerenaAgent) -> Project:
+    """
+    :param root: the project root
+    :param agent: the agent with whose configuration the project is registered under its name
+    :return: a project over the root, with no language server manager started, which an activation by its name
+        activates
+    """
+    project = Project(
+        project_root=str(root),
+        project_config=ProjectConfig(project_name=root.name, language_servers=[LanguageServerId.PYTHON]),
+        serena_config=agent.serena_config,
+    )
+    agent.serena_config.projects.register(RegisteredProject.from_project_instance(project))
     return project
 
 
@@ -466,12 +484,12 @@ def test_an_activation_within_a_session_call_does_not_queue_language_server_star
 ) -> None:
     """
     An activation made inside a call of session A (``activate_project``, or the self-heal before a tool body) starts
-    the project's language server manager without queueing it behind that call, so the call can wait for the manager,
-    as the activation message does, and is answered before its deadline. Queued on the session's own queue, the start
-    would wait for the very call that waits for it, and the call would be answered with a timeout.
+    the project's language server manager without queueing it behind that call, so a call whose read path waits for
+    the manager is answered before its deadline. Queued on the session's own queue, the start would wait for the very
+    call that waits for it, and the call would be answered with a timeout.
     """
-    project = _project(tmp_path, agent)
-    monkeypatch.setattr(project, "_build_language_server_manager", lambda: MagicMock(spec=LanguageServerManager))
+    project = _registered_project(tmp_path, agent)
+    monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(lambda *args: MagicMock(spec=LanguageServerManager)))
     activating = _activated(_ActivatingProbeTool(agent, project), monkeypatch)
 
     agent.serena_config.tool_timeout = 10.0
@@ -488,20 +506,20 @@ def test_an_activation_outside_any_session_queues_language_server_startup_on_the
     language server manager as a task of the daemon-wide queue; only an activation inside a call of a session starts it
     on a thread of its own. The name of the thread the start runs on tells the two apart.
     """
-    project = _project(tmp_path, agent)
+    project = _registered_project(tmp_path, agent)
     started_on: list[str] = []
     wait_for_replaced_project = project.wait_for_replaced_project
 
-    def record_start() -> None:
-        # the start is issued from the thread of the task that runs it; its work then runs on the project's own thread
+    def record_start() -> None:  # the start is issued from the thread of the task that runs it
         started_on.append(threading.current_thread().name)
         wait_for_replaced_project()
 
-    monkeypatch.setattr(project, "_build_language_server_manager", lambda: MagicMock(spec=LanguageServerManager))
+    monkeypatch.setattr(LanguageServerManager, "from_languages", staticmethod(lambda *args: MagicMock(spec=LanguageServerManager)))
     monkeypatch.setattr(project, "wait_for_replaced_project", record_start)
-
-    agent._activate_project(project, update_active_modes=False, update_active_tools=False, record_explicit=False)
-    project._lsm_ready_event.wait()
+    agent.activate_project_from_path_or_name(
+        project.project_name, update_active_modes=False, update_active_tools=False, record_explicit=False
+    )
+    project.get_language_server_manager_or_raise()
 
     assert len(started_on) == 1 and started_on[0].endswith(":init_project_services"), started_on
 
