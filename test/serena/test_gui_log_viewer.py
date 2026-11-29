@@ -13,6 +13,7 @@ import platform
 import sys
 import threading
 import tkinter as tk
+import types
 import urllib.parse
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from serena import gui_log_viewer
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.gui_log_viewer import GuiLogViewer
@@ -195,7 +197,8 @@ def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
 @pytest.fixture
 def started_threads(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
     """
-    :return: the threads started from here on, each recorded as it starts
+    :return: the threads the viewer's module starts from here on, each recorded as it starts; a thread started by any
+        other module of the process is not recorded
     """
     started: list[threading.Thread] = []
 
@@ -204,7 +207,7 @@ def started_threads(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
             started.append(self)
             super().start()
 
-    monkeypatch.setattr(threading, "Thread", RecordedThread)
+    monkeypatch.setattr(gui_log_viewer, "threading", types.SimpleNamespace(Thread=RecordedThread))
     return started
 
 

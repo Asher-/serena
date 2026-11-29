@@ -1278,6 +1278,27 @@ class TestAgentDashboard:
         finally:
             agent.on_shutdown(timeout=5)
 
+    def test_an_agent_whose_dashboard_bind_is_held_reports_its_dashboard_not_running_and_opens_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        opened: list[str] = []
+        # stands in for the browser, an external boundary; no tab is opened
+        monkeypatch.setattr("serena.agent.open_url_in_browser", lambda url, use_subprocess: opened.append(url))
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
+        monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
+        monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
+        monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
+        agent = self._agent("127.0.0.1")
+        try:
+            assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the dashboard's bind was not entered"
+
+            with pytest.raises(Exception, match="Dashboard is not running"):
+                agent.open_dashboard()
+            assert opened == []
+        finally:
+            _BindHoldingSocket.bind_released.set()
+            agent.on_shutdown(timeout=5)
+
     def test_the_log_inspection_instructions_say_the_dashboard_is_starting_while_its_bind_is_in_flight(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1586,6 +1607,33 @@ class TestAgentDashboard:
 
         assert tray.projects == {}
         assert not tray.registration_entered.is_set()
+
+    def test_a_tray_manager_shut_down_before_its_dashboard_serves_unregisters_no_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        unregistered: list[int | None] = []
+        monkeypatch.setattr(
+            "serena.agent.SerenaDashboardTrayManager.unregister_instance", staticmethod(lambda port: unregistered.append(port))
+        )
+
+        DashboardManager(False, mode_str="tray_manager").shutdown()
+
+        assert unregistered == []
+
+    def test_a_manager_whose_dashboard_has_not_bound_serves_on_no_url_and_no_port(self) -> None:
+        manager = DashboardManager(False, mode_str="browser")
+
+        with pytest.raises(RuntimeError, match="no URL"):
+            assert manager.served_url
+        with pytest.raises(RuntimeError, match="no port"):
+            assert manager.served_port
+
+    def test_a_manager_whose_dashboard_listens_on_every_address_serves_on_localhost(self) -> None:
+        manager = DashboardManager(False, mode_str="browser")
+        manager.serve_on(24282, "0.0.0.0")
+
+        assert manager.served_url == "http://localhost:24282/dashboard/index.html"
+        assert manager.served_port == 24282
 
     @staticmethod
     def _agent_with_registered_project(interface: str = "browser") -> _InactiveAgent:

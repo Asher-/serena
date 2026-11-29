@@ -54,7 +54,7 @@ class LSPLanguageBackend(LanguageBackend):
         statement = f"Programming languages: {language_servers_str}.\n"
 
         # activation does not wait for the language servers: their start-up runs in the background, and a tool call
-        # that needs a server waits on the project's readiness event (:meth:`Project.get_language_server_manager_or_raise`)
+        # that needs a server waits on the project's manager readiness (:meth:`Project.get_language_server_manager_or_raise`)
         ls_manager = project.language_server_manager
         if ls_manager is None:
             # a manager whose construction failed is reported with that failure for each configured language

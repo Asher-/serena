@@ -715,6 +715,26 @@ class DashboardManager:
         self._port = port
         self.url = f"http://{dashboard_host}:{port}/dashboard/index.html"
 
+    @property
+    def served_url(self) -> str:
+        """
+        :return: the URL the dashboard serves on
+        :raises RuntimeError: if :meth:`serve_on` has not set it, the dashboard's bind not having ended
+        """
+        if self.url is None:
+            raise RuntimeError("the dashboard manager has no URL before its dashboard's bind has ended")
+        return self.url
+
+    @property
+    def served_port(self) -> int:
+        """
+        :return: the port the dashboard serves on
+        :raises RuntimeError: if :meth:`serve_on` has not set it, the dashboard's bind not having ended
+        """
+        if self._port is None:
+            raise RuntimeError("the dashboard manager has no port before its dashboard's bind has ended")
+        return self._port
+
     def start(self) -> threading.Thread | None:
         """
         Starts the interface for the resolved mode: the viewer, the tray registration (on its own thread, giving the
@@ -755,7 +775,7 @@ class DashboardManager:
             viewer.terminate()
 
     def open_dashboard_in_browser(self) -> None:
-        open_url_in_browser(self.url, use_subprocess=True)
+        open_url_in_browser(self.served_url, use_subprocess=True)
 
     @staticmethod
     def _start_dashboard_viewer_process_function(url: str, minimized: bool) -> None:
@@ -786,12 +806,12 @@ class DashboardManager:
             # the viewer of this dashboard an ended instance started, or else a new one; it watches no pid of serena's,
             # since it outlives serena as a language server does (bug://serena/language_server/initialize/process_id/client/watch)
             program = "import sys; from serena.agent import DashboardManager; DashboardManager._start_dashboard_viewer_process_function(sys.argv[1], sys.argv[2] == 'True')"
-            return self._adopt_dashboard_viewer(self.url) or supervise.Popen(
-                [sys.executable, "-c", program, self.url, str(minimized)],
+            return self._adopt_dashboard_viewer(self.served_url) or supervise.Popen(
+                [sys.executable, "-c", program, self.served_url, str(minimized)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 call_id="",
-                waiting=supervise.Waiting.of(_DASHBOARD_VIEWER_KIND, {"url": self.url}),
+                waiting=supervise.Waiting.of(_DASHBOARD_VIEWER_KIND, {"url": self.served_url}),
                 keep=True,
             )
         else:
@@ -838,14 +858,14 @@ class DashboardManager:
                 if self._stopped.is_set():
                     return
                 SerenaDashboardTrayManager.register_instance(
-                    port=self._port,
-                    dashboard_url=self.url,
+                    port=self.served_port,
+                    dashboard_url=self.served_url,
                     project=self._active_project_name(),
                     started_at=datetime.now().isoformat(timespec="seconds"),
                     open_viewer=open_on_launch,
                 )
                 if self._stopped.is_set():
-                    SerenaDashboardTrayManager.unregister_instance(port=self._port)
+                    SerenaDashboardTrayManager.unregister_instance(port=self.served_port)
 
     def shutdown(self) -> None:
         """
@@ -859,24 +879,26 @@ class DashboardManager:
             self._dashboard_viewer_process = None
             log.info("Stopping the dashboard viewer process ...")
             viewer.terminate()
-        if self._mode == self.Mode.TRAY_MANAGER:
+        if self._mode == self.Mode.TRAY_MANAGER and self._port is not None:
             SerenaDashboardTrayManager.unregister_instance(port=self._port)
 
     def update_active_project(self, project: Project | None) -> None:
         """
-        Takes the project an activation made active and, once the dashboard serves in tray-manager mode, pushes it to the
-        tray; under the tray lock, so a registration still to come registers it and one already done is pushed it.
+        Takes, in tray-manager mode, the project an activation made active and, once the dashboard serves, pushes it to
+        the tray; under the tray lock, so a registration still to come registers it and one already done is pushed it.
+        Other modes show no project.
 
         :param project: the project the activation made active
         """
-        with self._tray_manager_lock:
-            self._active_project = project
-            if self._mode == self.Mode.TRAY_MANAGER and self._port is not None:
-                SerenaDashboardTrayManager.update_project(port=self._port, project=self._active_project_name())
+        if self._mode == self.Mode.TRAY_MANAGER:
+            with self._tray_manager_lock:
+                self._active_project = project
+                if self._port is not None:
+                    SerenaDashboardTrayManager.update_project(port=self._port, project=self._active_project_name())
 
     def _active_project_name(self) -> str | None:
         """
-        :return: the name of the project active now, or None if no project is active
+        :return: the name of the project the last activation gave the manager, or None if it gave none or no project
         """
         project = self._active_project
         return project.project_name if project is not None else None
@@ -1544,8 +1566,8 @@ class SerenaAgent:
 
     def start_dashboard_manager(self, port: int) -> str:
         """
-        Starts the dashboard frontend manager for the dashboard serving on the port, which reads the agent's active
-        project each time it pushes it, and posts the URL to the GUI log viewer, if any, which applies it on its thread.
+        Starts the dashboard frontend manager for the dashboard serving on the port, which shows the project each
+        activation gives it, and posts the URL to the GUI log viewer, if any, which applies it on its thread.
 
         :param port: the port the dashboard serves on
         :return: the URL of the dashboard
@@ -1557,11 +1579,11 @@ class SerenaAgent:
             raise DashboardShutDownError(f"the dashboard was shut down before its manager could serve on port {port}")
         manager.serve_on(port, self.serena_config.web_dashboard_listen_address)
         self._start_installed_dashboard_manager(manager)
-        self._refuse_if_dashboard_stopped(manager.url)
-        log.info("Serena web dashboard started at %s", manager.url)
+        self._refuse_if_dashboard_stopped(manager.served_url)
+        log.info("Serena web dashboard started at %s", manager.served_url)
         if (viewer := self._gui_log_viewer) is not None:
-            viewer.post_dashboard_url(manager.url)
-        return manager.url
+            viewer.post_dashboard_url(manager.served_url)
+        return manager.served_url
 
     def _start_installed_dashboard_manager(self, manager: DashboardManager) -> None:
         """
@@ -1641,7 +1663,7 @@ class SerenaAgent:
         :return: True if the dashboard was opened, False if it could not be opened
         """
         manager = self._dashboard_manager
-        if manager is None:
+        if manager is None or manager.url is None:
             raise Exception("Dashboard is not running.")
 
         if not system_has_usable_display():
