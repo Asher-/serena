@@ -749,7 +749,25 @@ class TopLevelCommands(AutoRegisteringGroup):
     ) -> None:
         from serena.project_server import ProjectServer
 
-        # initialize logging
+        log_path = TopLevelCommands._init_project_server_logging(log_level)
+        log.info("Starting Serena project server")
+        log.info("Storing logs in %s", log_path)
+
+        server = ProjectServer(host=host, port=port)
+        try:
+            server.run()
+        finally:
+            # the projects the server loaded, its agent and its configuration end with it
+            server.shutdown()
+
+    @staticmethod
+    def _init_project_server_logging(log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None) -> str:
+        """
+        Logs the project server to stderr and to a log file of its own.
+
+        :param log_level: the log level, or None for INFO
+        :return: the path of the log file
+        """
         Logger.root.setLevel(logging.INFO)
         formatter = logging.Formatter(SERENA_LOG_FORMAT)
         stderr_handler = logging.StreamHandler(stream=sys.stderr)
@@ -762,16 +780,7 @@ class TopLevelCommands(AutoRegisteringGroup):
 
         if log_level is not None:
             Logger.root.setLevel(logging.getLevelNamesMapping()[log_level])
-
-        log.info("Starting Serena project server")
-        log.info("Storing logs in %s", log_path)
-
-        server = ProjectServer(host=host, port=port)
-        try:
-            server.run()
-        finally:
-            # the projects the server loaded, its agent and its configuration end with it
-            server.shutdown()
+        return log_path
 
     @staticmethod
     @click.command(
