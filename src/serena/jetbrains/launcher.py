@@ -282,8 +282,8 @@ class _LocalLauncher(_Launcher):
     The launcher run by this process, which holds the claim of its launch command until it is closed.
 
     One thread accepts the connections and reads their requests, each a project's root; another, the owner of the
-    launches, runs them one after another, in the order in which they came (commit 9f4a2b48). Requests for one root under
-    way share its launch. The IDE starts with the environment of this process, whichever process asked for it.
+    launches, runs them one after another, in the order in which they came. Requests for one root under way share its
+    launch. The IDE starts with the environment of this process, whichever process asked for it.
     """
 
     ENDED_BEFORE_ANSWERING: ClassVar[str] = (
