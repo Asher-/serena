@@ -44,8 +44,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_MAX_AGE_SECONDS: Final[float] = 30 * 24 * 60 * 60
 """
-age after which a record reads as absent and is removed by the next store
-built over its directory. Tier-2 records are never evicted in-process (no
+age after which a record reads as absent; the read that finds it removes its
+file. Tier-2 records are never evicted in-process (no
 finalizer is registered against a multiplexer-forwarded CC session), so without
 an age bound the directory would grow for the life of the installation.
 """
@@ -58,9 +58,6 @@ pipe session's key is a project root, and a root or an agent identifier may hold
 ``/session/`` without the key being a session identifier's.
 """
 
-_RECORD_NAME: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}\.json")
-"""the name of a record's file: the SHA-256 of its key"""
-
 
 class ExplicitProjectRootStore:
     """
@@ -70,14 +67,13 @@ class ExplicitProjectRootStore:
     and the time it was written, and only ever replaced whole (see :class:`~serena.config.config_records.RecordFile`). A
     write replaces one record and reads no other, so no write can lose another's record and writes need no ordering; a
     read reads the record's file each time, so it sees every write that ended before it, in this process or another
-    sharing ``SERENA_HOME``. A discard replaces the record by one holding no root rather than removing the file, so that
-    every change of a record is one replacement, which the removal of an expired record (:meth:`_sweep_record`) can tell
-    from the record it judged.
+    sharing ``SERENA_HOME``. A discard removes the record's file. A record older than the store's maximum age reads as
+    absent, and the read that finds it removes its file (:meth:`_retire`); nothing else scans the store.
     """
 
     def __init__(self, directory: str | Path, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
         """
-        Takes over the records of a store of the old format beside the directory, then removes the expired records.
+        Takes over the records of a store of the old format beside the directory.
 
         :param directory: the directory holding the records; created on first write. A store of the old format, which
             holds every record in one JSON object, is the file of the directory's name with the suffix ``.json``.
@@ -86,7 +82,6 @@ class ExplicitProjectRootStore:
         self._directory = Path(directory)
         self._max_age_seconds = max_age_seconds
         self._migrate(self._directory.with_name(f"{self._directory.name}.json"))
-        self._sweep()
 
     def get(self, session_key: str | int) -> str | None:
         """
@@ -99,8 +94,11 @@ class ExplicitProjectRootStore:
         if not isinstance(session_key, str):
             return None
         for key in (self._record_key(session_key), session_key):
-            entry = self._read(self._file_path(key))
-            if entry is not None and entry["key"] == key and entry["root"] is not None:
+            path = self._file_path(key)
+            entry = self._read(path)
+            if entry is not None and self._expired(entry):
+                self._retire(path)
+            elif entry is not None and entry["key"] == key:
                 return entry["root"]
         return None
 
@@ -118,14 +116,18 @@ class ExplicitProjectRootStore:
     def discard(self, session_key: str | int) -> None:
         """
         Drop ``session_key``'s record under the session's record key and under
-        the session key itself. Idempotent; an unknown key reads as absent
-        afterwards, as before.
+        the session key itself, removing their files. Idempotent; unknown keys
+        are a no-op.
 
         :param session_key: the per-session key being evicted.
         """
-        if isinstance(session_key, str):
-            for key in dict.fromkeys((self._record_key(session_key), session_key)):
-                self._replace(key, None)
+        if not isinstance(session_key, str):
+            return
+        for key in dict.fromkeys((self._record_key(session_key), session_key)):
+            try:
+                RecordFile(self._file_path(key)).remove()
+            except OSError as e:
+                log.warning(f"Could not remove the explicit-activation record of {key!r} in {str(self._directory)!r}: {e}")
 
     @staticmethod
     def _record_key(session_key: str) -> str:
@@ -146,15 +148,15 @@ class ExplicitProjectRootStore:
         return self._directory / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.json"
 
     @staticmethod
-    def _format(key: str, root: str | None, updated_at: float) -> str:
+    def _format(key: str, root: str, updated_at: float) -> str:
         return json.dumps({"key": key, "root": root, "updated_at": updated_at})
 
-    def _replace(self, key: str, root: str | None) -> None:
+    def _replace(self, key: str, root: str) -> None:
         """
         Replaces the record of the given key by one written now.
 
         :param key: the record key
-        :param root: the root the record holds, or None for a discarded record
+        :param root: the root the record holds
         """
         try:
             RecordFile(self._file_path(key)).replace(self._format(key, root, time.time()))
@@ -167,7 +169,7 @@ class ExplicitProjectRootStore:
     def _read(self, path: Path) -> dict[str, Any] | None:
         """
         :param path: the path of a record's file
-        :return: the record, if the file holds a well-formed, unexpired one; None if the file is absent, unreadable or
+        :return: the record, if the file holds a well-formed one, expired or not; None if the file is absent, unreadable or
             corrupt. A corrupt record is not an error the caller can act on -- the worst case is the same stranded
             session we had before the store existed -- so it degrades rather than propagating.
         """
@@ -188,16 +190,21 @@ class ExplicitProjectRootStore:
         """
         :param key: the key of the record
         :param raw: the record as read, which holds its root and the time it was written
-        :return: the record, if it is well-formed and unexpired, else None
+        :return: the record, if it is well-formed, else None
         """
         if not isinstance(raw, dict):
             return None
         root, updated_at = raw.get("root"), raw.get("updated_at")
-        if not (root is None or isinstance(root, str)) or not isinstance(updated_at, int | float) or isinstance(updated_at, bool):
-            return None
-        if updated_at < time.time() - self._max_age_seconds:
+        if not isinstance(root, str) or not isinstance(updated_at, int | float) or isinstance(updated_at, bool):
             return None
         return {"key": key, "root": root, "updated_at": float(updated_at)}
+
+    def _expired(self, entry: dict[str, Any]) -> bool:
+        """
+        :param entry: a well-formed record
+        :return: whether it was written longer ago than the store's maximum age
+        """
+        return entry["updated_at"] < time.time() - self._max_age_seconds
 
     def _migrate(self, legacy_path: Path) -> None:
         """
@@ -212,7 +219,7 @@ class ExplicitProjectRootStore:
         try:
             for key, raw_entry in raw.items():
                 entry = self._entry(key, raw_entry) if isinstance(key, str) else None
-                if entry is not None and entry["root"] is not None:
+                if entry is not None and not self._expired(entry):
                     RecordFile(self._file_path(key)).create(self._format(key, entry["root"], entry["updated_at"]))
             legacy_path.unlink(missing_ok=True)
         except OSError as e:
@@ -236,35 +243,22 @@ class ExplicitProjectRootStore:
             return None
         return raw
 
-    def _sweep(self) -> None:
+    def _retire(self, path: Path) -> None:
         """
-        Removes every record that is expired or corrupt.
-        """
-        try:
-            names = os.listdir(self._directory)
-        except OSError:
-            return
-        for name in names:
-            if _RECORD_NAME.fullmatch(name):
-                self._sweep_record(self._directory / name)
-
-    def _sweep_record(self, path: Path) -> None:
-        """
-        Removes the record of the given file if it is expired or corrupt. The record is first taken aside by a rename,
-        which is atomic, and judged again as taken: one that a write replaced after it was first judged is put back,
-        unless a later write has made a record of its name meanwhile, which then stands.
+        Removes the file of a record a read found expired. The record is first taken aside by a rename, which is atomic,
+        and judged again as taken: one that a write replaced after the read is put back, unless a later write has made a
+        record of its name meanwhile, which then stands.
 
         :param path: the path of the record's file
         """
-        if self._read(path) is not None:
-            return
-        taken = path.with_name(f".{path.name}.{secrets.token_hex(8)}.swept")
+        taken = path.with_name(f".{path.name}.{secrets.token_hex(8)}.expired")
         try:
             os.rename(path, taken)
         except OSError:
             return
         try:
-            if self._read(taken) is not None:
+            entry = self._read(taken)
+            if entry is not None and not self._expired(entry):
                 os.link(taken, path)
         except OSError:
             pass
