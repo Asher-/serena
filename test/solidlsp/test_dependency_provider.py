@@ -1,9 +1,11 @@
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from solidlsp import SolidLanguageServer
-from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx
+from solidlsp.dependency_provider import DownloadedDependencyHashDatabase, LanguageServerDependencyProviderUvx
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
 
@@ -75,3 +77,28 @@ def test_language_server_install_dependencies_installs_uvx_package(installation_
     assert len(installation_commands) == 1
     assert installation_commands[0][:2] == ["uv", "tool"]
     assert installation_commands[0][-1].startswith("ty==")
+
+
+def test_get_instance_constructs_the_database_once_and_returns_it_after(monkeypatch) -> None:
+    monkeypatch.setattr(DownloadedDependencyHashDatabase, "_instances", {})
+
+    first = DownloadedDependencyHashDatabase.get_instance()
+
+    assert isinstance(first, DownloadedDependencyHashDatabase)
+    assert DownloadedDependencyHashDatabase.get_instance() is first
+
+
+def test_concurrent_first_calls_of_get_instance_all_receive_one_database(monkeypatch) -> None:
+    monkeypatch.setattr(DownloadedDependencyHashDatabase, "_instances", {})
+    callers = 8
+    start = threading.Barrier(callers)
+
+    def call(_: int) -> DownloadedDependencyHashDatabase:
+        start.wait()
+        return DownloadedDependencyHashDatabase.get_instance()
+
+    with ThreadPoolExecutor(max_workers=callers) as pool:
+        instances = list(pool.map(call, range(callers)))
+
+    assert len({id(instance) for instance in instances}) == 1
+    assert instances[0] is DownloadedDependencyHashDatabase.get_instance()

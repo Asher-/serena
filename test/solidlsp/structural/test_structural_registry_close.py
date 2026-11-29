@@ -71,3 +71,19 @@ def test_a_registration_replacing_a_made_backend_closes_it() -> None:
     first.close.assert_called_once_with()
     assert registry.for_language("go") is second
     second.close.assert_not_called()
+
+
+def test_a_registry_of_a_real_backend_replaces_and_closes_it_and_makes_it_anew_after() -> None:
+    from solidlsp.structural.backends.json import JsonStructuralLanguage
+
+    registry = StructuralBackendRegistry()
+    registry.register("json", [".json"], JsonStructuralLanguage)
+    made = registry.for_relative_path("config/settings.json")
+    assert isinstance(made, JsonStructuralLanguage)
+
+    registry.register("JSON", [".JSON"], JsonStructuralLanguage)
+    remade = registry.for_relative_path("other.json")
+    registry.close()
+
+    assert isinstance(remade, JsonStructuralLanguage) and remade is not made
+    assert registry.for_language("json") is not remade

@@ -258,6 +258,22 @@ class TestExpiry:
 
         assert _store(tmp_path, max_age_seconds=10).get("cc-session-a") is None
 
+    def test_a_record_removed_before_the_sweep_takes_it_aside_stays_removed(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A record that is gone when the sweep renames it is left gone, and the store is built all the same."""
+        record = _write_record(tmp_path, "cc-session-a", "/tmp/project-old", time.time() - 100)
+        rename = os.rename
+
+        def remove_then_rename(source: str | Path, target: str | Path) -> None:
+            record.unlink()
+            rename(source, target)
+
+        monkeypatch.setattr(session_project_roots.os, "rename", remove_then_rename)
+        store = _store(tmp_path, max_age_seconds=10)
+        monkeypatch.undo()
+
+        assert os.listdir(_directory(tmp_path)) == []
+        assert store.get("cc-session-a") is None
+
 
 class TestMigration:
     """A store of the old format, one JSON object of every record in the file beside the directory, is taken over."""
@@ -316,6 +332,20 @@ class TestMigration:
         assert any("Ignoring the explicit-activation store of the old format" in record.getMessage() for record in caplog.records)
         store.set("cc-session-a", "/tmp/project-a")
         assert _store(tmp_path).get("cc-session-a") == "/tmp/project-a"
+
+    def test_an_old_store_whose_records_cannot_be_written_is_left_in_place_with_a_notice(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The store's directory is a regular file, so no record of the old store can be created in it."""
+        legacy = _legacy_file(tmp_path, {"cc-session-a": {"root": "/tmp/project-a", "updated_at": time.time()}})
+        _directory(tmp_path).write_text("", encoding="utf-8")
+
+        with caplog.at_level(logging.WARNING):
+            store = _store(tmp_path)
+
+        assert legacy.exists()
+        assert any("Could not migrate the explicit-activation store" in record.getMessage() for record in caplog.records)
+        assert store.get("cc-session-a") is None
 
 
 class TestDegradesRatherThanRaises:

@@ -106,3 +106,39 @@ def test_memory_log_handler_buffers_every_record_a_logger_hands_it_from_many_thr
 
 def test_memory_log_handler_formats_the_records_a_logger_hands_it_from_many_threads(messages_logged_from_many_threads: list[str]) -> None:
     assert all(message.startswith("INFO") for message in messages_logged_from_many_threads)
+
+
+def test_memory_log_handler_closed_twice_queues_one_stop() -> None:
+    handler = MemoryLogHandler()
+    worker = handler.worker_thread
+
+    handler.close()
+    handler.close()
+    worker.join(timeout=2)
+
+    assert not worker.is_alive()
+    assert handler._log_queue.qsize() == 0, "a second close must not queue a stop no worker takes"
+
+
+def test_memory_log_handler_runs_every_callback_after_one_that_raises() -> None:
+    handler = MemoryLogHandler()
+    seen: list[str] = []
+    both_seen = threading.Event()
+
+    def failing(_: str) -> None:
+        raise RuntimeError("callback failure")
+
+    def recording(message: str) -> None:
+        seen.append(message)
+        if len(seen) == 2:
+            both_seen.set()
+
+    handler.add_emit_callback(failing)
+    handler.add_emit_callback(recording)
+    try:
+        for text in ("first", "second"):
+            handler.emit(logging.LogRecord("test", logging.INFO, __file__, 1, text, (), None))
+        assert both_seen.wait(timeout=2)
+        assert [message.rsplit(" - ", 1)[-1] for message in handler.get_log_messages().messages] == ["first", "second"]
+    finally:
+        handler.close()
