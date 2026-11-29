@@ -1222,6 +1222,23 @@ class TestAgentDashboard:
             tray.registration_released.set()
             inactive.agent.on_shutdown(timeout=5)
 
+    def test_an_activation_after_the_manager_registers_pushes_its_project_to_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        tray.registration_released.set()
+        inactive = self._agent_with_registered_project(interface="tray_manager")
+        name = inactive.project.project_name
+        try:
+            assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
+            port = urllib.parse.urlsplit(inactive.agent.wait_for_dashboard_url()).port
+            assert tray.projects == {port: None}
+
+            inactive.agent.activate_project_from_path_or_name(name)
+
+            assert tray.projects == {port: name}
+        finally:
+            inactive.agent.on_shutdown(timeout=5)
+
     def test_a_manager_with_no_active_project_registers_no_project_with_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)

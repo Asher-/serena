@@ -1241,8 +1241,6 @@ class SerenaAgent:
         if platform.system() == "Darwin":
             log.warning("GUI log window is not supported on macOS")
             return None
-        # even importing on macOS may fail if tkinter dependencies are unavailable (depends on Python interpreter installation
-        # which uv used as a base, unfortunately)
         from serena.gui_log_viewer import GuiLogViewer
 
         viewer = GuiLogViewer("dashboard", title="Serena Logs", memory_log_handler=get_memory_log_handler(), shutdown_handler=self.shutdown)

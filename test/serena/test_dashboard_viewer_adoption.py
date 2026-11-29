@@ -10,10 +10,10 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from secrets import token_hex
@@ -75,13 +75,38 @@ def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 @pytest.fixture
-def viewer(scratch: Path) -> Path:
-    """The stand-in viewer program, which writes each argument it was given on a line of its own, by one rename, and runs on."""
-    program = scratch / "viewer"
-    arguments = scratch / "arguments.$$"
-    program.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{arguments}.tmp" && mv "{arguments}.tmp" "{arguments}"\nexec sleep 300\n')
+def listener() -> Iterator[socket.socket]:
+    """A socket listening on 127.0.0.1 for the stand-in programs, whose accept times out after 1 s."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(1)
+        yield server
+
+
+def _stand_in(program: Path, listener: socket.socket, runs_on: bool = False) -> Path:
+    """
+    Writes a stand-in program, which sends each argument it was given, on a line of its own, to the listener over one
+    connection that it then closes, and ends, or runs on if ``runs_on``.
+
+    :param program: the path to write the program to.
+    :param listener: the listening socket the program connects to.
+    :param runs_on: whether the program runs on once it has sent its arguments.
+    :return: the program, executable.
+    """
+    port = listener.getsockname()[1]
+    program.write_text(
+        f"#!{_PYTHON} -S\n"
+        "import socket, sys, time\n"
+        f"socket.create_connection(('127.0.0.1', {port})).sendall('\\n'.join(sys.argv[1:]).encode())\n"
+        + ("time.sleep(300)\n" if runs_on else "")
+    )
     program.chmod(0o755)
     return program
+
+
+@pytest.fixture
+def viewer(scratch: Path, listener: socket.socket) -> Path:
+    """The stand-in viewer program, which sends the arguments it was given to the listener and runs on."""
+    return _stand_in(scratch / "viewer", listener, runs_on=True)
 
 
 class _ViewerAgent(SerenaAgent):
@@ -117,40 +142,47 @@ def _live_viewers(root: Path) -> list[supervise.Record]:
     return [record for record in supervise.records() if record.waiting.kind == "serena.dashboard_viewer" and not record.outcome().ended]
 
 
-def test_the_viewer_is_given_no_pid_of_serenas(agent: SerenaAgent, scratch: Path, root: Path) -> None:
-    process = _manager(agent)._start_dashboard_viewer(minimized=True)
-    assert process is not None
-    arguments = scratch / f"arguments.{process.pid}"
-    deadline = time.monotonic() + 30
-    while not arguments.exists():
-        assert time.monotonic() < deadline, "the viewer wrote no arguments"
-        time.sleep(0.01)
+def _received(listener: socket.socket) -> list[str]:
+    """
+    :param listener: the listening socket the stand-in programs connect to.
+    :return: the arguments the first stand-in program to connect sent, once it has closed its connection.
+    """
+    connection, _ = listener.accept()
+    with connection:
+        connection.settimeout(1)
+        data = b""
+        while chunk := connection.recv(4096):
+            data += chunk
+    return data.decode().splitlines()
 
-    given = arguments.read_text().splitlines()
+
+def test_the_viewer_is_given_no_pid_of_serenas(agent: SerenaAgent, listener: socket.socket, root: Path) -> None:
+    assert _manager(agent)._start_dashboard_viewer(minimized=True) is not None
+
+    given = _received(listener)
     assert _URL in given
     assert str(os.getpid()) not in given
 
 
 def test_the_browser_is_opened_on_the_url_by_a_process_the_supervisor_started(
-    scratch: Path, root: Path, monkeypatch: pytest.MonkeyPatch
+    listener: socket.socket, scratch: Path, root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    opened = scratch / "opened"
-    browser = scratch / "browser"
-    browser.write_text(f'#!/bin/sh\nprintf %s "$1" > "{opened}.tmp" && mv "{opened}.tmp" "{opened}"\n')
-    browser.chmod(0o755)
-    monkeypatch.setenv("BROWSER", str(browser))
+    monkeypatch.setenv("BROWSER", str(_stand_in(scratch / "browser", listener)))
 
     open_url_in_browser(_URL, use_subprocess=True)
 
-    deadline = time.monotonic() + 30
-    while not opened.exists():
-        assert time.monotonic() < deadline, "no browser was opened"
-        time.sleep(0.01)
-    assert opened.read_text() == _URL
+    assert _received(listener) == [_URL]
     assert any("webbrowser.open" in path.read_text() for path in (root / supervise.OWNER / "process").glob("*.json"))
 
 
-def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_started(agent: SerenaAgent, viewer: Path, root: Path) -> None:
+def _viewer_of_an_ended_instance(viewer: Path, root: Path) -> int:
+    """
+    Runs an instance of serena that starts a viewer of the URL, then kills that instance, leaving its viewer running.
+
+    :param viewer: the stand-in viewer program the instance starts.
+    :param root: the instances' root.
+    :return: the pid of the viewer the ended instance started.
+    """
     instance = subprocess.Popen(
         [_PYTHON, "-c", FIRST_INSTANCE, str(viewer), _URL],
         env={**os.environ, supervise.ROOT_ENV: str(root)},
@@ -162,6 +194,11 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
     first = int(instance.stdout.readline())
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
+    return first
+
+
+def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_started(agent: SerenaAgent, viewer: Path, root: Path) -> None:
+    first = _viewer_of_an_ended_instance(viewer, root)
 
     _manager(agent).start()
     watchers = SerenaAgent.adopt_processes(agent, CallJournal())
@@ -170,6 +207,17 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
     assert process is not None and process.pid == first
     assert len(_live_viewers(root)) == 1
     assert watchers == []
+
+
+def test_a_live_viewer_an_ended_instance_started_is_waited_on_where_this_instance_holds_no_viewer(
+    agent: SerenaAgent, viewer: Path, root: Path
+) -> None:
+    _viewer_of_an_ended_instance(viewer, root)
+
+    watchers = SerenaAgent.adopt_processes(agent, CallJournal())
+
+    assert _manager(agent).viewer_process is None
+    assert len(watchers) == 1
 
 
 def test_the_viewer_process_function_runs_a_viewer_of_the_url_that_watches_no_pid_of_serenas(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,23 +261,15 @@ def test_nothing_is_started_where_no_display_is_usable(agent: SerenaAgent, root:
 
 
 def test_where_the_platform_has_no_viewer_the_dashboard_opens_in_the_browser(
-    agent: SerenaAgent, scratch: Path, root: Path, monkeypatch: pytest.MonkeyPatch
+    agent: SerenaAgent, listener: socket.socket, scratch: Path, root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    opened = scratch / "opened"
-    browser = scratch / "browser"
-    browser.write_text(f'#!/bin/sh\nprintf %s "$1" > "{opened}.tmp" && mv "{opened}.tmp" "{opened}"\n')
-    browser.chmod(0o755)
-    monkeypatch.setenv("BROWSER", str(browser))
+    monkeypatch.setenv("BROWSER", str(_stand_in(scratch / "browser", listener)))
     monkeypatch.setattr(sys, "executable", _PYTHON)
     monkeypatch.setattr(SerenaDashboardViewer, "is_current_platform_supported", staticmethod(lambda: False))
 
     started = _manager(agent)._start_dashboard_viewer(minimized=False)
 
-    deadline = time.monotonic() + 30
-    while not opened.exists():
-        assert time.monotonic() < deadline, "no browser was opened"
-        time.sleep(0.01)
-    assert opened.read_text() == _URL
+    assert _received(listener) == [_URL]
     assert started is None
 
 
