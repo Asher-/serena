@@ -250,15 +250,7 @@ class CallJournal:
         self._tenancy = _Tenancy(owner, self._self)
         self._tenancy.take()
 
-        # the journal of the layout before entry/, removed whole by its known path, reading no entry in it; a removal an
-        # earlier instance began and did not end is finished the same way
-        legacy, removing = owner / "call", owner / "call.legacy"
-        if legacy.exists():
-            if removing.exists():
-                shutil.rmtree(removing)
-            legacy.rename(removing)
-        if removing.exists():
-            shutil.rmtree(removing)
+        self._remove_legacy_layout(owner)
         self._directory.mkdir(exist_ok=True)
 
         self._owners: dict[str, _Owner] = {}
@@ -266,6 +258,22 @@ class CallJournal:
         leaves the call with none open"""
         self._closed = False
         """whether this instance closed the journal; a later close does nothing"""
+
+    @staticmethod
+    def _remove_legacy_layout(owner: Path) -> None:
+        """
+        Removes the journal of the layout before entry/ whole by its known path, reading no entry in it; a removal an
+        earlier instance began and did not end is finished the same way.
+
+        :param owner: the directory the journal lives in.
+        """
+        legacy, removing = owner / "call", owner / "call.legacy"
+        if legacy.exists():
+            if removing.exists():
+                shutil.rmtree(removing)
+            legacy.rename(removing)
+        if removing.exists():
+            shutil.rmtree(removing)
 
     def close(self) -> None:
         """
