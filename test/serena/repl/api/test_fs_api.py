@@ -9,12 +9,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from serena.agent import SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.project import Project
 from serena.repl.api.fs_api import FsApi
 from serena.repl.facade import ApiScope, Facade
 from serena.tools import FindFileTool
 from solidlsp.ls_config import LanguageServerId
+from test.conftest import _project_root_stating_its_language, create_default_serena_config
 
 
 @pytest.fixture
@@ -23,9 +23,9 @@ def project(tmp_path: Path) -> Project:
     (tmp_path / "src" / "a.py").write_text("x = foo(1)\ny = foo(2)\nz = 3\n", encoding="utf-8")
     (tmp_path / "src" / "b.txt").write_text("foo in text\n", encoding="utf-8")
     (tmp_path / "README.md").write_text("# readme\n", encoding="utf-8")
-    serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False)
-    ProjectConfig.autogenerate(tmp_path, serena_config, languages=[LanguageServerId.PYTHON])
-    return Project.load(str(tmp_path), serena_config=serena_config)
+    return Project.load(
+        _project_root_stating_its_language(LanguageServerId.PYTHON, str(tmp_path)), serena_config=create_default_serena_config()
+    )
 
 
 @pytest.fixture
