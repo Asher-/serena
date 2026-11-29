@@ -110,11 +110,34 @@ class _Resume(threading.Thread):
         return self.answer
 
 
+def test_a_change_to_one_call_waits_on_no_change_to_any_other_call() -> None:
+    # decision://serena/lock_removal/audit_bed0b499_rulings, R2: one owner per call id
+    journal = CallJournal()
+    release, entered = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        entered.set()
+        release.wait(_BOUND)
+
+    holding = threading.Thread(target=lambda: journal._owner("held")._executor.run(hold), daemon=True)
+    holding.start()
+    try:
+        assert entered.wait(_BOUND)
+        received = threading.Thread(target=lambda: [journal.receive(f"other-{i}", "t", {}) for i in range(64)], daemon=True)
+        received.start()
+        received.join(_BOUND / 2)
+        assert not received.is_alive(), "a call's receive waited on another call's owner"
+    finally:
+        release.set()
+        holding.join(_BOUND)
+        journal.close()
+
+
 def test_a_call_outstanding_at_the_close_is_answered_with_the_end_of_the_instance_and_every_owner_ends() -> None:
     # decision://serena/lock_removal/call_journal_unanswered_call_end, (B)
     journal = CallJournal()
     assert journal.receive("late", "t", {})
-    owners = [owner._executor.run(threading.current_thread) for owner in journal._owners]
+    owners = [owner._executor.run(threading.current_thread) for owner in journal._owners.values()]
     waiting = _Resume(journal, "late")
 
     journal.close()

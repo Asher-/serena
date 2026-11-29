@@ -7,6 +7,7 @@ for the daemon on :data:`DEFAULT_PORT` and for a serena listening on no port, an
 on any other port (:func:`daemon_owner`).
 """
 
+import functools
 import json
 import logging
 import shutil
@@ -16,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import anyio
 import psutil
@@ -29,6 +30,7 @@ from solidlsp.util.file_takeover import FileTakeover
 from solidlsp.util.serial_executor import SerialExecutor
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 CALL_ID_HEADER = "X-Brain-Call-Id"
 """The header in which the hop before a server names a call."""
@@ -222,6 +224,10 @@ class _Owner:
                 ending.set_result(CallResult(text, True))
         self._executor.retire()
 
+    def retire(self) -> None:
+        """Ends the owner thread once the changes asked for before have run; a change asked for after fails with Ended."""
+        self._executor.retire()
+
 
 class CallJournal:
     """
@@ -230,9 +236,6 @@ class CallJournal:
     it, so that a change waits on no call of another owner; a call's entry is read by its id on any thread, since each
     entry is replaced whole.
     """
-
-    _OWNERS = 8
-    """the number of owners the calls are keyed to."""
 
     def __init__(self) -> None:
         """
@@ -258,8 +261,8 @@ class CallJournal:
             shutil.rmtree(removing)
         self._directory.mkdir(exist_ok=True)
 
-        # the owners of the calls
-        self._owners = tuple(_Owner(f"call-journal-{i}") for i in range(self._OWNERS))
+        self._owners: dict[str, _Owner] = {}
+        """the owner of each call, elected by its first change and dropped once the call is answered or lost"""
         self._closed = False
         """whether this instance closed the journal; a later close does nothing"""
 
@@ -273,7 +276,7 @@ class CallJournal:
             return
         self._closed = True
 
-        for owner in self._owners:
+        for owner in list(self._owners.values()):
             owner.submit(owner.end)
 
         self._tenancy.release()
@@ -281,9 +284,47 @@ class CallJournal:
     def _owner(self, call_id: str) -> _Owner:
         """
         :param call_id: a call.
-        :return: the owner the call is keyed to.
+        :return: the call's owner; of the callers electing it at the same time, one's candidate is stored by a single
+            setdefault, and every other one's ends at once.
+        :raises SerialExecutor.Ended: when the journal is closed and the call has no owner.
         """
-        return self._owners[hash(call_id) % len(self._owners)]
+        owner = self._owners.get(call_id)
+        if owner is not None:
+            return owner
+        if self._closed:
+            raise SerialExecutor.Ended(f"the call journal is closed; call {call_id} has no owner")
+        candidate = _Owner(f"call-journal[{call_id}]")
+        owner = self._owners.setdefault(call_id, candidate)
+        if owner is not candidate:
+            candidate.retire()
+        return owner
+
+    def _drop(self, call_id: str, owner: _Owner) -> None:
+        """
+        Drops a call's owner once the call is answered or lost: a later change elects a fresh one, which finds the answer
+        in the call's entry.
+
+        :param call_id: the call.
+        :param owner: its owner.
+        """
+        if self._owners.get(call_id) is owner:
+            del self._owners[call_id]
+        owner.retire()
+
+    def _on_owner(self, call_id: str, change: Callable[[_Owner], T]) -> T:
+        """
+        :param call_id: the call.
+        :param change: a change to the call, given its owner.
+        :return: the change's outcome, once the call's owner has run it; an owner dropped meanwhile is elected anew.
+        :raises SerialExecutor.Ended: when the journal is closed.
+        """
+        while True:
+            owner = self._owner(call_id)
+            try:
+                return owner.submit(functools.partial(change, owner))
+            except SerialExecutor.Ended:
+                if self._closed:
+                    raise
 
     def _path(self, call_id: str) -> Path:
         if call_id != Path(call_id).name or not call_id:
@@ -311,8 +352,7 @@ class CallJournal:
             path = self._path(call_id)
             instance = {"pid": self._self.pid, "start": self._self.start}
             entry = {"id": call_id, "tool": tool, "arguments": arguments, "received": datetime.now(UTC).isoformat(), "instance": instance}
-            owner = self._owner(call_id)
-            return owner.submit(lambda: self._record(owner, path, entry))
+            return self._on_owner(call_id, lambda owner: self._record(owner, path, entry))
 
     def _record(self, owner: _Owner, path: Path, entry: dict[str, Any]) -> bool:
         """
@@ -339,8 +379,7 @@ class CallJournal:
 
         :param call_id: the call.
         """
-        owner = self._owner(call_id)
-        owner.submit(lambda: owner.open.setdefault(call_id, Future()))
+        self._on_owner(call_id, lambda owner: owner.open.setdefault(call_id, Future()))
 
     def finish(self, call_id: str, result: CallResult) -> None:
         """
@@ -352,9 +391,8 @@ class CallJournal:
         :param result: its answer.
         """
         with DescriptorExhaustion.watched("the call journal's record of a call's answer"):
-            owner = self._owner(call_id)
             try:
-                owner.submit(lambda: self._answer(owner, call_id, result))
+                self._on_owner(call_id, lambda owner: self._answer(owner, call_id, result))
             except SerialExecutor.Ended:
                 log.warning("The answer of call %s is not recorded: the journal is closed", call_id)
 
@@ -375,11 +413,12 @@ class CallJournal:
                 ending.set_result(CallResult(text, True))
             raise
 
-        # the resumes waiting on the call
+        # the resumes waiting on the call, and then its owner, since the call is answered
         if ending is not None:
             del owner.open[call_id]
             if not ending.done():
                 ending.set_result(CallResult(entry["result"]["text"], entry["result"].get("is_error", False)))
+        self._drop(call_id, owner)
 
     def _record_answer(self, call_id: str, result: CallResult) -> dict[str, Any]:
         """
@@ -403,10 +442,9 @@ class CallJournal:
         :raises NoCallError: when the journal holds no such call.
         """
         with DescriptorExhaustion.watched("the call journal's record of a resumed call"):
-            owner = self._owner(call_id)
             while True:
                 # the end of a call this instance answers
-                ending = owner.open.get(call_id)
+                ending = self._owner(call_id).open.get(call_id)
                 if ending is not None:
                     return ending.result()
 
@@ -414,7 +452,7 @@ class CallJournal:
                 entry = self._entry(call_id)
                 if entry.get("result"):
                     return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
-                lost = owner.submit(lambda: self._lose(owner, call_id))
+                lost = self._on_owner(call_id, lambda owner: self._lose(owner, call_id))
                 if lost is not None:
                     return lost
 
@@ -440,6 +478,8 @@ class CallJournal:
         if call_id in owner.open:
             return None
         entry = self._entry(call_id)
+        # the call is answered or lost now, so its owner is dropped once this change has run
+        self._drop(call_id, owner)
         if entry.get("result"):
             return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
         text = f"Error: serena restarted while call {call_id} ({entry.get('tool', '')}) ran; its work was lost"
