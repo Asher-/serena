@@ -85,6 +85,28 @@ _INSTANCE = textwrap.dedent(
 )
 
 
+_FINALIZING_INSTANCE = textwrap.dedent(
+    """
+    import sys
+    from solidlsp.structural.bridge_process import StructuralBridge
+
+    class ClosesAtFinalization:
+        def __init__(self, bridge):
+            self.bridge = bridge
+
+        def __del__(self):
+            if sys.is_finalizing():
+                self.bridge.close()
+
+    bridge = StructuralBridge(sys.argv[1:], "stand-in")
+    print(bridge.call("echo", value="first")["pid"], flush=True)
+    closer = ClosesAtFinalization(bridge)
+    del bridge
+    """
+)
+"""An instance whose bridge is closed by a finalizer that runs during the interpreter's finalization."""
+
+
 class _Instance:
     """A serena instance of its own, in a process group of its own so that the group can be killed as serena's is."""
 
@@ -159,6 +181,29 @@ def test_close_ends_the_bridges_owner_thread_and_a_second_close_does_nothing(com
 
     owner.join(5.0)
     assert not owner.is_alive()
+
+
+def test_a_released_bridge_keeps_running_and_a_second_release_and_a_close_stop_nothing(command: list[str], marker: Path) -> None:
+    bridge = StructuralBridge(command, "stand-in")
+    pid = bridge.call("echo", value="one")["pid"]
+
+    bridge.release()
+    bridge.release()
+    bridge.close()
+
+    assert _running(pid)
+    assert not marker.exists()
+
+
+def test_a_bridge_closed_during_the_interpreters_finalization_is_stopped(command: list[str], marker: Path) -> None:
+    instance = subprocess.run(
+        [sys.executable, "-c", _FINALIZING_INSTANCE, *command], capture_output=True, text=True, timeout=10, check=False
+    )
+    pid = int(instance.stdout.split()[0])
+
+    assert instance.returncode == 0, instance.stderr
+    assert marker.read_text() == "terminated", instance.stderr
+    _await_end(pid)
 
 
 def test_a_call_is_answered_and_its_bridge_is_started_once(command: list[str]) -> None:

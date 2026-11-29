@@ -60,11 +60,6 @@ def _executor(name: str) -> SerialExecutor:
     return executor
 
 
-def _unretired_named(name: str) -> bool:
-    """:return: whether an owner thread of the name is unretired"""
-    return any(thread.name == name for thread in SerialExecutor.unretired())
-
-
 class TestRun:
     def test_work_submitted_from_another_thread_returns_its_value_in_the_submitters_context(self) -> None:
         executor = _executor("test-run")
@@ -379,19 +374,21 @@ def test_an_executor_nothing_references_ends_only_at_its_retire() -> None:
 
 
 def test_an_executor_is_unretired_from_its_start_until_its_retire() -> None:
+    before = SerialExecutor.unretired()
     executor = SerialExecutor("unretired")
-    assert _unretired_named("unretired")
+    owner = executor.run(threading.current_thread)
+    assert SerialExecutor.unretired() - before == {owner}
 
     executor.retire()
 
-    assert not _unretired_named("unretired")
+    assert owner not in SerialExecutor.unretired()
 
 
 def test_a_process_lived_executor_is_never_counted_unretired() -> None:
     executor = SerialExecutor("process-lived", process_lived=True)
     try:
-        executor.run(lambda: None)
-        assert not _unretired_named("process-lived")
+        owner = executor.run(threading.current_thread)
+        assert owner not in SerialExecutor.unretired()
     finally:
         executor.retire()
 
@@ -408,32 +405,30 @@ def test_the_owner_leak_guard_fails_on_an_owner_a_test_left_alive_and_passes_on_
     fail_on_owners_left_alive(before)
 
 
-def _threads_named(name: str) -> list[threading.Thread]:
-    return [thread for thread in threading.enumerate() if thread.name == name]
-
-
 def test_an_executor_started_on_first_work_has_no_thread_until_work_is_submitted() -> None:
+    before = SerialExecutor.unretired()
     executor = SerialExecutor("first-work-idle", starts_on_first_work=True)
 
-    assert _threads_named("first-work-idle") == []
-    assert not _unretired_named("first-work-idle")
+    assert SerialExecutor.unretired() == before
 
     executor.retire()
 
 
 def test_an_executor_started_before_its_first_work_runs_that_work_on_the_thread_it_started() -> None:
+    before = SerialExecutor.unretired()
     executor = SerialExecutor("first-work-started", starts_on_first_work=True)
     try:
         executor.start()
-        [started] = _threads_named("first-work-started")
+        [started] = SerialExecutor.unretired() - before
 
         assert executor.run(threading.current_thread) is started
-        assert _threads_named("first-work-started") == [started]
+        assert SerialExecutor.unretired() - before == {started}
     finally:
         executor.retire()
 
 
 def test_concurrent_first_submits_to_an_executor_started_on_first_work_start_exactly_one_thread() -> None:
+    before = SerialExecutor.unretired()
     executor = SerialExecutor("first-work-raced", starts_on_first_work=True)
     submitters = 8
     barrier = threading.Barrier(submitters)
@@ -450,19 +445,19 @@ def test_concurrent_first_submits_to_an_executor_started_on_first_work_start_exa
         thread.join(_WAIT)
     try:
         assert len(owners) == submitters
+        assert SerialExecutor.unretired() - before == set(owners)
         assert len(set(owners)) == 1
-        assert len(_threads_named("first-work-raced")) == 1
     finally:
         executor.retire()
 
 
 def test_retiring_an_executor_whose_first_work_never_came_starts_nothing_and_fails_later_work() -> None:
+    before = SerialExecutor.unretired()
     executor = SerialExecutor("first-work-never", starts_on_first_work=True)
 
     executor.retire()
 
-    assert _threads_named("first-work-never") == []
-    assert not _unretired_named("first-work-never")
+    assert SerialExecutor.unretired() == before
     with pytest.raises(SerialExecutor.Ended):
         executor.run(lambda: None)
-    assert _threads_named("first-work-never") == []
+    assert SerialExecutor.unretired() == before
