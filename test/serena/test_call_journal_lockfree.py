@@ -7,10 +7,11 @@ call is finished, and of instances opening one journal at once exactly one opens
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from serena.call_journal import CallJournal, CallResult, JournalHeldError, NoCallError
+from serena.call_journal import CallJournal, CallResult, JournalHeldError, NoCallError, _Owner
 from solidlsp.util import supervise
 from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.call_journal_waits import observed_waits
@@ -157,6 +158,96 @@ class TestNoOwnerOutlivesTheCallsItHolds:
         journal.finish("call-1", CallResult("answered"))
 
         assert SerialExecutor.unretired() - before == set()
+
+
+class _StaleOnce(dict[str, _Owner]):
+    """The journal's owners, whose first lookup finds an owner that another change retired once the lookup found it."""
+
+    def __init__(self, stale: _Owner) -> None:
+        super().__init__()
+        self._stale: _Owner | None = stale
+
+    def get(self, key: str, default: _Owner | None = None) -> _Owner | None:  # type: ignore[override]
+        stale, self._stale = self._stale, None
+        return stale if stale is not None else super().get(key, default)
+
+
+class TestAChangeOvertakenOnItsCall:
+    """
+    A change to a call that another change overtakes, between finding the call's owner and running on it, runs on the
+    owner that holds the call and leaves the call as that owner holds it.
+    """
+
+    @pytest.fixture
+    def journal(self) -> Iterator[CallJournal]:
+        journal = CallJournal()
+        yield journal
+        journal.close()
+
+    def test_a_resume_overtaken_by_a_claim_of_a_call_an_ended_instance_received_answers_with_the_claimer_s_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ended = CallJournal()
+        ended.receive("call-1", "the_tool", {})
+        ended.close()
+        journal = CallJournal()
+
+        # the claim lands after the resume found the call unclaimed and before it journals the restart
+        entry, lose = journal._entry, journal._lose
+        claimed: list[str] = []
+        lost: list[CallResult | None] = []
+        resumed = threading.Event()
+
+        def entry_claimed_meanwhile(call_id: str) -> dict[str, Any]:
+            if not claimed:
+                journal.claim(call_id)
+                claimed.append(call_id)
+            return entry(call_id)
+
+        def lose_observed(owner: _Owner, call_id: str) -> CallResult | None:
+            lost.append(lose(owner, call_id))
+            resumed.set()
+            return lost[-1]
+
+        monkeypatch.setattr(journal, "_entry", entry_claimed_meanwhile)
+        monkeypatch.setattr(journal, "_lose", lose_observed)
+        answers: list[CallResult] = []
+        resume = threading.Thread(target=lambda: answers.append(journal.resume("call-1")), daemon=True)
+        resume.start()
+        assert resumed.wait(timeout=1)
+        assert lost == [None], "the resume journaled the restart of a call this instance claimed"
+
+        journal.finish("call-1", CallResult("answered by the claimer"))
+        resume.join(timeout=1)
+        assert not resume.is_alive(), "the resume was not released when the claimer answered"
+
+        assert answers == [CallResult("answered by the claimer")]
+        assert journal.resume("call-1") == CallResult("answered by the claimer")
+        journal.close()
+
+    def test_an_owner_dropped_once_a_successor_holds_its_call_leaves_the_call_to_the_successor(self, journal: CallJournal) -> None:
+        journal.receive("call-1", "the_tool", {})
+        successor = journal._owners["call-1"]
+        replaced = _Owner("call-journal[replaced]")
+
+        journal._drop("call-1", replaced)
+
+        assert journal._owners["call-1"] is successor
+        with pytest.raises(SerialExecutor.Ended):
+            replaced.submit(lambda: None)
+        journal.finish("call-1", CallResult("answered"))
+        assert journal.resume("call-1") == CallResult("answered")
+
+    def test_a_change_finding_an_owner_retired_meanwhile_runs_on_a_fresh_owner(self, journal: CallJournal) -> None:
+        stale = _Owner("call-journal[stale]")
+        stale.retire()
+        journal._owners = _StaleOnce(stale)
+
+        assert journal.receive("call-1", "the_tool", {})
+
+        assert journal._owners["call-1"] is not stale
+        journal.finish("call-1", CallResult("answered"))
+        assert journal.resume("call-1") == CallResult("answered")
 
 
 def test_of_instances_opening_one_journal_at_once_exactly_one_opens_it() -> None:
