@@ -1093,11 +1093,11 @@ class SerenaAgent:
         self._create_dashboard(get_memory_log_handler, tool_names)
 
         # use the given GUI log viewer, or open the GUI log window if enabled
-        self._gui_log_viewer = gui_log_viewer or self._open_gui_log_window(get_memory_log_handler)
+        self._gui_log_viewer = viewer = gui_log_viewer or self._open_gui_log_window(get_memory_log_handler)
 
         # If GUI log window is enabled, set the tool names for highlighting
-        if self._gui_log_viewer is not None:
-            self._gui_log_viewer.set_tool_names(tool_names)
+        if viewer is not None:
+            viewer.set_tool_names(tool_names)
 
         # log fundamental information
         log.info(
@@ -1632,14 +1632,15 @@ class SerenaAgent:
 
         :return: True if the dashboard was opened, False if it could not be opened
         """
-        if self._dashboard_manager is None:
+        manager = self._dashboard_manager
+        if manager is None:
             raise Exception("Dashboard is not running.")
 
         if not system_has_usable_display():
             log.warning("Not opening the Serena web dashboard because no usable display was detected.")
             return False
 
-        self._dashboard_manager.open_dashboard_in_browser()
+        manager.open_dashboard_in_browser()
         return True
 
     def get_exposed_tool_instances(self) -> list["Tool"]:
