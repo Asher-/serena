@@ -98,18 +98,18 @@ def _on_dashboard_shown(
     monkeypatch: pytest.MonkeyPatch, viewer: GuiLogViewer, on_dashboard: Callable[[tk.Menu], None], bound_ms: int | None
 ) -> None:
     """
-    Calls ``on_dashboard`` with the viewer's menu bar, on the viewer's Tk thread, after the first tick that leaves the
-    Dashboard cascade in the menu bar, as Tk's menu query reports it. Only this viewer's tick is wrapped; Tk is not.
+    Calls ``on_dashboard`` with the viewer's menu bar, on the viewer's Tk thread, when the viewer's root first receives
+    the ``<<DashboardMenuShown>>`` virtual event, once the menu bar shows the Dashboard cascade as Tk's menu query
+    reports it. The binding is made on each Tk root the test creates, through a subclass of :class:`tkinter.Tk`.
 
     :param monkeypatch: the test's monkeypatch
-    :param viewer: the viewer whose ticks are observed
+    :param viewer: the viewer whose Dashboard menu is observed
     :param on_dashboard: called with the menu bar once the Dashboard cascade is shown
     :param bound_ms: if given, the event loop ends this long after, so a broken tick chain cannot hang the test
     """
-    tick, shown = viewer._process_tick, threading.Event()
+    shown = threading.Event()
 
-    def tick_observed() -> None:
-        tick()
+    def menu_shown(event: tk.Event) -> None:
         menubar = viewer.menubar
         if menubar is not None and not shown.is_set() and "Dashboard" in _menu_labels(menubar):
             shown.set()
@@ -117,7 +117,12 @@ def _on_dashboard_shown(
                 menubar.after(bound_ms, menubar.quit)
             on_dashboard(menubar)
 
-    monkeypatch.setattr(viewer, "_process_tick", tick_observed)
+    class _ObservedTk(tk.Tk):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.bind("<<DashboardMenuShown>>", menu_shown)
+
+    monkeypatch.setattr(tk, "Tk", _ObservedTk)
 
 
 _TCL_TK_LIBRARIES = (("TCL_LIBRARY", "tcl", tk.TclVersion, "init.tcl"), ("TK_LIBRARY", "tk", tk.TkVersion, "tk.tcl"))
@@ -179,6 +184,18 @@ class TestProcessTick:
 
         assert self._menu_labels(viewer) == ["Server", "Dashboard"]
         assert "INFO first log line" in viewer.text_widget.get("1.0", "end")
+
+    def test_the_tick_that_adds_the_dashboard_menu_tells_the_root_it_is_shown(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        labels: list[list[str]] = []
+        _on_dashboard_shown(monkeypatch, viewer, lambda menubar: labels.append(_menu_labels(menubar)), None)
+        viewer.post_dashboard_url(self._URL)
+        viewer.message_queue.put(None)
+
+        viewer.run_gui()
+
+        assert labels == [["Server", "Dashboard"]]
 
     def test_without_a_posted_url_no_dashboard_menu_is_added(self, viewer: GuiLogViewer) -> None:
         viewer.message_queue.put(None)

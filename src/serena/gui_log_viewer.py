@@ -202,13 +202,16 @@ class GuiLogViewer:
     def _process_tick(self) -> None:
         """
         One tick of the viewer's queue processing on its own thread: applies the dashboard URLs posted since the last
-        tick, logging any that Tk refuses from a thread of its own, since a log handler may write a file, then processes
-        the queued log messages, which schedules the next tick.
+        tick, firing ``<<DashboardMenuShown>>`` on the root for each Dashboard menu it builds and logging any URL that Tk
+        refuses from a thread of its own, since a log handler may write a file, then processes the queued log messages,
+        which schedules the next tick.
         """
         while not self._dashboard_url_queue.empty():
             url = self._dashboard_url_queue.get_nowait()
             try:
                 self.set_dashboard_url(url)
+                if self.menubar is not None:
+                    self.root.event_generate("<<DashboardMenuShown>>")
             except tk.TclError as e:
                 self._off_tk_log.log(logging.ERROR, "Could not apply the dashboard URL %s: %s", url, e)
         self._process_queue()
