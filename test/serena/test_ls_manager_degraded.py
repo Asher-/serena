@@ -1312,6 +1312,23 @@ class TestAgentDashboard:
         assert not tray.registration_entered.is_set()
         assert tray.projects == {}
 
+    def test_a_shutdown_that_lands_while_the_tray_registration_runs_leaves_nothing_registered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        registration = manager.start()
+        assert registration is not None
+        assert tray.registration_entered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not begin"
+
+        manager.shutdown()
+        tray.registration_released.set()
+
+        registration.join(timeout=self._TIMEOUT_SECONDS)
+        assert not registration.is_alive(), "the registration did not end"
+        assert tray.projects == {}
+
     def test_a_shutdown_held_in_its_tray_unregistration_does_not_hold_up_a_project_update(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
