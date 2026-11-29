@@ -269,6 +269,37 @@ class TestProcessTick:
         assert logged.threads[0] is not threading.current_thread()
         assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
 
+    def test_run_gui_returns_while_its_log_thread_is_held_handing_a_record_to_a_handler(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        returned, released, handled = threading.Event(), threading.Event(), threading.Event()
+        returned_when_released: list[bool] = []
+
+        class _HeldHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if "the menu bar refused" in record.getMessage():
+                    released.wait(timeout=5.0)
+                    returned_when_released.append(returned.is_set())
+                    handled.set()
+
+        def refuse(url: str) -> None:
+            raise tk.TclError("the menu bar refused the Dashboard cascade")
+
+        monkeypatch.setattr(viewer, "set_dashboard_url", refuse)
+        viewer.post_dashboard_url(self._URL)
+        viewer.message_queue.put(None)
+        held = _HeldHandler()
+        logging.getLogger().addHandler(held)
+        try:
+            viewer.run_gui()
+            returned.set()
+            released.set()
+            assert handled.wait(timeout=5.0), "the refused URL was not handled"
+        finally:
+            logging.getLogger().removeHandler(held)
+
+        assert returned_when_released == [True]
+
     def test_two_copy_url_commands_copy_the_url_and_are_logged_by_one_thread_other_than_the_tk_thread(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
