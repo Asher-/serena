@@ -944,7 +944,7 @@ class TestDashboardManagerModeResolution:
 
 class TestDashboardManagerStartup:
     """
-    What a dashboard manager does on construction in its interface mode, observed through the log. The display is an
+    What a dashboard manager does when started in its interface mode, observed through the log. The display is an
     external boundary, patched as absent so that nothing is opened.
     """
 
