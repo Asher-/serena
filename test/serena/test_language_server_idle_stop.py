@@ -517,6 +517,7 @@ class TestIdleDeadlines:
         deadlines.cancel(cast(Any, object()))
 
         assert not deadlines._thread.is_alive()
+        assert deadlines._messages.empty(), "a cancel of a deadline never armed was queued for a thread that never starts"
 
     def test_a_deadline_armed_anew_fires_once_at_its_last_due_time(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
         project: Any = object()
@@ -560,16 +561,19 @@ class TestIdleDeadlines:
         assert _eventually(lambda: len(fired) == 2)
         assert fired == [sooner, later]
 
-    def test_a_deadline_re_armed_past_the_heaps_slack_fires_once(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
-        project: Any = object()
+    def test_the_heap_rebuilt_past_its_slack_keeps_every_deadline_in_effect(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
+        pending: Any = object()
+        re_armed: Any = object()
+        deadlines.arm(pending, 2 * self._SHORT)
+
         for _ in range(3 * _IdleDeadlines._COMPACTION_SLACK):
-            deadlines.arm(project, self._LONG)
+            deadlines.arm(re_armed, self._LONG)
+        deadlines.arm(re_armed, self._SHORT)
 
-        deadlines.arm(project, self._SHORT)
-
-        assert _eventually(lambda: fired == [project])
+        assert _eventually(lambda: len(fired) == 2)
+        assert fired == [re_armed, pending]
         time.sleep(2 * self._SHORT)
-        assert fired == [project]
+        assert fired == [re_armed, pending]
 
     def test_a_deadline_due_after_the_shutdown_never_fires(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
         deadlines.arm(cast(Any, object()), self._SHORT)
