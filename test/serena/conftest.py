@@ -21,7 +21,7 @@ def _isolate_explicit_project_root_store(tmp_path_factory: pytest.TempPathFactor
     """Keep the durable activation store out of the developer's real ``~/.serena``.
 
     :class:`SerenaAgent` binds :class:`ExplicitProjectRootStore` to
-    ``SerenaPaths().explicit_project_roots_file`` at construction, and any
+    ``SerenaPaths().explicit_project_roots_dir`` at construction, and any
     session-bound ``_activate_project(record_explicit=True)`` then writes there.
     That write is the whole point in production and a defect in a test: before
     the store existed the same call only touched an in-memory dict, so tests
@@ -37,9 +37,9 @@ def _isolate_explicit_project_root_store(tmp_path_factory: pytest.TempPathFactor
     is normally running on the same machine and writes that file legitimately,
     so such a check would be flaky for reasons unrelated to the test suite.
     """
-    store = tmp_path_factory.mktemp("serena-explicit-roots") / "session_project_roots.json"
+    store = tmp_path_factory.mktemp("serena-explicit-roots") / "session_project_roots"
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(SerenaPaths(), "explicit_project_roots_file", str(store))
+        mp.setattr(SerenaPaths(), "explicit_project_roots_dir", str(store))
         yield
 
 

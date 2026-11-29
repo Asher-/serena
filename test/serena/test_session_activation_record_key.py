@@ -10,7 +10,7 @@ arrives under. The record of any other call is keyed on its session key.
 from __future__ import annotations
 
 import json
-import time
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -68,7 +68,7 @@ class _Restorations:
 @pytest.fixture
 def store_path(agent: SerenaAgent, tmp_path: Path) -> str:
     """:return: the path of a store of the test's own, which ``agent`` records into"""
-    path = str(tmp_path / "session_project_roots.json")
+    path = str(tmp_path / "session_project_roots")
     agent._explicit_project_root_store = ExplicitProjectRootStore(path)
     return path
 
@@ -144,23 +144,23 @@ def _root_of_call(agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, forwarded
 
 def _write_records(path: str, roots_by_key: dict[str, Path]) -> None:
     """
-    Writes the store's file with one record per key, however the store would key a record today.
+    Writes one record of the store per key, under that key however the store would key a record today.
 
-    :param path: the path of the store's file
+    :param path: the store's directory
     :param roots_by_key: the project root of each record, by the key it is written under
     """
-    entries = {key: {"root": str(root), "updated_at": time.time()} for key, root in roots_by_key.items()}
-    ExplicitProjectRootStore(path)._write(entries)
+    store = ExplicitProjectRootStore(path)
+    for key, root in roots_by_key.items():
+        store._replace(key, str(root))
 
 
 def _recorded_keys(path: str) -> set[str]:
     """
-    :param path: the path of the store's file
-    :return: the keys the file holds once every write handed over before the call has been applied
+    :param path: the store's directory
+    :return: the keys of the records in the directory that hold a root
     """
-    ExplicitProjectRootStore.flush()
-    with open(path, encoding="utf-8") as f:
-        return set(json.load(f))
+    records = [json.loads((Path(path) / name).read_text(encoding="utf-8")) for name in os.listdir(path)] if os.path.isdir(path) else []
+    return {record["key"] for record in records if record["root"] is not None}
 
 
 class TestRecordOutlivesTheForwardedSessionId:
@@ -341,7 +341,7 @@ class TestKeyThatOnlyContainsTheSessionSegment:
     def test_discarding_a_pipe_session_leaves_the_record_of_a_root_that_ends_alike(self, agent: SerenaAgent, tmp_path: Path) -> None:
         """Evicting one of two pipe sessions keyed on roots that end alike leaves the other's record."""
         root_1, root_2 = (str(tmp_path / parent / "session" / "project") for parent in ("one", "two"))
-        path = str(tmp_path / "session_project_roots.json")
+        path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(path)
         agent._explicit_project_root_store.set(root_1, root_1)
         agent._explicit_project_root_store.set(root_2, root_2)
@@ -380,7 +380,7 @@ class TestStoreKeys:
         ],
     )
     def test_a_record_is_written_under_its_record_key(self, tmp_path: Path, session_key: str, record_key: str) -> None:
-        path = str(tmp_path / "session_project_roots.json")
+        path = str(tmp_path / "session_project_roots")
 
         ExplicitProjectRootStore(path).set(session_key, "/recorded/root")
 
@@ -388,7 +388,7 @@ class TestStoreKeys:
 
     def test_the_record_key_is_read_before_the_session_key(self, tmp_path: Path) -> None:
         """A call holding a record under each key is answered from the record under its record key."""
-        path = str(tmp_path / "session_project_roots.json")
+        path = str(tmp_path / "session_project_roots")
         root_1, root_2 = _make_roots(tmp_path, "P1", "P2")
         session_key = f"{_FIRST_CONNECTION}/session/S1"
         _write_records(path, {"session/S1": root_1, session_key: root_2})
@@ -405,7 +405,7 @@ class TestStoreKeys:
     )
     def test_discarding_removes_the_record_under_both_keys(self, tmp_path: Path, recorded_keys: list[str]) -> None:
         """Discarding a call's record leaves neither key in the file, and keeps the record of another session."""
-        path = str(tmp_path / "session_project_roots.json")
+        path = str(tmp_path / "session_project_roots")
         (root_1,) = _make_roots(tmp_path, "P1")
         _write_records(path, {**dict.fromkeys(recorded_keys, root_1), "session/S2": root_1})
 
@@ -413,12 +413,12 @@ class TestStoreKeys:
 
         assert _recorded_keys(path) == {"session/S2"}
 
-    def test_discarding_a_key_with_no_record_writes_nothing(self, tmp_path: Path) -> None:
-        path = tmp_path / "session_project_roots.json"
+    def test_discarding_a_key_with_no_record_leaves_no_record(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "session_project_roots")
 
-        ExplicitProjectRootStore(str(path)).discard(f"{_FIRST_CONNECTION}/session/S1")
+        ExplicitProjectRootStore(path).discard(f"{_FIRST_CONNECTION}/session/S1")
 
-        assert not path.exists()
+        assert _recorded_keys(path) == set()
 
     def test_a_record_written_under_a_session_key_is_restored_for_that_key(
         self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, store_path: str

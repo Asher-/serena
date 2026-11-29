@@ -2,74 +2,57 @@
 
 The store exists so that the record of a session's explicit project activation
 outlives the daemon process. Every test here is therefore written against a
-*fresh store instance* over the same path wherever the cross-restart property is
-what matters -- reusing one instance would pass even if the data never reached
-the disk.
+*fresh store instance* over the same directory wherever the cross-restart
+property is what matters -- reusing one instance would pass even if the data
+never reached the disk.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
+import os
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from serena.config.serena_config import SerenaPaths
+from serena.util import session_project_roots
 from serena.util.session_project_roots import ExplicitProjectRootStore
 
 
+def _directory(tmp_path: Path) -> Path:
+    return tmp_path / "state" / "session_project_roots"
+
+
 def _store(tmp_path: Path, **kwargs: float) -> ExplicitProjectRootStore:
-    return ExplicitProjectRootStore(str(tmp_path / "state" / "session_project_roots.json"), **kwargs)
+    return ExplicitProjectRootStore(_directory(tmp_path), **kwargs)
 
 
-class TestReadYourWrites:
-    """decision://serena/lock_removal/backend_close_and_store_read_your_writes: a read sees the store's own writes handed
-    over before it, though the configuration worker has not yet applied them when the read is asked for.
-    """
+def _record_file(tmp_path: Path, key: str) -> Path:
+    """:return: the file of the record of the given key"""
+    return _directory(tmp_path) / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.json"
 
-    @pytest.fixture
-    def held_worker(self) -> Iterator[threading.Event]:
-        """:return: the release of the configuration worker, held on a task of this test until it is set or the test ends"""
-        from serena.config.serena_config import post_config_file_change
 
-        worker_held = threading.Event()
-        release_worker = threading.Event()
+def _write_record(tmp_path: Path, key: str, root: str | None, updated_at: float) -> Path:
+    """:return: the file of a record written as the store writes one, at the given time"""
+    path = _record_file(tmp_path, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"key": key, "root": root, "updated_at": updated_at}), encoding="utf-8")
+    return path
 
-        def hold_the_worker() -> None:
-            worker_held.set()
-            assert release_worker.wait(10.0)
 
-        post_config_file_change(hold_the_worker)
-        assert worker_held.wait(10.0)
-        yield release_worker
-        release_worker.set()
-        ExplicitProjectRootStore.flush()
-
-    def test_a_get_sees_a_set_the_worker_has_not_applied_yet(self, tmp_path: Path, held_worker: threading.Event) -> None:
-        store = _store(tmp_path)
-        store.set("session/s", "/tmp/root")
-        store.set("session/gone", "/tmp/gone")
-        store.discard("session/gone")
-
-        # read while the writes are still queued behind the held worker, waiting for none of them
-        assert store.get("session/s") == "/tmp/root"
-        assert store.get("session/gone") is None
-
-    def test_a_set_read_before_the_worker_applied_it_reads_the_same_once_applied(
-        self, tmp_path: Path, held_worker: threading.Event
-    ) -> None:
-        store = _store(tmp_path)
-        store.set("session/s", "/tmp/root")
-        assert store.get("session/s") == "/tmp/root"
-
-        held_worker.set()
-        store.flush()
-        assert store.get("session/s") == "/tmp/root"
-        assert _store(tmp_path).get("session/s") == "/tmp/root"
+def _legacy_file(tmp_path: Path, entries: object) -> Path:
+    """:return: the file of a store of the old format beside the store's directory, holding the given JSON value"""
+    path = tmp_path / "state" / "session_project_roots.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries), encoding="utf-8")
+    return path
 
 
 class TestConftestIsolationGuardIsInEffect:
@@ -77,7 +60,7 @@ class TestConftestIsolationGuardIsInEffect:
 
     ``_isolate_explicit_project_root_store`` redirects the store by patching the
     :class:`SerenaPaths` *singleton*, and :class:`SerenaAgent` binds its own store
-    from ``SerenaPaths().explicit_project_roots_file`` at construction. Drop the
+    from ``SerenaPaths().explicit_project_roots_dir`` at construction. Drop the
     ``@singleton`` decorator and the patch lands on a throwaway instance, so the
     agent silently resumes writing into the developer's real ``~/.serena`` -- the
     exact defect the fixture exists to prevent -- with nothing turning red.
@@ -85,9 +68,9 @@ class TestConftestIsolationGuardIsInEffect:
     Every other test in this package binds its own store explicitly, so none of
     them exercises the fixture: delete it and they all still pass. That is why
     these two tests are here, and why they deliberately assert on the *resolved
-    path* rather than on the real file's contents. The fixture's own docstring
+    path* rather than on the real store's contents. The fixture's own docstring
     declines the latter as flaky, and it is right to -- a serena daemon running
-    on the same machine writes that file legitimately.
+    on the same machine writes that store legitimately.
 
     Not covered, and stated rather than implied: if ``SerenaAgent`` ever stops
     reading its path from ``SerenaPaths()``, these assertions still pass while
@@ -96,8 +79,8 @@ class TestConftestIsolationGuardIsInEffect:
     """
 
     def test_the_path_an_agent_would_bind_is_not_the_real_user_store(self) -> None:
-        bound = Path(SerenaPaths().explicit_project_roots_file).resolve()
-        real = (Path.home() / ".serena" / "session_project_roots.json").resolve()
+        bound = Path(SerenaPaths().explicit_project_roots_dir).resolve()
+        real = (Path.home() / ".serena" / "session_project_roots").resolve()
         assert bound != real, (
             "the conftest fixture is not covering SerenaPaths -- a SerenaAgent built in this "
             "suite would write the developer's real activation store. Most likely cause: "
@@ -106,22 +89,18 @@ class TestConftestIsolationGuardIsInEffect:
 
     def test_a_store_built_the_way_the_agent_builds_it_writes_inside_the_sandbox(self) -> None:
         """Proves the redirect is live, not merely a different-looking string."""
-        path = Path(SerenaPaths().explicit_project_roots_file).resolve()
-        # Check BEFORE writing. In the very scenario this class exists to catch,
-        # ``path`` IS the real ~/.serena store, and writing would both pollute it
-        # and -- because _write re-serialises the whole file through _read -- drop
-        # every entry older than the prune window. discard() would not put those
-        # back. So the guard must refuse to write, not clean up after itself.
+        path = Path(SerenaPaths().explicit_project_roots_dir).resolve()
+        # Check BEFORE building a store: in the very scenario this class exists to catch, ``path`` IS the real
+        # ~/.serena store, and building one migrates the real old-format store and removes the real expired records.
         assert (Path.home() / ".serena").resolve() not in path.parents, (
             f"refusing to write: the suite's activation store resolves under the real user store: {path}"
         )
-        store = ExplicitProjectRootStore(str(path))
+        store = ExplicitProjectRootStore(path)
         key = "conftest-isolation-guard-probe"
         try:
             store.set(key, "/tmp/isolation-guard-probe-root")
-            ExplicitProjectRootStore.flush()
-            assert path.is_file(), "the redirected store path was not written through"
-            assert ExplicitProjectRootStore(str(path)).get(key) == "/tmp/isolation-guard-probe-root"
+            assert path.is_dir(), "the redirected store path was not written through"
+            assert ExplicitProjectRootStore(path).get(key) == "/tmp/isolation-guard-probe-root"
         finally:
             store.discard(key)
 
@@ -130,16 +109,14 @@ class TestRoundTrip:
     def test_set_then_get_returns_the_root(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
-        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") == "/tmp/project-a"
 
     def test_unknown_key_returns_none(self, tmp_path: Path) -> None:
         assert _store(tmp_path).get("never-seen") is None
 
-    def test_a_fresh_instance_over_the_same_path_sees_the_record(self, tmp_path: Path) -> None:
+    def test_a_fresh_instance_over_the_same_directory_sees_the_record(self, tmp_path: Path) -> None:
         """The whole point: a new process must be able to read what the previous one wrote."""
         _store(tmp_path).set("cc-session-a", "/tmp/project-a")
-        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-a") == "/tmp/project-a", (
             "the record must survive the store instance that wrote it, or it cannot survive a daemon restart"
         )
@@ -148,23 +125,30 @@ class TestRoundTrip:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.set("cc-session-a", "/tmp/project-b")
-        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-a") == "/tmp/project-b"
 
     def test_sessions_do_not_collide(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.set("cc-session-b", "/tmp/project-b")
-        ExplicitProjectRootStore.flush()
         reloaded = _store(tmp_path)
         assert reloaded.get("cc-session-a") == "/tmp/project-a"
         assert reloaded.get("cc-session-b") == "/tmp/project-b"
 
-    def test_the_parent_directory_is_created_on_first_write(self, tmp_path: Path) -> None:
-        path = tmp_path / "does" / "not" / "exist" / "roots.json"
-        ExplicitProjectRootStore(str(path)).set("cc-session-a", "/tmp/project-a")
-        ExplicitProjectRootStore.flush()
-        assert path.is_file()
+    def test_each_record_is_a_file_of_its_own_named_by_its_key(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        store.set("cc-session-a", "/tmp/project-a")
+        store.set("cc-session-b", "/tmp/project-b")
+        assert sorted(os.listdir(_directory(tmp_path))) == sorted(
+            _record_file(tmp_path, key).name for key in ("cc-session-a", "cc-session-b")
+        )
+        assert json.loads(_record_file(tmp_path, "cc-session-a").read_text(encoding="utf-8"))["root"] == "/tmp/project-a"
+
+    def test_the_directory_is_created_on_first_write(self, tmp_path: Path) -> None:
+        directory = tmp_path / "does" / "not" / "exist" / "roots"
+        ExplicitProjectRootStore(directory).set("cc-session-a", "/tmp/project-a")
+        assert directory.is_dir()
+        assert ExplicitProjectRootStore(directory).get("cc-session-a") == "/tmp/project-a"
 
 
 class TestNonDurableKeys:
@@ -174,10 +158,9 @@ class TestNonDurableKeys:
     """
 
     def test_int_key_is_not_written(self, tmp_path: Path) -> None:
-        path = tmp_path / "state" / "session_project_roots.json"
-        store = ExplicitProjectRootStore(str(path))
+        store = _store(tmp_path)
         store.set(140234981234, "/tmp/project-a")
-        assert not path.exists(), "an id()-derived key must never reach the disk"
+        assert not _directory(tmp_path).exists(), "an id()-derived key must never reach the disk"
 
     def test_int_key_reads_as_absent(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
@@ -188,7 +171,6 @@ class TestNonDurableKeys:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.discard(140234981234)
-        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") == "/tmp/project-a"
 
 
@@ -197,7 +179,6 @@ class TestDiscard:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
         store.discard("cc-session-a")
-        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-a") is None
 
     def test_discard_leaves_other_sessions_intact(self, tmp_path: Path) -> None:
@@ -205,7 +186,6 @@ class TestDiscard:
         store.set("cc-session-a", "/tmp/project-a")
         store.set("cc-session-b", "/tmp/project-b")
         store.discard("cc-session-a")
-        ExplicitProjectRootStore.flush()
         assert _store(tmp_path).get("cc-session-b") == "/tmp/project-b"
 
     def test_discarding_an_unknown_key_is_a_noop(self, tmp_path: Path) -> None:
@@ -214,41 +194,128 @@ class TestDiscard:
         assert store.get("never-seen") is None
 
 
-class TestPruning:
-    """Tier-2 entries are never evicted in-process, so the file needs an age bound
-    or it grows for the life of the installation.
+class TestExpiry:
+    """Tier-2 records are never evicted in-process, so the directory needs an age bound or it grows for the life of the
+    installation.
     """
 
-    def test_an_entry_older_than_the_max_age_is_dropped(self, tmp_path: Path) -> None:
-        path = tmp_path / "state" / "session_project_roots.json"
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            json.dumps({"cc-session-stale": {"root": "/tmp/project-a", "updated_at": time.time() - 100}}),
-            encoding="utf-8",
-        )
-        assert ExplicitProjectRootStore(str(path), max_age_seconds=10).get("cc-session-stale") is None
+    def test_a_record_older_than_the_max_age_reads_as_absent(self, tmp_path: Path) -> None:
+        store = _store(tmp_path, max_age_seconds=10)
+        _write_record(tmp_path, "cc-session-stale", "/tmp/project-a", time.time() - 100)
+        assert store.get("cc-session-stale") is None
 
-    def test_a_fresh_entry_is_kept(self, tmp_path: Path) -> None:
+    def test_a_fresh_record_is_kept(self, tmp_path: Path) -> None:
         store = _store(tmp_path, max_age_seconds=3600)
         store.set("cc-session-a", "/tmp/project-a")
-        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") == "/tmp/project-a"
 
-    def test_pruning_is_persisted_on_the_next_write(self, tmp_path: Path) -> None:
-        path = tmp_path / "state" / "session_project_roots.json"
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            json.dumps(
-                {
-                    "cc-session-stale": {"root": "/tmp/project-a", "updated_at": time.time() - 100},
-                    "cc-session-fresh": {"root": "/tmp/project-b", "updated_at": time.time()},
-                }
-            ),
-            encoding="utf-8",
+    def test_a_store_built_over_the_directory_removes_expired_and_corrupt_records_and_keeps_fresh_ones(self, tmp_path: Path) -> None:
+        stale = _write_record(tmp_path, "cc-session-stale", "/tmp/project-a", time.time() - 100)
+        discarded = _write_record(tmp_path, "cc-session-discarded", None, time.time() - 100)
+        fresh = _write_record(tmp_path, "cc-session-fresh", "/tmp/project-b", time.time())
+        corrupt = _record_file(tmp_path, "cc-session-corrupt")
+        corrupt.write_text("{not json at all", encoding="utf-8")
+
+        store = _store(tmp_path, max_age_seconds=10)
+
+        assert sorted(os.listdir(_directory(tmp_path))) == [fresh.name]
+        assert store.get("cc-session-fresh") == "/tmp/project-b"
+        assert not stale.exists() and not discarded.exists() and not corrupt.exists()
+
+    def test_a_record_replaced_while_the_sweep_takes_it_aside_is_put_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A write that replaces an expired record after the sweep judged it, and before the sweep's rename, stands."""
+        _write_record(tmp_path, "cc-session-a", "/tmp/project-old", time.time() - 100)
+        rename = os.rename
+
+        def write_then_rename(source: str | Path, target: str | Path) -> None:
+            _write_record(tmp_path, "cc-session-a", "/tmp/project-new", time.time())
+            rename(source, target)
+
+        monkeypatch.setattr(session_project_roots.os, "rename", write_then_rename)
+        _store(tmp_path, max_age_seconds=10)
+        monkeypatch.undo()
+
+        assert _store(tmp_path, max_age_seconds=10).get("cc-session-a") == "/tmp/project-new"
+        assert sorted(os.listdir(_directory(tmp_path))) == [_record_file(tmp_path, "cc-session-a").name]
+
+    def test_a_discard_while_the_sweep_holds_a_replaced_record_aside_stands(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A discard that lands while the sweep holds a record a write replaced is not undone by putting the record back."""
+        _write_record(tmp_path, "cc-session-a", "/tmp/project-old", time.time() - 100)
+        rename, link = os.rename, os.link
+
+        def write_then_rename(source: str | Path, target: str | Path) -> None:
+            _write_record(tmp_path, "cc-session-a", "/tmp/project-new", time.time())
+            rename(source, target)
+
+        def discard_then_link(source: str | Path, target: str | Path) -> None:
+            _store(tmp_path).discard("cc-session-a")
+            link(source, target)
+
+        monkeypatch.setattr(session_project_roots.os, "rename", write_then_rename)
+        monkeypatch.setattr(session_project_roots.os, "link", discard_then_link)
+        _store(tmp_path, max_age_seconds=10)
+        monkeypatch.undo()
+
+        assert _store(tmp_path, max_age_seconds=10).get("cc-session-a") is None
+
+
+class TestMigration:
+    """A store of the old format, one JSON object of every record in the file beside the directory, is taken over."""
+
+    def test_the_records_of_an_old_store_are_taken_over_and_the_old_store_removed(self, tmp_path: Path) -> None:
+        legacy = _legacy_file(
+            tmp_path,
+            {
+                "cc-session-a": {"root": "/tmp/project-a", "updated_at": time.time()},
+                "session/S1": {"root": "/tmp/project-s1", "updated_at": time.time()},
+            },
         )
-        ExplicitProjectRootStore(str(path), max_age_seconds=10).set("cc-session-c", "/tmp/project-c")
-        ExplicitProjectRootStore.flush()
-        assert set(json.loads(path.read_text(encoding="utf-8"))) == {"cc-session-fresh", "cc-session-c"}
+
+        _store(tmp_path)
+
+        assert not legacy.exists()
+        reloaded = _store(tmp_path)
+        assert reloaded.get("cc-session-a") == "/tmp/project-a"
+        assert reloaded.get("F1/session/S1") == "/tmp/project-s1"
+
+    def test_expired_and_malformed_records_of_an_old_store_are_not_taken_over(self, tmp_path: Path) -> None:
+        _legacy_file(
+            tmp_path,
+            {
+                "stale": {"root": "/tmp/project-a", "updated_at": time.time() - 100},
+                "no-root": {"updated_at": time.time()},
+                "root-not-a-string": {"root": 17, "updated_at": time.time()},
+                "no-timestamp": {"root": "/tmp/project-a"},
+                "entry-not-an-object": "/tmp/project-b",
+                "good": {"root": "/tmp/project-c", "updated_at": time.time()},
+            },
+        )
+
+        store = _store(tmp_path, max_age_seconds=10)
+
+        assert store.get("good") == "/tmp/project-c"
+        assert sorted(os.listdir(_directory(tmp_path))) == [_record_file(tmp_path, "good").name]
+
+    def test_a_record_of_an_old_store_does_not_replace_a_newer_record(self, tmp_path: Path) -> None:
+        _store(tmp_path).set("cc-session-a", "/tmp/project-new")
+        _legacy_file(tmp_path, {"cc-session-a": {"root": "/tmp/project-old", "updated_at": time.time()}})
+
+        assert _store(tmp_path).get("cc-session-a") == "/tmp/project-new"
+
+    @pytest.mark.parametrize("contents", ["{not json at all", '"a string"'])
+    def test_an_old_store_that_cannot_be_read_is_ignored_with_a_notice_and_left_in_place(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, contents: str
+    ) -> None:
+        legacy = _legacy_file(tmp_path, None)
+        legacy.write_text(contents, encoding="utf-8")
+
+        with caplog.at_level(logging.WARNING):
+            store = _store(tmp_path)
+
+        assert legacy.read_text(encoding="utf-8") == contents
+        assert any("Ignoring the explicit-activation store of the old format" in record.getMessage() for record in caplog.records)
+        store.set("cc-session-a", "/tmp/project-a")
+        assert _store(tmp_path).get("cc-session-a") == "/tmp/project-a"
 
 
 class TestDegradesRatherThanRaises:
@@ -256,65 +323,46 @@ class TestDegradesRatherThanRaises:
     must never break an activation or a tool call.
     """
 
-    def test_unparseable_file_reads_as_empty(self, tmp_path: Path) -> None:
-        path = tmp_path / "state" / "session_project_roots.json"
+    @pytest.mark.parametrize("contents", ["{not json at all", '"a string"', json.dumps({"root": "/tmp/project-a", "updated_at": 1})])
+    def test_a_corrupt_record_reads_as_absent(self, tmp_path: Path, contents: str) -> None:
+        store = _store(tmp_path)
+        path = _record_file(tmp_path, "cc-session-a")
+        path.parent.mkdir(parents=True)
+        path.write_text(contents, encoding="utf-8")
+        assert store.get("cc-session-a") is None
+
+    def test_a_corrupt_record_can_still_be_written_over(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        path = _record_file(tmp_path, "cc-session-a")
         path.parent.mkdir(parents=True)
         path.write_text("{not json at all", encoding="utf-8")
-        assert ExplicitProjectRootStore(str(path)).get("cc-session-a") is None
-
-    def test_a_json_scalar_instead_of_an_object_reads_as_empty(self, tmp_path: Path) -> None:
-        path = tmp_path / "state" / "session_project_roots.json"
-        path.parent.mkdir(parents=True)
-        path.write_text('"a string"', encoding="utf-8")
-        assert ExplicitProjectRootStore(str(path)).get("cc-session-a") is None
-
-    def test_a_corrupt_file_can_still_be_written_over(self, tmp_path: Path) -> None:
-        path = tmp_path / "state" / "session_project_roots.json"
-        path.parent.mkdir(parents=True)
-        path.write_text("{not json at all", encoding="utf-8")
-        store = ExplicitProjectRootStore(str(path))
         store.set("cc-session-a", "/tmp/project-a")
-        ExplicitProjectRootStore.flush()
-        assert ExplicitProjectRootStore(str(path)).get("cc-session-a") == "/tmp/project-a"
+        assert _store(tmp_path).get("cc-session-a") == "/tmp/project-a"
 
-    def test_malformed_entries_are_skipped_not_fatal(self, tmp_path: Path) -> None:
-        path = tmp_path / "state" / "session_project_roots.json"
+    def test_a_record_under_another_key_of_the_same_name_reads_as_absent(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        path = _record_file(tmp_path, "cc-session-a")
         path.parent.mkdir(parents=True)
-        path.write_text(
-            json.dumps(
-                {
-                    "no-root": {"updated_at": time.time()},
-                    "root-not-a-string": {"root": 17, "updated_at": time.time()},
-                    "no-timestamp": {"root": "/tmp/project-a"},
-                    "entry-not-an-object": "/tmp/project-b",
-                    "good": {"root": "/tmp/project-c", "updated_at": time.time()},
-                }
-            ),
-            encoding="utf-8",
-        )
-        store = ExplicitProjectRootStore(str(path))
-        assert store.get("good") == "/tmp/project-c"
-        for bad_key in ("no-root", "root-not-a-string", "no-timestamp", "entry-not-an-object"):
-            assert store.get(bad_key) is None
+        path.write_text(json.dumps({"key": "cc-session-b", "root": "/tmp/project-b", "updated_at": time.time()}), encoding="utf-8")
+        assert store.get("cc-session-a") is None
 
-    def test_an_unwritable_path_does_not_raise(self, tmp_path: Path) -> None:
-        """The store path sits under a regular file, so makedirs/open both fail."""
+    def test_an_unwritable_directory_does_not_raise(self, tmp_path: Path) -> None:
+        """The store directory sits under a regular file, so creating it and its records fails."""
         blocker = tmp_path / "blocker"
         blocker.write_text("", encoding="utf-8")
-        store = ExplicitProjectRootStore(str(blocker / "nested" / "roots.json"))
+        store = ExplicitProjectRootStore(blocker / "nested" / "roots")
         store.set("cc-session-a", "/tmp/project-a")  # must not raise
-        ExplicitProjectRootStore.flush()
         assert store.get("cc-session-a") is None
 
     def test_no_temporary_file_is_left_behind(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         store.set("cc-session-a", "/tmp/project-a")
-        ExplicitProjectRootStore.flush()
-        assert list((tmp_path / "state").glob("*.tmp")) == []
+        store.discard("cc-session-a")
+        assert [name for name in os.listdir(_directory(tmp_path)) if name.startswith(".")] == []
 
 
 class TestConcurrentWrites:
-    """Sessions activating at once each read-modify-write the one file; none may lose another's record."""
+    """Sessions activating at once each replace a record of their own; none may lose another's record."""
 
     _SESSION_COUNT = 8
 
@@ -332,7 +380,6 @@ class TestConcurrentWrites:
         store = _store(tmp_path)
 
         self._run_concurrently(lambda session: store.set(f"cc-session-{session}", f"/tmp/project-{session}"))
-        ExplicitProjectRootStore.flush()
 
         reloaded = _store(tmp_path)
         for session in range(self._SESSION_COUNT):
@@ -344,7 +391,6 @@ class TestConcurrentWrites:
             store.set(f"cc-session-{session}", f"/tmp/project-{session}")
 
         self._run_concurrently(lambda session: store.discard(f"cc-session-{session}") if session % 2 == 0 else None)
-        ExplicitProjectRootStore.flush()
 
         reloaded = _store(tmp_path)
         for session in range(self._SESSION_COUNT):

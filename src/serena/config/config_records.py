@@ -18,7 +18,7 @@ import yaml
 from serena.constants import SERENA_FILE_ENCODING
 
 
-class _RecordFile:
+class RecordFile:
     """
     A file only ever published whole, from a private candidate beside it, and readable by its owner alone.
     """
@@ -131,7 +131,9 @@ class ProjectRegistrations:
         :return: the resolved roots registered or listed, less those removed: the listed ones first, in their order
         """
         names = sorted(os.listdir(self._directory)) if self._directory.is_dir() else []
-        removed_spellings = {name.removesuffix(self._LITERAL_REMOVED_SUFFIX) for name in names if name.endswith(self._LITERAL_REMOVED_SUFFIX)}
+        removed_spellings = {
+            name.removesuffix(self._LITERAL_REMOVED_SUFFIX) for name in names if name.endswith(self._LITERAL_REMOVED_SUFFIX)
+        }
 
         # the candidates, by name: the listed ones, then the registered ones
         roots = self._listed_candidates(listed, removed_spellings)
@@ -183,14 +185,14 @@ class ProjectRegistrations:
     def _spelling_name(spelling: str) -> str:
         return hashlib.sha256(spelling.encode("utf-8")).hexdigest()
 
-    def _literal_removal(self, spelling: str) -> _RecordFile:
-        return _RecordFile(self._directory / f"{self._spelling_name(spelling)}{self._LITERAL_REMOVED_SUFFIX}")
+    def _literal_removal(self, spelling: str) -> RecordFile:
+        return RecordFile(self._directory / f"{self._spelling_name(spelling)}{self._LITERAL_REMOVED_SUFFIX}")
 
-    def _file(self, name: str) -> _RecordFile:
-        return _RecordFile(self._directory / name)
+    def _file(self, name: str) -> RecordFile:
+        return RecordFile(self._directory / name)
 
-    def _removal(self, name: str) -> _RecordFile:
-        return _RecordFile(self._directory / f"{name}{self._REMOVED_SUFFIX}")
+    def _removal(self, name: str) -> RecordFile:
+        return RecordFile(self._directory / f"{name}{self._REMOVED_SUFFIX}")
 
 
 class SavedSetting(Enum):
@@ -257,8 +259,8 @@ class SavedSettings:
         """
         self._file(setting).replace(self._format(setting, value))
 
-    def _file(self, setting: SavedSetting) -> _RecordFile:
-        return _RecordFile(self._directory / f"{setting.value}.yml")
+    def _file(self, setting: SavedSetting) -> RecordFile:
+        return RecordFile(self._directory / f"{setting.value}.yml")
 
     @staticmethod
     def _format(setting: SavedSetting, value: Any) -> str:

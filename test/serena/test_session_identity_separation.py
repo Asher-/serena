@@ -303,7 +303,7 @@ class TestSessionRootSurvivesDaemonRestart:
         answered from P1, restored for S1's session alone.
         """
         (root_1,) = _make_roots(tmp_path, "P1")
-        store_path = str(tmp_path / "session_project_roots.json")
+        store_path = str(tmp_path / "session_project_roots")
 
         # session S1 activates P1, the activation recorded in the store a restarted daemon reads
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)

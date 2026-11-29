@@ -119,7 +119,7 @@ def test_a_removal_by_one_instance_is_not_undone_by_a_later_save_of_another(work
     remover = _loaded()
     bystander = _loaded()
 
-    remover.remove_project(remover.projects[0].project_name)
+    remover.remove_project(next(iter(remover.projects)).project_name)
     bystander.add_project_from_path(kept)
     bystander.save_web_dashboard_open_on_launch(False)
 
@@ -131,7 +131,7 @@ def test_a_project_removed_and_registered_again_is_registered(work_dir: Path) ->
     root = _project(work_dir, "one")
 
     config.add_project_from_path(root)
-    config.remove_project(config.projects[0].project_name)
+    config.remove_project(next(iter(config.projects)).project_name)
     assert _registered() == set()
     config.add_project_from_path(root)
 
@@ -144,7 +144,7 @@ def test_a_project_the_configuration_file_lists_stays_removed_until_registered_a
     path = _configure(home, f"projects:\n- {root}\n")
     config = _loaded()
 
-    config.remove_project(config.projects[0].project_name)
+    config.remove_project(next(iter(config.projects)).project_name)
 
     assert path.read_text() == f"projects:\n- {root}\n"
     assert _registered() == set()
@@ -267,7 +267,7 @@ def test_the_first_save_of_a_legacy_project_moves_its_file_and_registers_its_roo
     root, legacy = _legacy_project_file(home, work_dir)
     _configure(home, f"projects:\n- {legacy}\n")
     config = _loaded()
-    project = config.projects[0].get_project_instance(config)
+    project = next(iter(config.projects)).get_project_instance(config)
 
     project.save_config()
 
@@ -453,7 +453,7 @@ def test_a_register_that_comes_as_a_removal_is_recorded_leaves_the_project_regis
             registrar.add_project_from_path(root)
 
     monkeypatch.setattr(config_records.os, "link", overtaken)
-    remover.remove_project(remover.projects[0].project_name)
+    remover.remove_project(next(iter(remover.projects)).project_name)
 
     assert _registered() == {str(root)}
 
@@ -467,7 +467,7 @@ from serena.config.serena_config import SerenaConfig
 def killed(self):
     os.kill(os.getpid(), signal.SIGKILL)
 
-config_records._RecordFile.remove = killed
+config_records.RecordFile.remove = killed
 SerenaConfig.from_config_file().add_project_from_path(sys.argv[1])
 """
 """
@@ -483,7 +483,7 @@ def test_a_register_killed_between_its_two_steps_leaves_the_project_removed_and_
     root = _project(work_dir, "one")
     config = _loaded()
     config.add_project_from_path(root)
-    config.remove_project(config.projects[0].project_name)
+    config.remove_project(next(iter(config.projects)).project_name)
     name = hashlib.sha256(str(root).encode()).hexdigest()
 
     killed = subprocess.run([sys.executable, "-c", _KILLED_REGISTER, str(root)], env=_in_home(home), timeout=60, check=False)

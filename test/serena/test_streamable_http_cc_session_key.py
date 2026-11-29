@@ -537,7 +537,7 @@ class TestActiveProjectSelfHeal:
             proj_b = MagicMock(name="project-B")
             by_root = {root_a: proj_a, root_b: proj_b}
 
-            agent._explicit_project_root_store = ExplicitProjectRootStore(str(tmp_path / "roots.json"))
+            agent._explicit_project_root_store = ExplicitProjectRootStore(str(tmp_path / "roots"))
             agent._explicit_project_root_store.set(cc_a, root_a)
             agent._explicit_project_root_store.set(cc_b, root_b)
 
@@ -673,14 +673,13 @@ class TestActiveProjectSelfHeal:
         # neutralise the background language-server launch; we exercise only the
         # per-session bookkeeping of _activate_project.
         monkeypatch.setattr(agent, "issue_task", lambda *a, **kw: None)
-        store_path = str(tmp_path / "session_project_roots.json")
+        store_path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
 
         _activate_as_session(agent, "cc-session-record", _double_project("/tmp/serena-recorded-root", "recorded"), record_explicit=True)
         assert agent._explicit_project_roots_by_session.get("cc-session-record") == "/tmp/serena-recorded-root", (
             "a session-bound activation must record its explicit root for later self-heal"
         )
-        ExplicitProjectRootStore.flush()
         assert ExplicitProjectRootStore(store_path).get("cc-session-record") == "/tmp/serena-recorded-root", (
             "the same activation must reach the durable store, read back through a fresh instance"
         )
@@ -720,7 +719,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         next call arrives with ``X-Forwarded-Project-Dir`` = O (its CC cwd, the
         main checkout). The restarted daemon must restore W and never touch O.
         """
-        store_path = str(tmp_path / "session_project_roots.json")
+        store_path = str(tmp_path / "session_project_roots")
         cc_session_id = "cc-session-across-restart"
         explicit_root = "/tmp/serena-explicit-W"
         forwarded_root = "/tmp/serena-forwarded-O"
@@ -729,7 +728,6 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         monkeypatch.setattr(agent, "issue_task", lambda *a, **kw: None)
         _activate_as_session(agent, cc_session_id, _double_project(explicit_root, "W"))
-        ExplicitProjectRootStore.flush()
 
         assert ExplicitProjectRootStore(store_path).get(cc_session_id) == explicit_root, (
             "the explicit activation must reach the disk; nothing downstream can survive a restart otherwise"
@@ -779,7 +777,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         """Shutdown is precisely the event the record exists to survive, so
         ``on_shutdown`` must clear the in-memory map and leave the store alone.
         """
-        store_path = str(tmp_path / "session_project_roots.json")
+        store_path = str(tmp_path / "session_project_roots")
         agent = self._fresh_agent()
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         agent._explicit_project_root_store.set("cc-session-shutdown", "/tmp/serena-kept")
@@ -787,7 +785,6 @@ class TestExplicitRootSurvivesDaemonRestart:
         agent.on_shutdown(timeout=0.5)
 
         assert agent._explicit_project_roots_by_session == {}
-        ExplicitProjectRootStore.flush()
         assert ExplicitProjectRootStore(store_path).get("cc-session-shutdown") == "/tmp/serena-kept", (
             "on_shutdown must not delete the durable record; doing so restores the pre-fix behaviour"
         )
@@ -796,24 +793,22 @@ class TestExplicitRootSurvivesDaemonRestart:
         """An evicted session is genuinely gone. Leaving its record behind would
         let a future session reusing the key inherit this one's project.
         """
-        store_path = str(tmp_path / "session_project_roots.json")
+        store_path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         agent._explicit_project_root_store.set("cc-session-evict", "/tmp/serena-evicted")
 
         agent._session_owner("cc-session-evict")
         agent._evict_session_state("cc-session-evict")
-        ExplicitProjectRootStore.flush()
 
         assert ExplicitProjectRootStore(store_path).get("cc-session-evict") is None
 
     def test_evicting_a_pipe_session_drops_its_durable_record(self, agent: SerenaAgent, tmp_path: Path) -> None:
-        store_path = str(tmp_path / "session_project_roots.json")
+        store_path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         agent._explicit_project_root_store.set("/tmp/serena-pipe-root", "/tmp/serena-pipe-root")
 
         agent._session_owner("/tmp/serena-pipe-root")
         agent.evict_pipe_session("/tmp/serena-pipe-root")
-        ExplicitProjectRootStore.flush()
 
         assert ExplicitProjectRootStore(store_path).get("/tmp/serena-pipe-root") is None
 
@@ -823,7 +818,7 @@ class TestExplicitRootSurvivesDaemonRestart:
         """The self-heal restore itself passes ``record_explicit=False``. It must
         not write, or the store would accumulate roots nobody explicitly chose.
         """
-        store_path = str(tmp_path / "session_project_roots.json")
+        store_path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
         monkeypatch.setattr(agent, "issue_task", lambda *a, **kw: None)
 
