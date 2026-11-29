@@ -277,6 +277,12 @@ class _StoppableWSGIServer(ThreadedWSGIServer):
             raise _ServingStopped
 
 
+ThreadStart = Callable[[threading.Thread], None]
+"""
+Starts a thread it is given.
+"""
+
+
 class _DashboardServing:
     """
     The serving of a dashboard's app on a thread of its own: the thread binds the first port from a base port on that
@@ -298,7 +304,7 @@ class _DashboardServing:
         # posted by shutdown; the serving thread reads it and stops its own server
         self._stopping = threading.Event()
 
-    def start(self, listener: DashboardServingListener, start_thread: Callable[[threading.Thread], None]) -> threading.Thread:
+    def start(self, listener: DashboardServingListener, start_thread: ThreadStart) -> threading.Thread:
         """
         :param listener: the listener notified, on the serving thread, of the bound port or of the failure to serve
         :param start_thread: starts the serving thread
@@ -1046,13 +1052,10 @@ class SerenaDashboardAPI:
         # remove_language is already thread-safe
         self._agent.remove_language_server(language)
 
-    def run_in_thread(
-        self, listener: DashboardServingListener, start_thread: Callable[[threading.Thread], None] = threading.Thread.start
-    ) -> threading.Thread:
+    def run_in_thread(self, listener: DashboardServingListener, start_thread: ThreadStart = threading.Thread.start) -> threading.Thread:
         """
-        Starts the dashboard: a new thread binds the server to the first port from :attr:`BASE_PORT` on that accepts
-        the bind, reports the outcome to the listener, and serves until :meth:`shutdown`. The caller's thread binds
-        nothing.
+        Starts the dashboard: a new thread binds the server to the first port from :attr:`BASE_PORT` on that accepts the
+        bind, reports the outcome to the listener, and serves until :meth:`shutdown`; the caller's thread binds nothing.
 
         :param listener: the listener notified, on the serving thread, of the bound port or of the failure to serve
         :param start_thread: starts the serving thread; a caller passes another only to observe or refuse the start
