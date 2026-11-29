@@ -5,13 +5,14 @@ call is finished, and of instances opening one journal at once exactly one opens
 """
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
-from serena.call_journal import CallJournal, CallResult, JournalHeldError
+from serena.call_journal import CallJournal, CallResult, JournalHeldError, NoCallError
 from solidlsp.util import supervise
+from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.call_journal_waits import observed_waits
 
 _THREADS = 8
@@ -88,6 +89,65 @@ def test_every_resume_waiting_on_a_call_is_released_with_its_answer_when_it_fini
 
     assert answers == [CallResult("found")] * _THREADS
     journal.close()
+
+
+class TestNoOwnerOutlivesTheCallsItHolds:
+    """
+    An owner thread lives only while this instance holds a call of it open: every change that leaves the call with none
+    ends its owner, so the threads of the journal do not grow with the calls it has served.
+    """
+
+    @pytest.fixture
+    def journal(self) -> Iterator[CallJournal]:
+        journal = CallJournal()
+        yield journal
+        journal.close()
+
+    @staticmethod
+    def _answered(journal: CallJournal, call_id: str) -> None:
+        journal.receive(call_id, "the_tool", {})
+        journal.finish(call_id, CallResult("answered"))
+
+    def test_the_retire_of_an_answered_call_leaves_no_owner(self, journal: CallJournal) -> None:
+        self._answered(journal, "call-1")
+        before = SerialExecutor.unretired()
+
+        journal.retire("call-1")
+
+        assert SerialExecutor.unretired() - before == set()
+
+    def test_the_resume_of_an_answered_call_leaves_no_owner(self, journal: CallJournal) -> None:
+        self._answered(journal, "call-1")
+        before = SerialExecutor.unretired()
+
+        assert journal.resume("call-1") == CallResult("answered")
+
+        assert SerialExecutor.unretired() - before == set()
+
+    def test_the_resume_of_an_unknown_call_leaves_no_owner(self, journal: CallJournal) -> None:
+        before = SerialExecutor.unretired()
+
+        with pytest.raises(NoCallError):
+            journal.resume("call-unknown")
+
+        assert SerialExecutor.unretired() - before == set()
+
+    def test_a_second_receive_of_an_answered_call_leaves_no_owner(self, journal: CallJournal) -> None:
+        self._answered(journal, "call-1")
+        before = SerialExecutor.unretired()
+
+        assert not journal.receive("call-1", "the_tool", {})
+
+        assert SerialExecutor.unretired() - before == set()
+
+    def test_a_call_received_and_unanswered_keeps_its_owner_until_it_is_answered(self, journal: CallJournal) -> None:
+        before = SerialExecutor.unretired()
+        journal.receive("call-1", "the_tool", {})
+        assert len(SerialExecutor.unretired() - before) == 1
+
+        journal.finish("call-1", CallResult("answered"))
+
+        assert SerialExecutor.unretired() - before == set()
 
 
 def test_of_instances_opening_one_journal_at_once_exactly_one_opens_it() -> None:

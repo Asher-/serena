@@ -262,7 +262,8 @@ class CallJournal:
         self._directory.mkdir(exist_ok=True)
 
         self._owners: dict[str, _Owner] = {}
-        """the owner of each call, elected by its first change and dropped once the call is answered or lost"""
+        """the owner of each call this instance holds open, elected by a change to the call and dropped by every change that
+        leaves the call with none open"""
         self._closed = False
         """whether this instance closed the journal; a later close does nothing"""
 
@@ -301,8 +302,7 @@ class CallJournal:
 
     def _drop(self, call_id: str, owner: _Owner) -> None:
         """
-        Drops a call's owner once the call is answered or lost: a later change elects a fresh one, which finds the answer
-        in the call's entry.
+        Drops a call's owner: a later change elects a fresh one, which finds the call's answer in its entry.
 
         :param call_id: the call.
         :param owner: its owner.
@@ -321,10 +321,25 @@ class CallJournal:
         while True:
             owner = self._owner(call_id)
             try:
-                return owner.submit(functools.partial(change, owner))
+                return owner.submit(functools.partial(self._settled, owner, call_id, change))
             except SerialExecutor.Ended:
                 if self._closed:
                     raise
+
+    def _settled(self, owner: _Owner, call_id: str, change: Callable[[_Owner], T]) -> T:
+        """
+        Runs a change to a call on its owner, and then drops the owner unless this instance holds the call open.
+
+        :param owner: the owner of the call.
+        :param call_id: the call.
+        :param change: the change, given the owner.
+        :return: the change's outcome.
+        """
+        try:
+            return change(owner)
+        finally:
+            if call_id not in owner.open:
+                self._drop(call_id, owner)
 
     def _path(self, call_id: str) -> Path:
         if call_id != Path(call_id).name or not call_id:
@@ -413,12 +428,11 @@ class CallJournal:
                 ending.set_result(CallResult(text, True))
             raise
 
-        # the resumes waiting on the call, and then its owner, since the call is answered
+        # the resumes waiting on the call, which is answered
         if ending is not None:
             del owner.open[call_id]
             if not ending.done():
                 ending.set_result(CallResult(entry["result"]["text"], entry["result"].get("is_error", False)))
-        self._drop(call_id, owner)
 
     def _record_answer(self, call_id: str, result: CallResult) -> dict[str, Any]:
         """
@@ -443,8 +457,9 @@ class CallJournal:
         """
         with DescriptorExhaustion.watched("the call journal's record of a resumed call"):
             while True:
-                # the end of a call this instance answers
-                ending = self._owner(call_id).open.get(call_id)
+                # the end of a call this instance answers, held by the call's owner if it has one
+                owner = self._owners.get(call_id)
+                ending = owner.open.get(call_id) if owner is not None else None
                 if ending is not None:
                     return ending.result()
 
@@ -478,8 +493,6 @@ class CallJournal:
         if call_id in owner.open:
             return None
         entry = self._entry(call_id)
-        # the call is answered or lost now, so its owner is dropped once this change has run
-        self._drop(call_id, owner)
         if entry.get("result"):
             return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
         text = f"Error: serena restarted while call {call_id} ({entry.get('tool', '')}) ran; its work was lost"
@@ -497,7 +510,7 @@ class CallJournal:
         :raises NoCallError: when the journal holds no such call.
         :raises UnansweredError: when the call has no answer yet; its entry is left as it is.
         """
-        self._owner(call_id).submit(lambda: self._remove(call_id))
+        self._on_owner(call_id, lambda owner: self._remove(call_id))
 
     def _remove(self, call_id: str) -> None:
         """

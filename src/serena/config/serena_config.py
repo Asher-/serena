@@ -1274,30 +1274,17 @@ class RegisteredProject(ToStringMixin):
 
     def reload_if_changed(self, serena_config: "SerenaConfig") -> bool:
         """
-        Reloads the project configuration from disk (``project.yml``, including the ``project.local.yml`` override)
-        and, if it differs from the cached configuration, replaces the cached configuration and drops any
-        memoized project instance so that the next :meth:`get_project_instance` call builds a fresh
-        :class:`Project` reflecting the on-disk state, handing it the dropped instance as the one it replaces.
+        Replaces the cached project configuration with the one on disk if they differ (see
+        :meth:`_changed_project_config`), dropping any memoized project instance so that the next
+        :meth:`get_project_instance` call builds a fresh :class:`Project`, handed the dropped instance as the one it
+        replaces.
 
         :param serena_config: the global Serena configuration (used to resolve the project.yml path)
-        :return: True if the on-disk configuration differed from the cached one and the cache was updated;
-            False if the configuration was unchanged or could not be loaded (e.g., the project.yml file no
-            longer exists or is malformed). In the latter case the cached configuration is preserved.
+        :return: whether the on-disk configuration differed from the cached one and the cache was updated
         """
         slot = self._slot
-        registered_state = self._registered_project_yml_state
-        if registered_state is not None:
-            if registered_state == _project_yml_state(serena_config.get_project_yml_location(self.project_root)):
-                # project.yml is unchanged since this project was registered from an instance, whose configuration stays
-                # in effect until project.yml changes
-                return False
-            self._registered_project_yml_state = None
-        try:
-            new_config = ProjectConfig.load(self.project_root, serena_config=serena_config)
-        except Exception as e:
-            log.warning("Could not reload project configuration for %s from disk: %s. Keeping cached configuration.", self.project_root, e)
-            return False
-        if new_config == slot.project_config:
+        new_config = self._changed_project_config(serena_config, slot)
+        if new_config is None:
             return False
 
         # the configuration in effect is replaced once a build from it has ended, its instance becoming the replaced one
@@ -1308,6 +1295,28 @@ class RegisteredProject(ToStringMixin):
             return self.reload_if_changed(serena_config)
         log.info("Detected on-disk change to project configuration for %s; dropping cached project instance.", self.project_root)
         return True
+
+    def _changed_project_config(self, serena_config: "SerenaConfig", slot: "_ProjectInstanceSlot") -> "ProjectConfig | None":
+        """
+        :param serena_config: the global Serena configuration (used to resolve the project.yml path)
+        :param slot: the slot in effect
+        :return: the configuration on disk (``project.yml``, including the ``project.local.yml`` override) if it differs
+            from the slot's; None if it does not, if project.yml is unchanged since this project was registered from an
+            instance, or if it could not be loaded (e.g., project.yml no longer exists or is malformed), in which case the
+            cached configuration is kept
+        """
+        registered_state = self._registered_project_yml_state
+        if registered_state is not None:
+            if registered_state == _project_yml_state(serena_config.get_project_yml_location(self.project_root)):
+                # the configuration of the instance this project was registered from stays in effect until project.yml changes
+                return None
+            self._registered_project_yml_state = None
+        try:
+            new_config = ProjectConfig.load(self.project_root, serena_config=serena_config)
+        except Exception as e:
+            log.warning("Could not reload project configuration for %s from disk: %s. Keeping cached configuration.", self.project_root, e)
+            return None
+        return None if new_config == slot.project_config else new_config
 
     def reinstate_replaced_instance(self, refused_instance: "Project") -> None:
         """
