@@ -1559,6 +1559,20 @@ class TestDashboardServing:
         """
         return SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=MagicMock())
 
+    def test_a_serving_dashboard_shut_down_ends_its_serving_thread_at_once_and_releases_the_port(self) -> None:
+        dashboard = self._dashboard()
+        serving = _DashboardServingSignal()
+        serving_thread = dashboard.run_in_thread(serving)
+        assert serving.served.wait(timeout=self._TIMEOUT_SECONDS), f"the dashboard was not bound: {serving.error}"
+        assert serving.port is not None
+
+        dashboard.shutdown()
+
+        serving_thread.join(timeout=0.25)
+        assert not serving_thread.is_alive(), "the serving thread did not end at once"
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", serving.port), timeout=self._TIMEOUT_SECONDS).close()
+
     def test_a_dashboard_whose_base_port_is_refused_serves_on_a_later_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(socket, "socket", _BasePortRefusingSocket)
         dashboard = self._dashboard()

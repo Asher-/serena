@@ -477,6 +477,29 @@ class TestViewerWithoutWindow:
         assert "Error in GUI thread: no display name" in capsys.readouterr().err
         assert not viewer.running
 
+    def test_a_viewer_that_is_built_starts_no_thread(self) -> None:
+        before = set(threading.enumerate())
+
+        GuiLogViewer("dashboard")
+
+        assert set(threading.enumerate()) == before
+
+    def test_each_run_gui_whose_window_tk_cannot_open_leaves_no_thread_running(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def refuse_window() -> tk.Tk:
+            raise tk.TclError("no display name and no $DISPLAY environment variable")
+
+        monkeypatch.setattr(tk, "Tk", refuse_window)
+        viewer = GuiLogViewer("dashboard")
+        before = set(threading.enumerate())
+
+        viewer.run_gui()
+        viewer.run_gui()
+
+        started = [thread for thread in threading.enumerate() if thread not in before]
+        for thread in started:
+            thread.join(timeout=1.0)
+        assert [thread.name for thread in started if thread.is_alive()] == []
+
 
 class TestAgentGuiLogWindow:
     """

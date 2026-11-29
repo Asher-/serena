@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import pickle
+import selectors
 import socket
 import threading
 import urllib.error
@@ -17,7 +18,7 @@ from flask import Flask, Response, redirect, request, send_from_directory
 from pydantic import BaseModel
 from sensai.util import logging
 from sensai.util.pickle import dump_pickle
-from werkzeug.serving import BaseWSGIServer, ThreadedWSGIServer
+from werkzeug.serving import ThreadedWSGIServer
 
 from serena.analytics import ToolUsageStats
 from serena.config.serena_config import SerenaConfig, SerenaPaths
@@ -248,33 +249,46 @@ class DashboardShutDownError(RuntimeError):
     """
 
 
-class _ServingStopped(Exception):
-    """
-    Raised on the serving thread, from the server's serving loop, once the dashboard's stop is posted.
-    """
-
-
 class _StoppableWSGIServer(ThreadedWSGIServer):
     """
-    A threaded WSGI server whose serving loop ends on the serving thread once its stop is posted: socketserver calls
-    :meth:`service_actions` on every pass of the serving loop, and it raises :class:`_ServingStopped` once the stop
-    event is set. Whoever posts the stop does not wait.
+    A threaded WSGI server that serves on the calling thread until it is stopped: its serving loop waits, with no
+    timeout, until a connection arrives or its wake socket is closed, and :meth:`stop` closes that socket. Whoever stops
+    it does not wait.
     """
 
-    def __init__(self, host: str, port: int, app: Flask, fd: int, stopping: threading.Event) -> None:
+    def __init__(self, host: str, port: int, app: Flask, fd: int) -> None:
         """
         :param host: the address to listen on
         :param port: the port the descriptor is bound to
         :param app: the app to serve
         :param fd: the descriptor of the bound, listening socket, which the server takes over
-        :param stopping: the stop event; once set, the serving loop ends
         """
         super().__init__(host, port, app, fd=fd)
-        self._stopping = stopping
+        self._wake_reader, self._wake_writer = socket.socketpair()
 
-    def service_actions(self) -> None:
-        if self._stopping.is_set():
-            raise _ServingStopped
+    def serve_until_stopped(self) -> None:
+        """
+        Serves each connection it accepts until :meth:`stop` has closed the wake socket, returning at once if it has.
+        """
+        with selectors.DefaultSelector() as selector:
+            selector.register(self, selectors.EVENT_READ)
+            selector.register(self._wake_reader, selectors.EVENT_READ)
+            while all(key.fileobj is not self._wake_reader for key, _ in selector.select()):
+                self._handle_request_noblock()
+
+    def stop(self) -> None:
+        """
+        Closes the wake socket, which ends the serving loop.
+        """
+        self._wake_writer.close()
+
+    def close(self) -> None:
+        """
+        Closes the server's listening socket, releasing its port, and both ends of its wake socket pair.
+        """
+        self.server_close()
+        self._wake_writer.close()
+        self._wake_reader.close()
 
 
 ThreadStart = Callable[[threading.Thread], None]
@@ -299,9 +313,9 @@ class _DashboardServing:
         self._app = app
         self._host = host
         self._base_port = base_port
-        self._server: BaseWSGIServer | None = None
+        self._server: _StoppableWSGIServer | None = None
         self._bind_ended = threading.Event()
-        # posted by shutdown; the serving thread reads it and stops its own server
+        # set by shutdown before it stops the bound server; the serving thread reads it before it serves
         self._stopping = threading.Event()
 
     def start(self, listener: DashboardServingListener, start_thread: ThreadStart) -> threading.Thread:
@@ -331,15 +345,12 @@ class _DashboardServing:
             return
         self._server = server
         self._bind_ended.set()
-        # a stop posted before this read is not served; one posted later ends the serving loop on this thread
+        # a stop posted before this read is not served; one posted later wakes the serving loop on this thread
         if not self._stopping.is_set():
-            try:
-                server.serve_forever()
-            except _ServingStopped:
-                pass
-        server.server_close()
+            server.serve_until_stopped()
+        server.close()
 
-    def _report_serving(self, listener: DashboardServingListener, server: BaseWSGIServer) -> None:
+    def _report_serving(self, listener: DashboardServingListener, server: _StoppableWSGIServer) -> None:
         """
         Reports the server's port to the listener, closing the server if the listener raises.
 
@@ -354,10 +365,10 @@ class _DashboardServing:
                 raise DashboardShutDownError(f"the dashboard was shut down while binding port {server.port}")
             listener.on_serving(server.port)
         except Exception:
-            server.server_close()
+            server.close()
             raise
 
-    def _bind_first_free_port(self) -> BaseWSGIServer:
+    def _bind_first_free_port(self) -> _StoppableWSGIServer:
         """
         :return: a server bound to the first port from the base port on that can be bound and listened on
         :raises OSError: the error of the last port tried, if no port can be bound and listened on
@@ -370,7 +381,7 @@ class _DashboardServing:
                 error = e
         raise error
 
-    def _bind_port(self, port: int) -> BaseWSGIServer:
+    def _bind_port(self, port: int) -> _StoppableWSGIServer:
         """
         :param port: the port to bind
         :return: a server bound to the port and listening on it
@@ -380,7 +391,7 @@ class _DashboardServing:
             sock.bind((self._host, port))
             sock.listen()
             # the server takes over a duplicate of the bound socket's descriptor, so werkzeug binds nothing itself
-            return _StoppableWSGIServer(self._host, port, self._app, sock.fileno(), self._stopping)
+            return _StoppableWSGIServer(self._host, port, self._app, sock.fileno())
 
     def wait_until_serving(self, timeout: float | None) -> bool:
         """
@@ -392,10 +403,13 @@ class _DashboardServing:
 
     def shutdown(self) -> None:
         """
-        Posts the stop to the serving thread and returns without waiting. The serving thread stops its own server and
-        releases the port, then ends; a bind still in flight is closed when it ends and never serves.
+        Posts the stop and closes the bound server's wake socket, which ends the serving loop at once, and returns without
+        waiting. The serving thread then closes its server and releases the port, and ends; a bind still in flight is
+        closed when it ends and never serves.
         """
         self._stopping.set()
+        if (server := self._server) is not None:
+            server.stop()
 
 
 class SerenaDashboardAPI:

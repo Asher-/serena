@@ -705,8 +705,8 @@ class DashboardManager:
         self._active_project = active_project
         self._dashboard_viewer_process: supervise.Popen | None = None
         self._tray_manager_lock = threading.Lock()
-        # whether shutdown() has run; read and set under the tray lock
-        self._stopped = False
+        # set once shutdown() has begun; nothing starts after it
+        self._stopped = threading.Event()
 
         dashboard_host = host_listen_address
         if dashboard_host == "0.0.0.0":
@@ -716,8 +716,8 @@ class DashboardManager:
     def start(self) -> threading.Thread | None:
         """
         Starts the interface for the resolved mode: the viewer, the tray registration (on its own thread, giving the
-        project active when it registers) or the browser, opened outside the tray lock, so a shutdown that begins while
-        it opens may leave its tab open. Once shut down it starts none; the registration checks itself.
+        project active when it registers) or the browser, so a shutdown that begins while the browser opens may leave its
+        tab open. Once shut down it starts none; the registration checks itself.
 
         :return: the registration's thread in tray-manager mode, else None
         """
@@ -729,9 +729,7 @@ class DashboardManager:
         if self._mode == self.Mode.WEBVIEW:
             self._start_viewer_unless_stopped(minimized=not self._open_dashboard_on_launch)
             return None
-        with self._tray_manager_lock:
-            stopped = self._stopped
-        if self._open_dashboard_on_launch and not stopped:
+        if self._open_dashboard_on_launch and not self._stopped.is_set():
             if not system_has_usable_display():
                 log.info("Not opening the Serena dashboard because no usable display was detected.")
             else:
@@ -740,20 +738,18 @@ class DashboardManager:
 
     def _start_viewer_unless_stopped(self, minimized: bool) -> None:
         """
-        Starts the dashboard viewer outside the tray lock unless the manager has been shut down. A shutdown that lands
-        while the viewer starts finds no viewer to terminate, so the viewer is terminated here instead.
+        Starts the dashboard viewer unless the manager has been shut down. The viewer is installed before the stop is read
+        again, and a shutdown sets the stop before it reads the viewer, so a shutdown that lands while the viewer starts is
+        seen by one side or both, and the viewer is unset and terminated.
 
         :param minimized: whether the viewer starts minimized
         """
-        with self._tray_manager_lock:
-            if self._stopped:
-                return
+        if self._stopped.is_set():
+            return
         viewer = self._start_dashboard_viewer(minimized=minimized)
-        with self._tray_manager_lock:
-            stopped = self._stopped
-            if not stopped:
-                self._dashboard_viewer_process = viewer
-        if stopped and viewer is not None:
+        self._dashboard_viewer_process = viewer
+        if self._stopped.is_set() and viewer is not None:
+            self._dashboard_viewer_process = None
             viewer.terminate()
 
     def open_dashboard_in_browser(self) -> None:
@@ -832,7 +828,7 @@ class DashboardManager:
         """
         with LogTime("Dashboard tray manager initialisation"):
             with self._tray_manager_lock:
-                if self._stopped:
+                if self._stopped.is_set():
                     return
                 # ensure the singleton tray manager process is running
                 SerenaDashboardTrayManager.ensure_running()
@@ -851,10 +847,10 @@ class DashboardManager:
         """
         Terminates the viewer process (if any) and unregisters from the tray manager (if applicable); nothing starts after.
         """
-        with self._tray_manager_lock:
-            self._stopped = True
-            viewer, self._dashboard_viewer_process = self._dashboard_viewer_process, None
+        self._stopped.set()
+        viewer = self._dashboard_viewer_process
         if viewer is not None:
+            self._dashboard_viewer_process = None
             log.info("Stopping the dashboard viewer process ...")
             viewer.terminate()
         if self._mode == self.Mode.TRAY_MANAGER:

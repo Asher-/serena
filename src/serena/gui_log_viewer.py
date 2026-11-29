@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import logging
-import logging.handlers
 import queue
 import sys
 import threading
 import tkinter as tk
 import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -26,41 +26,56 @@ class LogLevel(Enum):
     DEFAULT = auto()
 
 
-class _ToModuleLogger(logging.Handler):
+@dataclass(frozen=True)
+class _LogMessage:
     """
-    Passes each record it is given to this module's logger, on the thread that gives it.
+    A message to log as the Tk thread gives it, before any record is built.
     """
 
-    def emit(self, record: logging.LogRecord) -> None:
-        log.handle(record)
+    level: int
+    msg: str
+    args: tuple[object, ...]
 
 
 class _OffTkThreadLog:
     """
-    Logs on behalf of a viewer's Tk thread from one listener thread of its own, since a log handler may write a file: the
-    Tk thread only queues each record, and a QueueListener, started when the log is made, hands them to this module's
-    logger.
+    Logs on behalf of a viewer's Tk thread from a listener thread of its own, since building and handling a record may
+    format the message and write a file: the Tk thread only queues each raw message, and the listener, running from
+    :meth:`start` to :meth:`stop`, builds its record and hands it to this module's logger.
     """
 
     def __init__(self) -> None:
-        self._records: queue.Queue[logging.LogRecord] = queue.Queue()
-        self._listener = logging.handlers.QueueListener(self._records, _ToModuleLogger())
-        self._listener.start()
+        self._messages: queue.Queue[_LogMessage | None] = queue.Queue()
+
+    def start(self) -> None:
+        """
+        Starts a fresh listener thread with a queue of its own; called on the Tk thread, as it starts.
+        """
+        self._messages = queue.Queue()
+        threading.Thread(target=self._hand_over, args=(self._messages,), name="GuiLogViewer-log", daemon=True).start()
 
     def log(self, level: int, msg: str, *args: object) -> None:
         """
         Logs the message at the level, as this module's logger would, but from the listener's thread; called on the
-        Tk thread only.
+        Tk thread only, between :meth:`start` and :meth:`stop`.
         """
         if log.isEnabledFor(level):
-            self._records.put_nowait(log.makeRecord(log.name, level, __file__, 0, msg, args, None))
+            self._messages.put_nowait(_LogMessage(level, msg, args))
 
     def stop(self) -> None:
         """
-        Ends the listener's thread once it has handed the records queued so far to the logger, stopping and joining it
-        from a thread of its own, so the calling Tk thread joins nothing; called once, on the Tk thread.
+        Ends the listener thread once it has handed the messages queued so far to the logger, without waiting for it;
+        called once per :meth:`start`, on the Tk thread.
         """
-        threading.Thread(target=self._listener.stop, name="GuiLogViewer-log-stop", daemon=True).start()
+        self._messages.put_nowait(None)
+
+    @staticmethod
+    def _hand_over(messages: "queue.Queue[_LogMessage | None]") -> None:
+        """
+        :param messages: the queue whose messages to log, until its end is queued
+        """
+        while (message := messages.get()) is not None:
+            log.handle(log.makeRecord(log.name, message.level, __file__, 0, message.msg, message.args, None))
 
 
 class GuiLogViewer:
@@ -295,6 +310,7 @@ class GuiLogViewer:
         """Run the GUI"""
         self.running = True
         try:
+            self._off_tk_log.start()
             # Set app id (avoid app being lumped together with other Python-based apps in Windows taskbar)
             if sys.platform == "win32":
                 import ctypes
