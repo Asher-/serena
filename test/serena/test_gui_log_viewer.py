@@ -58,8 +58,8 @@ def _menu_labels(menubar: tk.Menu) -> list[str]:
 
 class _LoggedMessage(logging.Handler):
     """
-    A root log handler that records, for each record whose message contains a text, the thread that handles it, and
-    sets :attr:`emitted` once it has handled ``count`` of them.
+    A root log handler that records, for each record whose message contains a text, the thread that handles it and the
+    message, and sets :attr:`emitted` once it has handled ``count`` of them.
     """
 
     def __init__(self, text: str, count: int = 1) -> None:
@@ -67,11 +67,13 @@ class _LoggedMessage(logging.Handler):
         self._text = text
         self._count = count
         self.threads: list[threading.Thread] = []
+        self.messages: list[str] = []
         self.emitted = threading.Event()
 
     def emit(self, record: logging.LogRecord) -> None:
         if self._text in record.getMessage():
             self.threads.append(threading.current_thread())
+            self.messages.append(record.getMessage())
             if len(self.threads) >= self._count:
                 self.emitted.set()
 
@@ -86,6 +88,24 @@ class _LoggedMessage(logging.Handler):
             yield
         finally:
             root.removeHandler(self)
+
+
+class _HeldLoggedMessage(_LoggedMessage):
+    """
+    A :class:`_LoggedMessage` that holds the thread handing it a record whose message contains its text until
+    ``released`` is set, then records whether ``returned`` was set by then.
+    """
+
+    def __init__(self, text: str, returned: threading.Event, released: threading.Event) -> None:
+        super().__init__(text)
+        self._returned, self._released = returned, released
+        self.returned_when_released: list[bool] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self._text in record.getMessage():
+            self._released.wait(timeout=5.0)
+            self.returned_when_released.append(self._returned.is_set())
+        super().emit(record)
 
 
 _EVENT_LOOP_BOUND_MS = 5000
@@ -269,18 +289,32 @@ class TestProcessTick:
         assert logged.threads[0] is not threading.current_thread()
         assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
 
+    def test_a_url_refused_while_the_viewers_logger_is_above_error_is_not_logged(
+        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def refuse(url: str) -> None:
+            if url.endswith("second"):
+                # the second URL is refused once the logger takes errors again, and is logged after any first record
+                logging.getLogger("serena.gui_log_viewer").setLevel(logging.ERROR)
+            raise tk.TclError(f"the menu bar refused {url}")
+
+        logged = _LoggedMessage("the menu bar refused")
+        monkeypatch.setattr(viewer, "set_dashboard_url", refuse)
+        viewer.post_dashboard_url(f"{self._URL}?first")
+        viewer.post_dashboard_url(f"{self._URL}?second")
+        viewer.message_queue.put(None)
+        # caplog restores the logger's level when the block ends
+        with caplog.at_level(logging.CRITICAL, logger="serena.gui_log_viewer"), logged.attached():
+            viewer.run_gui()
+            assert logged.emitted.wait(timeout=5.0), "the second refused URL was not logged"
+
+        assert logged.messages == [f"Could not apply the dashboard URL {self._URL}?second: the menu bar refused {self._URL}?second"]
+
     def test_run_gui_returns_while_its_log_thread_is_held_handing_a_record_to_a_handler(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        returned, released, handled = threading.Event(), threading.Event(), threading.Event()
-        returned_when_released: list[bool] = []
-
-        class _HeldHandler(logging.Handler):
-            def emit(self, record: logging.LogRecord) -> None:
-                if "the menu bar refused" in record.getMessage():
-                    released.wait(timeout=5.0)
-                    returned_when_released.append(returned.is_set())
-                    handled.set()
+        returned, released = threading.Event(), threading.Event()
+        held = _HeldLoggedMessage("the menu bar refused", returned, released)
 
         def refuse(url: str) -> None:
             raise tk.TclError("the menu bar refused the Dashboard cascade")
@@ -288,17 +322,13 @@ class TestProcessTick:
         monkeypatch.setattr(viewer, "set_dashboard_url", refuse)
         viewer.post_dashboard_url(self._URL)
         viewer.message_queue.put(None)
-        held = _HeldHandler()
-        logging.getLogger().addHandler(held)
-        try:
+        with held.attached():
             viewer.run_gui()
             returned.set()
             released.set()
-            assert handled.wait(timeout=5.0), "the refused URL was not handled"
-        finally:
-            logging.getLogger().removeHandler(held)
+            assert held.emitted.wait(timeout=5.0), "the refused URL was not handled"
 
-        assert returned_when_released == [True]
+        assert held.returned_when_released == [True]
 
     def test_two_copy_url_commands_copy_the_url_and_are_logged_by_one_thread_other_than_the_tk_thread(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

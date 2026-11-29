@@ -1344,6 +1344,31 @@ class TestAgentDashboard:
             opened.set()
             starting.join(timeout=self._TIMEOUT_SECONDS)
 
+    def test_a_shutdown_that_lands_while_a_viewer_starts_has_that_viewer_terminated(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        starting, released, terminated = threading.Event(), threading.Event(), threading.Event()
+
+        class _StandInViewer:  # stands in for the viewer process, an external boundary; nothing is started or opened
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                starting.set()
+                assert released.wait(timeout=TestAgentDashboard._TIMEOUT_SECONDS), "the viewer start was not released"
+
+            def terminate(self) -> None:
+                terminated.set()
+
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
+        monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
+        monkeypatch.setattr("serena.agent.supervise.Popen", _StandInViewer)
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="app")
+        start = threading.Thread(target=manager.start, daemon=True)
+        start.start()
+        assert starting.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not start its viewer"
+        manager.shutdown()
+        released.set()
+        start.join(timeout=self._TIMEOUT_SECONDS)
+
+        assert terminated.is_set()
+        assert manager.viewer_process is None
+
     def test_a_webview_manager_shut_down_terminates_the_viewer_it_started(self, monkeypatch: pytest.MonkeyPatch) -> None:
         terminated = threading.Event()
 

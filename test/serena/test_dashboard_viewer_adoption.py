@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -49,9 +50,7 @@ FIRST_INSTANCE = textwrap.dedent(
     serena.agent.system_has_usable_display = lambda: True
     manager = DashboardManager.__new__(DashboardManager)
     manager.url = sys.argv[2]
-    manager._dashboard_viewer_process = None
-    manager._start_dashboard_viewer(minimized=True)
-    print(manager._dashboard_viewer_process.pid, flush=True)
+    print(manager._start_dashboard_viewer(minimized=True).pid, flush=True)
     time.sleep(300)
     """
 )
@@ -101,6 +100,7 @@ def agent(viewer: Path, monkeypatch: pytest.MonkeyPatch) -> SerenaAgent:
     manager = DashboardManager.__new__(DashboardManager)
     manager.url = _URL
     manager._dashboard_viewer_process = None
+    manager._tray_manager_lock, manager._stopped = threading.Lock(), False
     agent = _ViewerAgent.__new__(_ViewerAgent)
     agent._dashboard_manager = manager
     return agent
@@ -120,8 +120,7 @@ def _live_viewers(root: Path) -> list[supervise.Record]:
 
 
 def test_the_viewer_is_given_no_pid_of_serenas(agent: SerenaAgent, scratch: Path, root: Path) -> None:
-    _manager(agent)._start_dashboard_viewer(minimized=True)
-    process = _manager(agent).viewer_process
+    process = _manager(agent)._start_dashboard_viewer(minimized=True)
     assert process is not None
     arguments = scratch / f"arguments.{process.pid}"
     deadline = time.monotonic() + 30
@@ -166,7 +165,7 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
 
-    _manager(agent)._start_dashboard_viewer(minimized=True)
+    _manager(agent)._start_viewer_unless_stopped(minimized=True)
     watchers = SerenaAgent.adopt_processes(agent, CallJournal())
 
     process = _manager(agent).viewer_process
@@ -211,9 +210,7 @@ def test_a_viewer_of_the_url_whose_process_has_ended_is_passed_over(root: Path) 
 def test_nothing_is_started_where_no_display_is_usable(agent: SerenaAgent, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(serena.agent, "system_has_usable_display", lambda: False)
 
-    _manager(agent)._start_dashboard_viewer(minimized=False)
-
-    assert _manager(agent).viewer_process is None
+    assert _manager(agent)._start_dashboard_viewer(minimized=False) is None
     assert supervise.records() == []
 
 
@@ -228,14 +225,14 @@ def test_where_the_platform_has_no_viewer_the_dashboard_opens_in_the_browser(
     monkeypatch.setattr(sys, "executable", _PYTHON)
     monkeypatch.setattr(SerenaDashboardViewer, "is_current_platform_supported", staticmethod(lambda: False))
 
-    _manager(agent)._start_dashboard_viewer(minimized=False)
+    started = _manager(agent)._start_dashboard_viewer(minimized=False)
 
     deadline = time.monotonic() + 30
     while not opened.exists():
         assert time.monotonic() < deadline, "no browser was opened"
         time.sleep(0.01)
     assert opened.read_text() == _URL
-    assert _manager(agent).viewer_process is None
+    assert started is None
 
 
 def test_where_the_platform_has_no_viewer_a_minimized_start_opens_nothing(
@@ -243,7 +240,5 @@ def test_where_the_platform_has_no_viewer_a_minimized_start_opens_nothing(
 ) -> None:
     monkeypatch.setattr(SerenaDashboardViewer, "is_current_platform_supported", staticmethod(lambda: False))
 
-    _manager(agent)._start_dashboard_viewer(minimized=True)
-
-    assert _manager(agent).viewer_process is None
+    assert _manager(agent)._start_dashboard_viewer(minimized=True) is None
     assert supervise.records() == []
