@@ -989,6 +989,30 @@ def test_a_call_holds_no_cursor_manager_whose_owner_has_ended(agent: SerenaAgent
     assert call_hold.cursor_manager_uses == []
 
 
+def test_a_call_holds_no_cursor_manager_whose_use_ended_before_the_hold(agent: SerenaAgent) -> None:
+    manager = MagicMock()
+    owner = SerialExecutor("OverCursorManagerOwner", starts_on_first_work=True)
+    use = _CursorManagerUse(manager, "session/over", owner)
+    use.dropped = True
+    agent._cursor_manager_uses[id(manager)] = use
+    call_hold = _CallHold(None, "session/over")
+    try:
+        assert agent._hold_cursor_manager_for_call(call_hold, manager) is False
+    finally:
+        owner.retire()
+
+    assert use.calls == 0
+    assert call_hold.cursor_manager_uses == []
+
+
+def test_leaving_the_index_of_a_project_no_session_is_in_changes_nothing() -> None:
+    session_keys_by_project: dict[int, set[str | int]] = {}
+
+    SerenaAgent._leave_index(session_keys_by_project, "session/none", 1)
+
+    assert session_keys_by_project == {}
+
+
 class _HeldAtElection(dict):  # type: ignore[type-arg]
     """the session owners, whose election of the given key's owner holds its caller once the owner is published"""
 
