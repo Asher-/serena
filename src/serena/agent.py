@@ -705,7 +705,7 @@ class DashboardManager:
         self._active_project = active_project
         self._dashboard_viewer_process: supervise.Popen | None = None
         self._tray_manager_lock = threading.Lock()
-        # set once shutdown() has begun; nothing starts after it
+        # set once shutdown() has begun; read by each start before it starts anything
         self._stopped = threading.Event()
 
         dashboard_host = host_listen_address
@@ -823,7 +823,8 @@ class DashboardManager:
         """
         Ensure the tray manager is running and register this dashboard instance with it, showing the project active at
         registration. A shutdown sets the stop before it unregisters, and the stop is read again before and after the
-        registration, so a shutdown that lands while this registers leaves the dashboard unregistered and opens no viewer.
+        registration, so a shutdown that lands while this registers leaves the dashboard unregistered, and one that lands
+        while the tray is made sure to run opens no viewer.
 
         :param open_on_launch: whether the dashboard should be opened immediately
         """
@@ -846,7 +847,9 @@ class DashboardManager:
 
     def shutdown(self) -> None:
         """
-        Terminates the viewer process (if any) and unregisters from the tray manager (if applicable); nothing starts after.
+        Terminates the viewer process (if any) and unregisters from the tray manager (if applicable); a start or tray
+        registration that reads the stop after this begins starts nothing, and one already past that read unregisters or
+        terminates what it started, though a browser tab or tray viewer it opened stays open.
         """
         self._stopped.set()
         viewer = self._dashboard_viewer_process
