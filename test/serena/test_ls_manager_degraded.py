@@ -1389,9 +1389,7 @@ class TestAgentDashboard:
         assert tray.projects == {}
         assert tray.viewers_opened == []
 
-    def test_a_shutdown_that_lands_while_the_tray_registers_the_dashboard_leaves_nothing_registered(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_a_shutdown_while_the_tray_registers_the_dashboard_leaves_nothing_registered(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
         tray.registration_released.set()

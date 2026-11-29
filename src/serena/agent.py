@@ -1549,19 +1549,27 @@ class SerenaAgent:
             mode_str=self.serena_config.web_dashboard_interface,
         )
         self._install_dashboard_manager(manager)
-        # started once installed, so an activation from here on pushes its project to the started interface;
-        # a manager whose start fails is unset again, so no activation pushes to it
+        self._start_installed_dashboard_manager(manager)
+        self._refuse_if_dashboard_stopped(manager.url)
+        log.info("Serena web dashboard started at %s", manager.url)
+        if (viewer := self._gui_log_viewer) is not None:
+            viewer.post_dashboard_url(manager.url)
+        return manager.url
+
+    def _start_installed_dashboard_manager(self, manager: DashboardManager) -> None:
+        """
+        Starts the installed manager, so that an activation from here on pushes its project to the started interface.
+        A manager whose start fails is unset and shut down, so that no activation pushes to it.
+
+        :param manager: the installed manager to start
+        :raises Exception: the error the manager's start raised, once the manager is unset and shut down
+        """
         try:
             manager.start()
         except BaseException:
             self._dashboard_manager = None
             manager.shutdown()
             raise
-        self._refuse_if_dashboard_stopped(manager.url)
-        log.info("Serena web dashboard started at %s", manager.url)
-        if (viewer := self._gui_log_viewer) is not None:
-            viewer.post_dashboard_url(manager.url)
-        return manager.url
 
     def _refuse_if_dashboard_stopped(self, url: str) -> None:
         """
