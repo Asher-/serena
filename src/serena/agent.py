@@ -4,8 +4,6 @@ The Serena Model Context Protocol (MCP) Server
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import functools
-import heapq
-import itertools
 import json
 import os
 import platform
@@ -221,33 +219,33 @@ class _CursorManagerUse:
 class _IdleDeadlines:
     """
     The idle deadlines of the watched projects, one per project, fired at their due times by a single thread that alone
-    holds them, in a heap: a deadline armed or cancelled reaches that thread as a message on its queue, so that neither
-    starts a thread. The thread waits on its queue until the earliest deadline falls due, starts with the first deadline
-    armed, and ends at :meth:`shutdown`.
+    holds them: a deadline armed or cancelled reaches that thread as a message on its queue, so that neither starts a
+    thread. Every deadline is due the idle timeout after the thread takes its arming, so the deadlines in effect, kept in
+    the order they were armed, are in the order they fall due; a deadline armed anew or cancelled leaves that order at
+    once, so nothing superseded is kept. The thread waits on its queue until the earliest deadline falls due, starts with
+    the first deadline armed, and ends at :meth:`shutdown`.
     """
 
-    _COMPACTION_SLACK = 64
-    """the superseded entries the heap may hold beyond the deadlines in effect before it is rebuilt from them"""
-
-    def __init__(self, expire: Callable[[Project], None]) -> None:
+    def __init__(self, timeout: float, expire: Callable[[Project], None]) -> None:
         """
+        :param timeout: the seconds after its arming at which a deadline falls due
         :param expire: called on the deadlines' thread with the project of each deadline that falls due in effect
         """
+        self._timeout = timeout
         self._expire = expire
-        # a deadline armed (key, project, due), a deadline cancelled (key, None, 0.0), or the shutdown (None)
-        self._messages: queue.SimpleQueue[tuple[int, Project | None, float] | None] = queue.SimpleQueue()
+        # a deadline armed (key, project), a deadline cancelled (key, None), or the shutdown (None)
+        self._messages: queue.SimpleQueue[tuple[int, Project | None] | None] = queue.SimpleQueue()
         self._thread = threading.Thread(target=self._serve, name="LanguageServerIdleDeadlines", daemon=True)
         # the start of the thread, elected once by a single setdefault
         self._start: dict[str, object] = {}
 
-    def arm(self, project: Project, delay: float) -> None:
+    def arm(self, project: Project) -> None:
         """
-        Puts in effect the project's deadline, due after the delay, in place of the one in effect, if any.
+        Puts in effect the project's deadline, due the timeout from now, in place of the one in effect, if any.
 
         :param project: the project
-        :param delay: the seconds from now at which the deadline falls due
         """
-        self._messages.put((id(project), project, time.monotonic() + delay))
+        self._messages.put((id(project), project))
         token = object()
         if self._start.setdefault("thread", token) is token:
             self._thread.start()
@@ -259,7 +257,7 @@ class _IdleDeadlines:
         :param project: the project
         """
         if "thread" in self._start:
-            self._messages.put((id(project), None, 0.0))
+            self._messages.put((id(project), None))
 
     def shutdown(self) -> None:
         """
@@ -271,54 +269,40 @@ class _IdleDeadlines:
         """
         Takes the messages and fires each deadline that falls due in effect, waiting on the queue until the next one is due.
         """
-        heap: list[tuple[float, int, int]] = []
-        # the deadline in effect for each project, by the project's identity: its due time, its order and its project
-        in_effect: dict[int, tuple[float, int, Project]] = {}
-        order = itertools.count()
+        # the deadline in effect for each project, by the project's identity, in the order they fall due
+        in_effect: dict[int, tuple[float, Project]] = {}
         while True:
-            wait = max(0.0, heap[0][0] - time.monotonic()) if heap else None
+            wait = max(0.0, next(iter(in_effect.values()))[0] - time.monotonic()) if in_effect else None
             try:
                 message = self._messages.get(timeout=wait)
             except queue.Empty:
                 # the earliest deadline has fallen due
-                self._fire_due(heap, in_effect)
+                self._fire_due(in_effect)
                 continue
             if message is None:
                 return
-            self._take(message, heap, in_effect, order)
-            self._fire_due(heap, in_effect)
+            self._take(message, in_effect)
+            self._fire_due(in_effect)
 
-    def _take(
-        self,
-        message: tuple[int, Project | None, float],
-        heap: list[tuple[float, int, int]],
-        in_effect: dict[int, tuple[float, int, Project]],
-        order: Iterator[int],
-    ) -> None:
+    def _take(self, message: tuple[int, Project | None], in_effect: dict[int, tuple[float, Project]]) -> None:
         """
-        Applies an armed or cancelled deadline, rebuilding the heap once it holds more superseded entries than allowed.
+        Withdraws the project's deadline in effect, if any, and puts an armed one in effect last, due the timeout from now.
         """
-        key, project, due = message
-        if project is None:
-            in_effect.pop(key, None)
-        else:
-            sequence = next(order)
-            in_effect[key] = (due, sequence, project)
-            heapq.heappush(heap, (due, sequence, key))
-        if len(heap) > 2 * len(in_effect) + _IdleDeadlines._COMPACTION_SLACK:
-            heap[:] = [(entry_due, entry_sequence, entry_key) for entry_key, (entry_due, entry_sequence, _) in in_effect.items()]
-            heapq.heapify(heap)
+        key, project = message
+        in_effect.pop(key, None)
+        if project is not None:
+            in_effect[key] = (time.monotonic() + self._timeout, project)
 
-    def _fire_due(self, heap: list[tuple[float, int, int]], in_effect: dict[int, tuple[float, int, Project]]) -> None:
+    def _fire_due(self, in_effect: dict[int, tuple[float, Project]]) -> None:
         """
-        Fires, in due order, each deadline in effect whose due time has come, passing over the superseded entries.
+        Fires, in due order, each deadline in effect whose due time has come.
         """
-        while heap and heap[0][0] <= time.monotonic():
-            _, sequence, key = heapq.heappop(heap)
-            entry = in_effect.get(key)
-            if entry is not None and entry[1] == sequence:
-                del in_effect[key]
-                self._expire(entry[2])
+        while in_effect:
+            key, (due, project) = next(iter(in_effect.items()))
+            if due > time.monotonic():
+                return
+            del in_effect[key]
+            self._expire(project)
 
 
 class _LanguageServerIdleStop:
@@ -344,7 +328,7 @@ class _LanguageServerIdleStop:
         self._calls: dict[int, int] = {}
         # the idle deadline of each watched project no call is in flight on: armed at its last use, cancelled as a call
         # takes it up, and firing the project's stop
-        self._deadlines = _IdleDeadlines(self._expire)
+        self._deadlines = _IdleDeadlines(idle_timeout, self._expire)
         self._shutdown = threading.Event()
 
     def record_use(self, project: Project) -> None:
@@ -408,7 +392,7 @@ class _LanguageServerIdleStop:
         """
         if self._idle_timeout <= 0 or self._shutdown.is_set():
             return
-        self._deadlines.arm(project, self._idle_timeout)
+        self._deadlines.arm(project)
 
     def _cancel(self, project: Project) -> None:
         """
@@ -420,16 +404,18 @@ class _LanguageServerIdleStop:
 
     def _expire(self, project: Project) -> None:
         """
-        Stops the servers of a project whose idle deadline has passed. Runs on the thread of the deadlines.
+        Hands the stop of the servers of a project whose idle deadline has passed to the project's holders owner, waiting
+        for nothing, so that no project's work holds up the deadlines of another. Runs on the thread of the deadlines.
 
         :param project: the project
         """
         if self._shutdown.is_set():
             return
-        try:
-            self._stop(project)
-        except Exception as exception:
-            log.error(f"Error stopping the language servers of idle project '{project.project_name}': {exception}", exc_info=exception)
+
+        def ended(failure: SerialExecutor.Ended) -> None:
+            log.error(f"Error stopping the language servers of idle project '{project.project_name}': {failure}")
+
+        project.holders_owner.post(lambda: self._stop(project), on_ended=ended)
 
     def wait_for_stop(self, project: Project) -> None:
         """
@@ -444,9 +430,9 @@ class _LanguageServerIdleStop:
     def _stop(self, project: Project) -> None:
         """
         Begins the stop of the language servers of an idle project, unless a tool call took it up or used it in the
-        meantime, leaving its language server manager attached, and returns without waiting for it, so that the deadlines
-        of other projects are not held up. A call that takes the project up while the stop is under way waits for it to
-        finish (see :meth:`wait_for_stop`).
+        meantime, leaving its language server manager attached, and returns without waiting for the servers to stop. The
+        decision is taken on the project's holders owner, at once when called there, as an expiry does. A call that takes
+        the project up while the stop is under way waits for it to finish (see :meth:`wait_for_stop`).
 
         :param project: the idle project
         """

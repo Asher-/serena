@@ -26,6 +26,7 @@ from serena.project import Project
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.ends import registered_with_test
 from test.serena.test_tool_call_session_queue import _activated, _ForwardedMcpContext, _Gate
 
@@ -470,20 +471,21 @@ class _ProjectWhoseHoldersOwnerHasEnded:
         def run(self, work: Callable[[], object]) -> object:
             raise RuntimeError("the holders owner has ended")
 
+        def post(self, work: Callable[[], None], on_ended: Callable[[SerialExecutor.Ended], None]) -> None:
+            on_ended(SerialExecutor.Ended("the holders owner has ended"))
+
     holders_owner = _EndedOwner()
 
 
 class TestIdleDeadlines:
     """
     The idle deadlines of the watched projects, held by one thread: arming and cancelling a deadline starts no thread, and
-    each deadline in effect fires once at its due time.
+    each deadline in effect fires once at its due time. That a deadline did not fire is shown by the order of the firings,
+    against a deadline armed after it, which falls due after it.
     """
 
-    _SHORT = 0.05
-    """the seconds after which a deadline the tests watch fire falls due"""
-
-    _LONG = 3600.0
-    """the seconds after which a deadline the tests see superseded or cancelled would fall due"""
+    _TIMEOUT = 0.05
+    """the seconds after its arming at which each deadline the tests watch falls due"""
 
     @pytest.fixture
     def fired(self) -> list[Any]:
@@ -491,7 +493,7 @@ class TestIdleDeadlines:
 
     @pytest.fixture
     def deadlines(self, fired: list[Any]) -> Iterator[_IdleDeadlines]:
-        deadlines = _IdleDeadlines(fired.append)
+        deadlines = _IdleDeadlines(self._TIMEOUT, fired.append)
         yield deadlines
         deadlines.shutdown()
         if deadlines._thread.is_alive():
@@ -508,7 +510,7 @@ class TestIdleDeadlines:
 
         for _ in range(20):
             for project in projects:
-                deadlines.arm(project, self._LONG)
+                deadlines.arm(project)
                 deadlines.cancel(project)
 
         assert [thread for thread in self._threads() if thread not in before] == [deadlines._thread]
@@ -521,68 +523,59 @@ class TestIdleDeadlines:
 
     def test_a_deadline_armed_anew_fires_once_at_its_last_due_time(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
         project: Any = object()
-        deadlines.arm(project, self._LONG)
+        sentinel: Any = object()
+        deadlines.arm(project)
+        deadlines.arm(sentinel)
 
-        deadlines.arm(project, self._SHORT)
+        deadlines.arm(project)
 
-        assert _eventually(lambda: fired == [project])
-        time.sleep(2 * self._SHORT)
-        assert fired == [project]
+        assert _eventually(lambda: len(fired) == 2)
+        assert fired == [sentinel, project], "the deadline fired at the time its arming anew superseded"
+        last: Any = object()
+        deadlines.arm(last)
+        assert _eventually(lambda: last in fired)
+        assert fired == [sentinel, project, last], "the deadline fired more than once"
 
-    def test_a_deadline_armed_anew_for_later_does_not_fire_at_the_time_it_superseded(
-        self, deadlines: _IdleDeadlines, fired: list[Any]
-    ) -> None:
+    def test_a_deadline_armed_anew_many_times_fires_once(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
         project: Any = object()
-        deadlines.arm(project, self._SHORT)
+        sentinel: Any = object()
 
-        deadlines.arm(project, self._LONG)
+        for _ in range(200):
+            deadlines.arm(project)
+        deadlines.arm(sentinel)
 
-        time.sleep(3 * self._SHORT)
-        assert fired == []
+        assert _eventually(lambda: sentinel in fired)
+        assert fired == [project, sentinel]
 
     def test_a_cancelled_deadline_never_fires_and_another_projects_does(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
         cancelled: Any = object()
         kept: Any = object()
-        deadlines.arm(cancelled, self._SHORT)
+        deadlines.arm(cancelled)
+        deadlines.arm(kept)
+
         deadlines.cancel(cancelled)
 
-        deadlines.arm(kept, 2 * self._SHORT)
+        assert _eventually(lambda: kept in fired)
+        assert fired == [kept], "the cancelled deadline, due before the kept one, fired"
 
-        assert _eventually(lambda: fired == [kept])
-        assert cancelled not in fired
-
-    def test_deadlines_fire_in_the_order_they_fall_due(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
-        later: Any = object()
+    def test_deadlines_fire_in_the_order_they_were_armed(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
         sooner: Any = object()
+        later: Any = object()
 
-        deadlines.arm(later, 3 * self._SHORT)
-        deadlines.arm(sooner, self._SHORT)
+        deadlines.arm(sooner)
+        deadlines.arm(later)
 
         assert _eventually(lambda: len(fired) == 2)
         assert fired == [sooner, later]
 
-    def test_the_heap_rebuilt_past_its_slack_keeps_every_deadline_in_effect(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
-        pending: Any = object()
-        re_armed: Any = object()
-        deadlines.arm(pending, 2 * self._SHORT)
-
-        for _ in range(3 * _IdleDeadlines._COMPACTION_SLACK):
-            deadlines.arm(re_armed, self._LONG)
-        deadlines.arm(re_armed, self._SHORT)
-
-        assert _eventually(lambda: len(fired) == 2)
-        assert fired == [re_armed, pending]
-        time.sleep(2 * self._SHORT)
-        assert fired == [re_armed, pending]
-
     def test_a_deadline_due_after_the_shutdown_never_fires(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
-        deadlines.arm(cast(Any, object()), self._SHORT)
+        deadlines.arm(cast(Any, object()))
 
         deadlines.shutdown()
         deadlines._thread.join(_WAIT)
 
+        # the thread that alone fires the deadlines has ended
         assert not deadlines._thread.is_alive()
-        time.sleep(2 * self._SHORT)
         assert fired == []
 
 
