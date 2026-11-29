@@ -713,27 +713,48 @@ class DashboardManager:
             dashboard_host = "localhost"
         self.url = f"http://{dashboard_host}:{port}/dashboard/index.html"
 
-    def start(self) -> None:
+    def start(self) -> threading.Thread | None:
         """
-        Starts the dashboard's interface for the resolved mode: the dashboard viewer, the registration with the tray
-        manager (on a thread of its own, giving the project active when it registers) or the browser. A manager that has
-        been shut down starts none of them; the registration, which may run after a shutdown, checks that itself.
+        Starts the interface for the resolved mode: the viewer, the tray registration (on its own thread, giving the
+        project active when it registers) or the browser. Once shut down it starts none; the registration checks itself.
+
+        :return: the registration's thread in tray-manager mode, else None
         """
         open_on_launch = self._open_dashboard_on_launch
         if self._mode == self.Mode.TRAY_MANAGER:
             init_fn = lambda: self._tray_manager_register(open_on_launch=open_on_launch)
-            threading.Thread(target=init_fn, name="init-DashboardTrayManager", daemon=True).start()
-            return
+            registration = threading.Thread(target=init_fn, name="init-DashboardTrayManager", daemon=True)
+            registration.start()
+            return registration
+        if self._mode == self.Mode.WEBVIEW:
+            self._start_viewer_unless_stopped(minimized=not open_on_launch)
+            return None
+        # the browser is opened under the lock, since a tab once opened cannot be closed by a shutdown
         with self._tray_manager_lock:
-            if self._stopped:
-                return
-            if self._mode == self.Mode.WEBVIEW:
-                self._start_dashboard_viewer(minimized=not open_on_launch)
-            elif open_on_launch:
+            if open_on_launch and not self._stopped:
                 if not system_has_usable_display():
                     log.info("Not opening the Serena dashboard because no usable display was detected.")
                 else:
                     self.open_dashboard_in_browser()
+        return None
+
+    def _start_viewer_unless_stopped(self, minimized: bool) -> None:
+        """
+        Starts the dashboard viewer outside the tray lock unless the manager has been shut down. A shutdown that lands
+        while the viewer starts finds no viewer to terminate, so the viewer is terminated here instead.
+
+        :param minimized: whether the viewer starts minimized
+        """
+        with self._tray_manager_lock:
+            if self._stopped:
+                return
+        viewer = self._start_dashboard_viewer(minimized=minimized)
+        with self._tray_manager_lock:
+            stopped = self._stopped
+            if not stopped:
+                self._dashboard_viewer_process = viewer
+        if stopped and viewer is not None:
+            viewer.terminate()
 
     def open_dashboard_in_browser(self) -> None:
         open_url_in_browser(self.url, use_subprocess=True)
@@ -751,23 +772,23 @@ class DashboardManager:
             if not minimized:
                 open_url_in_browser(url, use_subprocess=True)
 
-    def _start_dashboard_viewer(self, minimized: bool) -> None:
+    def _start_dashboard_viewer(self, minimized: bool) -> supervise.Popen | None:
         """
         Starts the dashboard viewer (in a separate process) or, if the current platform does not support it,
         opens the dashboard in the default web browser.
 
         :param minimized: whether the dashboard viewer should be started minimized (if supported on the current platform).
             If the viewer is not supported on the current platform, then this controls whether to open the browser window.
+        :return: the viewer process, started or taken over, or None if there is none
         """
         if not system_has_usable_display():
             log.info("Not starting the Serena dashboard viewer because no usable display was detected.")
-            return
-
+            return None
         if SerenaDashboardViewer.is_current_platform_supported():
             # the viewer of this dashboard an ended instance started, or else a new one; it watches no pid of serena's,
             # since it outlives serena as a language server does (bug://serena/language_server/initialize/process_id/client/watch)
             program = "import sys; from serena.agent import DashboardManager; DashboardManager._start_dashboard_viewer_process_function(sys.argv[1], sys.argv[2] == 'True')"
-            self._dashboard_viewer_process = self._adopt_dashboard_viewer(self.url) or supervise.Popen(
+            return self._adopt_dashboard_viewer(self.url) or supervise.Popen(
                 [sys.executable, "-c", program, self.url, str(minimized)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -815,8 +836,6 @@ class DashboardManager:
                     return
                 # ensure the singleton tray manager process is running
                 SerenaDashboardTrayManager.ensure_running()
-
-                # determine the current project name (if any)
                 project_name = self._active_project_name()
 
                 # register this instance with the tray manager
@@ -834,12 +853,12 @@ class DashboardManager:
         """
         with self._tray_manager_lock:
             self._stopped = True
-            if self._dashboard_viewer_process is not None:
-                log.info("Stopping the dashboard viewer process ...")
-                self._dashboard_viewer_process.terminate()
-                self._dashboard_viewer_process = None
-            if self._mode == self.Mode.TRAY_MANAGER:
-                SerenaDashboardTrayManager.unregister_instance(port=self._port)
+            viewer, self._dashboard_viewer_process = self._dashboard_viewer_process, None
+        if viewer is not None:
+            log.info("Stopping the dashboard viewer process ...")
+            viewer.terminate()
+        if self._mode == self.Mode.TRAY_MANAGER:
+            SerenaDashboardTrayManager.unregister_instance(port=self._port)
 
     def update_active_project(self) -> None:
         """

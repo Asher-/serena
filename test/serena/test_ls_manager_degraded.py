@@ -1245,6 +1245,31 @@ class TestAgentDashboard:
         assert not tray.registration_entered.is_set()
         assert tray.projects == {}
 
+    def test_a_shutdown_held_in_its_tray_unregistration_does_not_hold_up_a_project_update(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        unregistering, unregistered = threading.Event(), threading.Event()
+
+        def unregister_held(port: int) -> None:
+            unregistering.set()
+            # held past the update's wait, so a held unregistration cannot release the update in time
+            assert unregistered.wait(timeout=3 * self._TIMEOUT_SECONDS), "the unregistration was not released"
+
+        monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.unregister_instance", staticmethod(unregister_held))
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        stopping = threading.Thread(target=manager.shutdown, daemon=True)
+        stopping.start()
+        try:
+            assert unregistering.wait(timeout=self._TIMEOUT_SECONDS), "the shutdown did not unregister"
+            updating = threading.Thread(target=manager.update_active_project, daemon=True)
+            updating.start()
+            updating.join(timeout=self._TIMEOUT_SECONDS)
+
+            assert not updating.is_alive(), "the project update waited for the held unregistration"
+        finally:
+            unregistered.set()
+            stopping.join(timeout=self._TIMEOUT_SECONDS)
+
     def test_a_browser_manager_update_pushes_nothing_to_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
