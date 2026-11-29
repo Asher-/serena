@@ -13,6 +13,7 @@ import os
 import queue
 import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +60,8 @@ class _RecordingLanguageServerFactory(LanguageServerFactory):
         self.start_gate = threading.Event()
         """lets every start go on"""
         self.start_gate.set()
+        self.start_entered = threading.Event()
+        """set as a start is entered"""
 
     def create_language_server(self, language: LanguageServerId) -> SolidLanguageServer:  # type: ignore[override]
         server = MagicMock(spec=SolidLanguageServer)
@@ -71,6 +74,7 @@ class _RecordingLanguageServerFactory(LanguageServerFactory):
 
     def _start(self) -> None:
         self.start_trace.append("enter")
+        self.start_entered.set()
         assert self.start_gate.wait(_GATE_TIMEOUT)
         self.start_trace.append("leave")
 
@@ -187,6 +191,57 @@ class TestConcurrentRestartsOfOneLanguage:
         replacement = factory.created[1]
         assert results == [replacement] * _CALLERS
         stale.stop.assert_called_once()
+
+
+def _restarting(manager: LanguageServerManager) -> "Future[SolidLanguageServer]":
+    """:return: the outcome of a restart of the manager's Python server, begun on a thread of its own"""
+    outcome: Future[SolidLanguageServer] = Future()
+
+    def restart() -> None:
+        try:
+            outcome.set_result(manager.restart_language_server(LanguageServerId.PYTHON))
+        except BaseException as e:
+            outcome.set_exception(e)
+
+    threading.Thread(target=restart, daemon=True).start()
+    return outcome
+
+
+class TestRestartsTheCloseOvertakes:
+    """verifies that a restart racing the manager's close ends, and leaves no server it started running."""
+
+    def test_a_restart_submitted_as_the_manager_closes_fails_with_ended(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        factory = _RecordingLanguageServerFactory()
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
+
+        # the manager closes between the election of the slot's owner and the submission of the restart to it
+        elect = manager._slot_owner
+
+        def elect_then_close(ls_id: LanguageServerId) -> SerialExecutor:
+            owner = elect(ls_id)
+            manager.close(timeout=0.1)
+            return owner
+
+        monkeypatch.setattr(manager, "_slot_owner", elect_then_close)
+
+        with pytest.raises(SerialExecutor.Ended):
+            _restarting(manager).result(timeout=_GATE_TIMEOUT)
+
+    def test_a_server_started_for_a_restart_the_close_overtook_is_stopped(self) -> None:
+        factory = _RecordingLanguageServerFactory()
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
+
+        # the manager closes while the restart's server starts
+        factory.start_entered.clear()
+        factory.start_gate.clear()
+        outcome = _restarting(manager)
+        assert factory.start_entered.wait(_GATE_TIMEOUT)
+        manager.close(timeout=0.1)
+        factory.start_gate.set()
+
+        with pytest.raises(SerialExecutor.Ended):
+            outcome.result(timeout=_GATE_TIMEOUT)
+        factory.created[1].stop.assert_called()
 
 
 class _FakeSourceFile:

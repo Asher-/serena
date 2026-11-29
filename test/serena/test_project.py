@@ -3,6 +3,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -11,6 +13,7 @@ import pytest
 from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig
 from serena.project import Project, merge_ls_specific_settings
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 
 
 def _create_test_project(
@@ -550,3 +553,22 @@ class TestMergeLsSpecificSettings:
 
         assert "cpp" in caplog.text
         assert "ls_extra_args" in caplog.text
+
+    def test_a_language_server_manager_requested_of_a_shut_down_project_is_refused(self, tmp_path: Path) -> None:
+        serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False, trusted_project_path_patterns=["**"])
+        project_config = ProjectConfig(project_name="test_project", language_servers=[LanguageServerId.PYTHON])
+        project = Project(project_root=str(tmp_path), project_config=project_config, serena_config=serena_config)
+        project.shutdown()
+
+        # the request, made on a thread of its own, so that a request never answered fails the test rather than hangs it
+        outcome: Future[object] = Future()
+
+        def request() -> None:
+            try:
+                outcome.set_result(project.create_language_server_manager())
+            except BaseException as e:
+                outcome.set_exception(e)
+
+        threading.Thread(target=request, daemon=True).start()
+        with pytest.raises(SerialExecutor.Ended):
+            outcome.result(timeout=5.0)

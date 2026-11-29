@@ -262,6 +262,7 @@ class LanguageServerManager:
             ended
         :return: the outcome of the change
         :raises BaseException: what the change raised
+        :raises SerialExecutor.Ended: if the manager was closed before the change began
         """
         done: Future[T] = Future()
 
@@ -272,7 +273,7 @@ class LanguageServerManager:
                 if not done.done():
                     done.set_exception(e)
 
-        self._slot_owner(ls_id).post(begin_guarded)
+        self._slot_owner(ls_id).post(begin_guarded, on_ended=done.set_exception)
         return done.result()
 
     def _begin_replacement_unless_replaced(self, ls: SolidLanguageServer, done: "Future[SolidLanguageServer]") -> None:
@@ -338,7 +339,8 @@ class LanguageServerManager:
 
         :param expected: the server the slot of language ``ls_id`` held when the start began, or None if it held none
         :param started: the newly started server
-        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep any
+        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep any;
+            failed with :class:`SerialExecutor.Ended`, once both servers have stopped, if the manager has been closed
         """
         if self._language_servers.get(ls_id) is expected:
             self._language_servers[ls_id] = started
@@ -347,11 +349,35 @@ class LanguageServerManager:
             not_kept, kept = expected, started
         else:
             not_kept, kept = started, self._language_servers.get(ls_id)
+
+        # a close marks itself before it takes the slots, and the slot is written before the mark is read here, so a close
+        # that took the slots before the started server was put in one is seen; both servers are stopped, and one the close
+        # stops as well is stopped twice, which a stop tolerates
+        if self._closed:
+            servers = list(dict.fromkeys(server for server in (not_kept, started) if server is not None))
+            threading.Thread(target=self._stop_after_close, args=(servers, done), name=f"StopLS:{ls_id.get_key()}", daemon=True).start()
+            return
         if not_kept is None:
             done.set_result(started)
             return
         stopped = functools.partial(self._end_stop, ls_id, kept, done)
         self._slot_owner(ls_id).hold_while(f"StopLS:{ls_id.get_key()}", not_kept.stop, lambda result, error: stopped(error))
+
+    @staticmethod
+    def _stop_after_close(servers: list[SolidLanguageServer], done: "Future[SolidLanguageServer]") -> None:
+        """
+        Stops the servers a slot change ended with once the manager had closed (see :meth:`_install`), then fails ``done``
+        with :class:`SerialExecutor.Ended`; a stop that raises is logged and does not keep the next server from being stopped.
+
+        :param servers: the servers to stop
+        :param done: the outcome of the slot change
+        """
+        for server in servers:
+            try:
+                server.stop()
+            except Exception as exception:
+                log.error(f"Failed to stop the language server for language {server.ls_id}: {exception}", exc_info=exception)
+        done.set_exception(SerialExecutor.Ended("the language server manager is closed"))
 
     @staticmethod
     def _end_stop(

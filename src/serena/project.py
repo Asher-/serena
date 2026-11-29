@@ -806,6 +806,7 @@ class Project(ToStringMixin):
         :param force_recreate: when True, replace any existing manager with a freshly built
             one. Default False (idempotent get-or-create).
         :return: the language server manager, also stored in ``self.language_server_manager``.
+        :raises SerialExecutor.Ended: if the project has been shut down.
         """
         # an instance replacing another of the same root starts no language servers while that one still runs its own; the
         # wait comes before the serialised work, so it never blocks a release of this instance
@@ -814,7 +815,9 @@ class Project(ToStringMixin):
         # the creation, serialised with every other creation and release so two activations cannot race through the
         # create path and leak managers
         created: Future[LanguageServerManager] = Future()
-        self.post_language_server_manager_work(lambda: self.begin_language_server_manager_creation(created, force_recreate))
+        self.post_language_server_manager_work(
+            lambda: self.begin_language_server_manager_creation(created, force_recreate), on_ended=created.set_exception
+        )
         return created.result()
 
     def begin_language_server_manager_creation(self, created: "Future[LanguageServerManager]", force_recreate: bool = False) -> None:

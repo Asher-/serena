@@ -2398,11 +2398,14 @@ class SerenaAgent:
         and starting its language servers would leave servers running that no session holds.
 
         :param project: the project an activation took up
-        :param initialised: set once the initialisation has ended, or at once if nothing holds the project
+        :param initialised: set once the initialisation has ended, at once if nothing holds the project, and as soon as
+            the project's own owner thread is found ended, the initialisation then not being run
         """
         if self._is_project_held(project):
             self._projects_started[id(project)] = project
-            project.post_language_server_manager_work(lambda: self._init_language_backend(project, initialised))
+            project.post_language_server_manager_work(
+                lambda: self._init_language_backend(project, initialised), on_ended=lambda ended: initialised.set()
+            )
         else:
             initialised.set()
 
@@ -3455,9 +3458,12 @@ class SerenaAgent:
             project.wait_for_replaced_project()
 
             # the initialisation of the project's language backend, decided on the owner thread of its holders and done
-            # on the project's own owner thread, neither of which waits on the other; this task waits for it to end
+            # on the project's own owner thread, neither of which waits on the other; this task waits for it to end, or for
+            # either owner to be found ended
             initialised = threading.Event()
-            project.holders_owner.post(lambda: self._start_language_backend_if_held(project, initialised))
+            project.holders_owner.post(
+                lambda: self._start_language_backend_if_held(project, initialised), on_ended=lambda ended: initialised.set()
+            )
             initialised.wait()
 
         # initialise the project's language backend in the background; readiness is signalled on the project's

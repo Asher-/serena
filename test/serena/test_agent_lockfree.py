@@ -922,3 +922,58 @@ def test_an_ended_sessions_eviction_finds_its_keys_without_walking_any_per_sessi
     finally:
         for name in _PER_SESSION_MAPS:
             setattr(agent, name, dict(dict.items(getattr(agent, name))))
+
+
+def test_of_sessions_starting_while_their_forwarded_session_ends_again_and_again_each_is_evicted_once(agent: SerenaAgent) -> None:
+    keys = [f"fwd/session/{index}" for index in range(_SESSION_COUNT * 20)]
+    evicted: list[str] = []
+    started = threading.Event()
+
+    def evict_until_started() -> None:
+        while not started.is_set():
+            evicted.extend(agent.evict_forwarded_session("fwd"))
+
+    # the sessions start at once while the forwarded session they lie under is evicted over and over
+    evictions = threading.Thread(target=evict_until_started)
+    evictions.start()
+    try:
+        _run_concurrently([lambda key=key: agent._session_owner(key) for key in keys])
+    finally:
+        started.set()
+        evictions.join(_GATE_TIMEOUT)
+    assert not evictions.is_alive()
+
+    # a last eviction takes what the others left
+    evicted.extend(agent.evict_forwarded_session("fwd"))
+    assert sorted(evicted) == sorted(keys)
+
+
+class TestActivationOfAProjectWhoseOwnerEnded:
+    def test_an_activation_of_a_project_shut_down_before_it_lets_the_agents_later_tasks_run(
+        self, agent: SerenaAgent, work_dir: Path
+    ) -> None:
+        project = _project(agent, work_dir / "shut_down")
+        project.shutdown(timeout=0.1)
+
+        agent._activate_project(project, update_active_modes=False, update_active_tools=False)
+
+        assert agent.issue_task(lambda: "later", name="later").result(timeout=_GATE_TIMEOUT) == "later"
+
+    def test_an_activation_whose_projects_holders_end_before_its_initialisation_lets_the_agents_later_tasks_run(
+        self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = _project(agent, work_dir / "holders_ended")
+
+        # the activation's initialisation is queued behind a task held until it would meet the project's holders owner
+        # ended; the owner the project's holds were taken on is given back before the agent shuts down
+        gate = threading.Event()
+        agent.issue_task(lambda: gate.wait(_GATE_TIMEOUT), name="gate")
+        agent._activate_project(project, update_active_modes=False, update_active_tools=False)
+        ended = SerialExecutor("Holders[ended]", starts_on_first_work=True)
+        ended.retire()
+        holders_owner = Project.holders_owner
+        with monkeypatch.context() as patch:
+            patch.setattr(Project, "holders_owner", property(lambda p: ended if p is project else holders_owner.fget(p)))  # type: ignore[attr-defined]
+            gate.set()
+
+            assert agent.issue_task(lambda: "later", name="later").result(timeout=_GATE_TIMEOUT) == "later"
