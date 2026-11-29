@@ -822,8 +822,8 @@ class DashboardManager:
     def _tray_manager_register(self, open_on_launch: bool) -> None:
         """
         Ensure the tray manager is running and register this dashboard instance with it, showing the project active at
-        registration. A shutdown sets the stop before it unregisters, and the stop is read again once registered, so a
-        shutdown that lands while this registers leaves the dashboard unregistered.
+        registration. A shutdown sets the stop before it unregisters, and the stop is read again before and after the
+        registration, so a shutdown that lands while this registers leaves the dashboard unregistered and opens no viewer.
 
         :param open_on_launch: whether the dashboard should be opened immediately
         """
@@ -832,6 +832,8 @@ class DashboardManager:
                 if self._stopped.is_set():
                     return
                 SerenaDashboardTrayManager.ensure_running()
+                if self._stopped.is_set():
+                    return
                 SerenaDashboardTrayManager.register_instance(
                     port=self._port,
                     dashboard_url=self.url,
@@ -1534,6 +1536,7 @@ class SerenaAgent:
         :param port: the port the dashboard serves on
         :return: the URL of the dashboard
         :raises DashboardShutDownError: if the dashboard's stop has begun, in which case the manager is shut down again
+        :raises Exception: the error the manager's start raised, once the manager is unset and shut down
         """
         manager = DashboardManager(
             port,
@@ -1543,8 +1546,14 @@ class SerenaAgent:
             mode_str=self.serena_config.web_dashboard_interface,
         )
         self._install_dashboard_manager(manager)
-        # started once installed, so an activation from here on pushes its project to the started interface
-        manager.start()
+        # started once installed, so an activation from here on pushes its project to the started interface;
+        # a manager whose start fails is unset again, so no activation pushes to it
+        try:
+            manager.start()
+        except BaseException:
+            self._dashboard_manager = None
+            manager.shutdown()
+            raise
         self._refuse_if_dashboard_stopped(manager.url)
         log.info("Serena web dashboard started at %s", manager.url)
         if (viewer := self._gui_log_viewer) is not None:

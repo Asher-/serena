@@ -59,8 +59,7 @@ class _OffTkThreadLog:
         Logs the message at the level, as this module's logger would, but from the listener's thread; called on the
         Tk thread only, between :meth:`start` and :meth:`stop`.
         """
-        if log.isEnabledFor(level):
-            self._messages.put_nowait(_LogMessage(level, msg, args))
+        self._messages.put_nowait(_LogMessage(level, msg, args))
 
     def stop(self) -> None:
         """
@@ -72,10 +71,11 @@ class _OffTkThreadLog:
     @staticmethod
     def _hand_over(messages: "queue.Queue[_LogMessage | None]") -> None:
         """
-        :param messages: the queue whose messages to log, until its end is queued
+        :param messages: the queue whose messages to log at the levels the logger is enabled for, until its end is queued
         """
         while (message := messages.get()) is not None:
-            log.handle(log.makeRecord(log.name, message.level, __file__, 0, message.msg, message.args, None))
+            if log.isEnabledFor(message.level):
+                log.handle(log.makeRecord(log.name, message.level, __file__, 0, message.msg, message.args, None))
 
 
 class GuiLogViewer:
@@ -224,7 +224,8 @@ class GuiLogViewer:
                 if self.menubar is not None:
                     self.root.event_generate("<<DashboardMenuShown>>")
             except tk.TclError as e:
-                self._off_tk_log.log(logging.ERROR, "Could not apply the dashboard URL %s: %s", url, e)
+                # the error's text, so that no traceback carries this thread's frames and their Tk objects to the listener
+                self._off_tk_log.log(logging.ERROR, "Could not apply the dashboard URL %s: %s", url, str(e))
         self._process_queue()
 
     def _process_queue(self):

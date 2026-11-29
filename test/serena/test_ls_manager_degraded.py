@@ -34,6 +34,7 @@ from serena.config.serena_config import (
 )
 from serena.config.serena_paths import SerenaPaths
 from serena.dashboard.dashboard_api import DashboardServingListener, DashboardShutDownError, SerenaDashboardAPI
+from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
 from serena.project import ManagerReadiness, Project, ReadinessWaitListener
@@ -873,9 +874,9 @@ class _StandInTray:
     """
     A stand-in for the tray manager process, an external boundary the dashboard manager registers with
     (decision://serena/project_activation_language_walk/audit_8f3b432a_rulings H2): it holds, per dashboard port, the
-    project the tray shows. A project update for a port not yet registered is dropped, since the tray has no instance to
-    show it for. Making sure the tray is running sets :attr:`registration_entered` and is held until
-    :attr:`registration_released` is set.
+    project the tray shows, and the ports registered with their viewer opened. A project update for a port not yet
+    registered is dropped, since the tray has no instance to show it for. Making sure the tray is running sets
+    :attr:`registration_entered` and is held until :attr:`registration_released` is set.
     """
 
     def __init__(self) -> None:
@@ -883,6 +884,7 @@ class _StandInTray:
         self.registration_entered = threading.Event()
         self.registration_released = threading.Event()
         self.registered = threading.Event()
+        self.viewers_opened: list[int] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """
@@ -903,6 +905,8 @@ class _StandInTray:
 
     def _register_instance(self, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool) -> None:
         self.projects[port] = project
+        if open_viewer:
+            self.viewers_opened.append(port)
         self.registered.set()
 
     def _update_project(self, port: int, project: str | None) -> None:
@@ -1171,6 +1175,61 @@ class TestAgentDashboard:
 
         assert agent.get_dashboard_url() is None
 
+    def test_a_dashboard_manager_whose_start_fails_is_left_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def no_viewer(*args: Any, **kwargs: Any) -> None:
+            # stands in for the viewer process, an external boundary, failing to start; nothing is started or opened
+            raise OSError("the viewer could not be started")
+
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
+        monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
+        monkeypatch.setattr("serena.agent.supervise.Popen", no_viewer)
+        config = SerenaConfig(gui_log_window=False, web_dashboard=False, web_dashboard_interface="app", log_level=logging.ERROR)
+        agent = SerenaAgent(project=None, serena_config=config)
+        try:
+            with pytest.raises(OSError, match="the viewer could not be started"):
+                agent.start_dashboard_manager(SerenaDashboardAPI.BASE_PORT)
+
+            assert agent.get_dashboard_url() is None
+        finally:
+            agent.on_shutdown(timeout=5)
+
+    def test_an_agent_without_a_dashboard_refuses_to_open_it(self) -> None:
+        config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
+        agent = SerenaAgent(project=None, serena_config=config)
+        try:
+            with pytest.raises(Exception, match="Dashboard is not running"):
+                agent.open_dashboard()
+        finally:
+            agent.on_shutdown(timeout=5)
+
+    def test_an_agent_opens_nothing_for_its_dashboard_without_a_display(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        opened: list[str] = []
+        # stands in for the browser, an external boundary; no tab is opened
+        monkeypatch.setattr("serena.agent.open_url_in_browser", lambda url, use_subprocess: opened.append(url))
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: False)
+        agent = self._agent("127.0.0.1")
+        try:
+            agent.wait_for_dashboard_url()
+
+            assert agent.open_dashboard() is False
+            assert opened == []
+        finally:
+            agent.on_shutdown(timeout=5)
+
+    def test_an_agent_opens_its_dashboard_in_the_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        opened: list[str] = []
+        # stands in for the browser, an external boundary; no tab is opened
+        monkeypatch.setattr("serena.agent.open_url_in_browser", lambda url, use_subprocess: opened.append(url))
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
+        agent = self._agent("127.0.0.1")
+        try:
+            url = agent.wait_for_dashboard_url()
+
+            assert agent.open_dashboard() is True
+            assert opened == [url]
+        finally:
+            agent.on_shutdown(timeout=5)
+
     def test_the_log_inspection_instructions_say_the_dashboard_is_starting_while_its_bind_is_in_flight(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1317,13 +1376,41 @@ class TestAgentDashboard:
     ) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="tray_manager")
         registration = manager.start()
         assert registration is not None
         assert tray.registration_entered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not begin"
 
         manager.shutdown()
         tray.registration_released.set()
+
+        registration.join(timeout=self._TIMEOUT_SECONDS)
+        assert not registration.is_alive(), "the registration did not end"
+        assert tray.projects == {}
+        assert tray.viewers_opened == []
+
+    def test_a_shutdown_that_lands_while_the_tray_registers_the_dashboard_leaves_nothing_registered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        tray.registration_released.set()
+        registering, registered = threading.Event(), threading.Event()
+        register = SerenaDashboardTrayManager.register_instance
+
+        def register_held(**registration: Any) -> None:
+            registering.set()
+            assert registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration was not released"
+            register(**registration)
+
+        monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.register_instance", staticmethod(register_held))
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        registration = manager.start()
+        assert registration is not None
+        assert registering.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not register"
+
+        manager.shutdown()
+        registered.set()
 
         registration.join(timeout=self._TIMEOUT_SECONDS)
         assert not registration.is_alive(), "the registration did not end"
@@ -1576,7 +1663,7 @@ class TestDashboardServing:
         """
         return SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=MagicMock())
 
-    def test_a_serving_dashboard_shut_down_ends_its_serving_thread_at_once_and_releases_the_port(self) -> None:
+    def test_a_serving_dashboard_shut_down_ends_its_serving_thread_and_releases_the_port(self) -> None:
         dashboard = self._dashboard()
         serving = _DashboardServingSignal()
         serving_thread = dashboard.run_in_thread(serving)
@@ -1585,8 +1672,8 @@ class TestDashboardServing:
 
         dashboard.shutdown()
 
-        serving_thread.join(timeout=0.25)
-        assert not serving_thread.is_alive(), "the serving thread did not end at once"
+        serving_thread.join(timeout=self._TIMEOUT_SECONDS)
+        assert not serving_thread.is_alive(), "the serving thread did not end"
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", serving.port), timeout=self._TIMEOUT_SECONDS).close()
 

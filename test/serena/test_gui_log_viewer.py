@@ -191,6 +191,22 @@ def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
         gc.enable()
 
 
+@pytest.fixture
+def started_threads(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+    """
+    :return: the threads started from here on, each recorded as it starts
+    """
+    started: list[threading.Thread] = []
+
+    class RecordedThread(threading.Thread):
+        def start(self) -> None:
+            started.append(self)
+            super().start()
+
+    monkeypatch.setattr(threading, "Thread", RecordedThread)
+    return started
+
+
 class TestProcessTick:
     """
     The viewer's tick, driven by run_gui's event loop on the test's thread until the queued exit sentinel stops it,
@@ -290,25 +306,27 @@ class TestProcessTick:
         assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
 
     def test_a_url_refused_while_the_viewers_logger_is_above_error_is_not_logged(
-        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self,
+        viewer: GuiLogViewer,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        started_threads: list[threading.Thread],
     ) -> None:
         def refuse(url: str) -> None:
-            if url.endswith("second"):
-                # the second URL is refused once the logger takes errors again, and is logged after any first record
-                logging.getLogger("serena.gui_log_viewer").setLevel(logging.ERROR)
             raise tk.TclError(f"the menu bar refused {url}")
 
         logged = _LoggedMessage("the menu bar refused")
         monkeypatch.setattr(viewer, "set_dashboard_url", refuse)
-        viewer.post_dashboard_url(f"{self._URL}?first")
-        viewer.post_dashboard_url(f"{self._URL}?second")
+        viewer.post_dashboard_url(self._URL)
         viewer.message_queue.put(None)
-        # caplog restores the logger's level when the block ends
+        # caplog restores the logger's level when the block ends, once the log thread has handed over every message
         with caplog.at_level(logging.CRITICAL, logger="serena.gui_log_viewer"), logged.attached():
             viewer.run_gui()
-            assert logged.emitted.wait(timeout=5.0), "the second refused URL was not logged"
+            for thread in started_threads:
+                thread.join(timeout=5.0)
+            assert [thread.name for thread in started_threads if thread.is_alive()] == []
 
-        assert logged.messages == [f"Could not apply the dashboard URL {self._URL}?second: the menu bar refused {self._URL}?second"]
+        assert logged.messages == []
 
     def test_run_gui_returns_while_its_log_thread_is_held_handing_a_record_to_a_handler(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
@@ -476,21 +494,6 @@ class TestViewerWithoutWindow:
 
         assert "Error in GUI thread: no display name" in capsys.readouterr().err
         assert not viewer.running
-
-    @pytest.fixture
-    def started_threads(self, monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
-        """
-        :return: the threads started from here on, each recorded as it starts
-        """
-        started: list[threading.Thread] = []
-
-        class RecordedThread(threading.Thread):
-            def start(self) -> None:
-                started.append(self)
-                super().start()
-
-        monkeypatch.setattr(threading, "Thread", RecordedThread)
-        return started
 
     def test_a_viewer_that_is_built_starts_no_thread(self, started_threads: list[threading.Thread]) -> None:
         GuiLogViewer("dashboard")
