@@ -133,10 +133,10 @@ class SerialExecutor:
     @classmethod
     def unretired(cls) -> "frozenset[threading.Thread]":
         """
-        :return: the owner threads started, still alive and not yet retired, but for the process-lived ones, as they stand
-            at the call; a thread leaves them at its executor's retire, before it has ended
+        :return: the owner threads started and not yet retired, but for the process-lived ones, as they stand at the call;
+            a thread leaves them at its executor's retire, before it has ended, or as it ends by any other way
         """
-        return frozenset(thread for thread in frozenset(cls._unretired) if thread.is_alive())
+        return frozenset(cls._unretired)
 
     @property
     def name(self) -> str:
