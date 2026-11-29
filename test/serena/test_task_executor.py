@@ -403,3 +403,29 @@ def test_queue_worker_exits_once_the_executor_is_shut_down() -> None:
     ex.shutdown()
     worker.join()
     assert not worker.is_alive()
+
+
+def test_the_tasks_queued_while_no_worker_could_start_run_in_order_on_a_worker_started_anew(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = threading.Thread.start
+    failed: list[threading.Thread] = []
+
+    def failing_first(thread: threading.Thread) -> None:
+        # the process can start no more threads for the first worker
+        if thread.name == "Unstartable" and not failed:
+            failed.append(thread)
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", failing_first)
+    ex = TaskExecutor("Unstartable")
+    ran: list[str] = []
+    first = ex.issue_task(lambda: ran.append("first"))
+    second = ex.issue_task(lambda: ran.append("second"))
+    try:
+        second.future.result(timeout=5)
+        first.future.result(timeout=5)
+    finally:
+        ex.shutdown()
+
+    assert len(failed) == 1
+    assert ran == ["first", "second"]

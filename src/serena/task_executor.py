@@ -63,7 +63,12 @@ class TaskExecutor:
         """
         worker = Thread(target=self._process_task_queue, name=self._name, daemon=True)
         if self._claim_queue(worker):
-            worker.start()
+            try:
+                worker.start()
+            except RuntimeError as e:
+                # the claim is withdrawn, so the next task issued starts a worker that takes the tasks queued meanwhile
+                log.error(f"No worker of {self._name} could start: {e}")
+                self._workers.pop(self._WORKER_KEY, None)
 
     def _claim_queue(self, worker: Thread) -> bool:
         """
