@@ -1507,20 +1507,23 @@ class ProjectRegistry(Sequence[RegisteredProject]):
             election.withdraw()
             return registered
 
-        def index() -> None:
-            # a removal applied on the owner after the publication and before this index took the project out again
-            if self._by_root.get(key) is not project:
-                return
-            self._index(project, key)
-            if persist is not None:
-                persist()
-
         try:
-            election.owner.run(index)
+            election.owner.run(functools.partial(self._index_published, project, key, persist))
         except SerialExecutor.Ended:
-            # that removal took the project out of its last registry and so ended the owner
+            # a removal after the publication took the project out of its last registry and so ended the owner
             pass
         return project
+
+    def _index_published(self, project: RegisteredProject, key: tuple[int, int] | str, persist: Callable[[], None] | None) -> None:
+        """
+        Indexes a published project and persists its registration, unless a removal applied on the registration's owner
+        after the publication took the project out again; applied on the registration's owner.
+        """
+        if self._by_root.get(key) is not project:
+            return
+        self._index(project, key)
+        if persist is not None:
+            persist()
 
     def unregister(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> bool:
         """
