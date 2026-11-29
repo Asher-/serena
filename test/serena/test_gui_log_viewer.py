@@ -477,28 +477,42 @@ class TestViewerWithoutWindow:
         assert "Error in GUI thread: no display name" in capsys.readouterr().err
         assert not viewer.running
 
-    def test_a_viewer_that_is_built_starts_no_thread(self) -> None:
-        before = set(threading.enumerate())
+    @pytest.fixture
+    def started_threads(self, monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+        """
+        :return: the threads started from here on, each recorded as it starts
+        """
+        started: list[threading.Thread] = []
 
+        class RecordedThread(threading.Thread):
+            def start(self) -> None:
+                started.append(self)
+                super().start()
+
+        monkeypatch.setattr(threading, "Thread", RecordedThread)
+        return started
+
+    def test_a_viewer_that_is_built_starts_no_thread(self, started_threads: list[threading.Thread]) -> None:
         GuiLogViewer("dashboard")
 
-        assert set(threading.enumerate()) == before
+        assert started_threads == []
 
-    def test_each_run_gui_whose_window_tk_cannot_open_leaves_no_thread_running(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_each_run_gui_whose_window_tk_cannot_open_starts_a_log_thread_of_its_own_that_ends(
+        self, monkeypatch: pytest.MonkeyPatch, started_threads: list[threading.Thread]
+    ) -> None:
         def refuse_window() -> tk.Tk:
             raise tk.TclError("no display name and no $DISPLAY environment variable")
 
         monkeypatch.setattr(tk, "Tk", refuse_window)
         viewer = GuiLogViewer("dashboard")
-        before = set(threading.enumerate())
 
         viewer.run_gui()
         viewer.run_gui()
 
-        started = [thread for thread in threading.enumerate() if thread not in before]
-        for thread in started:
+        for thread in started_threads:
             thread.join(timeout=1.0)
-        assert [thread.name for thread in started if thread.is_alive()] == []
+        assert len(started_threads) == 2
+        assert [thread.name for thread in started_threads if thread.is_alive()] == []
 
 
 class TestAgentGuiLogWindow:

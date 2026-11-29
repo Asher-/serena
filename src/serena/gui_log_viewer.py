@@ -397,7 +397,6 @@ class GuiLogViewer:
             self.root.iconphoto(False, icon_48, icon_32, icon_16)
 
             self.root.mainloop()
-
         except Exception as e:
             print(f"Error in GUI thread: {e}", file=sys.stderr)
         finally:
