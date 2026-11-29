@@ -19,8 +19,6 @@ from serena.config.serena_config import (
     RegistrationOwnership,
     SerenaConfig,
     UnelectedRegistrationError,
-    await_config_file_changes,
-    post_config_file_change,
 )
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from solidlsp.util.serial_executor import SerialExecutor
@@ -118,22 +116,6 @@ def reloaded(tmp_path: Path) -> Iterator[_ReloadedProject]:
     project.close()
 
 
-@pytest.fixture
-def held_config_worker() -> Iterator[None]:
-    """A configuration worker that writes nothing while the test runs."""
-    writing, release = threading.Event(), threading.Event()
-
-    def write() -> None:
-        writing.set()
-        release.wait(_GATE_TIMEOUT)
-
-    post_config_file_change(write)
-    assert writing.wait(_GATE_TIMEOUT)
-    yield
-    release.set()
-    await_config_file_changes()
-
-
 def _run_bounded(work: Callable[[], object]) -> object:
     """:return: what the work returned on a thread of its own, within the bound of a test's waits"""
     outcome: Future[object] = Future()
@@ -148,21 +130,17 @@ def _run_bounded(work: Callable[[], object]) -> object:
     return outcome.result(timeout=_GATE_TIMEOUT / 10)
 
 
-def test_a_reload_waits_for_no_configuration_write(reloaded: _ReloadedProject, request: pytest.FixtureRequest) -> None:
+def test_a_reload_takes_the_changed_name(reloaded: _ReloadedProject) -> None:
     reloaded.registry.register(reloaded.registered)
     reloaded.rename("second")
-    request.getfixturevalue("held_config_worker")
 
     assert _run_bounded(lambda: reloaded.registered.reload_if_changed(reloaded.config)) is True
 
     assert reloaded.registered.project_name == "second"
 
 
-def test_a_call_after_a_failed_build_builds_again_while_a_configuration_write_is_under_way(
-    reloaded: _ReloadedProject, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_call_after_a_failed_build_builds_again(reloaded: _ReloadedProject, monkeypatch: pytest.MonkeyPatch) -> None:
     reloaded.registry.register(reloaded.registered)
-    request.getfixturevalue("held_config_worker")
     builds = iter([ValueError("first build"), "built"])
 
     def build(**_: object) -> object:

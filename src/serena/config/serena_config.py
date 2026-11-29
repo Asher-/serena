@@ -223,65 +223,6 @@ Uses $projectDir and $projectFolderName as placeholders.
 """
 
 
-class _SerialWorker:
-    """
-    The process's one owner of Serena's own configuration files, not those of projects (see :class:`_ProjectFileOwners`): a
-    :class:`SerialExecutor` that
-    applies every change to them one at a time in the order of submission, so that no change falls between the read and
-    the write of another. The files themselves are replaced atomically, so that another process reads either the old
-    text or the new one. A process forked from this one gets an executor of its own (see :meth:`_renew`), since it
-    holds none of this process's threads.
-
-    The executor lives as long as the process and is never retired: every agent of the process shares it, so no agent's
-    end is its end, and a change submitted at any point of the process's life is applied
-    (decision://serena/lock_removal/owner_end_events, item 2).
-    """
-
-    _current: SerialExecutor
-
-    @classmethod
-    def run(cls, action: Callable[[], T]) -> T:
-        """
-        Applies the given change on the owner thread, waiting for it to end; a change submitted by the owner thread
-        itself is applied directly.
-
-        :param action: the change
-        :return: the change's result
-        """
-        return cls._current.run(action)
-
-    @classmethod
-    def post(cls, action: Callable[[], Any]) -> None:
-        """
-        Queues the given change for the owner thread, after every change submitted before it, without waiting for it;
-        a failure of the change is logged on the owner thread.
-
-        :param action: the change
-        """
-        cls._current.post(action)
-
-    @classmethod
-    def _renew(cls) -> None:
-        cls._current = SerialExecutor("serena-config-worker", process_lived=True)
-
-
-def post_config_file_change(change: Callable[[], Any]) -> None:
-    """
-    Queues a change to one of Serena's files for the process's single configuration worker, which applies it after every
-    change submitted before it, and returns without waiting for it. A failure of the change is logged.
-
-    :param change: the change
-    """
-    _SerialWorker.post(change)
-
-
-def await_config_file_changes() -> None:
-    """
-    Waits until the process's single configuration worker has applied every change submitted to it before this call.
-    """
-    _SerialWorker.run(lambda: None)
-
-
 class _ProjectFileOwners:
     """
     The owners of the projects' configuration files: one :class:`IdleEndingExecutor` per resolved project.yml path,
@@ -315,7 +256,6 @@ class _ProjectFileOwners:
 
 
 def _renew_config_owners() -> None:
-    _SerialWorker._renew()
     _ProjectFileOwners._renew()
 
 
