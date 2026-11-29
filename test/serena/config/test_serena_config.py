@@ -1151,13 +1151,13 @@ class TestSerenaConfigLoadSave:
         is_kept = _loaded_config(generate_if_missing=False).auth_secret == config.auth_secret
         assert is_kept, "a later load got another secret than the one generated"
 
-    def test_a_stored_ls_priorities_setting_is_ignored_and_the_file_kept(self) -> None:
+    def test_a_stored_ls_priorities_setting_is_ignored_and_removed_from_the_file(self) -> None:
         self.master_config_path.write_text("projects: []\nls_priorities:\n  python: 0\n")
 
         config = _loaded_config(generate_if_missing=False)
 
         assert not hasattr(config, "ls_priorities")
-        assert "ls_priorities" in self.master_config_path.read_text()
+        assert self.master_config_path.read_text() == "projects: []\n"
 
     def test_a_missing_file_is_refused_when_generation_is_off(self) -> None:
         with pytest.raises(FileNotFoundError):
@@ -1303,13 +1303,14 @@ class TestSerenaConfigLoadSave:
         assert self.master_config_path.read_text() == "projects: []\n"
 
     @pytest.mark.parametrize(("log_level_setting", "expected"), [("", 10), ("log_level: 30\n", 30)])
-    def test_a_legacy_gui_log_level_is_kept_in_the_file_and_yields_to_log_level(self, log_level_setting: str, expected: int) -> None:
+    def test_a_legacy_gui_log_level_is_removed_from_the_file_and_yields_to_log_level(self, log_level_setting: str, expected: int) -> None:
         self.master_config_path.write_text("projects: []\ngui_log_level: 10\n" + log_level_setting)
 
         config = _loaded_config(generate_if_missing=False)
 
         assert config.log_level == expected
-        assert self.master_config_path.read_text() == "projects: []\ngui_log_level: 10\n" + log_level_setting
+        assert self.master_config_path.read_text() == "projects: []\n" + log_level_setting
+        assert _loaded_config(generate_if_missing=False).log_level == expected
 
     @pytest.mark.parametrize(("editable", "read_only"), [("true", False), ("false", True)])
     def test_a_legacy_edit_global_memories_flag_becomes_a_read_only_pattern(self, editable: str, read_only: bool) -> None:
@@ -1318,7 +1319,8 @@ class TestSerenaConfigLoadSave:
         config = _loaded_config(generate_if_missing=False)
 
         assert ("global/.*" in config.read_only_memory_patterns) is read_only
-        assert self.master_config_path.read_text() == f"projects: []\nedit_global_memories: {editable}\n"
+        assert self.master_config_path.read_text() == "projects: []\n"
+        assert ("global/.*" in _loaded_config(generate_if_missing=False).read_only_memory_patterns) is read_only
 
     def test_a_registered_projects_local_configuration_applies_when_the_registry_loads(self) -> None:
         project = self._make_project_dir("local_project", 'project_name: "local_project"\nlanguages: ["python"]\nignored_paths: ["dist"]\n')

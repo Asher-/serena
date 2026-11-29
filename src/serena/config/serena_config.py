@@ -1756,7 +1756,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         home = Path(config_file_path).parent
         saved = SavedSettings(home)
         settings = saved.merged_into(loaded_commented_yaml)
-        cls._migrate_legacy_settings(loaded_commented_yaml, settings, saved)
+        cls._migrate_legacy_settings(config_file_path, loaded_commented_yaml, settings, saved)
 
         # generate a persistent authentication secret for explicitly unset settings
         if not settings.get(SavedSetting.AUTH_SECRET.value):
@@ -1830,11 +1830,12 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         return instance
 
     @classmethod
-    def _migrate_legacy_settings(cls, configured: CommentedMap, settings: dict[str, Any], saved: SavedSettings) -> None:
+    def _migrate_legacy_settings(cls, path: str, configured: CommentedMap, settings: dict[str, Any], saved: SavedSettings) -> None:
         """
-        Saves the settings the configuration file's legacy keys stand for, each once: the file keeps those keys, and a
-        setting that has a saved value keeps it.
+        Saves the settings the configuration file's legacy keys stand for, each once, a setting that has a saved value
+        keeping it; then removes the legacy keys that no longer stand for a setting from the file.
 
+        :param path: the path of the configuration file
         :param configured: the settings of the configuration file
         :param settings: the settings in effect, which receive the migrated ones
         :param saved: the saved settings
@@ -1847,11 +1848,28 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         # the field "gui_log_level"
         if "gui_log_level" in configured and SavedSetting.LOG_LEVEL.value not in settings:
             settings[SavedSetting.LOG_LEVEL.value] = saved.save_if_unsaved(SavedSetting.LOG_LEVEL, configured["gui_log_level"])
-
         # the field "edit_global_memories", false for read-only global memories
         if "edit_global_memories" in configured and not configured["edit_global_memories"]:
             patterns = [*(configured.get(SavedSetting.READ_ONLY_MEMORY_PATTERNS.value) or []), "global/.*"]
             settings[SavedSetting.READ_ONLY_MEMORY_PATTERNS.value] = saved.save_if_unsaved(SavedSetting.READ_ONLY_MEMORY_PATTERNS, patterns)
+        cls._remove_legacy_keys(path, configured)
+
+    @staticmethod
+    def _remove_legacy_keys(config_file_path: str, configured: CommentedMap) -> None:
+        """
+        Removes the keys "gui_log_level", "edit_global_memories" and "ls_priorities" from the configuration file once their
+        settings are saved, re-saving the file only when it holds one of them, so that a clean file is left as it is.
+
+        :param config_file_path: the path of the configuration file
+        :param configured: the settings of the configuration file, from which the keys are removed
+        """
+        legacy_keys = [key for key in ("gui_log_level", "edit_global_memories", "ls_priorities") if key in configured]
+        if not legacy_keys:
+            return
+        for key in legacy_keys:
+            del configured[key]
+        log.info("Removing the legacy keys %s from the Serena configuration %s", legacy_keys, config_file_path)
+        save_yaml(config_file_path, configured)
 
     @classmethod
     def _read_legacy_project_config_file(cls, path: Path, registrations: ProjectRegistrations) -> "tuple[Path, ProjectConfig] | None":
