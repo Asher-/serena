@@ -261,8 +261,7 @@ class LanguageServerManager:
         :param begin: begins the change on the slot's owner thread, and sets the outcome it is given once the change has
             ended
         :return: the outcome of the change
-        :raises BaseException: what the change raised
-        :raises SerialExecutor.Ended: if the manager was closed before the change began
+        :raises BaseException: what the change raised; :class:`SerialExecutor.Ended` if the manager closed before it began
         """
         done: Future[T] = Future()
 
@@ -334,23 +333,36 @@ class LanguageServerManager:
     ) -> None:
         """
         Puts a newly started server in the slot of its language if the slot still holds the server its start began
-        from, and stops on a thread of its own the server not kept: the one it replaces, or else the new one; to be run on
-        the owner thread of slot changes.
+        from, and stops the server not kept (see :meth:`_stop_not_kept`); to be run on the owner thread of slot changes.
 
         :param expected: the server the slot of language ``ls_id`` held when the start began, or None if it held none
         :param started: the newly started server
-        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep any;
-            failed with :class:`SerialExecutor.Ended`, once both servers have stopped, if the manager has been closed
+        :param done: the outcome of the slot change (see :meth:`_stop_not_kept`)
         """
         if self._language_servers.get(ls_id) is expected:
             self._language_servers[ls_id] = started
             # successful startup clears any prior unavailability for the language
             self._unavailable_languages.pop(ls_id, None)
-            not_kept, kept = expected, started
+            self._stop_not_kept(ls_id, started, expected, started, done)
         else:
-            not_kept, kept = started, self._language_servers.get(ls_id)
+            self._stop_not_kept(ls_id, started, started, self._language_servers.get(ls_id), done)
 
-        # a close marks itself before it takes the slots, and the slot is written before the mark is read here, so a close
+    def _stop_not_kept(
+        self,
+        ls_id: LanguageServerIdLike,
+        started: SolidLanguageServer,
+        not_kept: SolidLanguageServer | None,
+        kept: SolidLanguageServer | None,
+        done: "Future[SolidLanguageServer]",
+    ) -> None:
+        """
+        Stops on a thread of its own the server a restart did not keep, and, if the manager has been closed, the started
+        server as well; to be run on the owner thread of slot changes, after the slot was written.
+
+        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep any;
+            failed with :class:`SerialExecutor.Ended`, once both servers have stopped, if the manager has been closed
+        """
+        # a close marks itself before it takes the slots, and the slot was written before the mark is read here, so a close
         # that took the slots before the started server was put in one is seen; both servers are stopped, and one the close
         # stops as well is stopped twice, which a stop tolerates
         if self._closed:

@@ -7,6 +7,7 @@ is kept whatever another process saves meanwhile, and the user's configuration f
 import hashlib
 import os
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -494,3 +495,65 @@ def test_a_register_killed_between_its_two_steps_leaves_the_project_removed_and_
     assert _registered() == set()
     _loaded().add_project_from_path(root)
     assert _registered() == {str(root)}
+
+
+@pytest.mark.parametrize("unread", ["empty", "gone"])
+def test_a_registration_whose_file_is_empty_or_gone_once_listed_registers_nothing(
+    home: Path, work_dir: Path, monkeypatch: pytest.MonkeyPatch, unread: str
+) -> None:
+    root = _project(work_dir, "one")
+    config_records.ProjectRegistrations(home).register(root)
+    registration = home / "projects" / hashlib.sha256(str(root).encode()).hexdigest()
+    if unread == "empty":
+        registration.write_text("")
+    else:
+        listdir = os.listdir
+
+        def overtaken(path: Any) -> list[str]:
+            # the registration file goes between the load's listing of the registrations and its reading of them
+            names = listdir(path)
+            monkeypatch.setattr(config_records.os, "listdir", listdir)
+            registration.unlink()
+            return names
+
+        monkeypatch.setattr(config_records.os, "listdir", overtaken)
+
+    assert config_records.ProjectRegistrations(home).load([]) == []
+
+
+def test_a_home_with_no_registrations_loads_the_listed_roots_alone(home: Path, work_dir: Path) -> None:
+    root = _project(work_dir, "listed")
+    assert not (home / "projects").exists()
+
+    assert config_records.ProjectRegistrations(home).load([str(root)]) == [root]
+
+
+def test_a_removal_of_a_project_whose_root_is_gone_holds(home: Path, work_dir: Path) -> None:
+    root = _project(work_dir, "gone")
+    registrations = config_records.ProjectRegistrations(home)
+    registrations.register(root)
+    shutil.rmtree(root)
+
+    registrations.unregister(root)
+
+    assert config_records.ProjectRegistrations(home).load([]) == []
+
+
+def test_a_value_saved_if_unsaved_is_the_one_saved_first(home: Path) -> None:
+    setting = config_records.SavedSetting.LOG_LEVEL
+
+    assert config_records.SavedSettings(home).save_if_unsaved(setting, 10) == 10
+    assert config_records.SavedSettings(home).save_if_unsaved(setting, 40) == 10
+
+
+def test_a_value_saved_if_unsaved_whose_file_is_gone_once_saved_is_the_given_one(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    link = os.link
+
+    def removed_at_once(source: Any, destination: Any) -> None:
+        # another process removes the setting's file as soon as it is published
+        link(source, destination)
+        os.unlink(destination)
+
+    monkeypatch.setattr(config_records.os, "link", removed_at_once)
+
+    assert config_records.SavedSettings(home).save_if_unsaved(config_records.SavedSetting.LOG_LEVEL, 10) == 10

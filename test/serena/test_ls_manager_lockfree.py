@@ -243,6 +243,42 @@ class TestRestartsTheCloseOvertakes:
             outcome.result(timeout=_GATE_TIMEOUT)
         factory.created[1].stop.assert_called()
 
+    def test_a_restart_requested_after_the_close_fails_with_ended_and_leaves_no_owner(self) -> None:
+        factory = _RecordingLanguageServerFactory()
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
+        manager.close(timeout=0.1)
+
+        # the close took every owner, so the restart elects one anew, after the close
+        with pytest.raises(SerialExecutor.Ended):
+            manager.restart_language_server(LanguageServerId.PYTHON)
+
+        assert manager._slot_owners == {}
+        assert len(factory.created) == 1
+
+
+class TestTheManagersSlotChanges:
+    """verifies that a slot change fails with what its beginning raised, and that a second close stops nothing again."""
+
+    def test_a_restart_of_a_language_the_manager_does_not_know_fails_with_what_its_beginning_raised(self) -> None:
+        factory = _RecordingLanguageServerFactory()
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
+
+        with pytest.raises(ValueError, match="No language server for language"):
+            manager.restart_language_server(LanguageServerId.TYPESCRIPT)
+
+        assert len(factory.created) == 1
+        assert manager.restart_language_server(LanguageServerId.PYTHON) is factory.created[1]
+
+    def test_a_second_close_stops_nothing_again(self) -> None:
+        factory = _RecordingLanguageServerFactory()
+        manager = manager_closed_with_test(LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None))
+        server = factory.created[0]
+
+        manager.close(timeout=0.1)
+        manager.close(timeout=0.1)
+
+        server.stop.assert_called_once()
+
 
 class _FakeSourceFile:
     """A source file double whose modification time the test sets."""

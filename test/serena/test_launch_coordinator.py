@@ -458,3 +458,199 @@ def test_a_project_is_launched_only_where_no_plugin_server_serves_it(
 
     assert len(commands) == (0 if served else 1)
     assert all(roots[0] in command for command in commands)
+
+
+def _unanswered(connection: socket.socket) -> bool:
+    """:return: whether the launcher closed the connection without answering it"""
+    with connection:
+        return connection.recv(1) == b""
+
+
+def _failing_once_on_the_connections_thread(monkeypatch: pytest.MonkeyPatch, name: str, error: OSError) -> list[OSError]:
+    """
+    Makes the next call of the socket method of the given name on the thread accepting the launcher's connections raise
+    the error, as the operating system raises it.
+
+    :return: the errors raised, which holds the error once it has been raised
+    """
+    raised: list[OSError] = []
+    original = getattr(socket.socket, name)
+
+    def failing(self: socket.socket, *args: object) -> object:
+        if threading.current_thread().name == "JetBrainsLauncherConnections" and not raised:
+            raised.append(error)
+            raise error
+        return original(self, *args)
+
+    monkeypatch.setattr(socket.socket, name, failing)
+    return raised
+
+
+def test_a_process_of_the_user_launches_by_the_launcher_listening_at_its_unix_socket(roots: list[str], _launchers: Path) -> None:
+    ide = _Ide("ide")
+    PluginServerLaunchers.launch(ide, roots[0])
+
+    launcher._RemoteLauncher(launcher._UnixEndpoint(_server_of(_launchers))).launch(roots[1])
+
+    assert ide.lines == [f"{event} {root}" for root in roots for event in ("start", "end")]
+
+
+@pytest.mark.parametrize("written", [None, "no endpoint"], ids=["absent", "malformed"])
+def test_a_loopback_endpoint_whose_file_names_no_launcher_is_a_launcher_that_has_ended(
+    roots: list[str], tmp_path: Path, written: str | None
+) -> None:
+    path = tmp_path / "launcher.json"
+    if written is not None:
+        path.write_text(written)
+
+    with pytest.raises(LauncherEndedError):
+        launcher._RemoteLauncher(launcher._LoopbackEndpoint(path)).launch(roots[0])
+
+
+def test_a_loopback_endpoint_whose_port_has_no_listener_is_a_launcher_that_has_ended(roots: list[str], tmp_path: Path) -> None:
+    path = tmp_path / "launcher.json"
+    # the port of a launcher that has closed it
+    with socket.create_server(("127.0.0.1", 0)) as closed:
+        port = closed.getsockname()[1]
+    path.write_text(json.dumps({"port": port, "token": "token"}))
+
+    with pytest.raises(LauncherEndedError, match="refused"):
+        launcher._RemoteLauncher(launcher._LoopbackEndpoint(path)).launch(roots[0])
+
+
+def test_an_election_is_over_once_no_launcher_could_be_found_or_the_one_found_has_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found = launcher._Election()
+    assert not found.over
+    local = found.launcher(_Ide("ide"))
+    assert not found.over
+    local.close()
+    assert found.over
+
+    class _Raising(launcher.ClaimFile):
+        def claim(self) -> launcher.ClaimFile.Outcome:
+            raise OSError("the claim file cannot be written")
+
+    monkeypatch.setattr(launcher, "ClaimFile", _Raising)
+    failed = launcher._Election()
+    with pytest.raises(LaunchError, match="cannot be written"):
+        failed.launcher(_Ide("ide"))
+    assert failed.over
+
+
+def test_ending_the_launchers_after_a_call_that_found_none_lets_a_later_call_find_one(
+    roots: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claim_file = launcher.ClaimFile
+
+    class _Raising(launcher.ClaimFile):
+        def claim(self) -> launcher.ClaimFile.Outcome:
+            raise OSError("the claim file cannot be written")
+
+    monkeypatch.setattr(launcher, "ClaimFile", _Raising)
+    ide = _Ide("ide")
+    with pytest.raises(LaunchError, match="cannot be written"):
+        PluginServerLaunchers.launch(ide, roots[0])
+
+    PluginServerLaunchers.end()
+    monkeypatch.setattr(launcher, "ClaimFile", claim_file)
+    PluginServerLaunchers.launch(ide, roots[0])
+
+    assert ide.lines == [f"start {roots[0]}", f"end {roots[0]}"]
+
+
+def test_a_launcher_that_closes_ends_the_connections_whose_requests_it_has_not_read_whole_unanswered(
+    roots: list[str], _launchers: Path
+) -> None:
+    ide = _Ide("ide")
+    PluginServerLaunchers.launch(ide, roots[0])
+    unread = _requested(_launchers, _request_for(roots[1])[:10])
+    # accepted after the connection before it, so answered only once that one is registered
+    assert "malformed" in str(_answer_of(_requested(_launchers, b"no request\n")))
+
+    PluginServerLaunchers.end()
+
+    assert _unanswered(unread)
+    assert ide.lines == [f"start {roots[0]}", f"end {roots[0]}"]
+
+
+def test_a_request_that_comes_in_parts_is_answered_once_whole(roots: list[str], _launchers: Path) -> None:
+    ide = _Ide("ide")
+    PluginServerLaunchers.launch(ide, roots[0])
+    request = _request_for(roots[1])
+    split = _requested(_launchers, request[:10])
+    # answered only once the launcher has read the first part of the request before it on the same thread
+    assert "malformed" in str(_answer_of(_requested(_launchers, b"no request\n")))
+
+    split.sendall(request[10:])
+
+    assert _answer_of(split) is None
+    assert ide.lines == [f"{event} {root}" for root in roots for event in ("start", "end")]
+
+
+@pytest.mark.parametrize("ending", ["ended", "oversized"])
+def test_a_connection_that_ends_or_outgrows_the_limit_before_its_request_is_whole_is_closed_unanswered(
+    roots: list[str], _launchers: Path, ending: str
+) -> None:
+    ide = _Ide("ide")
+    PluginServerLaunchers.launch(ide, roots[0])
+
+    if ending == "ended":
+        incomplete = _requested(_launchers, _request_for(roots[1])[:10])
+        incomplete.shutdown(socket.SHUT_WR)
+    else:
+        incomplete = _requested(_launchers, b"x" * (launcher._LocalLauncher._REQUEST_LIMIT + 1))
+
+    assert _unanswered(incomplete)
+    assert _answer_of(_requested(_launchers, _request_for(roots[1]))) is None
+    assert ide.lines == [f"{event} {root}" for root in roots for event in ("start", "end")]
+
+
+def test_a_connection_whose_read_fails_is_closed_unanswered_and_the_launcher_serves_on(
+    roots: list[str], monkeypatch: pytest.MonkeyPatch, _launchers: Path
+) -> None:
+    ide = _Ide("ide")
+    PluginServerLaunchers.launch(ide, roots[0])
+    raised = _failing_once_on_the_connections_thread(monkeypatch, "recv", ConnectionResetError("reset by peer"))
+
+    assert _unanswered(_requested(_launchers, _request_for(roots[1])))
+
+    assert len(raised) == 1
+    assert _answer_of(_requested(_launchers, _request_for(roots[1]))) is None
+    assert ide.lines == [f"{event} {root}" for root in roots for event in ("start", "end")]
+
+
+def test_a_connection_that_ends_before_it_is_accepted_leaves_the_launcher_accepting(
+    roots: list[str], monkeypatch: pytest.MonkeyPatch, _launchers: Path
+) -> None:
+    ide = _Ide("ide")
+    PluginServerLaunchers.launch(ide, roots[0])
+    raised = _failing_once_on_the_connections_thread(monkeypatch, "accept", ConnectionAbortedError("aborted"))
+
+    answer = _answer_of(_requested(_launchers, _request_for(roots[1])))
+
+    assert len(raised) == 1
+    assert answer is None
+    assert ide.lines == [f"{event} {root}" for root in roots for event in ("start", "end")]
+
+
+def test_a_request_whose_process_has_gone_before_its_answer_leaves_the_launcher_serving(
+    roots: list[str], pool: ThreadPoolExecutor, _launchers: Path
+) -> None:
+    ide = _Ide("ide", held=True)
+    first = pool.submit(PluginServerLaunchers.launch, ide, roots[0])
+    assert ide.started.get(timeout=_BOUND) == roots[0]
+    _requested(_launchers, _request_for(roots[0])).close()
+    # answered only once the launcher has read the request before it on the same thread, which shares the first launch
+    assert "malformed" in str(_answer_of(_requested(_launchers, b"no request\n")))
+
+    ide.release()
+    first.result(_BOUND)
+    # the launches run one after another, so this one begins once the first has answered every request sharing it
+    second = pool.submit(PluginServerLaunchers.launch, ide, roots[1])
+    assert ide.started.get(timeout=_BOUND) == roots[1]
+    ide.release()
+
+    second.result(_BOUND)
+    assert ide.lines == [f"{event} {root}" for root in roots for event in ("start", "end")]

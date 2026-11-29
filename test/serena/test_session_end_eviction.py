@@ -252,6 +252,11 @@ class TestEvictionUnderAForwardedSessionId:
         assert key not in agent._active_projects_by_session
         assert agent._explicit_project_root_store.get(key) == project.project_root
 
+    def test_ending_a_forwarded_session_once_the_agent_has_shut_down_evicts_nothing(self, agent: SerenaAgent) -> None:
+        agent.on_shutdown(timeout=0.1)
+
+        assert agent.evict_forwarded_session(_FORWARDED) == []
+
 
 class TestSessionEndRoute:
     """verifies the /sessions/end route on the streamable-http listener ``start-mcp-server`` builds."""
