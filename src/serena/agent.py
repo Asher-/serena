@@ -1570,6 +1570,13 @@ class SerenaAgent:
             manager.shutdown()
             raise DashboardShutDownError(f"the dashboard was shut down while starting its manager at {manager.url}")
 
+    @property
+    def gui_log_viewer(self) -> Optional["GuiLogViewer"]:
+        """
+        :return: the GUI log viewer the agent was given or opened, if any; None once the agent is shut down
+        """
+        return self._gui_log_viewer
+
     def get_dashboard_url(self) -> str | None:
         """
         :return: the URL of the web dashboard, or None if the dashboard is not running or its stop has begun

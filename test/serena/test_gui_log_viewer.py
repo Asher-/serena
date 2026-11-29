@@ -37,16 +37,15 @@ def _skip_unless_a_window_may_open() -> None:
         pytest.skip("no display: neither DISPLAY nor WAYLAND_DISPLAY is set (run under xvfb-run), so Tk cannot open a window")
 
 
-def _bundled_library(name: str, marker: str) -> Path | None:
+def _bundled_library(name: str, version: float, marker: str) -> Path | None:
     """
     :param name: the library's directory prefix, ``tcl`` or ``tk``
+    :param version: the library's version, :data:`tkinter.TclVersion` or :data:`tkinter.TkVersion`
     :param marker: the script that marks the library directory, ``init.tcl`` or ``tk.tcl``
-    :return: the Tcl or Tk script library bundled with the interpreter, if there is one
+    :return: the Tcl or Tk script library of that version bundled with the interpreter, if there is one
     """
-    for candidate in sorted(Path(sys.base_prefix, "lib").glob(f"{name}[89].*")):
-        if (candidate / marker).is_file():
-            return candidate
-    return None
+    library = Path(sys.base_prefix, "lib", f"{name}{version}")
+    return library if (library / marker).is_file() else None
 
 
 def _menu_labels(menubar: tk.Menu) -> list[str]:
@@ -119,6 +118,13 @@ def _on_dashboard_shown(
     monkeypatch.setattr(viewer, "_process_tick", tick_observed)
 
 
+_TCL_TK_LIBRARIES = (("TCL_LIBRARY", "tcl", tk.TclVersion, "init.tcl"), ("TK_LIBRARY", "tk", tk.TkVersion, "tk.tcl"))
+"""
+For the Tcl and Tk script libraries: the environment variable that names one, its directory prefix, its version and the
+script that marks its directory.
+"""
+
+
 @pytest.fixture
 def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
     """
@@ -129,8 +135,8 @@ def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
     on another thread, such as a log thread, would ask a Tk root whose event loop has ended to delete them.
     """
     _skip_unless_a_window_may_open()
-    for variable, name, marker in (("TCL_LIBRARY", "tcl", "init.tcl"), ("TK_LIBRARY", "tk", "tk.tcl")):
-        library = _bundled_library(name, marker)
+    for variable, name, version, marker in _TCL_TK_LIBRARIES:
+        library = _bundled_library(name, version, marker)
         if library is not None and variable not in os.environ:
             monkeypatch.setenv(variable, str(library))
     gc.collect()
@@ -410,12 +416,13 @@ class TestAgentGuiLogWindow:
         with caplog.at_level(logging.INFO, logger="serena.agent"):
             agent = self._agent(gui_log_window=True)
         try:
-            windows = [thread for thread in threading.enumerate() if thread.name.endswith("(run_gui)")]
+            opened = agent.gui_log_viewer
+            window_running = opened is not None and opened.log_thread is not None and opened.log_thread.is_alive()
         finally:
             agent.on_shutdown(timeout=0.2)
 
         assert "Opening GUI window" in caplog.text
-        assert len(windows) == 1
+        assert window_running
 
     def test_an_agent_shut_down_ends_the_window_it_posts_to(self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch) -> None:
         shown = threading.Event()

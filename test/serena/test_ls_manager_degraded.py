@@ -1220,7 +1220,7 @@ class TestAgentDashboard:
         finally:
             manager.shutdown()
 
-    def test_a_tray_registration_that_waits_on_a_shutdown_registers_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_tray_registration_started_during_a_shutdown_registers_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
         tray.registration_released.set()
@@ -1235,12 +1235,12 @@ class TestAgentDashboard:
         stopping = threading.Thread(target=manager.shutdown, daemon=True)
         stopping.start()
         assert unregistering.wait(timeout=self._TIMEOUT_SECONDS), "the shutdown did not unregister"
-        # the registration starts while the shutdown holds the tray, and runs once the shutdown has ended
-        manager.start()
+        # the registration starts while the shutdown is still unregistering
+        registration = manager.start()
+        assert registration is not None
+        registration.join(timeout=self._TIMEOUT_SECONDS)
         unregistered.set()
         stopping.join(timeout=self._TIMEOUT_SECONDS)
-        for registration in [thread for thread in threading.enumerate() if thread.name == "init-DashboardTrayManager"]:
-            registration.join(timeout=self._TIMEOUT_SECONDS)
 
         assert not tray.registration_entered.is_set()
         assert tray.projects == {}
