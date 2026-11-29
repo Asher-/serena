@@ -15,9 +15,10 @@ import threading
 import tkinter as tk
 import types
 import urllib.parse
+import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -161,6 +162,49 @@ def _bind_on_each_root(monkeypatch: pytest.MonkeyPatch, sequence: str, handler: 
     monkeypatch.setattr(tk, "Tk", _BoundTk)
 
 
+class _WindowAtClose:
+    """
+    What the window of the last Tk root destroyed since the test began showed as it was destroyed: the text of its text
+    widgets and the labels of its menu bar. It is recorded on the root's Tk thread through a subclass of
+    :class:`tkinter.Tk`, so a root made by a later :func:`_bind_on_each_root` is recorded too.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.text = ""
+        self.menu_labels: list[str] | None = None
+        window_at_close = self
+
+        class _RecordedTk(tk.Tk):
+            def destroy(self) -> None:
+                window_at_close._record(self)
+                super().destroy()
+
+        monkeypatch.setattr(tk, "Tk", _RecordedTk)
+
+    def _record(self, root: tk.Tk) -> None:
+        """
+        :param root: the root about to be destroyed, on its Tk thread
+        """
+        self.text = "".join(widget.get("1.0", "end") for widget in self._descendants(root) if isinstance(widget, tk.Text))
+        menu = root.cget("menu")
+        self.menu_labels = _menu_labels(root.nametowidget(menu)) if menu else None
+
+    @classmethod
+    def _descendants(cls, widget: tk.Misc) -> Iterator[tk.Misc]:
+        """
+        :param widget: a widget
+        :return: the widget's descendants, depth first
+        """
+        for child in widget.winfo_children():
+            yield child
+            yield from cls._descendants(child)
+
+
+_TK_OBJECT_TYPES = (tk.Misc, tk.Image, tk.Variable)
+"""
+The types of the Tk objects a window is made of: its root and widgets, its images and its variables.
+"""
+
 _TCL_TK_LIBRARIES = (("TCL_LIBRARY", "tcl", tk.TclVersion, "init.tcl"), ("TK_LIBRARY", "tk", tk.TkVersion, "tk.tcl"))
 """
 For the Tcl and Tk script libraries: the environment variable that names one, its directory prefix, its version and the
@@ -169,29 +213,26 @@ script that marks its directory.
 
 
 @pytest.fixture
-def viewer(monkeypatch: pytest.MonkeyPatch) -> Iterator[GuiLogViewer]:
+def viewer(monkeypatch: pytest.MonkeyPatch) -> GuiLogViewer:
     """
-    A dashboard-mode viewer whose Tk root is destroyed during teardown, for a test that opens a real window and is
-    therefore skipped unless :func:`_skip_unless_a_window_may_open` admits it. The interpreter's bundled Tcl and Tk
-    libraries are named through TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them. Garbage is collected only on
-    the test's thread, which made the Tk objects of earlier tests, and not automatically during the test. A collection
-    on another thread, such as a log thread, would ask a Tk root whose event loop has ended to delete them.
+    A dashboard-mode viewer, for a test that opens a real window and is therefore skipped unless
+    :func:`_skip_unless_a_window_may_open` admits it. The interpreter's bundled Tcl and Tk libraries are named through
+    TCL_LIBRARY and TK_LIBRARY, which Tk needs to find them.
     """
     _skip_unless_a_window_may_open()
     for variable, name, version, marker in _TCL_TK_LIBRARIES:
         library = _bundled_library(name, version, marker)
         if library is not None and variable not in os.environ:
             monkeypatch.setenv(variable, str(library))
-    gc.collect()
-    gc.disable()
-    viewer = GuiLogViewer("dashboard")
-    try:
-        yield viewer
-    finally:
-        root = getattr(viewer, "root", None)
-        if root is not None:
-            root.destroy()
-        gc.enable()
+    return GuiLogViewer("dashboard")
+
+
+@pytest.fixture
+def window_at_close(monkeypatch: pytest.MonkeyPatch) -> _WindowAtClose:
+    """
+    :return: what the window of the last Tk root the test destroys shows as it is destroyed
+    """
+    return _WindowAtClose(monkeypatch)
 
 
 @pytest.fixture
@@ -214,29 +255,23 @@ def started_threads(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
 class TestProcessTick:
     """
     The viewer's tick, driven by run_gui's event loop on the test's thread until the queued exit sentinel stops it,
-    and observed through the viewer's menu bar, its text widget and stderr. Every test opens a real window.
+    and observed through what its window shows as it closes, its menu bar while the event loop runs, and stderr. Every
+    test opens a real window.
     """
 
     _URL = "http://localhost:1/dashboard/index.html"
 
-    @staticmethod
-    def _menu_labels(viewer: GuiLogViewer) -> list[str]:
-        """
-        :param viewer: a viewer whose event loop has run
-        :return: the labels of the viewer's menu bar
-        """
-        assert viewer.menubar is not None
-        return _menu_labels(viewer.menubar)
-
-    def test_a_posted_url_adds_the_dashboard_menu_and_queued_logs_are_drained(self, viewer: GuiLogViewer) -> None:
+    def test_a_posted_url_adds_the_dashboard_menu_and_queued_logs_are_drained(
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose
+    ) -> None:
         viewer.post_dashboard_url(self._URL)
         viewer.message_queue.put("INFO first log line")
         viewer.message_queue.put(None)
 
         viewer.run_gui()
 
-        assert self._menu_labels(viewer) == ["Server", "Dashboard"]
-        assert "INFO first log line" in viewer.text_widget.get("1.0", "end")
+        assert window_at_close.menu_labels == ["Server", "Dashboard"]
+        assert "INFO first log line" in window_at_close.text
 
     def test_the_tick_that_adds_the_dashboard_menu_tells_the_root_it_is_shown(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
@@ -250,14 +285,16 @@ class TestProcessTick:
 
         assert labels == [["Server", "Dashboard"]]
 
-    def test_without_a_posted_url_no_dashboard_menu_is_added(self, viewer: GuiLogViewer) -> None:
+    def test_without_a_posted_url_no_dashboard_menu_is_added(self, viewer: GuiLogViewer, window_at_close: _WindowAtClose) -> None:
         viewer.message_queue.put(None)
 
         viewer.run_gui()
 
-        assert self._menu_labels(viewer) == ["Server"]
+        assert window_at_close.menu_labels == ["Server"]
 
-    def test_an_agent_starting_its_dashboard_manager_posts_the_url_to_its_viewer(self, viewer: GuiLogViewer) -> None:
+    def test_an_agent_starting_its_dashboard_manager_posts_the_url_to_its_viewer(
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose
+    ) -> None:
         config = SerenaConfig(
             gui_log_window=False,
             web_dashboard=True,
@@ -275,10 +312,12 @@ class TestProcessTick:
         finally:
             agent.on_shutdown(timeout=5)
 
-        assert self._menu_labels(viewer) == ["Server", "Dashboard"]
+        assert window_at_close.menu_labels == ["Server", "Dashboard"]
         assert url is not None and urllib.parse.urlsplit(url).hostname == "localhost"
 
-    def test_a_tick_finding_the_queue_empty_schedules_the_next_tick(self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_tick_finding_the_queue_empty_schedules_the_next_tick(
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         def log_once_idle(menubar: tk.Menu) -> None:
             # runs on the Tk thread once the tick that applies the URL, and finds no message, has returned
             menubar.after_idle(lambda: (viewer.message_queue.put("INFO logged after an empty tick"), viewer.message_queue.put(None)))
@@ -288,10 +327,10 @@ class TestProcessTick:
 
         viewer.run_gui()
 
-        assert "INFO logged after an empty tick" in viewer.text_widget.get("1.0", "end")
+        assert "INFO logged after an empty tick" in window_at_close.text
 
     def test_a_url_that_fails_to_apply_is_logged_off_the_tk_thread_and_the_next_tick_continues(
-        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def refuse(url: str) -> None:
             raise tk.TclError("the menu bar refused the Dashboard cascade")
@@ -307,7 +346,7 @@ class TestProcessTick:
             assert logged.emitted.wait(timeout=5.0), "the refused URL was not logged"
 
         assert logged.threads[0] is not threading.current_thread()
-        assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
+        assert "INFO after the refused URL" in window_at_close.text
 
     def test_a_url_refused_while_the_viewers_logger_is_above_error_is_not_logged(
         self,
@@ -355,11 +394,14 @@ class TestProcessTick:
     def test_two_copy_url_commands_copy_the_url_and_are_logged_by_one_thread_other_than_the_tk_thread(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
+        copied: list[str] = []
+
         def copy_url_twice(menubar: tk.Menu) -> None:
             # runs on the Tk thread, as two clicks on Dashboard → Copy URL do
             dashboard_menu = menubar.nametowidget(menubar.entrycget("Dashboard", "menu"))
             dashboard_menu.invoke("Copy URL")
             dashboard_menu.invoke("Copy URL")
+            copied.append(menubar.clipboard_get())
             viewer.message_queue.put(None)
 
         logged = _LoggedMessage("Copied dashboard URL to clipboard", count=2)
@@ -372,7 +414,7 @@ class TestProcessTick:
 
         assert logged.threads[0] is logged.threads[1]
         assert logged.threads[0] is not threading.current_thread()
-        assert viewer.root.clipboard_get() == self._URL
+        assert copied == [self._URL]
 
     def test_the_shutdown_command_returns_while_the_shutdown_it_starts_is_held(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
@@ -400,7 +442,7 @@ class TestProcessTick:
         assert finished.wait(timeout=2.0)
 
     def test_the_shutdown_command_without_a_shutdown_handler_leaves_the_event_loop_running(
-        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         def invoke_shutdown(menubar: tk.Menu) -> None:
             menubar.nametowidget(menubar.entrycget("Server", "menu")).invoke("Shutdown")
@@ -411,25 +453,26 @@ class TestProcessTick:
         viewer.post_dashboard_url(self._URL)
         viewer.run_gui()
 
-        assert "INFO after the shutdown command" in viewer.text_widget.get("1.0", "end")
+        assert "INFO after the shutdown command" in window_at_close.text
 
-    def test_an_error_viewer_has_no_menu_bar_and_shows_its_messages(self, viewer: GuiLogViewer) -> None:
+    def test_an_error_viewer_has_no_menu_bar_and_shows_its_messages(self, viewer: GuiLogViewer, window_at_close: _WindowAtClose) -> None:
         error_viewer = GuiLogViewer("error")
         # a posted URL finds no menu bar to add the Dashboard menu to
         error_viewer.post_dashboard_url(self._URL)
         error_viewer.message_queue.put("ERROR the fatal error")
         error_viewer.message_queue.put(None)
-        try:
-            error_viewer.run_gui()
-            text = error_viewer.text_widget.get("1.0", "end")
-        finally:
-            error_viewer.root.destroy()
 
-        assert error_viewer.menubar is None
-        assert "ERROR the fatal error" in text
+        error_viewer.run_gui()
+
+        assert window_at_close.menu_labels is None
+        assert "ERROR the fatal error" in window_at_close.text
 
     def test_a_logo_tk_cannot_load_is_reported_and_the_window_still_shows_messages(
-        self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+        self,
+        viewer: GuiLogViewer,
+        window_at_close: _WindowAtClose,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         photo_image = tk.PhotoImage
 
@@ -445,10 +488,10 @@ class TestProcessTick:
         viewer.run_gui()
 
         assert "Error loading logo image: the logo is unreadable" in capsys.readouterr().err
-        assert "INFO shown without the logo" in viewer.text_widget.get("1.0", "end")
+        assert "INFO shown without the logo" in window_at_close.text
 
     def test_a_message_that_fails_to_render_is_reported_and_the_next_tick_continues(
-        self, viewer: GuiLogViewer, capsys: pytest.CaptureFixture[str]
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose, capsys: pytest.CaptureFixture[str]
     ) -> None:
         viewer.message_queue.put(123)
         viewer.message_queue.put("INFO after the failure")
@@ -457,7 +500,38 @@ class TestProcessTick:
         viewer.run_gui()
 
         assert "Error processing message queue" in capsys.readouterr().err
-        assert "INFO after the failure" in viewer.text_widget.get("1.0", "end")
+        assert "INFO after the failure" in window_at_close.text
+
+
+class TestWindowRelease:
+    """
+    The Tk objects of a viewer's window, observed through the garbage collector's view of the live objects. Every test
+    opens a real window.
+    """
+
+    @pytest.mark.parametrize("mode", ["dashboard", "error"])
+    def test_a_viewer_run_on_its_own_thread_leaves_no_tk_object_alive_once_that_thread_has_ended(
+        self, viewer: GuiLogViewer, mode: Literal["dashboard", "error"]
+    ) -> None:
+        # a viewer of its own, run on its own thread as an agent runs it; the fixture only gates the test
+        own = GuiLogViewer(mode)
+        own.post_dashboard_url("http://localhost:1/dashboard/index.html")
+        own.message_queue.put("INFO shown before the window closes")
+        own.message_queue.put(None)
+        gc.collect()
+        earlier = weakref.WeakSet(obj for obj in gc.get_objects() if isinstance(obj, _TK_OBJECT_TYPES))
+        # without automatic collection, an object is released only when its last reference is dropped
+        gc.disable()
+        try:
+            own.start()
+            assert own.log_thread is not None
+            own.log_thread.join(timeout=5.0)
+            alive = [obj for obj in gc.get_objects() if isinstance(obj, _TK_OBJECT_TYPES) and obj not in earlier]
+        finally:
+            gc.enable()
+
+        assert not own.log_thread.is_alive()
+        assert alive == []
 
 
 class TestViewerWithoutWindow:
