@@ -2334,20 +2334,31 @@ class SerenaAgent:
         holding_sessions = replaced_project.holders_owner.run(
             lambda: {*self._session_keys_by_project.get(replaced_id, ()), *self._cursor_session_keys_by_project.get(replaced_id, ())}
         )
-
-        # the holders read on the project's owner, then each moved on its session's, so no project's owner waits on a session's;
-        # a session that ended meanwhile dropped its holders as it ended
+        # the holders read on the project's owner, then each moved on its session's, so no project's owner waits on a session's
         for session_key in holding_sessions:
-            owner = self._session_owners.get(session_key)
-            if owner is None:
-                continue
-            try:
-                owner.run(functools.partial(self._move_session, session_key, calling_session_key, replaced_project, replacement))
-            except SerialExecutor.Ended:
-                if self._session_owners.get(session_key) is owner:
-                    raise
+            self._run_unless_session_ended(
+                session_key, functools.partial(self._move_session, session_key, calling_session_key, replaced_project, replacement)
+            )
         self._session_owner(None).run(lambda: self._move_legacy_holders(calling_session_key, replaced_project, replacement))
         self._post_release_decision(replaced_project)
+
+    def _run_unless_session_ended(self, session_key: str | int, work: Callable[[], None]) -> None:
+        """
+        Runs ``work`` on the session's owner, unless the session ended meanwhile: a session that ended, and may be gone from
+        the map, dropped its holders as it ended. An ended owner still in the map means that a holder's own owner had ended,
+        which is raised.
+
+        :param session_key: the session
+        :param work: the work on the session's holders
+        """
+        owner = self._session_owners.get(session_key)
+        if owner is None:
+            return
+        try:
+            owner.run(work)
+        except SerialExecutor.Ended:
+            if self._session_owners.get(session_key) is owner:
+                raise
 
     def _move_session(
         self, session_key: str | int, calling_session_key: int | None, replaced_project: Project, replacement: Project
@@ -3642,16 +3653,9 @@ class SerenaAgent:
         Makes every slot and cursor manager leave the project it holds, on its session's owner, so that the registrations'
         holds drain and a closed registry's owners end.
         """
-        for session_key, session_owner in list(self._session_owners.items()):
-            if session_key is None:
-                continue
-            try:
-                session_owner.run(functools.partial(self._drop_session_holders, session_key))
-            except SerialExecutor.Ended:
-                # a session that ended, and may be gone from the map, dropped its holders as it ended; an ended owner that is
-                # still in the map means that a holder's own owner had ended
-                if self._session_owners.get(session_key) is session_owner:
-                    raise
+        for session_key in list(self._session_owners):
+            if session_key is not None:
+                self._run_unless_session_ended(session_key, functools.partial(self._drop_session_holders, session_key))
 
         def drop_legacy_holders() -> None:
             self._set_legacy_cursor_manager(None)

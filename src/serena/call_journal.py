@@ -403,7 +403,6 @@ class CallJournal:
         :raises NoCallError: when the journal holds no such call.
         """
         with DescriptorExhaustion.watched("the call journal's record of a resumed call"):
-            path = self._path(call_id)
             owner = self._owner(call_id)
             while True:
                 # the end of a call this instance answers
@@ -412,15 +411,23 @@ class CallJournal:
                     return ending.result()
 
                 # the answer, or else, for work that ran only in an instance that is gone, the restart
-                try:
-                    entry = json.loads(path.read_text())
-                except FileNotFoundError as e:
-                    raise NoCallError(call_id) from e
+                entry = self._entry(call_id)
                 if entry.get("result"):
                     return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
                 lost = owner.submit(lambda: self._lose(owner, call_id))
                 if lost is not None:
                     return lost
+
+    def _entry(self, call_id: str) -> dict[str, Any]:
+        """
+        :param call_id: the call.
+        :return: the call's journaled entry.
+        :raises NoCallError: when the journal holds no such call.
+        """
+        try:
+            return json.loads(self._path(call_id).read_text())
+        except FileNotFoundError as e:
+            raise NoCallError(call_id) from e
 
     def _lose(self, owner: _Owner, call_id: str) -> CallResult | None:
         """
@@ -432,10 +439,7 @@ class CallJournal:
         """
         if call_id in owner.open:
             return None
-        try:
-            entry = json.loads(self._path(call_id).read_text())
-        except FileNotFoundError as e:
-            raise NoCallError(call_id) from e
+        entry = self._entry(call_id)
         if entry.get("result"):
             return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
         text = f"Error: serena restarted while call {call_id} ({entry.get('tool', '')}) ran; its work was lost"

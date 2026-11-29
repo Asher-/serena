@@ -77,8 +77,18 @@ class SerenaAgnoAgentProvider:
         if elected is not created:
             elected.wait()
             return cls.get_agent(model)
+        return cls._create_as_elected(model, created)
 
-        # create the agent; a creation that fails withdraws the election, so that a later caller creates anew
+    @classmethod
+    def _create_as_elected(cls, model: Model, created: threading.Event) -> Agent:
+        """
+        Creates the agent as the caller elected to; a creation that fails withdraws the election, so that a later caller
+        creates anew.
+
+        :param model: the large language model to use for the agent
+        :param created: the elected caller's event, set once the creation has ended
+        :return: the agent
+        """
         try:
             cls._agent = cls._create_agent(model)
         except BaseException:
