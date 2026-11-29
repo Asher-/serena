@@ -1624,7 +1624,7 @@ class SerenaAgent:
 
         # every other record, but that of the viewer this instance took over already
         kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
-        viewer = self._dashboard_manager.viewer_process if self._dashboard_manager is not None else None
+        viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
         held = [viewer.record] if viewer is not None else []
         return supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records).adopt(skip=held)
 
@@ -2767,8 +2767,8 @@ class SerenaAgent:
             self._project_activation_callback()
 
         # notify the dashboard manager of the project change (if applicable)
-        if self._dashboard_manager:
-            self._dashboard_manager.update_active_project()
+        if manager := self._dashboard_manager:
+            manager.update_active_project()
 
         return True
 
