@@ -1508,11 +1508,18 @@ class ProjectRegistry(Sequence[RegisteredProject]):
             return registered
 
         def index() -> None:
+            # a removal applied on the owner after the publication and before this index took the project out again
+            if self._by_root.get(key) is not project:
+                return
             self._index(project, key)
             if persist is not None:
                 persist()
 
-        election.owner.run(index)
+        try:
+            election.owner.run(index)
+        except SerialExecutor.Ended:
+            # that removal took the project out of its last registry and so ended the owner
+            pass
         return project
 
     def unregister(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> bool:
@@ -1657,16 +1664,21 @@ class ProjectRegistry(Sequence[RegisteredProject]):
 
     def _unregister(self, project: RegisteredProject) -> bool:
         """
-        Unregisters a project; applied on the project's registration owner.
+        Unregisters a project; applied on the project's registration owner. A project published and not yet indexed, whose
+        index is still to run on this owner, is taken out of the root index alone, and its index then finds it removed.
         """
         root = str(project.project_root)
         key = self._root_keys.get(root)
-        if key is None or self._by_root.get(key) is not project:
+        indexed = key is not None
+        if key is None:
+            key = self._root_key(project.project_root)
+        if self._by_root.get(key) is not project:
             return False
         del self._by_root[key]
-        del self._root_keys[root]
-        self._unindex_name(project)
-        project._registries.remove(self)
+        if indexed:
+            del self._root_keys[root]
+            self._unindex_name(project)
+            project._registries.remove(self)
         return True
 
     def _unindex_name(self, project: RegisteredProject) -> None:

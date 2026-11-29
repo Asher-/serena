@@ -130,6 +130,55 @@ class TestProjectRegistryGetOrRegister:
         assert registry.get_or_register(tmp_path, lambda: registry.register(project)) is project
 
 
+class TestProjectRegistryRemoveRacingRegister:
+    def test_a_project_removed_after_its_publication_and_before_its_index_stays_removed(self, tmp_path: Path) -> None:
+        """
+        The registration's owner is patched to hold the registering thread between the project's publication and the
+        submission of its index: that instant is reached only there, and a parameter for it would be production surface
+        that nothing but this test uses.
+        """
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        project = _project(tmp_path)
+        published, removed = threading.Event(), threading.Event()
+        elect_owner = project._elect_owner
+
+        def elect_held_owner() -> Any:
+            election = elect_owner()
+            owner = election.owner
+            run = owner.run
+
+            def run_once_removed(work: Callable[[], Any]) -> Any:
+                if threading.current_thread() is registrant_thread[0] and not published.is_set():
+                    published.set()
+                    assert removed.wait(1)
+                return run(work)
+
+            owner.run = run_once_removed  # type: ignore[method-assign]
+            return election
+
+        project._elect_owner = elect_held_owner  # type: ignore[method-assign]
+        registrant_thread: list[threading.Thread] = []
+
+        def register() -> RegisteredProject:
+            registrant_thread.append(threading.current_thread())
+            return registry.register(project)
+
+        registrant = _in_thread(register)
+        assert published.wait(1)
+        assert registry.find_by_root(tmp_path) is project
+        try:
+            registry.remove(project)
+        finally:
+            removed.set()
+        registrant.result(timeout=1)
+
+        assert registry.find_by_root(tmp_path) is None
+        assert registry.find_by_name(tmp_path.name) == []
+        assert len(registry) == 0
+        assert project._registries == []
+
+
 class _ObservedEvent(threading.Event):
     """an event that tells when a caller first waits on it"""
 
