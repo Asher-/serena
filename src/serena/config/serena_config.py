@@ -2191,23 +2191,23 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :return: the project that was added
         """
         project_root = self._existing_directory(project_root)
-
-        def refuse(already_registered_project: RegisteredProject) -> FileExistsError:
-            return FileExistsError(
-                f"Project with path {project_root} was already added with name '{already_registered_project.project_name}'."
-            )
-
         already_registered_project = self.projects.find_by_root(project_root)
         if already_registered_project is not None:
-            raise refuse(already_registered_project)
+            raise self._already_added(project_root, already_registered_project)
 
         new_project = self._create_project(project_root, asynchronous_autogen)
         new_registered_project = RegisteredProject.from_project_instance(new_project)
         registered_project = self.add_registered_project(new_registered_project)
         if registered_project is not new_registered_project:
-            raise refuse(registered_project)
-
+            raise self._already_added(project_root, registered_project)
         return new_project
+
+    @staticmethod
+    def _already_added(project_root: Path, registered_project: RegisteredProject) -> FileExistsError:
+        """
+        :return: the refusal to add a project at a root where the given project is registered
+        """
+        return FileExistsError(f"Project with path {project_root} was already added with name '{registered_project.project_name}'.")
 
     def get_or_register_project_from_path(self, project_root: Path | str, asynchronous_autogen: bool = False) -> RegisteredProject:
         """
