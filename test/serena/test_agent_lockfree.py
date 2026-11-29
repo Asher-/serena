@@ -29,7 +29,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import serena.agent
-from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold
+from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold, _CursorManagerUse
 from serena.config.serena_config import ProjectConfig, ProjectHolds, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
@@ -967,6 +967,26 @@ def test_a_cursor_manager_whose_close_can_start_no_thread_is_closed_by_its_calle
     assert closed.done() and closed.result() is None
     manager.close.assert_called_once()
     assert closed not in agent._cursor_manager_closes
+
+
+def test_a_session_with_no_close_of_its_cursor_managers_under_way_has_none(agent: SerenaAgent) -> None:
+    assert agent.cursor_manager_close("session/without/closes") is None
+
+
+def test_a_drop_of_a_cursor_manager_whose_use_is_over_is_refused(agent: SerenaAgent) -> None:
+    with pytest.raises(RuntimeError, match="was dropped though its use is over"):
+        agent._drop_cursor_manager(MagicMock())
+
+
+def test_a_call_holds_no_cursor_manager_whose_owner_has_ended(agent: SerenaAgent) -> None:
+    manager = MagicMock()
+    owner = SerialExecutor("EndedCursorManagerOwner", starts_on_first_work=True)
+    owner.retire()
+    agent._cursor_manager_uses[id(manager)] = _CursorManagerUse(manager, "session/ended", owner)
+    call_hold = _CallHold(None, "session/ended")
+
+    assert agent._hold_cursor_manager_for_call(call_hold, manager) is False
+    assert call_hold.cursor_manager_uses == []
 
 
 class _HeldAtElection(dict):  # type: ignore[type-arg]
