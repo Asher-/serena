@@ -250,6 +250,49 @@ class TestAChangeOvertakenOnItsCall:
         assert journal.resume("call-1") == CallResult("answered")
 
 
+class _ClosedWhileElecting(dict[str, _Owner]):
+    """The journal's owners, whose first election lands after the journal's close has listed the owners it ends."""
+
+    def __init__(self, journal: CallJournal) -> None:
+        super().__init__()
+        self._journal: CallJournal | None = journal
+
+    def setdefault(self, key: str, default: _Owner) -> _Owner:  # type: ignore[override]
+        journal, self._journal = self._journal, None
+        if journal is not None:
+            journal.close()
+        return super().setdefault(key, default)
+
+
+class TestACloseRacingTheCallsItEnds:
+    """The journal's close ends every owner and the tenancy, whatever change to a call races it."""
+
+    def test_a_close_meeting_an_owner_a_finish_retired_ends_the_other_calls_and_the_tenancy(self) -> None:
+        journal = CallJournal()
+        retired = _Owner("call-journal[retired]")
+        retired.retire()
+        journal._owners["call-retired"] = retired
+        journal.receive("call-1", "the_tool", {})
+
+        journal.close()
+
+        assert journal.resume("call-1").is_error
+        CallJournal().close()
+
+    def test_an_owner_elected_as_the_close_lists_the_owners_runs_no_change_and_is_ended(self) -> None:
+        journal = CallJournal()
+        before = SerialExecutor.unretired()
+        journal._owners = _ClosedWhileElecting(journal)
+
+        with pytest.raises(SerialExecutor.Ended):
+            journal.receive("call-1", "the_tool", {})
+
+        assert SerialExecutor.unretired() - before == set()
+        with pytest.raises(NoCallError):
+            journal._entry("call-1")
+        CallJournal().close()
+
+
 def test_of_instances_opening_one_journal_at_once_exactly_one_opens_it() -> None:
     opened: list[CallJournal] = []
     refused: list[JournalHeldError] = []

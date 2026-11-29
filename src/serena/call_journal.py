@@ -13,6 +13,7 @@ import logging
 import shutil
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -279,14 +280,16 @@ class CallJournal:
         """
         Ends every owner, with the calls still unanswered, and then this instance's tenancy, after which another instance
         may open the journal. Each such call is answered with a failure in this instance alone: its entry keeps no
-        answer, so that the next instance may still answer it by what outlived this one. A second close does nothing.
+        answer, so that the next instance may still answer it by what outlived this one. An owner that a change racing
+        the close has retired holds no call open, and is passed over. A second close does nothing.
         """
         if self._closed:
             return
         self._closed = True
 
         for owner in list(self._owners.values()):
-            owner.submit(owner.end)
+            with suppress(SerialExecutor.Ended):
+                owner.submit(owner.end)
 
         self._tenancy.release()
 
@@ -294,7 +297,8 @@ class CallJournal:
         """
         :param call_id: a call.
         :return: the call's owner; of the callers electing it at the same time, one's candidate is stored by a single
-            setdefault, and every other one's ends at once.
+            setdefault, and every other one's ends at once. An owner stored once the close had begun, which the close may
+            not have listed, is ended here.
         :raises SerialExecutor.Ended: when the journal is closed and the call has no owner.
         """
         owner = self._owners.get(call_id)
@@ -306,6 +310,9 @@ class CallJournal:
         owner = self._owners.setdefault(call_id, candidate)
         if owner is not candidate:
             candidate.retire()
+        elif self._closed:
+            self._drop(call_id, candidate)
+            raise SerialExecutor.Ended(f"the call journal closed as call {call_id} elected its owner")
         return owner
 
     def _drop(self, call_id: str, owner: _Owner) -> None:
