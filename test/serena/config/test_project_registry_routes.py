@@ -248,7 +248,7 @@ class TestProjectRegistryCloseRoutes:
         registry.close()
 
         with pytest.raises(SerialExecutor.Ended):
-            registry[0].owner.run(lambda: None)
+            next(iter(registry)).owner.run(lambda: None)
 
     def test_a_close_overtaken_by_the_removal_of_a_held_project_leaves_its_owner_to_the_last_holder(self, tmp_path: Path) -> None:
         """

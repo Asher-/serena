@@ -12,7 +12,7 @@ import re
 import shutil
 import stat
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -1422,7 +1422,7 @@ class _RegistrationClaim:
         return self._project
 
 
-class ProjectRegistry(Sequence[RegisteredProject]):
+class ProjectRegistry(Collection[RegisteredProject]):
     """
     The projects registered in a Serena configuration, in the order of their registration, indexed by the identity
     of their root directory taken at registration and by name. A lookup reads an index directly; every change of a
@@ -1607,11 +1607,8 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         if not self.unregister(project):
             raise ValueError(f"{project} is not registered")
 
-    def __delitem__(self, index: int) -> None:
-        self.remove(self[index])
-
-    def __getitem__(self, index: int) -> RegisteredProject:  # type: ignore[override]
-        return list(self._by_root.values())[index]
+    def __contains__(self, project: object) -> bool:
+        return isinstance(project, RegisteredProject) and self._by_root.get(self._root_key(project.project_root)) is project
 
     def __iter__(self) -> Iterator[RegisteredProject]:
         return iter(list(self._by_root.values()))
@@ -1620,7 +1617,7 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         return len(self._by_root)
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Sequence):
+        if not isinstance(other, Sequence | ProjectRegistry):
             return NotImplemented
         return list(self) == list(other)
 

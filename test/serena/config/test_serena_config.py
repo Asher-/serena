@@ -987,7 +987,7 @@ class TestGetRegisteredProjectWithRelocatedRoot:
 
     def test_matches_root_path_returns_false_for_relocated_root(self):
         """A registration whose directory no longer exists matches nothing instead of raising FileNotFoundError."""
-        relocated = self.serena_config.projects[1]
+        relocated = list(self.serena_config.projects)[1]
         assert relocated.matches_root_path(str(self.dirs["target_after"])) is False
 
     def test_resolves_project_listed_after_relocated_entry_by_path(self):
@@ -1041,7 +1041,7 @@ class TestAgentInterface:
         """
         config, name = _make_config_with_project("test_proj")
         config.agent_interface = AgentInterface.REPL
-        project_config = config.projects[0].project_config
+        project_config = next(iter(config.projects)).project_config
         project_config.excluded_tools = ["initial_instructions", "serena_repl"]
         project_config.excluded_apis = ["mem"]
         project_config.read_only = True

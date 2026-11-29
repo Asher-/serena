@@ -84,7 +84,7 @@ class TestActivationOfProjectWithoutLanguageServers:
 
     def test_reinstating_for_an_instance_that_replaces_none_keeps_the_registered_instance(self) -> None:
         project = _project(LanguageServerId.PYTHON, [], self._LSP)
-        registered_project = project.serena_config.projects[0]
+        registered_project = next(iter(project.serena_config.projects))
 
         registered_project.reinstate_replaced_instance(project)
 
