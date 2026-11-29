@@ -140,6 +140,15 @@ class TestNoOwnerOutlivesTheCallsItHolds:
 
         assert SerialExecutor.unretired() - before == set()
 
+    def test_a_call_received_after_the_close_is_refused_and_starts_no_owner(self, journal: CallJournal) -> None:
+        journal.close()
+        before = SerialExecutor.unretired()
+
+        with pytest.raises(SerialExecutor.Ended):
+            journal.receive("call-1", "the_tool", {})
+
+        assert SerialExecutor.unretired() - before == set()
+
     def test_a_call_received_and_unanswered_keeps_its_owner_until_it_is_answered(self, journal: CallJournal) -> None:
         before = SerialExecutor.unretired()
         journal.receive("call-1", "the_tool", {})
