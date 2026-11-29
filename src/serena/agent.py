@@ -2568,15 +2568,7 @@ class SerenaAgent:
 
         :param session_key: the per-session key (an ``id()`` int for tier 3)
         """
-        if session_key in self._warned_missing_forwarded_session_keys:
-            return
-
-        def enter() -> bool:
-            entered = session_key not in self._warned_missing_forwarded_session_keys
-            self._warned_missing_forwarded_session_keys.add(session_key)
-            return entered
-
-        if not self._session_owner(session_key).run(enter):
+        if not self._enters_missing_forwarded_session_warning(session_key):
             return
         log.warning(
             "streamable-http session without X-Forwarded-Mcp-Session-Id header; falling back to the id of the MCP client's "
@@ -2584,6 +2576,23 @@ class SerenaAgent:
             "See plan://Serena:serena/streamable-http-cc-session-id-pass-through-v2.",
             session_key,
         )
+
+    def _enters_missing_forwarded_session_warning(self, session_key: str | int) -> bool:
+        """
+        Records, on the session's owner, that the missing-header warning is emitted for a session.
+
+        :param session_key: the per-session key
+        :return: whether this call recorded it first, so that the warning is to be emitted now
+        """
+        if session_key in self._warned_missing_forwarded_session_keys:
+            return False
+
+        def enter() -> bool:
+            entered = session_key not in self._warned_missing_forwarded_session_keys
+            self._warned_missing_forwarded_session_keys.add(session_key)
+            return entered
+
+        return self._session_owner(session_key).run(enter)
 
     def evict_pipe_session(self, session_id: str) -> None:
         """Drop ``session_id`` from every per-session map.
@@ -3092,14 +3101,8 @@ class SerenaAgent:
         self, task: Callable[[], T], name: str | None = None, logged: bool = True, timeout: float | None = None
     ) -> TaskExecutor.Task[T]:
         """
-        Issue a task to the executor for asynchronous execution.
-
-        Within a single MCP session, tasks remain serialised in issue order: each session has its
-        own :class:`TaskExecutor` whose single worker thread pulls one task at a time, preserving
-        the activate_project → init_language_server_manager → tool-call ordering that the daemon
-        used to enforce globally. Across sessions, tasks run in parallel: each session has its own
-        queue, so a slow task in session A no longer blocks a fast task in session B. Non-MCP
-        callers (CLI, dashboard, scripts, tests) with no session in scope route through the
+        Issue a task for asynchronous execution: a task of an MCP session on that session's own executor (see
+        :meth:`_issue_session_task`), and a task of a caller outside any session (CLI, dashboard, scripts, tests) on the
         daemon-wide executor.
 
         :param task: the task to execute
@@ -3108,7 +3111,16 @@ class SerenaAgent:
         :param timeout: the maximum time to wait for task completion in seconds, or None to wait indefinitely
         :return: the task object, through which the task's future result can be accessed
         """
-        # routed to the session's executor, made at its first use, or for a caller outside any session to the daemon-wide one
+        session_key = self._task_session_key()
+        if session_key is None:
+            return self._task_executor.issue_task(task, name=name, logged=logged, timeout=timeout)
+        return self._issue_session_task(session_key, task, name, logged, timeout)
+
+    @staticmethod
+    def _task_session_key() -> str | int | None:
+        """
+        :return: the key of the session a task is issued in, or None for a caller outside any session
+        """
         session_key = _SESSION_KEY_VAR.get(None)
         # IRONCLAD: while an MCP call is in flight, the daemon-wide executor is unreachable. Tool.apply_ex
         # always binds _SESSION_KEY_VAR before calling issue_task, so this is defense-in-depth: if the
@@ -3121,9 +3133,18 @@ class SerenaAgent:
                 "context; refusing to fall through to the daemon-wide task executor because "
                 "doing so would risk cross-project state confusion."
             )
-        if session_key is None:
-            return self._task_executor.issue_task(task, name=name, logged=logged, timeout=timeout)
+        return session_key
 
+    def _issue_session_task(
+        self, session_key: str | int, task: Callable[[], T], name: str | None, logged: bool, timeout: float | None
+    ) -> TaskExecutor.Task[T]:
+        """
+        Issues a task of an MCP session on the session's own executor, made at its first use. Its single worker thread runs
+        the session's tasks one at a time in issue order, preserving the activate_project → init_language_server_manager →
+        tool-call ordering; the tasks of different sessions run in parallel, so a slow task of one does not block another's.
+
+        :param session_key: the key of the session; the other parameters and the result are those of :meth:`issue_task`
+        """
         # the session's owner is taken here, as the call starts, and the task's context keeps it, so that a task running on
         # as its session ends starts no owner for it
         owner = self._session_owner_in_context(session_key)
