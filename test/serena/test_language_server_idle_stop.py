@@ -451,6 +451,46 @@ class TestIdleStopOfOneProject:
         assert manager is not None and manager.get_language_server("main.py") is server
 
 
+class _ProjectWhoseHoldersOwnerHasEnded:
+    """A project double whose holders owner has ended, so that every decision submitted to it fails."""
+
+    project_name = "ended-project"
+
+    class _EndedOwner:
+        def run(self, work: Callable[[], object]) -> object:
+            raise RuntimeError("the holders owner has ended")
+
+    holders_owner = _EndedOwner()
+
+
+class TestIdleDeadlineOfOneProject:
+    """the expiry of one project's idle deadline, which runs on the deadline's own thread"""
+
+    def test_a_deadline_expiring_after_the_shutdown_stops_no_server(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        (server,) = factory.created
+        idle_stop = agent_idle_at_once._language_server_idle_stop
+        idle_stop.shutdown()
+
+        idle_stop._expire(project)
+
+        server.stop.assert_not_called()
+
+    def test_a_deadline_whose_stop_fails_logs_the_failure_and_does_not_raise(
+        self, agent_idle_at_once: SerenaAgent, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        project: Any = _ProjectWhoseHoldersOwnerHasEnded()
+
+        with caplog.at_level(logging.ERROR, logger="serena.agent"):
+            agent_idle_at_once._language_server_idle_stop._expire(project)
+
+        assert any(
+            "Error stopping the language servers of idle project 'ended-project'" in record.getMessage() for record in caplog.records
+        )
+
+
 def test_a_call_after_the_idle_stop_of_its_project_gets_a_restarted_server_from_the_same_manager(
     agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
