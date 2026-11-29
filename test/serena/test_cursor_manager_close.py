@@ -276,6 +276,64 @@ def test_a_late_store_gets_ended_closes_its_manager_and_starts_no_owner(
     agent._unpin_project_for_call(call)
 
 
+def _take_cursor_manager(agent: SerenaAgent, project: Any) -> Any:
+    """:return: the cursor manager a cursor tool's call of the project gets"""
+    with agent.active_project_context(project):
+        return agent.get_cursor_manager()
+
+
+def test_a_manager_built_outside_any_session_for_the_legacy_slots_project_is_kept_there(
+    agent: SerenaAgent, project: Any, fake_cursor_managers: None
+) -> None:
+    agent._session_owner(None).run(lambda: agent._set_legacy_slot(project))
+
+    taken = contextvars.copy_context().run(_take_cursor_manager, agent, project)
+
+    assert agent._legacy_cursor_manager is taken
+    assert not taken.closed.is_set()
+
+
+def test_a_manager_built_outside_any_session_for_another_project_than_the_slots_is_left_to_its_caller(
+    agent: SerenaAgent, project: Any, fake_cursor_managers: None
+) -> None:
+    taken = contextvars.copy_context().run(_take_cursor_manager, agent, project)
+
+    assert agent._legacy_cursor_manager is None
+    assert not taken.closed.is_set()
+    assert not project.holds.holds(project)
+
+
+def test_a_manager_a_call_builds_for_another_project_than_its_sessions_closes_as_the_call_ends(
+    agent: SerenaAgent, project: Any, fake_cursor_managers: None
+) -> None:
+    call = agent._pin_session_project_for_call("s")
+
+    taken = _in_call(call, lambda: _take_cursor_manager(agent, project))
+
+    assert "s" not in agent._cursor_managers_by_session
+    assert not taken.closed.is_set()
+    agent._unpin_project_for_call(call)
+    assert taken.closed.wait(_BOUND)
+
+
+def test_a_store_that_began_and_was_ended_leaves_its_manager_in_use(
+    agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch, fake_cursor_managers: None
+) -> None:
+    manager = agent._construct_cursor_manager(None, project)
+
+    def ended(*_: Any) -> None:
+        raise SerialExecutor.Ended("ended as the store ran")
+
+    monkeypatch.setattr(agent, "_keep_cursor_manager", ended)
+    with pytest.raises(SerialExecutor.Ended):
+        contextvars.copy_context().run(agent._store_cursor_manager, None, project, None, manager)
+
+    assert id(manager) in agent._cursor_manager_uses
+    assert not manager.closed.is_set()
+    agent._drop_cursor_manager(manager)
+    assert manager.closed.wait(_BOUND)
+
+
 class _ReportingOwner:
     """A double of a session's owner, which reports each piece of work submitted to it once that piece is queued."""
 
