@@ -932,11 +932,13 @@ class _AgentDashboardServingListener(DashboardServingListener):
 
     def get_log_inspection_instructions(self) -> str:
         """
-        :return: without waiting, where the dashboard's live logs can be inspected: its URL once it serves, that it is
-            starting while its bind is in flight, or the error that prevented it from serving
+        :return: without waiting, where the dashboard's live logs can be inspected: its URL while it serves, that it
+            is starting while its bind is in flight, that it has stopped, or the error that prevented it from serving
         """
         if self._error is not None:
             return f"The web dashboard could not be started ({self._error}), so its live logs are not available."
+        if self._url is not None and self._agent.get_dashboard_url() is None:
+            return "The web dashboard has stopped, so its live logs are not available."
         if self._url is not None:
             return f"Live logs can be inspected via the dashboard at {self._url}"
         return "The web dashboard is starting; its live logs can be inspected there once it serves."
@@ -1550,11 +1552,19 @@ class SerenaAgent:
         self._install_dashboard_manager(manager)
         # started once installed, so an activation from here on pushes its project to the started interface
         manager.start()
+        self._refuse_if_dashboard_stopped(manager.url)
         log.info("Serena web dashboard started at %s", manager.url)
-        viewer = self._gui_log_viewer
-        if viewer is not None:
+        if (viewer := self._gui_log_viewer) is not None:
             viewer.post_dashboard_url(manager.url)
         return manager.url
+
+    def _refuse_if_dashboard_stopped(self, url: str) -> None:
+        """
+        :param url: the URL of the dashboard whose manager was started
+        :raises DashboardShutDownError: if the dashboard's stop has begun, which has shut the started manager down
+        """
+        if self._dashboard_stopped.is_set():
+            raise DashboardShutDownError(f"the dashboard was shut down while starting its manager at {url}")
 
     def _install_dashboard_manager(self, manager: DashboardManager) -> None:
         """

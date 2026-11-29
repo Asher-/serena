@@ -1020,6 +1020,56 @@ class TestAgentDashboard:
         finally:
             agent.on_shutdown(timeout=5)
 
+    def test_a_shut_down_agent_points_to_no_dashboard_for_its_live_logs(self) -> None:
+        agent = self._agent("127.0.0.1")
+        url = agent.wait_for_dashboard_url()
+        agent.on_shutdown(timeout=5)
+
+        assert url is not None
+        assert url not in agent.get_log_inspection_instructions()
+
+    @staticmethod
+    def _hold_the_viewer_start(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, threading.Event]:
+        """
+        Holds a webview manager's start where it asks for a display, on the serving thread and outside the tray lock.
+
+        :param monkeypatch: the test's monkeypatch
+        :return: the event set once the start is held, and the event that releases it; it then finds no display, so
+            no viewer is opened
+        """
+        starting, released = threading.Event(), threading.Event()
+
+        def display_held() -> bool:
+            starting.set()
+            assert released.wait(timeout=TestAgentDashboard._TIMEOUT_SECONDS), "the manager's start was not released"
+            return False
+
+        monkeypatch.setattr("serena.agent.system_has_usable_display", display_held)
+        monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
+        return starting, released
+
+    def test_a_stop_that_lands_while_the_dashboard_manager_starts_leaves_no_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        starting, released = self._hold_the_viewer_start(monkeypatch)
+        shut_down, shutdown = threading.Event(), DashboardManager.shutdown
+
+        def shutdown_observed(manager: DashboardManager) -> None:
+            shutdown(manager)
+            shut_down.set()
+
+        monkeypatch.setattr(DashboardManager, "shutdown", shutdown_observed)
+        config = SerenaConfig(gui_log_window=False, web_dashboard=True, web_dashboard_open_on_launch=False, log_level=logging.ERROR)
+        config.web_dashboard_interface, config.web_dashboard_listen_address = "app", "127.0.0.1"
+        agent = SerenaAgent(project=None, serena_config=config)
+        stopping = threading.Thread(target=agent.on_shutdown, kwargs={"timeout": self._TIMEOUT_SECONDS}, daemon=True)
+        assert starting.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not start"
+        stopping.start()
+        assert shut_down.wait(timeout=self._TIMEOUT_SECONDS), "the stop did not shut the manager down"
+        released.set()
+
+        with pytest.raises(DashboardShutDownError):
+            agent.wait_for_dashboard_url()
+        stopping.join(timeout=self._TIMEOUT_SECONDS)
+
     def test_an_agent_without_a_dashboard_points_to_the_log_file_being_written(self, monkeypatch: pytest.MonkeyPatch) -> None:
         paths = SerenaPaths()
         monkeypatch.setattr(paths, "last_returned_log_file_path", None)
