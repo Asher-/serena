@@ -12,7 +12,6 @@ import struct
 import subprocess
 import sys
 import threading
-import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,8 +77,8 @@ class StructuralBridge:
     the bridge's own thread so concurrent callers do not interleave their frames.
     """
 
-    _of_this_process: ClassVar["weakref.WeakSet[StructuralBridge]"] = weakref.WeakSet()
-    """the bridges of this process, each until it is collected"""
+    _of_this_process: ClassVar[set["StructuralBridge"]] = set()
+    """the bridges of this process, each until it is released or closed"""
 
     def __init__(self, command: Sequence[str], language_key: str) -> None:
         """
@@ -118,6 +117,7 @@ class StructuralBridge:
         this instance, stay, so the next instance takes the bridge over once this one has ended. A released bridge is not
         used again, and a later :meth:`close` stops nothing. Idempotent.
         """
+        StructuralBridge._of_this_process.discard(self)
         try:
             self._serial.run(self._release)
         except SerialExecutor.Ended:
@@ -130,6 +130,7 @@ class StructuralBridge:
         Stops the bridge, removes its state and ends its owner thread; a closed bridge is not used again. Idempotent. A bridge
         released before (see :meth:`release`) is not stopped.
         """
+        StructuralBridge._of_this_process.discard(self)
         # the interpreter's finalization runs no daemon thread, and leaves the bridge to no other caller
         if sys.is_finalizing():
             self._close()

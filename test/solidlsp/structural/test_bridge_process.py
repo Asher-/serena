@@ -4,6 +4,7 @@ BRAIN_SUPERVISE, with a stand-in bridge that speaks the frame protocol every rea
 instance that started it, which is what each ``_Instance`` here exists to show.
 """
 
+import gc
 import json
 import os
 import signal
@@ -295,6 +296,28 @@ def test_of_two_instances_reaching_one_state_file_one_claims_it(
 
     assert rival[0] is not None
     assert mine is None
+
+
+def test_a_bridge_left_unclosed_is_released_as_its_process_ends_and_a_closed_one_is_not(
+    command: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    released: list[str] = []
+    release = StructuralBridge.release
+
+    def recording_release(bridge: StructuralBridge) -> None:
+        released.append(bridge._language_key)
+        release(bridge)
+
+    monkeypatch.setattr(StructuralBridge, "release", recording_release)
+    StructuralBridge(command, "dropped")
+    # collection is no end event: the bridge nothing references any more is still the process's to release
+    gc.collect()
+    StructuralBridge(command, "closed").close()
+
+    StructuralBridge.release_every()
+
+    assert "dropped" in released
+    assert "closed" not in released
 
 
 def test_the_frame_format_is_a_little_endian_length_and_the_body() -> None:
