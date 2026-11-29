@@ -58,12 +58,14 @@ def agent() -> Iterator[SerenaAgent]:
     a._cursor_manager_closes = {}
     a._session_close_registrations = set()
     a._session_owners = {}
+    a._init_ended_session_index()
     a._language_server_idle_stop = MagicMock()
     a._session_keys_by_project = {}
     a._cursor_session_keys_by_project = {}
     yield a
     for session_key in list(a._session_owners):
         a._end_session_owner(session_key)
+    a._ended_session_index.retire()
 
 
 def _project_stub(project_root: str) -> Project:

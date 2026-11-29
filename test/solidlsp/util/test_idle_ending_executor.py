@@ -183,3 +183,23 @@ def test_an_executor_retired_while_it_has_no_owner_runs_no_work_after_it(executo
     with pytest.raises(SerialExecutor.Ended):
         executor.run(lambda: None)
     assert _owners() == []
+
+
+def test_work_whose_owner_thread_cannot_start_is_run_by_its_caller_and_so_is_later_work(
+    executor: IdleEndingExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = threading.Thread.start
+    callers: list[threading.Thread] = []
+
+    def failing(thread: threading.Thread) -> None:
+        # the process can start no more threads for an owner
+        if thread.name == "test-owner":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", failing)
+
+    assert executor.run(lambda: callers.append(threading.current_thread()) or 1) == 1
+    assert executor.run(lambda: callers.append(threading.current_thread()) or 2) == 2
+    assert callers == [threading.current_thread()] * 2
+    assert _owners() == []

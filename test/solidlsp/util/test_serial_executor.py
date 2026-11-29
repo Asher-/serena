@@ -461,3 +461,39 @@ def test_retiring_an_executor_whose_first_work_never_came_starts_nothing_and_fai
     with pytest.raises(SerialExecutor.Ended):
         executor.run(lambda: None)
     assert SerialExecutor.unretired() == before
+
+
+def _no_thread_named(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Makes the start of every thread of the given name raise, as it does when the process can start no more threads."""
+    start = threading.Thread.start
+
+    def failing(thread: threading.Thread) -> None:
+        if thread.name == name:
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", failing)
+
+
+def test_work_submitted_to_an_owner_whose_thread_cannot_start_fails_and_later_work_fails_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_thread_named(monkeypatch, "unstartable-owner")
+    executor = SerialExecutor("unstartable-owner", starts_on_first_work=True)
+
+    with pytest.raises(SerialExecutor.Ended):
+        executor.run(lambda: None)
+    with pytest.raises(SerialExecutor.Ended):
+        executor.run(lambda: None)
+    assert all(thread.name != "unstartable-owner" for thread in SerialExecutor.unretired())
+
+
+def test_a_phase_whose_thread_cannot_start_hands_its_failure_on_and_the_held_work_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    executor = _executor("held-owner")
+    _no_thread_named(monkeypatch, "unstartable-phase")
+    handed_on: Future[BaseException | None] = Future()
+    later: Future[str] = Future()
+
+    executor.post(lambda: executor.hold_while("unstartable-phase", lambda: None, lambda result, error: handed_on.set_result(error)))
+    executor.post(lambda: later.set_result("later"))
+
+    assert isinstance(handed_on.result(timeout=5), RuntimeError)
+    assert later.result(timeout=5) == "later"

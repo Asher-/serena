@@ -121,7 +121,13 @@ class SerialExecutor:
         if elected is token:
             if not self._process_lived:
                 SerialExecutor._unretired.add(self._thread)
-            self._thread.start()
+            try:
+                self._thread.start()
+            except RuntimeError as e:
+                # an owner whose thread cannot start ends at once, so the work submitted to it fails instead of waiting
+                log.error(f"The owner thread {self._thread.name} could not start: {e}")
+                SerialExecutor._unretired.discard(self._thread)
+                self._exit.begun = True
         return elected is not SerialExecutor._NEVER_STARTED
 
     @classmethod
@@ -281,7 +287,18 @@ class SerialExecutor:
             else:
                 resume(lambda: then(result, None))
 
-        threading.Thread(target=run_phase, name=name, daemon=True).start()
+        SerialExecutor._start_phase(name, run_phase, lambda error: resume(lambda: then(None, error)))
+
+    @staticmethod
+    def _start_phase(name: str, run_phase: Callable[[], None], fail: Callable[[BaseException], None]) -> None:
+        """
+        Starts the thread of a phase; a phase whose thread cannot start is failed with that, which ends its hold, so the
+        work held back still runs.
+        """
+        try:
+            threading.Thread(target=run_phase, name=name, daemon=True).start()
+        except RuntimeError as e:
+            fail(e)
 
     def _hold(self) -> Callable[[Callable[[], None]], None]:
         """
@@ -457,10 +474,23 @@ class IdleEndingExecutor:
         if isinstance(before, IdleEndingExecutor._Retirement):
             raise SerialExecutor.Ended(f"{self._name} has ended, so the work submitted to it is not run")
         if isinstance(before, IdleEndingExecutor._End):
-            owner = threading.Thread(target=self._serve, args=(submitted,), name=self._name, daemon=True)
-            SerialExecutor._unretired.add(owner)
-            owner.start()
+            self._start_owner(submitted)
         return future.result()
+
+    def _start_owner(self, first: "IdleEndingExecutor._Work") -> None:
+        """
+        Starts an owner for work that found none; with no thread to be had, the caller serves the work itself, so none is
+        stranded behind it.
+
+        :param first: the work
+        """
+        owner = threading.Thread(target=self._serve, args=(first,), name=self._name, daemon=True)
+        SerialExecutor._unretired.add(owner)
+        try:
+            owner.start()
+        except RuntimeError:
+            SerialExecutor._unretired.discard(owner)
+            self._serve(first)
 
     @staticmethod
     def _outcome_of(context: contextvars.Context, work: Callable[[], T], future: "Future[T]") -> Callable[[], None]:
