@@ -1320,6 +1320,30 @@ class TestAgentDashboard:
             unregistered.set()
             stopping.join(timeout=self._TIMEOUT_SECONDS)
 
+    def test_a_shutdown_returns_while_a_browser_manager_is_held_opening_the_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        opening, opened = threading.Event(), threading.Event()
+
+        def open_held(url: str, use_subprocess: bool) -> None:
+            # stands in for the browser, an external boundary; no tab is opened
+            opening.set()
+            assert opened.wait(timeout=3 * self._TIMEOUT_SECONDS), "the browser open was not released"
+
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
+        monkeypatch.setattr("serena.agent.open_url_in_browser", open_held)
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="browser")
+        starting = threading.Thread(target=manager.start, daemon=True)
+        starting.start()
+        try:
+            assert opening.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not open the browser"
+            stopping = threading.Thread(target=manager.shutdown, daemon=True)
+            stopping.start()
+            stopping.join(timeout=self._TIMEOUT_SECONDS)
+
+            assert not stopping.is_alive(), "the shutdown waited for the held browser open"
+        finally:
+            opened.set()
+            starting.join(timeout=self._TIMEOUT_SECONDS)
+
     def test_a_webview_manager_shut_down_terminates_the_viewer_it_started(self, monkeypatch: pytest.MonkeyPatch) -> None:
         terminated = threading.Event()
 

@@ -729,13 +729,14 @@ class DashboardManager:
         if self._mode == self.Mode.WEBVIEW:
             self._start_viewer_unless_stopped(minimized=not open_on_launch)
             return None
-        # the browser is opened under the lock, since a tab once opened cannot be closed by a shutdown
+        # the browser is opened outside the lock, so a shutdown that begins while it opens may leave its tab open
         with self._tray_manager_lock:
-            if open_on_launch and not self._stopped:
-                if not system_has_usable_display():
-                    log.info("Not opening the Serena dashboard because no usable display was detected.")
-                else:
-                    self.open_dashboard_in_browser()
+            stopped = self._stopped
+        if open_on_launch and not stopped:
+            if not system_has_usable_display():
+                log.info("Not opening the Serena dashboard because no usable display was detected.")
+            else:
+                self.open_dashboard_in_browser()
         return None
 
     def _start_viewer_unless_stopped(self, minimized: bool) -> None:
