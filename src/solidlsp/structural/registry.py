@@ -82,9 +82,7 @@ class StructuralBackendRegistry:
 
         # store the factory; any previously cached instance for this language is dropped, and closed with it
         self._factories[language_key] = factory
-        replaced = self._instances.pop(language_key, None)
-        if replaced is not None:
-            _close_backend(replaced)
+        _close_backend(self._instances.pop(language_key, None))
 
     def for_language(self, language: str) -> "StructuralLanguage | None":
         """Return the backend registered for ``language``, or ``None`` if unsupported.
@@ -184,8 +182,8 @@ class StructuralBackendRegistry:
         return frozenset(self._factories)
 
 
-def _close_backend(backend: "StructuralLanguage") -> None:
-    """:param backend: a backend a registry made, closed if it has a ``close`` (the bridge-backed backends do)."""
+def _close_backend(backend: "StructuralLanguage | None") -> None:
+    """:param backend: a backend a registry made, closed if it has a ``close`` (the bridge-backed backends do), or None, closing none."""
     close = getattr(backend, "close", None)
     if close is not None:
         close()

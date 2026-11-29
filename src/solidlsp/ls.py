@@ -110,6 +110,17 @@ class LSPFileBuffer:
     This class is used to store the contents of an open LSP file in memory.
     """
 
+    ref_count: int
+    """
+    the number of holders referencing the buffer; changed only by the language server's registry of open files
+    """
+    _document: IdleEndingExecutor
+    """
+    the owner of this document's didOpen, of the didChange sent by ensure_open_in_ls and reload_from_disk, of its
+    didClose, and of the open-in-LS flag they change, so that they reach the language server in the order in which
+    they were requested, independently of every other document's; a document with nothing to send has no thread
+    """
+
     def __init__(
         self,
         abs_path: Path,
@@ -130,17 +141,9 @@ class LSPFileBuffer:
         self.version = version
         self.language_id = language_id
         self.ref_count = ref_count
-        """
-        the number of holders referencing the buffer; changed only by the language server's registry of open files
-        """
         self.encoding = encoding
         self._content_hash: str | None = None
         self._document = IdleEndingExecutor(f"LSP-document:{uri}")
-        """
-        the owner of this document's didOpen, of the didChange sent by ensure_open_in_ls and reload_from_disk, of its
-        didClose, and of the open-in-LS flag they change, so that they reach the language server in the order in which
-        they were requested, independently of every other document's; a document with nothing to send has no thread
-        """
         self._is_open_in_ls = False
         if open_in_ls:
             self._open_in_ls()
@@ -1912,28 +1915,7 @@ class SolidLanguageServer(ABC):
         absolute_file_path = Path(self.repository_root_path, relative_file_path)
         if self._path_contains_dots(relative_file_path):
             absolute_file_path = absolute_file_path.resolve()
-        uri = absolute_file_path.as_uri()
-
-        # take a reference to the shared buffer, creating it if absent
-        def take_reference() -> tuple[LSPFileBuffer, bool]:
-            fb = self.open_file_buffers.get(uri)
-            if fb is None:
-                fb = LSPFileBuffer(
-                    abs_path=absolute_file_path,
-                    uri=uri,
-                    encoding=self._encoding,
-                    version=0,
-                    language_id=self._get_language_id_for_file(relative_file_path),
-                    ref_count=1,
-                    language_server=self,
-                    open_in_ls=False,
-                )
-                self.open_file_buffers[uri] = fb
-                return fb, True
-            fb.ref_count += 1
-            return fb, False
-
-        fb, is_new_buffer = self._open_files.run(take_reference)
+        fb, is_new_buffer = self._take_file_buffer(relative_file_path, absolute_file_path)
 
         try:
             # notify the language server on the document's own owner, so that no notification runs on the registry's owner
@@ -1946,6 +1928,28 @@ class SolidLanguageServer(ABC):
             yield fb
         finally:
             self._release_file_buffer(fb)
+
+    def _take_file_buffer(self, relative_file_path: str, absolute_file_path: Path) -> tuple[LSPFileBuffer, bool]:
+        """
+        Takes one reference to the shared buffer of a file, on the registry of open files, creating the buffer if absent.
+
+        :param relative_file_path: the path of the file, relative to the repository root
+        :param absolute_file_path: the absolute path of the file
+        :return: the buffer, and whether this call created it
+        """
+        uri = absolute_file_path.as_uri()
+
+        def take_reference() -> tuple[LSPFileBuffer, bool]:
+            fb = self.open_file_buffers.get(uri)
+            if fb is not None:
+                fb.ref_count += 1
+                return fb, False
+            language_id = self._get_language_id_for_file(relative_file_path)
+            fb = LSPFileBuffer(absolute_file_path, uri, self._encoding, 0, language_id, 1, self, open_in_ls=False)
+            self.open_file_buffers[uri] = fb
+            return fb, True
+
+        return self._open_files.run(take_reference)
 
     def _release_file_buffer(self, fb: LSPFileBuffer) -> None:
         """

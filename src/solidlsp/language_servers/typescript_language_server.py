@@ -164,7 +164,16 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         # tracking asynchronous diagnostics publication
         self._published_diagnostics_timeout = 5.0
 
-        # tracking project indexing progress
+        self._init_indexing_progress()
+        # set from window/logMessage when tsserver reports its own abnormal exit;
+        # a crash mid-indexing still drains _active_progress_tokens via a $/progress
+        # "end" event, so that alone cannot distinguish a crash from real completion
+        self._crash_message: str | None = None
+
+    def _init_indexing_progress(self) -> None:
+        """
+        Sets up the tracking of the project's indexing progress, with no indexing expected and no progress running.
+        """
         # the progress tokens still running, and whether none is; changed only by the server's message dispatch thread
         self._active_progress_tokens: set[str] = set()
         self._indexing_complete = threading.Event()
@@ -173,10 +182,6 @@ class TypeScriptLanguageServer(SolidLanguageServer):
         # expectation alone, with an unset event. Initially set (no indexing expected)
         self._indexing_began = threading.Event()
         self._indexing_began.set()
-        # set from window/logMessage when tsserver reports its own abnormal exit;
-        # a crash mid-indexing still drains _active_progress_tokens via a $/progress
-        # "end" event, so that alone cannot distinguish a crash from real completion
-        self._crash_message: str | None = None
 
     def _raise_if_crashed(self) -> None:
         if self._crash_message is not None:
