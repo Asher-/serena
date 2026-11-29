@@ -120,6 +120,10 @@ class GuiLogViewer:
         self._dashboard_url_queue: queue.Queue[str] = queue.Queue()
         self.running = False
         self.log_thread = None
+        self.root: tk.Tk | None = None
+        self.text_widget: tk.Text | None = None
+        self.logo_image: tk.PhotoImage | None = None
+        self.logo_label: tk.Label | None = None
         self.menubar: tk.Menu | None = None
         self.tool_names = []  # List to store tool names for highlighting
         self.shutdown_handler = shutdown_handler
@@ -168,6 +172,7 @@ class GuiLogViewer:
 
     def set_dashboard_url(self, url: str) -> None:
         def copy_url():
+            assert self.root is not None, "the Copy URL command runs only while the window is open"
             self.root.clipboard_clear()
             self.root.clipboard_append(url)
             self._off_tk_log.log(logging.INFO, "Copied dashboard URL to clipboard: %s", url)
@@ -217,6 +222,7 @@ class GuiLogViewer:
         refuses from a thread of its own, since a log handler may write a file, then processes the queued log messages,
         which schedules the next tick.
         """
+        assert self.root is not None, "a tick runs only while the window is open"
         while not self._dashboard_url_queue.empty():
             url = self._dashboard_url_queue.get_nowait()
             try:
@@ -230,6 +236,7 @@ class GuiLogViewer:
 
     def _process_queue(self):
         """Process messages from the queue and update the text widget."""
+        assert self.root is not None and self.text_widget is not None, "the queue is processed only while the window is open"
         try:
             while not self.message_queue.empty():
                 message = self.message_queue.get_nowait()
@@ -379,7 +386,7 @@ class GuiLogViewer:
 
             # Handle window close event depending on mode
             if self.mode == "dashboard":
-                self.root.protocol("WM_DELETE_WINDOW", lambda: self.root.iconify())
+                self.root.protocol("WM_DELETE_WINDOW", self.root.iconify)
             else:
                 self.root.protocol("WM_DELETE_WINDOW", self.stop)
 
@@ -403,6 +410,18 @@ class GuiLogViewer:
         finally:
             self._off_tk_log.stop()
             self.running = False
+            self._close_window()
+
+    def _close_window(self) -> None:
+        """
+        Destroys the window that :meth:`run_gui` built, if it built one, and drops the viewer's references to its Tk
+        objects, so that each of them, and the Tcl interpreter they share, is released on the Tk thread, before
+        run_gui returns.
+        """
+        root = self.root
+        self.root = self.text_widget = self.menubar = self.logo_label = self.logo_image = None
+        if root is not None:
+            root.destroy()
 
     def _shutdown_server(self) -> None:
         """
