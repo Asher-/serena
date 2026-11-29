@@ -948,6 +948,67 @@ def test_of_sessions_starting_while_their_forwarded_session_ends_again_and_again
     assert sorted(evicted) == sorted(keys)
 
 
+def test_a_cursor_manager_whose_close_can_start_no_thread_is_closed_by_its_caller(
+    agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = MagicMock()
+    start = threading.Thread.start
+
+    def failing(thread: threading.Thread) -> None:
+        # the process can start no more threads for a close
+        if thread.name.startswith("CloseCursorManager"):
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", failing)
+
+    closed = agent._close_cursor_manager("session/closing", manager)
+
+    assert closed.done() and closed.result() is None
+    manager.close.assert_called_once()
+    assert closed not in agent._cursor_manager_closes
+
+
+class _HeldAtElection(dict):  # type: ignore[type-arg]
+    """the session owners, whose election of the given key's owner holds its caller once the owner is published"""
+
+    def __init__(self, owners: dict[str | int | None, SerialExecutor], key: str) -> None:
+        super().__init__(owners)
+        self._key = key
+        self.published = threading.Event()
+        self.release = threading.Event()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        owner = super().setdefault(key, default)
+        if key == self._key and owner is default:
+            self.published.set()
+            assert self.release.wait(_GATE_TIMEOUT)
+        return owner
+
+
+def test_the_end_of_a_session_whose_owner_another_caller_found_before_its_election_ended_evicts_the_session(
+    agent: SerenaAgent,
+) -> None:
+    key = "fwd/session/held"
+    owners = _HeldAtElection(agent._session_owners, key)
+    agent._session_owners = owners
+    electing = threading.Thread(target=agent._session_owner, args=(key,))
+    electing.start()
+    try:
+        # the electing caller has published the session's owner and goes no further; another caller finds the owner, and
+        # the session ends
+        assert owners.published.wait(_GATE_TIMEOUT)
+        agent._session_owner(key)
+        evicted = agent.evict_forwarded_session("fwd")
+    finally:
+        owners.release.set()
+        electing.join(_GATE_TIMEOUT)
+    assert not electing.is_alive()
+
+    assert evicted == [key]
+    assert key not in agent._session_owners
+
+
 class TestActivationOfAProjectWhoseOwnerEnded:
     def test_an_activation_of_a_project_shut_down_before_it_lets_the_agents_later_tasks_run(
         self, agent: SerenaAgent, work_dir: Path

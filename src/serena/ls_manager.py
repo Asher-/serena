@@ -356,15 +356,12 @@ class LanguageServerManager:
         done: "Future[SolidLanguageServer]",
     ) -> None:
         """
-        Stops on a thread of its own the server a restart did not keep, and, if the manager has been closed, the started
-        server as well; to be run on the owner thread of slot changes, after the slot was written.
-
-        :param done: set, once the server not kept has stopped, to the server the slot holds, or to the failure to keep any;
-            failed with :class:`SerialExecutor.Ended`, once both servers have stopped, if the manager has been closed
+        Stops on a thread of its own the server a restart did not keep, and the started one too if the manager has closed;
+        run on the slot owner after the slot was written. ``done`` is set to the server the slot holds once the one not kept
+        has stopped, or to the failure to keep any; or, once both have stopped, failed with Ended if the manager closed.
         """
-        # a close marks itself before it takes the slots, and the slot was written before the mark is read here, so a close
-        # that took the slots before the started server was put in one is seen; both servers are stopped, and one the close
-        # stops as well is stopped twice, which a stop tolerates
+        # a close marks itself before it takes the slots, and the slot was written before this read, so a close that took
+        # them first is seen; a server the close stops as well is stopped twice, which a stop tolerates
         if self._closed:
             servers = list(dict.fromkeys(server for server in (not_kept, started) if server is not None))
             threading.Thread(target=self._stop_after_close, args=(servers, done), name=f"StopLS:{ls_id.get_key()}", daemon=True).start()

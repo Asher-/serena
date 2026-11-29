@@ -236,7 +236,8 @@ class _IdleDeadlines:
         # a deadline armed (key, project), a deadline cancelled (key, None), or the shutdown (None)
         self._messages: queue.SimpleQueue[tuple[int, Project | None] | None] = queue.SimpleQueue()
         self._thread = threading.Thread(target=self._serve, name="LanguageServerIdleDeadlines", daemon=True)
-        # the start of the thread, elected once by a single setdefault
+        # whether a deadline was ever armed, and the start of the thread, elected by a single setdefault and withdrawn if
+        # the start fails
         self._start: dict[str, object] = {}
 
     def arm(self, project: Project) -> None:
@@ -245,18 +246,25 @@ class _IdleDeadlines:
 
         :param project: the project
         """
+        self._start.setdefault("armed", True)
         self._messages.put((id(project), project))
         token = object()
         if self._start.setdefault("thread", token) is token:
-            self._thread.start()
+            try:
+                self._thread.start()
+            except RuntimeError as e:
+                # the next arming starts the thread anew, and the messages queued meanwhile wait on the queue for it
+                log.error(f"The thread of the idle deadlines could not start: {e}")
+                self._thread = threading.Thread(target=self._serve, name="LanguageServerIdleDeadlines", daemon=True)
+                del self._start["thread"]
 
     def cancel(self, project: Project) -> None:
         """
-        Withdraws the project's deadline, if one is in effect; a project never armed has none, and no thread is started.
+        Withdraws the project's deadline, if one is in effect; before any arming none is, and nothing is queued.
 
         :param project: the project
         """
-        if "thread" in self._start:
+        if "armed" in self._start:
             self._messages.put((id(project), None))
 
     def shutdown(self) -> None:
@@ -1087,10 +1095,7 @@ class SerenaAgent:
         A session's owner may wait on a project's, never the other way round, and none waits on another of its own level.
         """
         self._session_owners: dict[str | int | None, SerialExecutor] = {}
-        # the keys under each forwarded session id and each Claude Code session id, filled as a key's owner is elected;
-        # changed only on its owner, so that an eviction finds every key indexed before it and an emptied set is removed
-        self._session_keys_by_ended_id: dict[tuple[str, str], set[str]] = {}
-        self._ended_session_index = SerialExecutor("SerenaAgentEndedSessionIndex", starts_on_first_work=True)
+        self._init_ended_session_index()
         # the hold of each tool call in flight (see _pin_session_project_for_call), which keeps its project's servers running
         self._projects_held_by_calls: dict[int, _CallHold] = {}
         # by instance identity, the sessions whose slot holds it and those whose cursor manager is built over it
@@ -1104,6 +1109,15 @@ class SerenaAgent:
         self._projects_started: dict[int, Project] = {}
         # the transport-keyed sessions whose eviction is registered on their connection's close (_register_session_close)
         self._session_close_registrations: set[str | int] = set()
+
+    def _init_ended_session_index(self) -> None:
+        """
+        Creates the index of session keys by the ids of the sessions whose end evicts them, and the owner it is changed on.
+        """
+        # the keys under each forwarded session id and each Claude Code session id, filled before a key's owner is published;
+        # changed only on its owner, so that an eviction finds every key indexed before it and an emptied set is removed
+        self._session_keys_by_ended_id: dict[tuple[str, str], set[str]] = {}
+        self._ended_session_index = SerialExecutor("SerenaAgentEndedSessionIndex", starts_on_first_work=True)
 
     def __init__(
         self,
@@ -1858,13 +1872,13 @@ class SerenaAgent:
         if owner is not None:
             return owner
 
-        # of the callers starting the session's owner at the same time, one is elected and every other one's ends at once
+        # the key is indexed before any owner of it is published, so the end of a session whose owner a caller has found
+        # finds the key; of the callers starting the owner at the same time, one is elected and every other one's ends
+        self._index_session_key(session_key)
         candidate = SerialExecutor(f"SerenaAgentSessionState[{session_key}]")
         owner = self._session_owners.setdefault(session_key, candidate)
         if owner is not candidate:
             candidate.retire()
-        else:
-            self._index_session_key(session_key)
         return owner
 
     @staticmethod
@@ -2249,9 +2263,15 @@ class SerenaAgent:
         """
         closed: Future[None] = Future()
         self._cursor_manager_closes[closed] = session_key
-        threading.Thread(
+        closing = threading.Thread(
             target=self._complete_close, args=(session_key, cursor_manager, closed), name=f"CloseCursorManager[{session_key}]", daemon=True
-        ).start()
+        )
+        try:
+            closing.start()
+        except RuntimeError as e:
+            # with no thread to be had, the caller closes the manager itself, so that the close recorded completes
+            log.error(f"The close of a cursor manager of session {session_key!r} runs on its caller: {e}")
+            self._complete_close(session_key, cursor_manager, closed)
         return closed
 
     def _complete_close(self, session_key: str | int | None, cursor_manager: "CursorManager", closed: "Future[None]") -> None:

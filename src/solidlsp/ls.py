@@ -1692,7 +1692,7 @@ class SolidLanguageServer(ABC):
         fb, is_new_buffer = self._open_files.run(take_reference)
 
         try:
-            # notify the language server on the document's own owner, so that the registry is held up by no document
+            # notify the language server on the document's own owner, so that no notification runs on the registry's owner
             if open_in_ls:
                 fb.ensure_open_in_ls()
             if not is_new_buffer:

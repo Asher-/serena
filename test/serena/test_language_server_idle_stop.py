@@ -558,6 +558,53 @@ class TestIdleDeadlines:
         assert _eventually(lambda: kept in fired)
         assert fired == [kept], "the cancelled deadline, due before the kept one, fired"
 
+    @staticmethod
+    def _failing_first_start(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+        """
+        Makes the first start of the deadlines' thread raise, as it does when the process can start no more threads.
+
+        :return: the threads whose start raised
+        """
+        failed: list[threading.Thread] = []
+        start = threading.Thread.start
+
+        def failing_first(thread: threading.Thread) -> None:
+            if thread.name == "LanguageServerIdleDeadlines" and not failed:
+                failed.append(thread)
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", failing_first)
+        return failed
+
+    def test_a_deadline_armed_when_the_thread_could_not_start_fires_once_a_later_arming_starts_it(
+        self, deadlines: _IdleDeadlines, fired: list[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        failed = self._failing_first_start(monkeypatch)
+        first: Any = object()
+        second: Any = object()
+
+        deadlines.arm(first)
+        deadlines.arm(second)
+
+        assert len(failed) == 1
+        assert _eventually(lambda: len(fired) == 2)
+        assert fired == [first, second]
+
+    def test_a_cancel_after_an_arming_whose_thread_could_not_start_withdraws_its_deadline(
+        self, deadlines: _IdleDeadlines, fired: list[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._failing_first_start(monkeypatch)
+        cancelled: Any = object()
+        kept: Any = object()
+        deadlines.arm(cancelled)
+
+        deadlines.cancel(cancelled)
+        deadlines.arm(kept)
+
+        assert _eventually(lambda: kept in fired)
+        assert fired == [kept], "the deadline cancelled while no thread ran fired"
+
     def test_deadlines_fire_in_the_order_they_were_armed(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
         sooner: Any = object()
         later: Any = object()
