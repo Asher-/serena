@@ -72,7 +72,7 @@ class ReadinessWaitListener(ABC):
         """
 
 
-class _ManagerReadiness:
+class ManagerReadiness:
     """
     The readiness of a project's language server manager: whether a construction is in flight, the signal that it has
     ended, and the listeners notified when a caller is about to wait on a construction in flight.
@@ -168,7 +168,7 @@ class Project(ToStringMixin):
         # the in-flight construction and observing a transient ``None`` slot. The readiness
         # lives on Project (not SerenaAgent) so multi-session daemons share one readiness
         # per project across all activating sessions.
-        self._lsm_readiness = _ManagerReadiness()
+        self._lsm_readiness = ManagerReadiness()
         # the instance of the same root this instance replaces, dropped once its language servers have stopped; until
         # then this instance creates no language server manager, so that two instances of one root never both run
         # language servers over its tree (pg://serena/session/project/instance/uniqueness)

@@ -36,7 +36,7 @@ from serena.config.serena_paths import SerenaPaths
 from serena.dashboard.dashboard_api import DashboardServingListener, DashboardShutDownError, SerenaDashboardAPI
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager, LanguageUnavailableError
-from serena.project import Project, ReadinessWaitListener, _ManagerReadiness
+from serena.project import ManagerReadiness, Project, ReadinessWaitListener
 from serena.tools.config_tools import GetLanguageServerStatusTool
 from serena.util.logging import MemoryLogHandler
 from solidlsp import SolidLanguageServer
@@ -373,15 +373,15 @@ class _ReadinessWaitSignal(ReadinessWaitListener):
 class TestManagerReadiness:
     """
     The readiness of a project's language server manager, as observed by a caller of
-    :meth:`_ManagerReadiness.await_construction` and by its wait listeners.
+    :meth:`ManagerReadiness.await_construction` and by its wait listeners.
     """
 
     @staticmethod
-    def _readiness() -> tuple[_ManagerReadiness, _ReadinessWaitSignal]:
+    def _readiness() -> tuple[ManagerReadiness, _ReadinessWaitSignal]:
         """
         :return: a readiness with no construction yet, and the wait listener added to it
         """
-        readiness = _ManagerReadiness()
+        readiness = ManagerReadiness()
         signal = _ReadinessWaitSignal()
         readiness.add_wait_listener(signal)
         return readiness, signal
