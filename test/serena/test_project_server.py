@@ -12,13 +12,15 @@ from flask import Flask
 from werkzeug.serving import make_server
 
 from serena.agent import SerenaAgent
-from serena.config.serena_config import ProjectConfig, SerenaConfig
+from serena.config.serena_config import ProjectConfig, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
+from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from serena.project_server import ProjectServer, ProjectServerClient, QueryProjectRequest
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
 from solidlsp.ls_config import LanguageServerId
-from test.serena.ends import agent_shut_down_with_test, registered_with_test
+from test.serena.ends import agent_shut_down_with_test, end_with_test
+from test.serena.test_language_server_idle_stop import _RunningStateLanguageServerFactory
 from test.serena.test_tool_call_session_queue import _activated, _Gate
 
 
@@ -238,7 +240,10 @@ def real_agent() -> SerenaAgent:
 
 @pytest.fixture
 def projects(real_agent: SerenaAgent, tmp_path: Path) -> dict[str, Project]:
-    """:return: two real projects of the real agent's configuration, first and second, by name, registered with the test"""
+    """
+    :return: two real projects, first and second, by name, registered in the real agent's configuration and shut down with
+        the test; each has a real language-server manager whose servers are doubles
+    """
     projects: dict[str, Project] = {}
     for name in ("first", "second"):
         root = tmp_path / name
@@ -246,9 +251,13 @@ def projects(real_agent: SerenaAgent, tmp_path: Path) -> dict[str, Project]:
         project_config = ProjectConfig(
             project_name=name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
         )
-        projects[name] = registered_with_test(
-            Project(project_root=str(root), project_config=project_config, serena_config=real_agent.serena_config)
+        project = Project(project_root=str(root), project_config=project_config, serena_config=real_agent.serena_config)
+        project.language_server_manager = LanguageServerManager.from_languages(
+            [LanguageServerId.PYTHON], _RunningStateLanguageServerFactory(), project=None
         )
+        real_agent.serena_config.add_registered_project(RegisteredProject.from_project_instance(project))
+        end_with_test(lambda project=project: project.shutdown(timeout=0.1))
+        projects[name] = project
     return projects
 
 
@@ -264,7 +273,6 @@ def probed(
     tool = _activated(_ActiveProjectProbeTool(real_agent, gate), monkeypatch)
     in_context: dict[str, threading.Event] = {name: threading.Event() for name in projects}
     project_server._agent = real_agent
-    monkeypatch.setattr(project_server, "_get_project", projects.__getitem__)
 
     def get_tool_by_name(_: str) -> Tool:
         # looked up within the request's project context, right before the call is issued
@@ -281,7 +289,7 @@ def probed(
 def test_a_query_made_while_another_is_held_and_the_held_one_each_run_in_their_own_project(
     probed: tuple[Callable[[str, str], str], _Gate, dict[str, threading.Event]],
 ) -> None:
-    # a real agent and two real projects; only the load of a project and the lookup of the tool are the test's own
+    # a real agent loading two real projects; only their language servers and the lookup of the tool are the test's own
     query, gate, in_context = probed
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(query, "first", '{"hold": true}')
