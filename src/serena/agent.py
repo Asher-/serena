@@ -1076,9 +1076,6 @@ class SerenaAgent:
                 Logger.root.addHandler(memory_log_handler)
             return memory_log_handler
 
-        # use the given GUI log viewer, or open the GUI log window if enabled
-        self._gui_log_viewer = gui_log_viewer or self._open_gui_log_window(get_memory_log_handler)
-
         # set the agent context
         if context is None:
             context = SerenaAgentContext.load_default()
@@ -1088,13 +1085,19 @@ class SerenaAgent:
         self._all_tools: dict[type[Tool], Tool] = {tool_class: tool_class(self) for tool_class in ToolRegistry().get_all_tool_classes()}
         tool_names = [tool.get_name_from_cls() for tool in self._all_tools.values()]
 
-        # If GUI log window is enabled, set the tool names for highlighting
-        if self._gui_log_viewer is not None:
-            self._gui_log_viewer.set_tool_names(tool_names)
-
         token_count_estimator = RegisteredTokenCountEstimator[self.serena_config.token_count_estimator]
         log.info(f"Will record tool usage statistics with token count estimator: {token_count_estimator.name}.")
         self._tool_usage_stats = ToolUsageStats(token_count_estimator)
+
+        # create the dashboard backend (if enabled), which will register callback.
+        self._create_dashboard(get_memory_log_handler, tool_names)
+
+        # use the given GUI log viewer, or open the GUI log window if enabled
+        self._gui_log_viewer = gui_log_viewer or self._open_gui_log_window(get_memory_log_handler)
+
+        # If GUI log window is enabled, set the tool names for highlighting
+        if self._gui_log_viewer is not None:
+            self._gui_log_viewer.set_tool_names(tool_names)
 
         # log fundamental information
         log.info(
@@ -1177,9 +1180,6 @@ class SerenaAgent:
         # the active modes and tools of a session that has activated no project: those of the Serena configuration alone
         self._config_active_modes = self._derive_active_modes(None, self._configured_mode_overrides)
         self._config_active_tools = self._derive_active_tools(self._config_active_modes, None)
-
-        # create the dashboard backend (if enabled), which will register callback.
-        self._create_dashboard(get_memory_log_handler, tool_names)
 
         # propagate the initial config/state to listeners, particularly to the dashboard API.
         # Note: The only ongoing task can be the LS initialisation, which does not change the config
@@ -3033,9 +3033,9 @@ class SerenaAgent:
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)
         self._language_server_idle_stop.shutdown()
         # apply shutdown depending on allocated resources, handling quick ones first (dashboard manager & GUI viewer)
-        if self._gui_log_viewer:
+        if (viewer := self._gui_log_viewer) is not None:
             log.info("Stopping the GUI log window ...")
-            self._gui_log_viewer.stop()
+            viewer.stop()
             self._gui_log_viewer = None
         self._stop_dashboard(timeout)
         # collect every project instance held in any slot, deduplicated by project root

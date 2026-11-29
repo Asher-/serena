@@ -37,15 +37,14 @@ class _ToModuleLogger(logging.Handler):
 
 class _OffTkThreadLog:
     """
-    Logs on behalf of a viewer's Tk thread from one listener thread of its own, since a log handler may write a file: a
-    QueueHandler queues the records, and a QueueListener, started when the log is made, hands them to this module's
+    Logs on behalf of a viewer's Tk thread from one listener thread of its own, since a log handler may write a file: the
+    Tk thread only queues each record, and a QueueListener, started when the log is made, hands them to this module's
     logger.
     """
 
     def __init__(self) -> None:
-        records: queue.Queue[logging.LogRecord] = queue.Queue()
-        self._handler = logging.handlers.QueueHandler(records)
-        self._listener = logging.handlers.QueueListener(records, _ToModuleLogger())
+        self._records: queue.Queue[logging.LogRecord] = queue.Queue()
+        self._listener = logging.handlers.QueueListener(self._records, _ToModuleLogger())
         self._listener.start()
 
     def log(self, level: int, msg: str, *args: object) -> None:
@@ -54,7 +53,7 @@ class _OffTkThreadLog:
         Tk thread only.
         """
         if log.isEnabledFor(level):
-            self._handler.handle(log.makeRecord(log.name, level, __file__, 0, msg, args, None))
+            self._records.put_nowait(log.makeRecord(log.name, level, __file__, 0, msg, args, None))
 
     def stop(self) -> None:
         """

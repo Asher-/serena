@@ -13,7 +13,6 @@ import signal
 import subprocess
 import sys
 import textwrap
-import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -97,10 +96,9 @@ def agent(viewer: Path, monkeypatch: pytest.MonkeyPatch) -> SerenaAgent:
     """An agent with only what starting the dashboard viewer reads of it, on a platform with a viewer and a display."""
     monkeypatch.setattr(sys, "executable", str(viewer))
     monkeypatch.setattr(serena.agent, "system_has_usable_display", lambda: True)
-    manager = DashboardManager.__new__(DashboardManager)
-    manager.url = _URL
-    manager._dashboard_viewer_process = None
-    manager._tray_manager_lock, manager._stopped = threading.Lock(), False
+    monkeypatch.setattr(SerenaDashboardViewer, "is_current_platform_supported", staticmethod(lambda: True))
+    manager = DashboardManager(24282, "127.0.0.1", open_dashboard_on_launch=False, mode_str=DashboardManager.Mode.WEBVIEW.value)
+    assert manager.url == _URL
     agent = _ViewerAgent.__new__(_ViewerAgent)
     agent._dashboard_manager = manager
     return agent
@@ -165,7 +163,7 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
 
-    _manager(agent)._start_viewer_unless_stopped(minimized=True)
+    _manager(agent).start()
     watchers = SerenaAgent.adopt_processes(agent, CallJournal())
 
     process = _manager(agent).viewer_process

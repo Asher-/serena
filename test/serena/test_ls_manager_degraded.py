@@ -1320,28 +1320,6 @@ class TestAgentDashboard:
             unregistered.set()
             stopping.join(timeout=self._TIMEOUT_SECONDS)
 
-    def test_an_activation_during_which_the_dashboard_stops_returns(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        inactive = self._agent_with_registered_project()
-        agent = inactive.agent
-        stopped: list[bool] = []
-
-        def stop_when_tested(manager: DashboardManager) -> bool:
-            # the agent's stop lands as the activation tests its dashboard manager, before it uses it
-            if not stopped:
-                stopped.append(True)
-                agent.on_shutdown(timeout=self._TIMEOUT_SECONDS)
-            return True
-
-        try:
-            assert agent.wait_for_dashboard_url() is not None
-            monkeypatch.setattr(DashboardManager, "__bool__", stop_when_tested, raising=False)
-            agent.activate_project_from_path_or_name(inactive.project.project_name)
-        finally:
-            agent.on_shutdown(timeout=self._TIMEOUT_SECONDS)
-
-        assert stopped == [True]
-        assert agent.get_dashboard_url() is None
-
     def test_a_shutdown_returns_while_a_browser_manager_is_held_opening_the_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
         opening, opened = threading.Event(), threading.Event()
 

@@ -1078,7 +1078,7 @@ class SerenaDashboardAPI:
         :return: whether the server accepts connections; False if it was not bound within the timeout or the dashboard
             was never started
         """
-        return self._serving is not None and self._serving.wait_until_serving(timeout)
+        return (serving := self._serving) is not None and serving.wait_until_serving(timeout)
 
     def shutdown(self) -> None:
         """
@@ -1086,5 +1086,5 @@ class SerenaDashboardAPI:
         releases its port and then ends, and a bind still in flight never serves. A dashboard never started is left as
         it is.
         """
-        if self._serving is not None:
-            self._serving.shutdown()
+        if (serving := self._serving) is not None:
+            serving.shutdown()
