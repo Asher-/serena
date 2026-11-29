@@ -1,7 +1,9 @@
 import concurrent.futures
 import contextvars
+import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -429,3 +431,108 @@ def test_the_tasks_queued_while_no_worker_could_start_run_in_order_on_a_worker_s
 
     assert len(failed) == 1
     assert ran == ["first", "second"]
+
+
+class _ShutdownOnTake(queue.SimpleQueue):
+    """a task queue that shuts its executor down as the worker takes a task, before the worker looks at that task"""
+
+    executor: TaskExecutor | None = None
+
+    def get(self, block: bool = True, timeout: float | None = None):  # type: ignore[no-untyped-def]
+        item = super().get(block, timeout)
+        if item is not None and self.executor is not None:
+            self.executor.shutdown()
+        return item
+
+
+def test_a_task_the_worker_takes_once_shutdown_is_requested_is_cancelled_and_not_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[_ShutdownOnTake] = []
+
+    def task_queue() -> _ShutdownOnTake:
+        made.append(_ShutdownOnTake())
+        return made[-1]
+
+    monkeypatch.setattr("serena.task_executor.queue", SimpleNamespace(SimpleQueue=task_queue, Empty=queue.Empty))
+    ex = TaskExecutor("ShutdownOnTake", idle_keepalive_seconds=3600)
+    made[0].executor = ex
+    ran: list[str] = []
+    task = ex.issue_task(lambda: ran.append("taken"), name="taken")
+
+    with pytest.raises(concurrent.futures.CancelledError):
+        task.result(timeout=1)
+    for worker in _queue_workers("ShutdownOnTake"):
+        worker.join(1)
+    assert ran == []
+    assert ex.get_current_tasks() == []
+
+
+def test_a_task_outliving_its_timeout_is_left_running_and_the_task_after_it_runs(executor) -> None:
+    release = threading.Event()
+    slow = executor.issue_task(lambda: release.wait(1), name="slow", timeout=0.05)
+    following = executor.issue_task(lambda: "following", name="following")
+    try:
+        assert following.result(timeout=1) == "following"
+        assert not slow.is_done()
+    finally:
+        release.set()
+    assert slow.future.result(timeout=1) is True
+
+
+def test_the_completion_callback_runs_after_each_task_and_a_failure_of_it_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    calls: list[str] = []
+    second_called = threading.Event()
+
+    def callback() -> None:
+        calls.append("called")
+        if len(calls) == 1:
+            raise ValueError("callback failed")
+        second_called.set()
+
+    ex = TaskExecutor("Callback", task_completion_callback=callback)
+    try:
+        ex.issue_task(lambda: 1, name="first")
+        ex.issue_task(lambda: 2, name="second")
+        assert second_called.wait(1)
+    finally:
+        ex.shutdown()
+
+    assert calls == ["called", "called"]
+    assert "Error in task completion callback after executing" in caplog.text
+
+
+def test_the_current_tasks_leave_out_a_queued_task_already_cancelled(executor) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    executor.issue_task(lambda: (started.set(), release.wait(1)), name="running")
+    cancelled = executor.issue_task(lambda: None, name="cancelled")
+    executor.issue_task(lambda: None, name="waiting")
+    try:
+        assert started.wait(1)
+        cancelled.cancel()
+        names = [info.name.split(":")[1] for info in executor.get_current_tasks()]
+    finally:
+        release.set()
+
+    assert names == ["running", "waiting"]
+
+
+def test_a_second_shutdown_of_an_executor_without_a_worker_cancels_what_was_issued_between(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = threading.Thread.start
+    failed: list[threading.Thread] = []
+
+    def failing_first(thread: threading.Thread) -> None:
+        # the process can start no more threads for the worker, so nothing takes the end of the queue
+        if thread.name == "NoWorker" and not failed:
+            failed.append(thread)
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", failing_first)
+    ex = TaskExecutor("NoWorker")
+    ex.shutdown()
+    late = ex.issue_task(lambda: "late", name="late")
+    ex.shutdown()
+
+    assert len(failed) == 1
+    assert late.future.cancelled()
+    assert ex.get_current_tasks() == []
