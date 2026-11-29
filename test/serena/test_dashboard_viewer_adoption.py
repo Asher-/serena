@@ -122,7 +122,8 @@ def agent(viewer: Path, monkeypatch: pytest.MonkeyPatch) -> SerenaAgent:
     monkeypatch.setattr(sys, "executable", str(viewer))
     monkeypatch.setattr(serena.agent, "system_has_usable_display", lambda: True)
     monkeypatch.setattr(SerenaDashboardViewer, "is_current_platform_supported", staticmethod(lambda: True))
-    manager = DashboardManager(24282, "127.0.0.1", open_dashboard_on_launch=False, mode_str=DashboardManager.Mode.WEBVIEW.value)
+    manager = DashboardManager(open_dashboard_on_launch=False, mode_str=DashboardManager.Mode.WEBVIEW.value)
+    manager.serve_on(24282, "127.0.0.1")
     assert manager.url == _URL
     agent = _ViewerAgent.__new__(_ViewerAgent)
     agent._dashboard_manager = manager

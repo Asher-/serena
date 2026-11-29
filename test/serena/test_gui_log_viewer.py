@@ -13,6 +13,7 @@ import platform
 import sys
 import threading
 import tkinter as tk
+import urllib.parse
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -256,7 +257,7 @@ class TestProcessTick:
     def test_an_agent_starting_its_dashboard_manager_posts_the_url_to_its_viewer(self, viewer: GuiLogViewer) -> None:
         config = SerenaConfig(
             gui_log_window=False,
-            web_dashboard=False,
+            web_dashboard=True,
             web_dashboard_open_on_launch=False,
             web_dashboard_interface="browser",
             # a dashboard listening on all addresses is reached through localhost, as _URL names it
@@ -265,14 +266,14 @@ class TestProcessTick:
         )
         agent = SerenaAgent(project=None, serena_config=config, gui_log_viewer=viewer)
         try:
-            url = agent.start_dashboard_manager(1)
+            url = agent.wait_for_dashboard_url()
             viewer.message_queue.put(None)
             viewer.run_gui()
         finally:
             agent.on_shutdown(timeout=5)
 
         assert self._menu_labels(viewer) == ["Server", "Dashboard"]
-        assert url == self._URL
+        assert url is not None and urllib.parse.urlsplit(url).hostname == "localhost"
 
     def test_a_tick_finding_the_queue_empty_schedules_the_next_tick(self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch) -> None:
         def log_once_idle(menubar: tk.Menu) -> None:

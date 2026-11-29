@@ -8,16 +8,18 @@ an unavailable language receive a typed :class:`LanguageUnavailableError`.
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import json
 import logging
 import math
+import os
 import socket
 import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +28,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import DashboardManager, SerenaAgent
+from serena.agent import _SESSION_KEY_VAR, DashboardManager, SerenaAgent
 from serena.config.serena_config import (
     ProjectConfig,
     RegisteredProject,
@@ -870,6 +872,44 @@ class TestLanguageServerStatus:
         assert {language: str(cause) for language, cause in unavailable.items()} == {LanguageServerId.SCALA: "metals crashed"}
 
 
+@pytest.fixture
+def worker_base_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Starts the port search of every dashboard the test starts at a base port of the test's own xdist worker, so that no
+    dashboard of another worker binds a port this test releases.
+    """
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "")
+    if worker.startswith("gw"):
+        monkeypatch.setattr(SerenaDashboardAPI, "BASE_PORT", SerenaDashboardAPI.BASE_PORT + 1000 * (int(worker[2:]) + 1))
+
+
+def _as_session(session: int, operation: Callable[[], object]) -> None:
+    """
+    Runs the operation under the MCP session's key, as a tool call of that session runs.
+
+    :param session: the key of the session to run the operation as
+    :param operation: the operation to run
+    """
+
+    def bound() -> None:
+        _SESSION_KEY_VAR.set(session)
+        operation()
+
+    contextvars.copy_context().run(bound)
+
+
+def _serving_manager(port: int, open_dashboard_on_launch: bool, mode_str: str) -> DashboardManager:
+    """
+    :param port: the port the manager's dashboard serves on, on the loopback address
+    :param open_dashboard_on_launch: whether the manager opens the dashboard on launch
+    :param mode_str: the manager's interface mode
+    :return: a manager whose dashboard's bind has ended, not yet started
+    """
+    manager = DashboardManager(open_dashboard_on_launch, mode_str=mode_str)
+    manager.serve_on(port, "127.0.0.1")
+    return manager
+
+
 class _StandInTray:
     """
     A stand-in for the tray manager process, an external boundary the dashboard manager registers with
@@ -961,13 +1001,13 @@ class TestDashboardManagerStartup:
     ) -> None:
         monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
         with caplog.at_level(logging.INFO):
-            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="app").start()
+            _serving_manager(SerenaDashboardAPI.BASE_PORT, True, mode_str="app").start()
 
         assert "Not starting the Serena dashboard viewer because no usable display was detected" in caplog.text
 
     def test_a_browser_manager_asked_to_open_on_launch_opens_nothing_without_a_display(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="browser").start()
+            _serving_manager(SerenaDashboardAPI.BASE_PORT, True, mode_str="browser").start()
 
         assert "Not opening the Serena dashboard because no usable display was detected" in caplog.text
 
@@ -976,7 +1016,7 @@ class TestDashboardManagerStartup:
         self, mode_str: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str=mode_str)
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, True, mode_str=mode_str)
         manager.shutdown()
         with caplog.at_level(logging.INFO):
             # as a stop that lands between the agent's install of the manager and its start
@@ -1107,6 +1147,7 @@ class TestAgentDashboard:
             finally:
                 agent.on_shutdown(timeout=5)
 
+    @pytest.mark.usefixtures("worker_base_port")
     def test_a_shut_down_agent_no_longer_serves_its_dashboard(self) -> None:
         agent = self._agent("127.0.0.1")
         try:
@@ -1183,11 +1224,18 @@ class TestAgentDashboard:
         monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
         monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
         monkeypatch.setattr("serena.agent.supervise.Popen", no_viewer)
-        config = SerenaConfig(gui_log_window=False, web_dashboard=False, web_dashboard_interface="app", log_level=logging.ERROR)
+        config = SerenaConfig(
+            gui_log_window=False,
+            web_dashboard=True,
+            web_dashboard_open_on_launch=False,
+            web_dashboard_interface="app",
+            web_dashboard_listen_address="127.0.0.1",
+            log_level=logging.ERROR,
+        )
         agent = SerenaAgent(project=None, serena_config=config)
         try:
             with pytest.raises(OSError, match="the viewer could not be started"):
-                agent.start_dashboard_manager(SerenaDashboardAPI.BASE_PORT)
+                agent.wait_for_dashboard_url()
 
             assert agent.get_dashboard_url() is None
         finally:
@@ -1298,12 +1346,34 @@ class TestAgentDashboard:
         finally:
             inactive.agent.on_shutdown(timeout=5)
 
+    def test_a_project_activated_in_a_session_while_the_dashboard_binds_reaches_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tray = _StandInTray()
+        tray.install(monkeypatch)
+        tray.registration_released.set()
+        monkeypatch.setattr(_BindHoldingSocket, "bind_entered", threading.Event(), raising=False)
+        monkeypatch.setattr(_BindHoldingSocket, "bind_released", threading.Event(), raising=False)
+        monkeypatch.setattr(socket, "socket", _BindHoldingSocket)
+        inactive = self._agent_with_registered_project(interface="tray_manager")
+        name = inactive.project.project_name
+        try:
+            assert _BindHoldingSocket.bind_entered.wait(timeout=self._TIMEOUT_SECONDS), "the dashboard's bind was not entered"
+            # activated as a tool call of an MCP session activates, while the dashboard's bind is held
+            _as_session(1, lambda: inactive.agent.activate_project_from_path_or_name(name))
+            _BindHoldingSocket.bind_released.set()
+            port = urllib.parse.urlsplit(inactive.agent.wait_for_dashboard_url()).port
+            assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
+
+            assert tray.projects == {port: name}
+        finally:
+            _BindHoldingSocket.bind_released.set()
+            inactive.agent.on_shutdown(timeout=5)
+
     def test_a_manager_with_no_active_project_registers_no_project_with_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
         tray.registration_released.set()
 
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="tray_manager")
         try:
             manager.start()
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
@@ -1315,13 +1385,12 @@ class TestAgentDashboard:
         tray = _StandInTray()
         tray.install(monkeypatch)
         tray.registration_released.set()
-        active: list[Project] = []
         port = SerenaDashboardAPI.BASE_PORT
 
-        manager = DashboardManager(port, "127.0.0.1", False, lambda: active[0] if active else None, mode_str="tray_manager")
+        manager = _serving_manager(port, False, mode_str="tray_manager")
         try:
-            # the project becomes active after the manager is constructed and before it is started
-            active.append(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
+            # the project is activated after the manager is constructed and before it is started
+            manager.update_active_project(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
             manager.start()
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
 
@@ -1333,15 +1402,13 @@ class TestAgentDashboard:
         tray = _StandInTray()
         tray.install(monkeypatch)
         tray.registration_released.set()
-        active: list[Project] = []
         port = SerenaDashboardAPI.BASE_PORT
 
-        manager = DashboardManager(port, "127.0.0.1", False, lambda: active[0] if active else None, mode_str="tray_manager")
+        manager = _serving_manager(port, False, mode_str="tray_manager")
         try:
             manager.start()
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
-            active.append(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
-            manager.update_active_project()
+            manager.update_active_project(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
             assert tray.projects == {port: "dashboard_test"}
         finally:
             manager.shutdown()
@@ -1357,7 +1424,7 @@ class TestAgentDashboard:
             assert unregistered.wait(timeout=self._TIMEOUT_SECONDS), "the unregistration was not released"
 
         monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.unregister_instance", staticmethod(unregister_held))
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="tray_manager")
         stopping = threading.Thread(target=manager.shutdown, daemon=True)
         stopping.start()
         assert unregistering.wait(timeout=self._TIMEOUT_SECONDS), "the shutdown did not unregister"
@@ -1376,7 +1443,7 @@ class TestAgentDashboard:
     ) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="tray_manager")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, True, mode_str="tray_manager")
         registration = manager.start()
         assert registration is not None
         assert tray.registration_entered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not begin"
@@ -1402,7 +1469,7 @@ class TestAgentDashboard:
             register(**registration)
 
         monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.register_instance", staticmethod(register_held))
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="tray_manager")
         registration = manager.start()
         assert registration is not None
         assert registering.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not register"
@@ -1425,12 +1492,12 @@ class TestAgentDashboard:
             assert unregistered.wait(timeout=3 * self._TIMEOUT_SECONDS), "the unregistration was not released"
 
         monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.unregister_instance", staticmethod(unregister_held))
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="tray_manager")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="tray_manager")
         stopping = threading.Thread(target=manager.shutdown, daemon=True)
         stopping.start()
         try:
             assert unregistering.wait(timeout=self._TIMEOUT_SECONDS), "the shutdown did not unregister"
-            updating = threading.Thread(target=manager.update_active_project, daemon=True)
+            updating = threading.Thread(target=manager.update_active_project, args=(None,), daemon=True)
             updating.start()
             updating.join(timeout=self._TIMEOUT_SECONDS)
 
@@ -1449,7 +1516,7 @@ class TestAgentDashboard:
 
         monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
         monkeypatch.setattr("serena.agent.open_url_in_browser", open_held)
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", True, mode_str="browser")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, True, mode_str="browser")
         starting = threading.Thread(target=manager.start, daemon=True)
         starting.start()
         try:
@@ -1477,7 +1544,7 @@ class TestAgentDashboard:
         monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
         monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
         monkeypatch.setattr("serena.agent.supervise.Popen", _StandInViewer)
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="app")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="app")
         start = threading.Thread(target=manager.start, daemon=True)
         start.start()
         assert starting.wait(timeout=self._TIMEOUT_SECONDS), "the manager did not start its viewer"
@@ -1502,7 +1569,7 @@ class TestAgentDashboard:
         monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
         monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
         monkeypatch.setattr("serena.agent.supervise.Popen", _StandInViewer)
-        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="app")
+        manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="app")
         manager.start()
         started = manager.viewer_process
         manager.shutdown()
@@ -1515,7 +1582,7 @@ class TestAgentDashboard:
         tray = _StandInTray()
         tray.install(monkeypatch)
 
-        DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="browser").update_active_project()
+        _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="browser").update_active_project(None)
 
         assert tray.projects == {}
         assert not tray.registration_entered.is_set()
@@ -1661,6 +1728,7 @@ class TestDashboardServing:
         """
         return SerenaDashboardAPI(memory_log_handler=MagicMock(), tool_names=[], agent=MagicMock())
 
+    @pytest.mark.usefixtures("worker_base_port")
     def test_a_serving_dashboard_shut_down_ends_its_serving_thread_and_releases_the_port(self) -> None:
         dashboard = self._dashboard()
         serving = _DashboardServingSignal()
@@ -1689,6 +1757,7 @@ class TestDashboardServing:
         finally:
             dashboard.shutdown()
 
+    @pytest.mark.usefixtures("worker_base_port")
     def test_a_dashboard_whose_listener_refuses_the_port_reports_the_failure_and_releases_the_port(self) -> None:
         dashboard = self._dashboard()
         serving = _PortRefusingServingSignal()
@@ -1744,6 +1813,7 @@ class TestDashboardServing:
         assert not serving.served.is_set(), "a bind ending after the shutdown was reported as serving"
         assert not dashboard.wait_until_serving(timeout=0.0)
 
+    @pytest.mark.usefixtures("worker_base_port")
     def test_a_dashboard_shut_down_once_its_port_is_reported_never_serves_and_releases_the_port(self) -> None:
         dashboard = self._dashboard()
         serving = _ShutDownOnServingSignal(dashboard)
