@@ -109,3 +109,21 @@ def test_a_failed_construction_reaches_the_caller_waiting_on_it_and_only_a_later
     assert len(constructions) == 1
     assert isinstance(LanguageServerRegistry.get_instance(), LanguageServerRegistry)
     assert len(constructions) == 2
+
+
+def test_a_discovery_failing_once_the_singleton_exists_keeps_the_singleton_and_its_failed_election(
+    monkeypatch: pytest.MonkeyPatch, elections: dict
+) -> None:
+    error = RuntimeError("the discovery failed")
+
+    def discover_failing() -> None:
+        raise error
+
+    monkeypatch.setattr(LanguageServerRegistry, "_discover_language_server_registrations_from_entry_points", discover_failing)
+
+    with pytest.raises(RuntimeError, match="the discovery failed"):
+        LanguageServerRegistry.get_instance()
+
+    assert elections[LanguageServerRegistry].exception() is error
+    assert LanguageServerRegistry.get_instance() is LanguageServerRegistry._instance
+    assert isinstance(LanguageServerRegistry._instance, LanguageServerRegistry)

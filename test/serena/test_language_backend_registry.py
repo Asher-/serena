@@ -4,11 +4,13 @@ Behaviour of :class:`LanguageBackendRegistry` when many threads ask for it first
 
 import importlib.metadata
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
+from serena import language_backend
 from serena.language_backend import LanguageBackendRegistry
 
 
@@ -56,3 +58,54 @@ def test_a_registration_function_can_register_through_the_registry_it_is_discove
     fresh_registry, backend, _ = discovered
 
     assert fresh_registry.get_instance().resolve("plugin-backend") is backend
+
+
+class _ObservedFuture(Future):
+    """a future that tells when a request first waits on it"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def result(self, timeout: float | None = None) -> Any:
+        self.waiting.set()
+        return super().result(timeout)
+
+
+def test_a_request_during_a_creation_waits_for_it_and_receives_the_created_registry(
+    monkeypatch: pytest.MonkeyPatch, discovered: tuple[type[LanguageBackendRegistry], MagicMock, MagicMock]
+) -> None:
+    fresh_registry, backend, registration = discovered
+    discovering, release = threading.Event(), threading.Event()
+    register = registration.side_effect
+    registration.side_effect = lambda: (discovering.set(), release.wait(1), register())
+    monkeypatch.setattr(language_backend, "Future", _ObservedFuture)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        creator = pool.submit(fresh_registry.get_instance)
+        assert discovering.wait(1)
+        waiter = pool.submit(fresh_registry.get_instance)
+        assert LanguageBackendRegistry._instances_by_type[fresh_registry].waiting.wait(1)
+        release.set()
+
+        assert waiter.result(timeout=1) is creator.result(timeout=1)
+    assert waiter.result().resolve("plugin-backend") is backend
+    registration.assert_called_once_with()
+
+
+def test_a_failed_creation_reaches_its_request_and_a_later_request_creates_anew() -> None:
+    error = RuntimeError("the registry could not be created")
+
+    class FailingOnceRegistry(LanguageBackendRegistry):
+        failed = False
+
+        def __init__(self, _singleton: bool) -> None:
+            if not FailingOnceRegistry.failed:
+                FailingOnceRegistry.failed = True
+                raise error
+            super().__init__(_singleton)
+
+    with pytest.raises(RuntimeError, match="the registry could not be created"):
+        FailingOnceRegistry.get_instance()
+
+    assert FailingOnceRegistry not in LanguageBackendRegistry._instances_by_type
+    assert isinstance(FailingOnceRegistry.get_instance(), FailingOnceRegistry)

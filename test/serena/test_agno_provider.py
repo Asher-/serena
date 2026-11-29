@@ -1,17 +1,22 @@
 """
 The agno agent provider's creation of its one agent: an agent created is returned to every later caller, of callers
 asking at once exactly one creates it while the others wait for it, and a failed creation reaches every caller waiting
-on it and withdraws the election, so that only a later caller creates anew. The agent's real creation, which loads a
-Serena agent, is replaced in a subclass of the provider.
+on it and withdraws the election, so that only a later caller creates anew. The election is exercised with the agent's
+creation replaced in a subclass of the provider, and once with the real creation, whose Serena agent, which would start
+language servers, is replaced.
 """
 
+import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from agno.agent import Agent
+from agno.models.base import Model
 
 from serena import agno
 from serena.agno import SerenaAgnoAgentProvider
@@ -140,3 +145,43 @@ def test_a_failed_creation_reaches_its_caller_and_the_caller_waiting_on_it_and_o
     assert created == []
     assert provider.get_agent(_MODEL) is created[0]
     assert len(created) == 1
+
+
+class _UnqueriedModel(Model):
+    """a model the agent is created with and never queries"""
+
+    def _unqueried(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the model was queried")
+
+    invoke = ainvoke = invoke_stream = ainvoke_stream = _unqueried
+    _parse_provider_response = _parse_provider_response_delta = _unqueried
+
+
+def _serena_agent(project_file: str | None, context: Any) -> SimpleNamespace:
+    """:return: a Serena agent, created for the given project and context, that exposes no tools and has a prompt"""
+    return SimpleNamespace(
+        project_file=project_file, context=context, get_exposed_tool_instances=list, create_system_prompt=lambda: "the serena prompt"
+    )
+
+
+def test_the_elected_caller_creates_an_agno_agent_with_the_serena_agents_prompt_and_a_fresh_database(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model, database = _UnqueriedModel(id="unqueried"), tmp_path / "temp" / "agno_agent_storage.db"
+    database.parent.mkdir()
+    database.write_text("a previous conversation")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(agno, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(agno, "load_dotenv", lambda: None)
+    monkeypatch.setattr(agno, "SerenaAgent", _serena_agent)
+    monkeypatch.setattr(sys, "argv", ["agno"])
+
+    class Provider(SerenaAgnoAgentProvider):
+        _agent = None
+
+    agent = Provider.get_agent(model)
+
+    assert isinstance(agent, Agent) and agent.model is model
+    assert agent.system_message == "the serena prompt"
+    assert agent.db.db_file == str(database) and not database.exists()
+    assert Provider.get_agent(model) is agent
