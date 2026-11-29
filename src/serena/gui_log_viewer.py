@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import logging
+import logging.handlers
 import queue
 import sys
 import threading
@@ -23,6 +24,47 @@ class LogLevel(Enum):
     WARNING = auto()
     ERROR = auto()
     DEFAULT = auto()
+
+
+class _ToModuleLogger(logging.Handler):
+    """
+    Passes each record it is given to this module's logger, on the thread that gives it.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        log.handle(record)
+
+
+class _OffTkThreadLog:
+    """
+    Logs on behalf of a viewer's Tk thread from one listener thread of its own, since a log handler may write a file: a
+    QueueHandler queues the records, and a QueueListener, started on first use, hands them to this module's logger.
+    """
+
+    def __init__(self) -> None:
+        records: queue.Queue[logging.LogRecord] = queue.Queue()
+        self._handler = logging.handlers.QueueHandler(records)
+        self._listener = logging.handlers.QueueListener(records, _ToModuleLogger())
+        self._started = False
+
+    def log(self, level: int, msg: str, *args: object) -> None:
+        """
+        Logs the message at the level, as this module's logger would, but from the listener's thread; called on the
+        Tk thread only.
+        """
+        if log.isEnabledFor(level):
+            if not self._started:
+                self._listener.start()
+                self._started = True
+            self._handler.handle(log.makeRecord(log.name, level, __file__, 0, msg, args, None))
+
+    def stop(self) -> None:
+        """
+        Hands the records queued so far to the logger, then ends the listener's thread; called on the Tk thread only.
+        """
+        if self._started:
+            self._listener.stop()
+            self._started = False
 
 
 class GuiLogViewer:
@@ -70,6 +112,7 @@ class GuiLogViewer:
         self.menubar: tk.Menu | None = None
         self.tool_names = []  # List to store tool names for highlighting
         self.shutdown_handler = shutdown_handler
+        self._off_tk_log = _OffTkThreadLog()
 
         if memory_log_handler is not None:
             for msg in memory_log_handler.get_log_messages().messages:
@@ -116,7 +159,7 @@ class GuiLogViewer:
         def copy_url():
             self.root.clipboard_clear()
             self.root.clipboard_append(url)
-            threading.Thread(target=log.info, args=("Copied dashboard URL to clipboard: %s", url), daemon=True).start()
+            self._off_tk_log.log(logging.INFO, "Copied dashboard URL to clipboard: %s", url)
 
         if self.menubar is not None:
             dashboard_menu = tk.Menu(self.menubar, tearoff=0)
@@ -167,8 +210,7 @@ class GuiLogViewer:
             try:
                 self.set_dashboard_url(url)
             except tk.TclError as e:
-                args = ("Could not apply the dashboard URL %s: %s", url, e)
-                threading.Thread(target=log.error, args=args, name="GuiLogViewer-log", daemon=True).start()
+                self._off_tk_log.log(logging.ERROR, "Could not apply the dashboard URL %s: %s", url, e)
         self._process_queue()
 
     def _process_queue(self):
@@ -339,12 +381,12 @@ class GuiLogViewer:
             icon_48 = tk.PhotoImage(master=self.root, file=dashboard_path / "serena-icon-48.png")
             self.root.iconphoto(False, icon_48, icon_32, icon_16)
 
-            # Start the Tkinter event loop
             self.root.mainloop()
 
         except Exception as e:
             print(f"Error in GUI thread: {e}", file=sys.stderr)
         finally:
+            self._off_tk_log.stop()
             self.running = False
 
     def _shutdown_server(self) -> None:

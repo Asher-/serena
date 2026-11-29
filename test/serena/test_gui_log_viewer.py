@@ -58,20 +58,22 @@ def _menu_labels(menubar: tk.Menu) -> list[str]:
 
 class _LoggedMessage(logging.Handler):
     """
-    A root log handler that records the thread of the first record whose message contains a text, and sets
-    :attr:`emitted` once it does.
+    A root log handler that records, for each record whose message contains a text, the thread that handles it, and
+    sets :attr:`emitted` once it has handled ``count`` of them.
     """
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, count: int = 1) -> None:
         super().__init__()
         self._text = text
-        self.thread: int | None = None
+        self._count = count
+        self.threads: list[threading.Thread] = []
         self.emitted = threading.Event()
 
     def emit(self, record: logging.LogRecord) -> None:
-        if self._text in record.getMessage() and not self.emitted.is_set():
-            self.thread = record.thread
-            self.emitted.set()
+        if self._text in record.getMessage():
+            self.threads.append(threading.current_thread())
+            if len(self.threads) >= self._count:
+                self.emitted.set()
 
     @contextlib.contextmanager
     def attached(self) -> Iterator[None]:
@@ -234,26 +236,29 @@ class TestProcessTick:
             viewer.run_gui()
             assert logged.emitted.wait(timeout=5.0), "the refused URL was not logged"
 
-        assert logged.thread != threading.get_ident()
+        assert logged.threads[0] is not threading.current_thread()
         assert "INFO after the refused URL" in viewer.text_widget.get("1.0", "end")
 
-    def test_the_copy_url_command_copies_the_url_and_logs_it_off_the_tk_thread(
+    def test_two_copy_url_commands_copy_the_url_and_are_logged_by_one_thread_other_than_the_tk_thread(
         self, viewer: GuiLogViewer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        def copy_url(menubar: tk.Menu) -> None:
-            # runs on the Tk thread, as a click on Dashboard → Copy URL does
-            menubar.nametowidget(menubar.entrycget("Dashboard", "menu")).invoke("Copy URL")
+        def copy_url_twice(menubar: tk.Menu) -> None:
+            # runs on the Tk thread, as two clicks on Dashboard → Copy URL do
+            dashboard_menu = menubar.nametowidget(menubar.entrycget("Dashboard", "menu"))
+            dashboard_menu.invoke("Copy URL")
+            dashboard_menu.invoke("Copy URL")
             viewer.message_queue.put(None)
 
-        logged = _LoggedMessage("Copied dashboard URL to clipboard")
-        _on_dashboard_shown(monkeypatch, viewer, copy_url, _EVENT_LOOP_BOUND_MS)
+        logged = _LoggedMessage("Copied dashboard URL to clipboard", count=2)
+        _on_dashboard_shown(monkeypatch, viewer, copy_url_twice, _EVENT_LOOP_BOUND_MS)
         viewer.post_dashboard_url(self._URL)
         with caplog.at_level(logging.INFO, logger="serena.gui_log_viewer"), logged.attached():
             # run_gui runs Tk on the test's thread
             viewer.run_gui()
-            assert logged.emitted.wait(timeout=5.0), "the copied URL was not logged"
+            assert logged.emitted.wait(timeout=5.0), "the copied URL was not logged twice"
 
-        assert logged.thread != threading.get_ident()
+        assert logged.threads[0] is logged.threads[1]
+        assert logged.threads[0] is not threading.current_thread()
         assert viewer.root.clipboard_get() == self._URL
 
     def test_the_shutdown_command_returns_while_the_shutdown_it_starts_is_held(
