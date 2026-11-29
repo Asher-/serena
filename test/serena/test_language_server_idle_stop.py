@@ -13,12 +13,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import _SESSION_KEY_VAR, SerenaAgent
+from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _IdleDeadlines
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager
@@ -178,6 +178,14 @@ def _bind_project(agent: SerenaAgent, root: Path, factory: LanguageServerFactory
     return project
 
 
+def _stop_and_wait(agent: SerenaAgent, project: Project) -> None:
+    """
+    Begins the idle stop of the project's servers and waits for it to end, as a call taking the project up waits for it.
+    """
+    agent._language_server_idle_stop._stop(project)
+    agent._language_server_idle_stop.wait_for_stop(project)
+
+
 def _eventually(condition: Callable[[], bool]) -> bool:
     """
     :param condition: the condition to wait for
@@ -317,7 +325,9 @@ def test_an_agent_with_no_idle_project_runs_no_idle_stop_thread() -> None:
     threads_before = set(threading.enumerate())
     agent = _agent(_IDLE_TIMEOUT)
     try:
-        started = [thread for thread in threading.enumerate() if thread not in threads_before and thread.name == "LanguageServerIdleStop"]
+        started = [
+            thread for thread in threading.enumerate() if thread not in threads_before and thread.name == "LanguageServerIdleDeadlines"
+        ]
         assert started == []
     finally:
         agent.on_shutdown(timeout=0.1)
@@ -355,7 +365,7 @@ class TestIdleStopOfOneProject:
         manager = project.language_server_manager
         (server,) = factory.created
 
-        agent_idle_at_once._language_server_idle_stop._stop(project)
+        _stop_and_wait(agent_idle_at_once, project)
 
         server.stop.assert_called_once()
         assert not server.is_running()
@@ -374,7 +384,7 @@ class TestIdleStopOfOneProject:
 
         try:
             with caplog.at_level(logging.WARNING, logger="serena.agent"):
-                agent_idle_at_once._language_server_idle_stop._stop(project)
+                _stop_and_wait(agent_idle_at_once, project)
         finally:
             # the agent's shutdown stops the server again; it then stops without failing
             server.stop.side_effect = None
@@ -463,8 +473,117 @@ class _ProjectWhoseHoldersOwnerHasEnded:
     holders_owner = _EndedOwner()
 
 
+class TestIdleDeadlines:
+    """
+    The idle deadlines of the watched projects, held by one thread: arming and cancelling a deadline starts no thread, and
+    each deadline in effect fires once at its due time.
+    """
+
+    _SHORT = 0.05
+    """the seconds after which a deadline the tests watch fire falls due"""
+
+    _LONG = 3600.0
+    """the seconds after which a deadline the tests see superseded or cancelled would fall due"""
+
+    @pytest.fixture
+    def fired(self) -> list[Any]:
+        return []
+
+    @pytest.fixture
+    def deadlines(self, fired: list[Any]) -> Iterator[_IdleDeadlines]:
+        deadlines = _IdleDeadlines(fired.append)
+        yield deadlines
+        deadlines.shutdown()
+        if deadlines._thread.is_alive():
+            deadlines._thread.join(_WAIT)
+        assert not deadlines._thread.is_alive(), "the thread of the deadlines outlived their shutdown"
+
+    @staticmethod
+    def _threads() -> list[threading.Thread]:
+        return [thread for thread in threading.enumerate() if thread.name == "LanguageServerIdleDeadlines"]
+
+    def test_deadlines_armed_and_cancelled_many_times_run_on_one_thread(self, deadlines: _IdleDeadlines) -> None:
+        projects: list[Any] = [object(), object()]
+        before = self._threads()
+
+        for _ in range(20):
+            for project in projects:
+                deadlines.arm(project, self._LONG)
+                deadlines.cancel(project)
+
+        assert [thread for thread in self._threads() if thread not in before] == [deadlines._thread]
+
+    def test_a_cancel_before_any_deadline_is_armed_starts_no_thread(self, deadlines: _IdleDeadlines) -> None:
+        deadlines.cancel(cast(Any, object()))
+
+        assert not deadlines._thread.is_alive()
+
+    def test_a_deadline_armed_anew_fires_once_at_its_last_due_time(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
+        project: Any = object()
+        deadlines.arm(project, self._LONG)
+
+        deadlines.arm(project, self._SHORT)
+
+        assert _eventually(lambda: fired == [project])
+        time.sleep(2 * self._SHORT)
+        assert fired == [project]
+
+    def test_a_deadline_armed_anew_for_later_does_not_fire_at_the_time_it_superseded(
+        self, deadlines: _IdleDeadlines, fired: list[Any]
+    ) -> None:
+        project: Any = object()
+        deadlines.arm(project, self._SHORT)
+
+        deadlines.arm(project, self._LONG)
+
+        time.sleep(3 * self._SHORT)
+        assert fired == []
+
+    def test_a_cancelled_deadline_never_fires_and_another_projects_does(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
+        cancelled: Any = object()
+        kept: Any = object()
+        deadlines.arm(cancelled, self._SHORT)
+        deadlines.cancel(cancelled)
+
+        deadlines.arm(kept, 2 * self._SHORT)
+
+        assert _eventually(lambda: fired == [kept])
+        assert cancelled not in fired
+
+    def test_deadlines_fire_in_the_order_they_fall_due(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
+        later: Any = object()
+        sooner: Any = object()
+
+        deadlines.arm(later, 3 * self._SHORT)
+        deadlines.arm(sooner, self._SHORT)
+
+        assert _eventually(lambda: len(fired) == 2)
+        assert fired == [sooner, later]
+
+    def test_a_deadline_re_armed_past_the_heaps_slack_fires_once(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
+        project: Any = object()
+        for _ in range(3 * _IdleDeadlines._COMPACTION_SLACK):
+            deadlines.arm(project, self._LONG)
+
+        deadlines.arm(project, self._SHORT)
+
+        assert _eventually(lambda: fired == [project])
+        time.sleep(2 * self._SHORT)
+        assert fired == [project]
+
+    def test_a_deadline_due_after_the_shutdown_never_fires(self, deadlines: _IdleDeadlines, fired: list[Any]) -> None:
+        deadlines.arm(cast(Any, object()), self._SHORT)
+
+        deadlines.shutdown()
+        deadlines._thread.join(_WAIT)
+
+        assert not deadlines._thread.is_alive()
+        time.sleep(2 * self._SHORT)
+        assert fired == []
+
+
 class TestIdleDeadlineOfOneProject:
-    """the expiry of one project's idle deadline, which runs on the deadline's own thread"""
+    """the expiry of one project's idle deadline, which runs on the thread of the deadlines"""
 
     def test_a_deadline_expiring_after_the_shutdown_stops_no_server(
         self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
@@ -497,7 +616,7 @@ def test_a_call_after_the_idle_stop_of_its_project_gets_a_restarted_server_from_
     project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
     manager = project.language_server_manager
     (server,) = factory.created
-    agent_idle_at_once._language_server_idle_stop._stop(project)
+    _stop_and_wait(agent_idle_at_once, project)
     assert not server.is_running()
     probe = _activated(_ServerProbeTool(agent_idle_at_once), monkeypatch)
 
