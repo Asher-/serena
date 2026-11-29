@@ -100,7 +100,7 @@ def _on_dashboard_shown(
     """
     Calls ``on_dashboard`` with the viewer's menu bar, on the viewer's Tk thread, when the viewer's root first receives
     the ``<<DashboardMenuShown>>`` virtual event, once the menu bar shows the Dashboard cascade as Tk's menu query
-    reports it. The binding is made on each Tk root the test creates, through a subclass of :class:`tkinter.Tk`.
+    reports it.
 
     :param monkeypatch: the test's monkeypatch
     :param viewer: the viewer whose Dashboard menu is observed
@@ -117,12 +117,25 @@ def _on_dashboard_shown(
                 menubar.after(bound_ms, menubar.quit)
             on_dashboard(menubar)
 
-    class _ObservedTk(tk.Tk):
+    _bind_on_each_root(monkeypatch, "<<DashboardMenuShown>>", menu_shown)
+
+
+def _bind_on_each_root(monkeypatch: pytest.MonkeyPatch, sequence: str, handler: Callable[[tk.Event], None]) -> None:
+    """
+    Binds ``handler`` to ``sequence`` on each Tk root the test creates from now on, through a subclass of
+    :class:`tkinter.Tk`.
+
+    :param monkeypatch: the test's monkeypatch
+    :param sequence: the event sequence to bind
+    :param handler: the handler bound on each root
+    """
+
+    class _BoundTk(tk.Tk):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
-            self.bind("<<DashboardMenuShown>>", menu_shown)
+            self.bind(sequence, handler)
 
-    monkeypatch.setattr(tk, "Tk", _ObservedTk)
+    monkeypatch.setattr(tk, "Tk", _BoundTk)
 
 
 _TCL_TK_LIBRARIES = (("TCL_LIBRARY", "tcl", tk.TclVersion, "init.tcl"), ("TK_LIBRARY", "tk", tk.TkVersion, "tk.tcl"))

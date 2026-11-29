@@ -716,23 +716,22 @@ class DashboardManager:
     def start(self) -> threading.Thread | None:
         """
         Starts the interface for the resolved mode: the viewer, the tray registration (on its own thread, giving the
-        project active when it registers) or the browser. Once shut down it starts none; the registration checks itself.
+        project active when it registers) or the browser, opened outside the tray lock, so a shutdown that begins while
+        it opens may leave its tab open. Once shut down it starts none; the registration checks itself.
 
         :return: the registration's thread in tray-manager mode, else None
         """
-        open_on_launch = self._open_dashboard_on_launch
         if self._mode == self.Mode.TRAY_MANAGER:
-            init_fn = lambda: self._tray_manager_register(open_on_launch=open_on_launch)
+            init_fn = lambda: self._tray_manager_register(open_on_launch=self._open_dashboard_on_launch)
             registration = threading.Thread(target=init_fn, name="init-DashboardTrayManager", daemon=True)
             registration.start()
             return registration
         if self._mode == self.Mode.WEBVIEW:
-            self._start_viewer_unless_stopped(minimized=not open_on_launch)
+            self._start_viewer_unless_stopped(minimized=not self._open_dashboard_on_launch)
             return None
-        # the browser is opened outside the lock, so a shutdown that begins while it opens may leave its tab open
         with self._tray_manager_lock:
             stopped = self._stopped
-        if open_on_launch and not stopped:
+        if self._open_dashboard_on_launch and not stopped:
             if not system_has_usable_display():
                 log.info("Not opening the Serena dashboard because no usable display was detected.")
             else:
