@@ -39,6 +39,9 @@ _WAIT = 5.0
 _QUIET = 1.0
 """the seconds a test lets pass to observe that no idle stop happens"""
 
+_HELD = 0.2
+"""the seconds a test lets pass to observe that a wait for a stop under way stays held"""
+
 
 class _RunningStateLanguageServerFactory(LanguageServerFactory):
     """
@@ -460,6 +463,60 @@ class TestIdleStopOfOneProject:
         assert server.is_running()
         manager = project.language_server_manager
         assert manager is not None and manager.get_language_server("main.py") is server
+
+    def test_a_deadline_refused_for_a_call_in_flight_during_a_stop_keeps_later_calls_waiting_for_that_stop(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        idle_stop = agent_idle_at_once._language_server_idle_stop
+        stop_gate = _Gate()
+        factory.stop_gate = stop_gate
+        # whether the servers' stop had been let go when a wait for the stop ended
+        stop_released_at_wait_end: list[bool] = []
+
+        def wait() -> None:
+            idle_stop.wait_for_stop(project)
+            stop_released_at_wait_end.append(stop_gate.release.is_set())
+
+        waiter = threading.Thread(target=wait, daemon=True)
+        try:
+            idle_stop._stop(project)
+            assert stop_gate.entered.wait(_WAIT)
+            project.holders_owner.run(lambda: idle_stop.begin_call(project))
+            # a second deadline fires while the stop is under way and the call is in flight
+            idle_stop._stop(project)
+            waiter.start()
+            waiter.join(_HELD)
+        finally:
+            stop_gate.release.set()
+            factory.stop_gate = None
+        waiter.join(_WAIT)
+        project.holders_owner.run(lambda: idle_stop.end_call(project))
+
+        assert stop_released_at_wait_end == [True], "a wait for the stop under way ended before its servers' stop did"
+
+    def test_a_deadline_firing_during_a_stop_starts_no_second_stop(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        (server,) = factory.created
+        idle_stop = agent_idle_at_once._language_server_idle_stop
+        stop_gate = _Gate()
+        factory.stop_gate = stop_gate
+        try:
+            idle_stop._stop(project)
+            assert stop_gate.entered.wait(_WAIT)
+            # a second deadline fires while the stop is under way
+            idle_stop._stop(project)
+        finally:
+            stop_gate.release.set()
+            factory.stop_gate = None
+        # the manager's work runs in order, so this runs after every stop begun above
+        drained = threading.Event()
+        project.post_language_server_manager_work(drained.set)
+
+        assert drained.wait(_WAIT)
+        server.stop.assert_called_once()
 
 
 class _ProjectWhoseHoldersOwnerHasEnded:

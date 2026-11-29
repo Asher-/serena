@@ -462,14 +462,17 @@ class _LanguageServerIdleStop:
     def _begin_stop(self, project: Project) -> threading.Event | None:
         """
         Publishes a stop of an idle project's language servers, unless a call took the project up or used it since it was
-        found idle. The stop is published before the check for calls in flight, which a call taking the project up publishes
-        itself in before its check for a stop under way, so that one of the two sees the other. Runs on the project's
-        holders owner.
+        found idle, or a stop of its servers is already under way: that stop stops them, and a call restarting them arms
+        the deadline anew as it ends. The stop is published before the check for calls in flight, which a call taking the
+        project up publishes itself in before its check for a stop under way, so that one of the two sees the other. Runs
+        on the project's holders owner.
 
         :param project: the idle project
-        :return: the stop, now under way, or None if a call took the project up or used it
+        :return: the stop, now under way, or None if a call took the project up or used it, or a stop is under way
         """
         key = id(project)
+        if key in self._stopping:
+            return None
         stop = threading.Event()
         self._stopping[key] = stop
         in_flight = key in self._calls
@@ -511,7 +514,11 @@ class _LanguageServerIdleStop:
         if error is not None:
             log.warning(f"Error stopping the language servers of project '{project.project_name}': {error}", exc_info=error)
 
-        project.holders_owner.post(lambda: self._stopping.pop(id(project), None))
+        def withdraw() -> None:
+            if self._stopping.get(id(project)) is stop:
+                del self._stopping[id(project)]
+
+        project.holders_owner.post(withdraw)
         stop.set()
         self._on_stopped(project)
 
