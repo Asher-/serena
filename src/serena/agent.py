@@ -1087,8 +1087,10 @@ class SerenaAgent:
         A session's owner may wait on a project's, never the other way round, and none waits on another of its own level.
         """
         self._session_owners: dict[str | int | None, SerialExecutor] = {}
-        # the keys under each forwarded session id and each Claude Code session id, filled as a key's owner is elected
+        # the keys under each forwarded session id and each Claude Code session id, filled as a key's owner is elected;
+        # changed only on its owner, so that an eviction finds every key indexed before it and an emptied set is removed
         self._session_keys_by_ended_id: dict[tuple[str, str], set[str]] = {}
+        self._ended_session_index = SerialExecutor("SerenaAgentEndedSessionIndex", starts_on_first_work=True)
         # the hold of each tool call in flight (see _pin_session_project_for_call), which keeps its project's servers running
         self._projects_held_by_calls: dict[int, _CallHold] = {}
         # by instance identity, the sessions whose slot holds it and those whose cursor manager is built over it
@@ -1881,16 +1883,43 @@ class SerenaAgent:
         return ids
 
     def _index_session_key(self, session_key: str | int | None) -> None:
-        """Indexes a session key under the ids of the sessions whose end evicts it (see :meth:`_ended_ids`)."""
-        for ended_id in self._ended_ids(session_key):
-            self._session_keys_by_ended_id.setdefault(ended_id, set()).add(cast(str, session_key))
+        """
+        Indexes a session key under the ids of the sessions whose end evicts it (see :meth:`_ended_ids`), on the owner of
+        the index, without waiting; an eviction submitted after this call finds the key.
+        """
+
+        def index() -> None:
+            for ended_id in self._ended_ids(session_key):
+                self._session_keys_by_ended_id.setdefault(ended_id, set()).add(cast(str, session_key))
+
+        self._ended_session_index.post(index)
+
+    def _unindex_session_key(self, session_key: str | int) -> None:
+        """
+        Removes a session key from the index of ended ids, and every set it leaves empty, on the owner of the index,
+        without waiting.
+        """
+
+        def unindex() -> None:
+            for ended_id in self._ended_ids(session_key):
+                keys = self._session_keys_by_ended_id.get(ended_id)
+                if keys is not None:
+                    keys.discard(cast(str, session_key))
+                    if not keys:
+                        del self._session_keys_by_ended_id[ended_id]
+
+        self._ended_session_index.post(unindex)
 
     def _evict_ended(self, ended_id: tuple[str, str]) -> list[str]:
         """
         :param ended_id: the id of an ended session
-        :return: the keys under it, each evicted keeping its durable explicit-activation record
+        :return: the keys under it, each evicted keeping its durable explicit-activation record; none once the agent has
+            shut down
         """
-        evicted = sorted(self._session_keys_by_ended_id.pop(ended_id, set()))
+        try:
+            evicted = self._ended_session_index.run(lambda: sorted(self._session_keys_by_ended_id.pop(ended_id, set())))
+        except SerialExecutor.Ended:
+            return []
         for key in evicted:
             self._evict_session_state(key, keep_durable_record=True)
         return evicted
@@ -2545,8 +2574,7 @@ class SerenaAgent:
         :param keep_durable_record: whether to keep the key's durable explicit-activation record, so a call that
             later arrives under the key restores its project; the default discards it
         """
-        for ended_id in self._ended_ids(session_key):
-            self._session_keys_by_ended_id.get(ended_id, set()).discard(cast(str, session_key))
+        self._unindex_session_key(session_key)
         self._run_session_end(session_key, keep_durable_record)
 
     def _run_session_end(self, session_key: str | int, keep_durable_record: bool) -> None:
@@ -3787,7 +3815,9 @@ class SerenaAgent:
         self._close_cursor_managers()
         self._session_keys_by_project.clear()
         self._cursor_session_keys_by_project.clear()
-        self._session_keys_by_ended_id.clear()
+        with suppress(SerialExecutor.Ended):
+            self._ended_session_index.run(self._session_keys_by_ended_id.clear)
+        self._ended_session_index.retire()
         # a connection closing after this posts its eviction to its session's ended owner, which runs nothing
         self._session_close_registrations.clear()
         for session_key in list(self._session_owners):
