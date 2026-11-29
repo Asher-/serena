@@ -180,6 +180,17 @@ class _Serena:
             self.kill()
 
 
+def _python_project_copy(destination: Path) -> Path:
+    """
+    :param destination: where the fixture project is copied to
+    :return: the copy, whose own project.yml names its Python language server, since activation scans no tree for languages
+    """
+    shutil.copytree(_FIXTURE, destination)
+    (destination / ".serena").mkdir()
+    (destination / ".serena" / "project.yml").write_text("project_name: project\nlanguage_servers:\n  - python\n", encoding="utf-8")
+    return destination
+
+
 def _symbols(overview: str) -> str:
     """:return: the listing's symbols, without the version line that names the moment it was read."""
     return "\n".join(line for line in overview.splitlines() if ":" in line and "@" in line)
@@ -232,9 +243,7 @@ def port() -> int:
 
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
-    copied = tmp_path / "project"
-    shutil.copytree(_FIXTURE, copied)
-    return copied
+    return _python_project_copy(tmp_path / "project")
 
 
 @pytest.fixture

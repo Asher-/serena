@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import gc
 import logging
-import os
 import signal
 import threading
 import weakref
@@ -230,8 +229,10 @@ def _crash(server: SolidLanguageServer) -> None:
     """
     pid = server.process_id()
     assert pid is not None
-    os.kill(pid, signal.SIGKILL)
-    psutil.Process(pid).wait(timeout=_WAIT)
+    # the handle is taken before the kill: the process's parent may reap it as soon as it ends
+    process = psutil.Process(pid)
+    process.send_signal(signal.SIGKILL)
+    process.wait(timeout=_WAIT)
 
 
 def test_an_idle_stop_of_a_crashed_server_saves_its_symbols_and_keeps_none_of_them_alive(tmp_path: Path) -> None:

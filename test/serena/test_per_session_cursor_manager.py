@@ -62,6 +62,7 @@ def agent() -> Iterator[SerenaAgent]:
     a._language_server_idle_stop = MagicMock()
     a._session_keys_by_project = {}
     a._cursor_session_keys_by_project = {}
+    a._projects_started = {}
     yield a
     for session_key in list(a._session_owners):
         a._end_session_owner(session_key)

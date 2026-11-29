@@ -183,6 +183,8 @@ def test_a_grep_over_more_symbols_than_the_cap_opens_cursors_up_to_the_cap_and_k
             agent.get_cursor_manager().get_cursor(opened[0])
     finally:
         agent.on_shutdown(timeout=1.0)
+        # the test made the configuration, so its registry, which the agent leaves to whoever made it, closes with it
+        agent.serena_config.projects.close()
 
 
 def test_a_closed_cursor_frees_its_place_under_the_cap(manager: CursorManager) -> None:

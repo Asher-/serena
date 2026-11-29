@@ -22,7 +22,7 @@ from solidlsp.ls_survival import LanguageServerStates
 from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
-from test.serena.test_restart_survival import _FIXTURE, _language_servers, _running, _Serena, _Started
+from test.serena.test_restart_survival import _language_servers, _python_project_copy, _running, _Serena, _Started
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -64,8 +64,7 @@ def root(scratch: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Iterator[
 
 @pytest.fixture
 def project(scratch: Path) -> Path:
-    copied = scratch / "project"
-    shutil.copytree(_FIXTURE, copied)
+    copied = _python_project_copy(scratch / "project")
     (copied / "greeter.rb").write_text(_RUBY)
     return copied
 

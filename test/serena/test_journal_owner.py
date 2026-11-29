@@ -9,7 +9,6 @@ use of a command takes over a process of it an ended instance left. The processe
 
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -25,7 +24,7 @@ from solidlsp.ls_survival import LANGUAGE_SERVER_KIND
 from solidlsp.structural.bridge_process import BRIDGE_KIND
 from solidlsp.util import supervise
 from test.serena.test_call_journal import _Holder
-from test.serena.test_restart_survival import _FIXTURE, _Serena
+from test.serena.test_restart_survival import _python_project_copy, _Serena
 from test.serena.test_startup_adoption import _first_instance_killed_while, _records
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -177,8 +176,7 @@ def test_a_stdio_serena_leaves_the_records_of_an_ended_instance_alone(root: Path
 def test_the_language_server_of_a_stdio_serena_is_recorded_under_serena_and_left_to_it_by_the_daemons_startup_adoption(
     root: Path, stdio: Any, tmp_path: Path
 ) -> None:
-    project = tmp_path / "project"
-    shutil.copytree(_FIXTURE, project)
+    project = _python_project_copy(tmp_path / "project")
     serena = stdio()
     serena.initialize()
     serena.call("activate_project", {"project": str(project)})
