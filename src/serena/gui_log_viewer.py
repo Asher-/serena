@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
+from types import TracebackType
 from typing import ClassVar, Literal
 
 from serena import constants
@@ -94,6 +95,12 @@ class GuiLogViewer:
         LogLevel.DEFAULT: "#000000",  # Black
     }
 
+    # the Tk objects of the window, which exist only while run_gui runs, on its thread
+    root: tk.Tk | None = None
+    text_widget: tk.Text | None = None
+    logo_image: tk.PhotoImage | None = None
+    logo_label: tk.Label | None = None
+
     def __init__(
         self,
         mode: Literal["dashboard", "error"],
@@ -120,10 +127,6 @@ class GuiLogViewer:
         self._dashboard_url_queue: queue.Queue[str] = queue.Queue()
         self.running = False
         self.log_thread = None
-        self.root: tk.Tk | None = None
-        self.text_widget: tk.Text | None = None
-        self.logo_image: tk.PhotoImage | None = None
-        self.logo_label: tk.Label | None = None
         self.menubar: tk.Menu | None = None
         self.tool_names = []  # List to store tool names for highlighting
         self.shutdown_handler = shutdown_handler
@@ -246,64 +249,7 @@ class GuiLogViewer:
                     self.root.quit()
                     return
 
-                # Check if scrollbar is at the bottom before adding new text
-                # Get current scroll position
-                current_position = self.text_widget.yview()
-                # If near the bottom (allowing for small floating point differences)
-                was_at_bottom = current_position[1] > 0.99
-
-                log_level = self._determine_log_level(message)
-
-                # Insert the message at the end of the text with appropriate log level tag
-                self.text_widget.configure(state=tk.NORMAL)
-
-                # Find tool names in the message and highlight them
-                if self.tool_names:
-                    # Capture start position (before insertion)
-                    start_index = self.text_widget.index("end-1c")
-
-                    # Insert the message
-                    self.text_widget.insert(tk.END, message + "\n", log_level.name)
-
-                    # Convert start index to line/char format
-                    line, char = map(int, start_index.split("."))
-
-                    # Search for tool names in the message string directly
-                    for tool_name in self.tool_names:
-                        start_offset = 0
-                        while True:
-                            found_at = message.find(tool_name, start_offset)
-                            if found_at == -1:
-                                break
-
-                            # Calculate line/column from offset
-                            offset_line = line
-                            offset_char = char
-                            for c in message[:found_at]:
-                                if c == "\n":
-                                    offset_line += 1
-                                    offset_char = 0
-                                else:
-                                    offset_char += 1
-
-                            # Construct index positions
-                            start_pos = f"{offset_line}.{offset_char}"
-                            end_pos = f"{offset_line}.{offset_char + len(tool_name)}"
-
-                            # Add tag to highlight the tool name
-                            self.text_widget.tag_add("TOOL_NAME", start_pos, end_pos)
-
-                            start_offset = found_at + len(tool_name)
-
-                else:
-                    # No tool names to highlight, just insert the message
-                    self.text_widget.insert(tk.END, message + "\n", log_level.name)
-
-                self.text_widget.configure(state=tk.DISABLED)
-
-                # Auto-scroll to the bottom only if it was already at the bottom
-                if was_at_bottom:
-                    self.text_widget.see(tk.END)
+                self._show_message(self.text_widget, message)
 
             # Schedule to check the queue again
             if self.running:
@@ -314,114 +260,179 @@ class GuiLogViewer:
             if self.running:
                 self.root.after(100, self._process_tick)
 
+    def _show_message(self, text_widget: tk.Text, message: str) -> None:
+        """
+        Appends a log message to the text widget, tagged with its log level and with its tool names highlighted, and
+        keeps the widget scrolled to its end if it was there.
+
+        :param text_widget: the window's text widget
+        :param message: the log message
+        """
+        # whether the view is at the bottom (allowing for small floating point differences) before the message is added
+        was_at_bottom = text_widget.yview()[1] > 0.99
+
+        text_widget.configure(state=tk.NORMAL)
+        start_index = text_widget.index("end-1c")
+        text_widget.insert(tk.END, message + "\n", self._determine_log_level(message).name)
+        self._highlight_tool_names(text_widget, message, start_index)
+        text_widget.configure(state=tk.DISABLED)
+
+        # auto-scroll to the bottom only if it was already at the bottom
+        if was_at_bottom:
+            text_widget.see(tk.END)
+
+    def _highlight_tool_names(self, text_widget: tk.Text, message: str, start_index: str) -> None:
+        """
+        :param text_widget: the window's text widget
+        :param message: a log message just inserted into the text widget
+        :param start_index: the text widget's index at which the message was inserted, in line.char format
+        """
+        line, char = map(int, start_index.split("."))
+        for tool_name in self.tool_names:
+            start_offset = 0
+            while (found_at := message.find(tool_name, start_offset)) != -1:
+                # line/column of the tool name, from its offset in the message
+                offset_line, offset_char = line, char
+                for c in message[:found_at]:
+                    if c == "\n":
+                        offset_line, offset_char = offset_line + 1, 0
+                    else:
+                        offset_char += 1
+                text_widget.tag_add("TOOL_NAME", f"{offset_line}.{offset_char}", f"{offset_line}.{offset_char + len(tool_name)}")
+                start_offset = found_at + len(tool_name)
+
     def run_gui(self):
-        """Run the GUI"""
+        """
+        Runs the GUI on the calling thread, the viewer's Tk thread, until its event loop ends. Then it destroys the window
+        and drops the viewer's references to its Tk objects, so that they and their Tcl interpreter are released on that
+        thread as run_gui returns, and only then does the viewer stop running.
+        """
         self.running = True
         try:
             self._off_tk_log.start()
-            # Set app id (avoid app being lumped together with other Python-based apps in Windows taskbar)
-            if sys.platform == "win32":
-                import ctypes
-
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("oraios.serena")
-
+            self._set_app_id()
             self.root = tk.Tk()
-            self.root.title(self.title)
-            self.root.geometry(f"{self.width}x{self.height}")
-
-            # Make the window resizable
-            self.root.columnconfigure(0, weight=1)
-            # We now have two rows - one for logo and one for text
-            self.root.rowconfigure(0, weight=0)  # Logo row
-            self.root.rowconfigure(1, weight=1)  # Text content row
-
-            dashboard_path = Path(constants.SERENA_DASHBOARD_DIR)
-
-            # Load and display the logo image
-            try:
-                # construct path relative to path of this file
-                image_path = dashboard_path / "serena-logs.png"
-                self.logo_image = tk.PhotoImage(master=self.root, file=image_path)
-
-                # Create a label to display the logo
-                self.logo_label = tk.Label(self.root, image=self.logo_image)
-                self.logo_label.grid(row=0, column=0, sticky="ew")
-            except Exception as e:
-                print(f"Error loading logo image: {e}", file=sys.stderr)
-
-            # Create frame to hold text widget and scrollbars
-            frame = tk.Frame(self.root)
-            frame.grid(row=1, column=0, sticky="nsew")
-            frame.columnconfigure(0, weight=1)
-            frame.rowconfigure(0, weight=1)
-
-            # Create horizontal scrollbar
-            h_scrollbar = tk.Scrollbar(frame, orient=tk.HORIZONTAL)
-            h_scrollbar.grid(row=1, column=0, sticky="ew")
-
-            # Create vertical scrollbar
-            v_scrollbar = tk.Scrollbar(frame, orient=tk.VERTICAL)
-            v_scrollbar.grid(row=0, column=1, sticky="ns")
-
-            # Create text widget with horizontal scrolling
-            self.text_widget = tk.Text(
-                frame, wrap=tk.NONE, width=self.width, height=self.height, xscrollcommand=h_scrollbar.set, yscrollcommand=v_scrollbar.set
-            )
-            self.text_widget.grid(row=0, column=0, sticky="nsew")
-            self.text_widget.configure(state=tk.DISABLED)  # Make it read-only
-
-            # Configure scrollbars
-            h_scrollbar.config(command=self.text_widget.xview)
-            v_scrollbar.config(command=self.text_widget.yview)
-
-            # Configure tags for different log levels with appropriate colors
-            for level, color in self.log_colors.items():
-                self.text_widget.tag_configure(level.name, foreground=color)
-
-            # Configure tag for tool names
-            self.text_widget.tag_configure("TOOL_NAME", background="#ffff00")
-
-            # Set up the queue processing
-            self.root.after(100, self._process_tick)
-
-            # Handle window close event depending on mode
-            if self.mode == "dashboard":
-                self.root.protocol("WM_DELETE_WINDOW", self.root.iconify)
-            else:
-                self.root.protocol("WM_DELETE_WINDOW", self.stop)
-
-            # Create menu bar
-            if self.mode == "dashboard":
-                self.menubar = tk.Menu(self.root)
-                server_menu = tk.Menu(self.menubar, tearoff=0)
-                server_menu.add_command(label="Shutdown", command=self._shutdown_server)
-                self.menubar.add_cascade(label="Server", menu=server_menu)
-                self.root.config(menu=self.menubar)
-
-            # Configure icons
-            icon_16 = tk.PhotoImage(master=self.root, file=dashboard_path / "serena-icon-16.png")
-            icon_32 = tk.PhotoImage(master=self.root, file=dashboard_path / "serena-icon-32.png")
-            icon_48 = tk.PhotoImage(master=self.root, file=dashboard_path / "serena-icon-48.png")
-            self.root.iconphoto(False, icon_48, icon_32, icon_16)
-
+            self.root.report_callback_exception = self._report_callback_exception
+            self._build_window(self.root)
             self.root.mainloop()
         except Exception as e:
             print(f"Error in GUI thread: {e}", file=sys.stderr)
         finally:
             self._off_tk_log.stop()
+            root = self.root
+            self.root = self.text_widget = self.menubar = self.logo_label = self.logo_image = None
+            if root is not None:
+                root.destroy()
             self.running = False
-            self._close_window()
 
-    def _close_window(self) -> None:
+    @staticmethod
+    def _set_app_id() -> None:
         """
-        Destroys the window that :meth:`run_gui` built, if it built one, and drops the viewer's references to its Tk
-        objects, so that each of them, and the Tcl interpreter they share, is released on the Tk thread, before
-        run_gui returns.
+        Sets the process's app id on Windows, so that the app is not lumped together with other Python-based apps in the
+        taskbar; does nothing on any other platform.
         """
-        root = self.root
-        self.root = self.text_widget = self.menubar = self.logo_label = self.logo_image = None
-        if root is not None:
-            root.destroy()
+        if sys.platform == "win32":
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("oraios.serena")
+
+    def _build_window(self, root: tk.Tk) -> None:
+        """
+        Builds the viewer's window on its root, on the Tk thread, and schedules the first queue-processing tick.
+
+        :param root: the window's root
+        """
+        # its title and size, resizable, with two rows: one for the logo and one for the text
+        root.title(self.title)
+        root.geometry(f"{self.width}x{self.height}")
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=0)
+        root.rowconfigure(1, weight=1)
+
+        # its content, its queue processing, and its close event and menu bar, depending on mode
+        dashboard_path = Path(constants.SERENA_DASHBOARD_DIR)
+        self._show_logo(root, dashboard_path)
+        self.text_widget = self._build_text_widget(root)
+        root.after(100, self._process_tick)
+        if self.mode == "dashboard":
+            root.protocol("WM_DELETE_WINDOW", root.iconify)
+            self.menubar = self._build_menubar(root)
+        else:
+            root.protocol("WM_DELETE_WINDOW", self.stop)
+        self._set_icons(root, dashboard_path)
+
+    def _show_logo(self, root: tk.Tk, dashboard_path: Path) -> None:
+        """
+        Shows the logo in the window's first row, or reports on stderr that it cannot be loaded.
+
+        :param root: the window's root
+        :param dashboard_path: the directory holding the dashboard's images
+        """
+        try:
+            self.logo_image = tk.PhotoImage(master=root, file=dashboard_path / "serena-logs.png")
+            self.logo_label = tk.Label(root, image=self.logo_image)
+            self.logo_label.grid(row=0, column=0, sticky="ew")
+        except Exception as e:
+            print(f"Error loading logo image: {e}", file=sys.stderr)
+
+    def _build_text_widget(self, root: tk.Tk) -> tk.Text:
+        """
+        :param root: the window's root
+        :return: the read-only text widget showing the log messages, with scrollbars, in the window's second row
+        """
+        frame = tk.Frame(root)
+        frame.grid(row=1, column=0, sticky="nsew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        h_scrollbar = tk.Scrollbar(frame, orient=tk.HORIZONTAL)
+        h_scrollbar.grid(row=1, column=0, sticky="ew")
+        v_scrollbar = tk.Scrollbar(frame, orient=tk.VERTICAL)
+        v_scrollbar.grid(row=0, column=1, sticky="ns")
+        text_widget = tk.Text(
+            frame, wrap=tk.NONE, width=self.width, height=self.height, xscrollcommand=h_scrollbar.set, yscrollcommand=v_scrollbar.set
+        )
+        text_widget.grid(row=0, column=0, sticky="nsew")
+        text_widget.configure(state=tk.DISABLED)
+        h_scrollbar.config(command=text_widget.xview)
+        v_scrollbar.config(command=text_widget.yview)
+        for level, color in self.log_colors.items():
+            text_widget.tag_configure(level.name, foreground=color)
+        text_widget.tag_configure("TOOL_NAME", background="#ffff00")
+        return text_widget
+
+    def _build_menubar(self, root: tk.Tk) -> tk.Menu:
+        """
+        :param root: the window's root
+        :return: the window's menu bar, with the Server menu and its Shutdown command
+        """
+        menubar = tk.Menu(root)
+        server_menu = tk.Menu(menubar, tearoff=0)
+        server_menu.add_command(label="Shutdown", command=self._shutdown_server)
+        menubar.add_cascade(label="Server", menu=server_menu)
+        root.config(menu=menubar)
+        return menubar
+
+    @staticmethod
+    def _set_icons(root: tk.Tk, dashboard_path: Path) -> None:
+        """
+        :param root: the window's root
+        :param dashboard_path: the directory holding the dashboard's images
+        """
+        icon_16 = tk.PhotoImage(master=root, file=dashboard_path / "serena-icon-16.png")
+        icon_32 = tk.PhotoImage(master=root, file=dashboard_path / "serena-icon-32.png")
+        icon_48 = tk.PhotoImage(master=root, file=dashboard_path / "serena-icon-48.png")
+        root.iconphoto(False, icon_48, icon_32, icon_16)
+
+    def _report_callback_exception(
+        self, exc_type: type[BaseException], exc_value: BaseException, exc_traceback: TracebackType | None
+    ) -> None:
+        """
+        Reports an exception that a Tk callback of the window raised, as text logged from the listener's thread, in
+        place of tkinter's report, which keeps the traceback, and with it the callback's Tk objects, in
+        ``sys.last_traceback`` past the window's end.
+        """
+        report = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
+        self._off_tk_log.log(logging.ERROR, "Exception in a Tk callback of the GUI log viewer:\n%s", report)
 
     def _shutdown_server(self) -> None:
         """
