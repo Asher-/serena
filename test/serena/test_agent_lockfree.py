@@ -881,3 +881,44 @@ class TestEvictionWhileTheProcessEnds:
         else:
             assert manager.stopped.wait(_GATE_TIMEOUT)
             manager.close.assert_called_once()
+
+
+class _Unwalkable(dict):
+    """A per-session map that refuses to be walked: an eviction finds an ended session's keys by an index instead."""
+
+    def __iter__(self) -> Iterator[Any]:
+        raise AssertionError("an eviction walked a per-session map")
+
+
+_PER_SESSION_MAPS = (
+    "_active_projects_by_session",
+    "_active_modes_by_session",
+    "_active_tools_by_session",
+    "_cursor_managers_by_session",
+    "_task_executors_by_session",
+)
+
+
+@pytest.mark.parametrize(
+    ("evict", "keys"),
+    [
+        (lambda agent: agent.evict_forwarded_session("fwd"), ["fwd", "fwd/session/x"]),
+        (lambda agent: agent.evict_claude_session("cc"), ["session/cc", "session/cc/agent/y"]),
+    ],
+    ids=["forwarded", "claude"],
+)
+def test_an_ended_sessions_eviction_finds_its_keys_without_walking_any_per_session_map(
+    agent: SerenaAgent, work_dir: Path, evict: Callable[[SerenaAgent], list[str]], keys: list[str]
+) -> None:
+    # decision://serena/lock_removal/audit_bed0b499_rulings, R4
+    project = _project(agent, work_dir / "project")
+    for key in [*keys, "fwdx", "session/ccx"]:
+        _activate(agent, key, project)
+    walked = {name: getattr(agent, name) for name in _PER_SESSION_MAPS}
+    for name, mapping in walked.items():
+        setattr(agent, name, _Unwalkable(mapping))
+    try:
+        assert sorted(evict(agent)) == sorted(keys)
+    finally:
+        for name in _PER_SESSION_MAPS:
+            setattr(agent, name, dict(dict.items(getattr(agent, name))))

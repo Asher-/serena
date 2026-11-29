@@ -1003,6 +1003,8 @@ class SerenaAgent:
         A session's owner may wait on a project's, never the other way round, and none waits on another of its own level.
         """
         self._session_owners: dict[str | int | None, SerialExecutor] = {}
+        # the keys under each forwarded session id and each Claude Code session id, filled as a key's owner is elected
+        self._session_keys_by_ended_id: dict[tuple[str, str], set[str]] = {}
         # the hold of each tool call in flight (see _pin_session_project_for_call), which keeps its project's servers running
         self._projects_held_by_calls: dict[int, _CallHold] = {}
         # by instance identity, the sessions whose slot holds it and those whose cursor manager is built over it
@@ -1775,7 +1777,39 @@ class SerenaAgent:
         owner = self._session_owners.setdefault(session_key, candidate)
         if owner is not candidate:
             candidate.retire()
+        else:
+            self._index_session_key(session_key)
         return owner
+
+    @staticmethod
+    def _ended_ids(session_key: str | int | None) -> list[tuple[str, str]]:
+        """
+        :param session_key: a session key
+        :return: the ended-session ids whose end evicts the key: ("forwarded", <its first segment>), and, for a key
+            ``session/<id>`` or ``session/<id>/...``, ("claude", <id>)
+        """
+        if not isinstance(session_key, str):
+            return []
+        parts = session_key.split("/")
+        ids = [("forwarded", parts[0])]
+        if parts[0] == "session" and len(parts) > 1:
+            ids.append(("claude", parts[1]))
+        return ids
+
+    def _index_session_key(self, session_key: str | int | None) -> None:
+        """Indexes a session key under the ids of the sessions whose end evicts it (see :meth:`_ended_ids`)."""
+        for ended_id in self._ended_ids(session_key):
+            self._session_keys_by_ended_id.setdefault(ended_id, set()).add(cast(str, session_key))
+
+    def _evict_ended(self, ended_id: tuple[str, str]) -> list[str]:
+        """
+        :param ended_id: the id of an ended session
+        :return: the keys under it, each evicted keeping its durable explicit-activation record
+        """
+        evicted = sorted(self._session_keys_by_ended_id.pop(ended_id, set()))
+        for key in evicted:
+            self._evict_session_state(key, keep_durable_record=True)
+        return evicted
 
     def _session_owner_in_context(self, session_key: str | int | None) -> SerialExecutor:
         """
@@ -2427,6 +2461,8 @@ class SerenaAgent:
         :param keep_durable_record: whether to keep the key's durable explicit-activation record, so a call that
             later arrives under the key restores its project; the default discards it
         """
+        for ended_id in self._ended_ids(session_key):
+            self._session_keys_by_ended_id.get(ended_id, set()).discard(cast(str, session_key))
         self._run_session_end(session_key, keep_durable_record)
 
     def _run_session_end(self, session_key: str | int, keep_durable_record: bool) -> None:
@@ -2504,21 +2540,8 @@ class SerenaAgent:
         :param forwarded_session_id: the forwarded session id the multiplexer reports ended
         :return: the evicted session keys
         """
-        # the keys of every per-session map, so a slot holding only an executor or a cursor manager is found too
-        candidate_keys = {
-            *list(self._active_projects_by_session),
-            *list(self._active_modes_by_session),
-            *list(self._active_tools_by_session),
-            *list(self._cursor_managers_by_session),
-            *list(self._task_executors_by_session),
-        }
-
-        # the slots under the forwarded id, never a key that merely shares its leading characters
-        prefix = forwarded_session_id + "/"
-        evicted = [key for key in candidate_keys if isinstance(key, str) and (key == forwarded_session_id or key.startswith(prefix))]
-        for key in evicted:
-            self._evict_session_state(key, keep_durable_record=True)
-        return evicted
+        # the keys indexed under the forwarded id, never a key that merely shares its leading characters
+        return self._evict_ended(("forwarded", forwarded_session_id))
 
     def evict_claude_session(self, claude_session_id: str) -> list[str]:
         """
@@ -2532,21 +2555,8 @@ class SerenaAgent:
         :param claude_session_id: the Claude Code session id the brain SessionEnd hook reports ended
         :return: the evicted session keys
         """
-        # the keys of every per-session map, so a slot holding only an executor or a cursor manager is found too
-        candidate_keys = {
-            *list(self._active_projects_by_session),
-            *list(self._active_modes_by_session),
-            *list(self._active_tools_by_session),
-            *list(self._cursor_managers_by_session),
-            *list(self._task_executors_by_session),
-        }
-
-        # the slots keyed on the session id, followed by nothing or by "/"
-        carrying = re.compile(r"session/" + re.escape(claude_session_id) + r"(/.*)?", re.DOTALL)
-        evicted = [key for key in candidate_keys if isinstance(key, str) and carrying.fullmatch(key)]
-        for key in evicted:
-            self._evict_session_state(key, keep_durable_record=True)
-        return evicted
+        # the keys indexed under the session id, followed by nothing or by "/"
+        return self._evict_ended(("claude", claude_session_id))
 
     def _warn_missing_forwarded_session_id_once(self, session_key: str | int) -> None:
         """Emits a one-time warning when no X-Forwarded-Mcp-Session-Id header is present.
@@ -3672,6 +3682,7 @@ class SerenaAgent:
         self._close_cursor_managers()
         self._session_keys_by_project.clear()
         self._cursor_session_keys_by_project.clear()
+        self._session_keys_by_ended_id.clear()
         # a connection closing after this posts its eviction to its session's ended owner, which runs nothing
         self._session_close_registrations.clear()
         for session_key in list(self._session_owners):
