@@ -1565,9 +1565,9 @@ class ProjectRegistry(Sequence[RegisteredProject]):
         registration's owner ends at its removal's own event. A closed registration takes no new hold.
         """
         for project in list(self._by_root.values()):
+            # a project is published only once it has been given an owner
             ownership = project.ownership
-            if ownership is None:
-                continue
+            assert ownership is not None
 
             def end(ownership: RegistrationOwnership = ownership) -> None:
                 holds = ownership.holds
