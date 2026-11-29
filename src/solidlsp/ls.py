@@ -113,7 +113,15 @@ class LSPFileBuffer:
     """
 
     def __init__(
-        self, abs_path: Path, uri: str, encoding: str, version: int, language_id: str, ref_count: int, language_server: "SolidLanguageServer", open_in_ls: bool = True
+        self,
+        abs_path: Path,
+        uri: str,
+        encoding: str,
+        version: int,
+        language_id: str,
+        ref_count: int,
+        language_server: "SolidLanguageServer",
+        open_in_ls: bool = True,
     ) -> None:
         self.abs_path = abs_path
         self.language_server = language_server
@@ -1641,8 +1649,9 @@ class SolidLanguageServer(ABC):
         """
         Opens a file.
 
-        Note: Opening a file in the language server is typically a precondition for further requests pertaining to the
-        respective file. Concurrent callers opening the same file share one buffer, which is opened in the language server
+        Note: Opening a file in the language server is typically a precondition for further requests
+        pertaining to the respective file.
+        Concurrent callers opening the same file share one buffer, which is opened in the language server
         once and closed there when the last of them leaves.
 
         :param relative_file_path: The relative path of the file to open.
