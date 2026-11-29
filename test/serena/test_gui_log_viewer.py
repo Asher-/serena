@@ -302,6 +302,8 @@ class TestProcessTick:
 
     def test_an_error_viewer_has_no_menu_bar_and_shows_its_messages(self, viewer: GuiLogViewer) -> None:
         error_viewer = GuiLogViewer("error")
+        # a posted URL finds no menu bar to add the Dashboard menu to
+        error_viewer.post_dashboard_url(self._URL)
         error_viewer.message_queue.put("ERROR the fatal error")
         error_viewer.message_queue.put(None)
         try:

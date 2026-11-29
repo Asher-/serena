@@ -1320,6 +1320,29 @@ class TestAgentDashboard:
             unregistered.set()
             stopping.join(timeout=self._TIMEOUT_SECONDS)
 
+    def test_a_webview_manager_shut_down_terminates_the_viewer_it_started(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        terminated = threading.Event()
+
+        class _StandInViewer:
+            # stands in for the viewer process, an external boundary; no process is started and no window opened
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def terminate(self) -> None:
+                terminated.set()
+
+        monkeypatch.setattr("serena.agent.system_has_usable_display", lambda: True)
+        monkeypatch.setattr("serena.agent.SerenaDashboardViewer.is_current_platform_supported", staticmethod(lambda: True))
+        monkeypatch.setattr("serena.agent.supervise.Popen", _StandInViewer)
+        manager = DashboardManager(SerenaDashboardAPI.BASE_PORT, "127.0.0.1", False, mode_str="app")
+        manager.start()
+        started = manager.viewer_process
+        manager.shutdown()
+
+        assert isinstance(started, _StandInViewer)
+        assert terminated.is_set()
+        assert manager.viewer_process is None
+
     def test_a_browser_manager_update_pushes_nothing_to_the_tray(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
