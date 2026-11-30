@@ -93,7 +93,8 @@ def test_the_index_is_not_built_where_opam_cannot_be_started(stand_ins: StandIns
     stand_ins.unrunnable("opam")
 
     assert OcamlLanguageServer._build_ocaml_index_static(str(project)) is False
-    assert "Error building OCaml index: supervise: start" in caplog.text
+    assert "cannot build OCaml index" in caplog.text
+    assert "supervise: start" in caplog.text
 
 
 def test_the_index_is_not_built_where_dune_build_times_out(stand_ins: StandIns, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:

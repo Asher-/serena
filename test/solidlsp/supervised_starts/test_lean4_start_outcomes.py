@@ -39,4 +39,5 @@ def test_the_launch_environment_is_empty_where_lake_cannot_be_started(
     stand_ins.unrunnable("lake")
 
     assert provider.create_launch_command_env() == {}
-    assert "Failed to run lake env: supervise: start" in caplog.text
+    assert "Failed to run lake env" in caplog.text
+    assert "supervise: start" in caplog.text

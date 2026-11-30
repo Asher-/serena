@@ -272,8 +272,8 @@ class OcamlLanguageServer(SolidLanguageServer):
         except subprocess.TimeoutExpired:
             log.warning("OCaml index build timed out after 120 seconds")
             return False
-        except FileNotFoundError:
-            log.warning("opam not found, cannot build OCaml index")
+        except FileNotFoundError as e:
+            log.warning(f"opam not found, cannot build OCaml index: {e}")
             return False
         except Exception as e:
             log.warning(f"Error building OCaml index: {e}")
