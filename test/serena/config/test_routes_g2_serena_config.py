@@ -1,3 +1,7 @@
+import os
+import signal
+import threading
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +18,12 @@ from serena.config.serena_config import (
     _ProjectInstanceSlot,
 )
 from test.serena.ends import config_closed_with_test
+
+FORKED_SAVE_HANG_THRESHOLD = 10.0
+"""
+the seconds after which a project-file save, or the start of one, that has not ended is taken to hang: a fault threshold,
+not an estimate of a save's duration; a passing test waits only for the save itself, never for this bound
+"""
 
 
 def _project(root: Path) -> RegisteredProject:
@@ -41,12 +51,6 @@ def test_an_initial_project_losing_its_root_is_not_indexed(tmp_path: Path) -> No
     registry = ProjectRegistry([first, second])
     assert list(registry) == [first]
     assert second.ownership is None
-
-
-def test_a_project_indexed_under_no_name_is_unindexed_without_change(tmp_path: Path) -> None:
-    registry = ProjectRegistry()
-    registry._unindex_name(_project(tmp_path))
-    assert registry.find_by_name(tmp_path.name) == []
 
 
 def test_a_registry_is_not_comparable_with_a_non_sequence() -> None:
@@ -126,7 +130,48 @@ def test_a_configuration_with_a_file_makes_its_registrations_once(tmp_path: Path
     assert registrations is not None and config._registrations() is registrations
 
 
-def test_renewing_the_config_owners_drops_every_owner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(serena_config._ProjectFileOwners, "_owners", {"x": object()})
-    serena_config._renew_config_owners()
-    assert serena_config._ProjectFileOwners._owners == {}
+def _exit_code_within(pid: int, bound: float) -> int | None:
+    """:return: the exit code of the child, or None if it has not exited within the bound, in which case it is killed"""
+    statuses: list[int] = []
+    reaper = threading.Thread(target=lambda: statuses.append(os.waitpid(pid, 0)[1]), daemon=True)
+    reaper.start()
+    reaper.join(bound)
+    if not statuses:
+        os.kill(pid, signal.SIGKILL)
+        reaper.join()
+        return None
+    return os.waitstatus_to_exitcode(statuses[0])
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_saves_a_project_file_whose_save_the_parent_has_under_way(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    config = config_closed_with_test(SerenaConfig())
+    parent = os.getpid()
+    parent_save_started, parent_save_released = threading.Event(), threading.Event()
+    save_yaml = serena_config.save_yaml
+
+    def held_in_parent(*args: object, **kwargs: object) -> None:
+        if os.getpid() == parent:
+            parent_save_started.set()
+            parent_save_released.wait()
+        save_yaml(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(serena_config, "save_yaml", held_in_parent)
+    parent_save = threading.Thread(target=ProjectConfig.autogenerate, args=(tmp_path, config), kwargs={"languages": []})
+    parent_save.start()
+    try:
+        assert parent_save_started.wait(FORKED_SAVE_HANG_THRESHOLD)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            saved = False
+            try:
+                ProjectConfig.autogenerate(tmp_path, config, project_name="forked-child", languages=[])
+                saved = "forked-child" in Path(config.get_project_yml_location(tmp_path)).read_text()
+            finally:
+                os._exit(0 if saved else 1)
+        assert _exit_code_within(pid, FORKED_SAVE_HANG_THRESHOLD) == 0
+    finally:
+        parent_save_released.set()
+        parent_save.join()

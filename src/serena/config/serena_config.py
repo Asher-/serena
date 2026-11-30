@@ -1520,11 +1520,11 @@ class ProjectRegistry(Collection[RegisteredProject]):
         return True
 
     def _unindex_name(self, project: RegisteredProject) -> None:
+        # both callers act only on a project this registry indexed, so its root has a name
         root = str(project.project_root)
-        name = self._names.pop(root, None)
-        if name is not None:
-            # the name's entry stays when it empties: another root's owner may be adding a namesake to it meanwhile
-            self._by_name.get(name, {}).pop(root, None)
+        name = self._names.pop(root)
+        # the name's entry stays when it empties: another root's owner may be adding a namesake to it meanwhile
+        self._by_name.get(name, {}).pop(root, None)
 
     def _reindex_name(self, project: RegisteredProject) -> None:
         """

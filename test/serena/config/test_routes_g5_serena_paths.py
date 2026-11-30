@@ -1,10 +1,14 @@
 """
 The routes of SerenaPaths.__init__: a SERENA_HOME that is unset or blank leaves the home at the managed directory under
-the user's home, and any other SERENA_HOME is the home with its surrounding whitespace stripped.
+the user's home, and any other SERENA_HOME is the home with its surrounding whitespace stripped. SerenaPaths is a
+singleton per process, so each route is read from a fresh process.
 """
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -12,42 +16,45 @@ from serena.config.serena_config import SerenaConfig
 from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_MANAGED_DIR_NAME
 
+_PRINT_PATHS = (
+    "import json; from serena.config.serena_paths import SerenaPaths; paths = SerenaPaths(); "
+    "print(json.dumps({'home': paths.serena_user_home_dir, 'contexts': paths.user_contexts_dir, 'modes': paths.user_modes_dir}))"
+)
 
-def _construct() -> Any:
-    """:return: a new SerenaPaths, built by the class the singleton wraps, so the process's singleton is untouched"""
-    cells = dict(zip(SerenaPaths.__code__.co_freevars, SerenaPaths.__closure__, strict=True))
-    return cells["cls"].cell_contents()
+
+def _paths_of_a_fresh_process(user_home: Path, serena_home: str | None) -> dict[str, str]:
+    """
+    :return: the home, contexts and modes directories SerenaPaths gives in a new interpreter with the given environment,
+        which imports from this one's path and runs none of the site hooks that would slow its start
+    """
+    env = dict(os.environ, HOME=str(user_home), PYTHONPATH=os.pathsep.join(entry for entry in sys.path if entry))
+    env.pop("SERENA_HOME", None)
+    if serena_home is not None:
+        env["SERENA_HOME"] = serena_home
+    result = subprocess.run([sys.executable, "-S", "-c", _PRINT_PATHS], env=env, capture_output=True, text=True, check=True)
+    return json.loads(result.stdout.splitlines()[-1])
 
 
 @pytest.mark.parametrize("home", [None, "", "   "])
-def test_an_unset_or_blank_serena_home_is_the_managed_directory_under_the_user_home(
-    home: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    if home is None:
-        monkeypatch.delenv("SERENA_HOME", raising=False)
-    else:
-        monkeypatch.setenv("SERENA_HOME", home)
+def test_an_unset_or_blank_serena_home_is_the_managed_directory_under_the_user_home(home: str | None, tmp_path: Path) -> None:
+    paths = _paths_of_a_fresh_process(tmp_path, home)
 
-    paths = _construct()
-
-    assert paths.serena_user_home_dir == str(tmp_path / SERENA_MANAGED_DIR_NAME)
-    assert paths.user_contexts_dir == str(tmp_path / SERENA_MANAGED_DIR_NAME / "contexts")
+    assert paths["home"] == str(tmp_path / SERENA_MANAGED_DIR_NAME)
+    assert paths["contexts"] == str(tmp_path / SERENA_MANAGED_DIR_NAME / "contexts")
 
 
-def test_a_given_serena_home_is_the_home_with_its_whitespace_stripped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SERENA_HOME", f"  {tmp_path}\n")
+def test_a_given_serena_home_is_the_home_with_its_whitespace_stripped(tmp_path: Path) -> None:
+    home = tmp_path / "serena-home"
 
-    paths = _construct()
+    paths = _paths_of_a_fresh_process(tmp_path, f"  {home}\n")
 
-    assert paths.serena_user_home_dir == str(tmp_path)
-    assert paths.user_modes_dir == str(tmp_path / "modes")
+    assert paths["home"] == str(home)
+    assert paths["modes"] == str(home / "modes")
 
 
-def test_a_projects_home_data_folder_lies_under_the_home_serena_paths_reads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_a_projects_home_data_folder_lies_under_the_serena_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     home = tmp_path / "home"
-    monkeypatch.setenv("SERENA_HOME", f" {home} ")
-    monkeypatch.setattr("serena.config.serena_config.SerenaPaths", _construct)
+    monkeypatch.setattr(SerenaPaths(), "serena_user_home_dir", str(home))
 
     folder = Path(SerenaConfig.get_home_project_serena_folder(tmp_path / "project"))
 
