@@ -38,6 +38,18 @@ class _LogMessage:
     args: tuple[object, ...]
 
 
+@dataclass(frozen=True)
+class _CallbackFailure:
+    """
+    An exception a Tk callback raised, captured without its frames, which renders as its formatted traceback.
+    """
+
+    exception: traceback.TracebackException
+
+    def __str__(self) -> str:
+        return "".join(self.exception.format())
+
+
 class _OffTkThreadLog:
     """
     Logs on behalf of a viewer's Tk thread from a listener thread of its own, since building and handling a record may
@@ -427,12 +439,13 @@ class GuiLogViewer:
         self, exc_type: type[BaseException], exc_value: BaseException, exc_traceback: TracebackType | None
     ) -> None:
         """
-        Reports an exception that a Tk callback of the window raised, as text logged from the listener's thread, in
-        place of tkinter's report, which keeps the traceback, and with it the callback's Tk objects, in
-        ``sys.last_traceback`` past the window's end.
+        Reports an exception that a Tk callback of the window raised from the listener's thread, in place of tkinter's
+        report, which keeps the traceback, and with it the callback's Tk objects, in ``sys.last_traceback`` past the
+        window's end. The Tk thread only captures the traceback without its frames or source lines; the listener's log
+        handlers format it, reading the source lines.
         """
-        report = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
-        self._off_tk_log.log(logging.ERROR, "Exception in a Tk callback of the GUI log viewer:\n%s", report)
+        failure = _CallbackFailure(traceback.TracebackException(exc_type, exc_value, exc_traceback, lookup_lines=False))
+        self._off_tk_log.log(logging.ERROR, "Exception in a Tk callback of the GUI log viewer:\n%s", failure)
 
     def _shutdown_server(self) -> None:
         """
