@@ -1058,12 +1058,14 @@ class SolidLanguageServer(ABC):
         maps URIs to the shared buffers of the open files; it and the reference counts of its buffers change only on
         :attr:`_open_files`
         """
-        self._open_files = SerialExecutor(f"LSP-open-files:{self.ls_id.get_key()}", starts_on_first_work=True)
+        self._open_files = self._new_open_files()
         """
         the registry of open files: the owner of :attr:`open_file_buffers` and of the reference counts of its buffers.
         It starts on its first work or with the server, whichever comes first, so an instance whose construction fails
-        leaves nothing to end
+        leaves nothing to end; a stop ends it, and a start after that stop gives the server a new one
         """
+        self._open_files_ended = False
+        """whether a stop has ended :attr:`_open_files`, which the next start then replaces"""
         self._published_diagnostics: dict[str, _PublishedDiagnostics] = {}
         """maps canonical URIs to the diagnostics last published for them"""
         self._published_diagnostics_generations = itertools.count(1)
@@ -3920,6 +3922,7 @@ class SolidLanguageServer(ABC):
         log.info(f"Starting language server {self.language_server.ls_id} for {self.language_server.repository_root_path}")
         self.server_started = True
         self._raw_document_symbols_store.reopen()
+        self._renew_open_files()
         try:
             self._start_server()
         except Exception:
@@ -3965,6 +3968,22 @@ class SolidLanguageServer(ABC):
             pass
         else:
             self._open_files.retire()
+            self._open_files_ended = True
+
+    def _new_open_files(self) -> SerialExecutor:
+        """
+        :return: a new registry of open files, which starts on its first work or with the server
+        """
+        return SerialExecutor(f"LSP-open-files:{self.ls_id.get_key()}", starts_on_first_work=True)
+
+    def _renew_open_files(self) -> None:
+        """
+        Gives the server a new registry of open files if a stop ended the one it had; a holder's release of a buffer the
+        ended registry held finds the buffer unregistered in the new one.
+        """
+        if self._open_files_ended:
+            self._open_files = self._new_open_files()
+            self._open_files_ended = False
 
     def _end_open_file_buffers(self) -> None:
         """
