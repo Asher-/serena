@@ -183,9 +183,10 @@ class _Serena:
 def _python_project_copy(destination: Path) -> Path:
     """
     :param destination: where the fixture project is copied to
-    :return: the copy, whose own project.yml names its Python language server, since activation scans no tree for languages
+    :return: the copy, whose own project.yml names its Python language server, since activation scans no tree for languages;
+        the project data an earlier test of the process left in the fixture is not copied
     """
-    shutil.copytree(_FIXTURE, destination)
+    shutil.copytree(_FIXTURE, destination, ignore=lambda directory, names: [".serena"] if Path(directory) == _FIXTURE else [])
     (destination / ".serena").mkdir()
     (destination / ".serena" / "project.yml").write_text("project_name: project\nlanguage_servers:\n  - python\n", encoding="utf-8")
     return destination
@@ -281,6 +282,19 @@ def _adopted_after(end_first: str, instances: Any, project: Path, root: Path) ->
     assert _language_servers(root) == servers
     assert all(_running(server) for server in servers)
     assert [_initialize_answers(server) for server in servers] == [1] * len(servers)
+
+
+def test_a_copy_of_the_fixture_a_test_activated_before_holds_only_its_own_project_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # an earlier test of the process that activated the fixture repository left its project data in it
+    fixture = tmp_path / "fixture"
+    (fixture / ".serena" / "memories").mkdir(parents=True)
+    (fixture / "models.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "_FIXTURE", fixture)
+    copied = _python_project_copy(tmp_path / "project")
+    assert (copied / "models.py").is_file()
+    assert sorted(p.name for p in (copied / ".serena").iterdir()) == ["project.yml"]
 
 
 def test_a_language_server_outlives_a_kill_of_serenas_group_and_the_next_instance_adopts_it(
