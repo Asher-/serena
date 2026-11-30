@@ -26,8 +26,9 @@ from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.project import Project
 from serena.tools.tools_base import Tool, ToolMarkerDoesNotRequireActiveProject
+from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.session_owners import run_on_session_owners
-from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
+from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx, report_not_run
 
 _HANG_GUARD_SECONDS = 30.0
 """the longest any guarded event may take before the test fails instead of hanging"""
@@ -98,11 +99,25 @@ def _project_at(root: Path | str, name: str) -> MagicMock:
     """
     :param root: the project root
     :param name: a name for the stand-in, shown in assertion messages
-    :return: a stand-in project rooted at ``root``
+    :return: a stand-in project rooted at ``root``, whose owners run no work posted to them and report each such piece as
+        not run, as ended owners do
     """
     project = MagicMock(name=name)
     project.project_root = str(root)
+    project.holders_owner.post.side_effect = report_not_run
+    project.post_language_server_manager_work.side_effect = report_not_run
     return project
+
+
+def test_work_posted_to_a_stand_in_projects_owners_is_reported_not_run(tmp_path: Path) -> None:
+    # an activation's initialisation task waits until the work it posts to the project's owners has run or been reported
+    # not run; a stand-in that did neither would hold that task's thread, and the process with it, forever
+    project = _project_at(tmp_path, "p")
+    ran: list[bool] = []
+    ended: list[SerialExecutor.Ended] = []
+    project.holders_owner.post(lambda: ran.append(True), on_ended=ended.append)
+    project.post_language_server_manager_work(lambda: ran.append(True), on_ended=ended.append)
+    assert ran == [] and len(ended) == 2 and all(isinstance(e, SerialExecutor.Ended) for e in ended)
 
 
 @pytest.fixture

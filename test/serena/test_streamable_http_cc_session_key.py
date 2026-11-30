@@ -30,7 +30,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -169,6 +169,12 @@ def _reset_pipe_var() -> contextvars.Token[str | None]:
     return _PIPE_SESSION_ID_VAR.set(None)
 
 
+def report_not_run(work: object, on_ended: Callable[[SerialExecutor.Ended], None] | None = None) -> None:
+    """Reports work posted to an owner of a project double as not run, as an ended owner does."""
+    if on_ended is not None:
+        on_ended(SerialExecutor.Ended("the project double's owner runs no work"))
+
+
 def _activate_as_session(agent: SerenaAgent, session_key: str, project: Any, record_explicit: bool = True) -> None:
     """Run a session-bound activation with ContextVar writes (_SESSION_KEY_VAR /
     _ACTIVE_PROJECT_VAR) confined to an ephemeral context, so they do not bleed
@@ -177,9 +183,11 @@ def _activate_as_session(agent: SerenaAgent, session_key: str, project: Any, rec
 
     def _inner() -> None:
         _SESSION_KEY_VAR.set(session_key)
-        # the double has an owner that runs the changes to its holders
+        # the double has an owner that runs the changes to its holders, and an owner of its language backend that runs
+        # nothing and reports so, so that the activation's initialisation task ends
         project.holders_owner = SerialExecutor("test-holders")
         end_with_test(project.holders_owner.retire)
+        project.post_language_server_manager_work.side_effect = report_not_run
         project.holds = ProjectHolds()
         agent._activate_project(
             project,
