@@ -536,3 +536,19 @@ def test_a_second_shutdown_of_an_executor_without_a_worker_cancels_what_was_issu
     assert len(failed) == 1
     assert late.future.cancelled()
     assert ex.get_current_tasks() == []
+
+
+def test_a_task_built_by_its_caller_is_named_and_its_scheduling_logged_as_it_is_submitted(
+    executor: TaskExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    logged = TaskExecutor.Task(lambda: 1, name="first")
+    unlogged = TaskExecutor.Task(lambda: 2, name="second", logged=False)
+    with caplog.at_level("INFO", logger="serena.task_executor"):
+        executor.submit(logged)
+        executor.submit(unlogged)
+
+    assert (logged.result(timeout=1.0), unlogged.result(timeout=1.0)) == (1, 2)
+    assert (logged.name, unlogged.name) == ("Task-1:first", "BackgroundTask:second")
+    assert "Scheduling Task-1:first" in caplog.text
+    assert "Scheduling BackgroundTask:second" not in caplog.text
+    executor.shutdown()

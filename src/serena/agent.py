@@ -2953,7 +2953,8 @@ class SerenaAgent:
 
     def _enters_missing_forwarded_session_warning(self, session_key: str | int) -> bool:
         """
-        Records, on the session's owner, that the missing-header warning is emitted for a session.
+        Records, on the calling thread, that the missing-header warning is emitted for a session; of the calls recording it
+        for one session at the same time, exactly one records it first.
 
         :param session_key: the per-session key
         :return: whether this call recorded it first, so that the warning is to be emitted now
@@ -3504,22 +3505,18 @@ class SerenaAgent:
         self, session_key: str | int, task: Callable[[], T], name: str | None, logged: bool, timeout: float | None
     ) -> TaskExecutor.Task[T]:
         """
-        Issues a task of an MCP session on the session's own executor, made at its first use. Its single worker thread runs
-        the session's tasks one at a time in issue order, preserving the activate_project → init_language_server_manager →
-        tool-call ordering; the tasks of different sessions run in parallel, so a slow task of one does not block another's.
+        Issues a task of an MCP session on the session's own executor, made at its first use, which runs the session's tasks
+        one at a time in issue order while the tasks of other sessions run in parallel.
 
         :param session_key: the key of the session; the other parameters and the result are those of :meth:`issue_task`
         """
-        # the session's owner is taken here, as the call starts, and the task's context keeps it, so that a task running on
-        # as its session ends starts no owner for it
+        # the task's context keeps the owner taken as the call starts, so a task running on as its session ends starts none;
+        # the owner queues the task in issue order, so the caller (maybe the MCP event loop) waits on no owner thread
         owner = self._session_owner_in_context(session_key)
         context = _contextvars.copy_context()
         context.run(_SESSION_OWNER_VAR.set, _SessionOwner(session_key, owner))
-        task_name = f"{'SessionTask' if logged else 'BackgroundTask'}:{name or getattr(task, '__name__', 'task')}"
-        task_obj: TaskExecutor.Task[T] = context.run(TaskExecutor.Task, task, task_name, logged, timeout)
+        task_obj: TaskExecutor.Task[T] = context.run(TaskExecutor.Task, task, name or getattr(task, "__name__", "task"), logged, timeout)
 
-        # the task is queued on the session's executor by the session's owner, in the order of issue, so that the caller,
-        # which may be the MCP event loop, waits on no owner thread; a task the owner no longer queues is cancelled
         def submit() -> None:
             try:
                 self._task_executor_of_session(session_key).submit(task_obj)

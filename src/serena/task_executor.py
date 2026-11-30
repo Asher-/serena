@@ -311,21 +311,22 @@ class TaskExecutor:
         :param timeout: the maximum time to wait for task completion in seconds, or None to wait indefinitely
         :return: the task object, through which the task's future result can be accessed
         """
-        # create the task
-        task_name = f"{f'Task-{next(self._task_indices)}' if logged else 'BackgroundTask'}:{name or getattr(task, '__name__', 'task')}"
-        if logged:
-            log.info(f"Scheduling {task_name}")
-        task_obj = self.Task(function=task, name=task_name, logged=logged, timeout=timeout)
+        task_obj = self.Task(function=task, name=name or getattr(task, "__name__", "task"), logged=logged, timeout=timeout)
         self.submit(task_obj)
         return task_obj
 
     def submit(self, task: "TaskExecutor.Task") -> None:
         """
-        Queues a task built by the caller to run after every task queued before it; a task submitted after
-        :meth:`shutdown` is cancelled.
+        Names a task built by the caller, logging a logged one's scheduling, and queues it to run after every task queued
+        before it; a task submitted after :meth:`shutdown` is cancelled.
 
-        :param task: the task, not yet submitted to any executor
+        :param task: the task, not yet submitted to any executor, named for what it runs; this executor prefixes the name
+            with ``Task-<index>`` if the task is logged and with ``BackgroundTask`` otherwise
         """
+        task.name = f"{f'Task-{next(self._task_indices)}' if task.logged else 'BackgroundTask'}:{task.name}"
+        if task.logged:
+            log.info(f"Scheduling {task.name}")
+
         # enqueue it, making sure a worker services the queue
         self._queued_tasks_by_id[id(task)] = task
         self._task_queue.put(task)

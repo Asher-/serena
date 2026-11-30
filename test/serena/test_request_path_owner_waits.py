@@ -87,6 +87,21 @@ def test_issuing_a_sessions_first_task_returns_while_its_owner_is_busy(busy_owne
     agent._task_executors_by_session["k"].shutdown()
 
 
+def test_a_sessions_logged_task_is_named_and_its_scheduling_logged_by_the_sessions_executor(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owner = SerialExecutor("Session[k]")
+    agent = _session_agent(owner)
+    with caplog.at_level("INFO", logger="serena.task_executor"):
+        task = SerenaAgent._issue_session_task(agent, "k", lambda: 1, name="t", logged=True, timeout=None)
+        assert task.result(timeout=1.0) == 1
+    agent._task_executors_by_session["k"].shutdown()
+    owner.retire()
+
+    assert task.name == "Task-1:t"
+    assert "Scheduling Task-1:t" in caplog.text
+
+
 def test_a_task_whose_session_is_evicted_before_its_owner_queues_it_is_cancelled(
     busy_owner: tuple[SerialExecutor, threading.Event],
 ) -> None:
