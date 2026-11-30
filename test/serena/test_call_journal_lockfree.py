@@ -19,6 +19,13 @@ from test.serena.call_journal_waits import observed_waits
 _THREADS = 8
 _CALLS_PER_THREAD = 4
 
+_HANG_FAULT_SECONDS = 10.0
+"""
+the seconds after which a thread of ``_at_once`` still running is taken to hang: a fault threshold, not a duration
+estimate. What a thread's calls cost is the open, close and rename of their entries, which vary widely from run to run,
+so these tests bound no duration of that work; they assert what the journal holds once every thread is done
+"""
+
 
 @pytest.fixture(autouse=True)
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -38,8 +45,8 @@ def _at_once(count: int, work: Callable[[int], None]) -> None:
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=1)
-        assert not thread.is_alive()
+        thread.join(timeout=_HANG_FAULT_SECONDS)
+        assert not thread.is_alive(), "a thread hung"
 
 
 def test_calls_received_and_answered_on_many_threads_at_once_are_all_journaled_with_their_answers() -> None:

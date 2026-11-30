@@ -20,6 +20,13 @@ from solidlsp.util import supervise
 _BOUND = 1.0
 """the seconds within which every wait in these tests ends"""
 
+_HOLD_FAULT_SECONDS = 10.0
+"""
+the seconds a held owner stays busy at most: a fault threshold, not a duration estimate. A passing test releases the
+owner as soon as the step it holds against has returned, so it never waits this long; a step that did wait on the held
+owner returns only once the hold ends at this bound, which the test then reads as the hold having ended first
+"""
+
 
 @pytest.fixture(autouse=True)
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -113,20 +120,20 @@ class _Resume(threading.Thread):
 def test_a_change_to_one_call_waits_on_no_change_to_any_other_call() -> None:
     # decision://serena/lock_removal/audit_bed0b499_rulings, R2: one owner per call id
     journal = CallJournal()
-    release, entered = threading.Event(), threading.Event()
+    release, entered, held_ended = threading.Event(), threading.Event(), threading.Event()
 
     def hold() -> None:
         entered.set()
-        release.wait(_BOUND)
+        release.wait(_HOLD_FAULT_SECONDS)
+        held_ended.set()
 
     holding = threading.Thread(target=lambda: journal._owner("held")._executor.run(hold), daemon=True)
     holding.start()
     try:
         assert entered.wait(_BOUND)
-        received = threading.Thread(target=lambda: [journal.receive(f"other-{i}", "t", {}) for i in range(64)], daemon=True)
-        received.start()
-        received.join(_BOUND / 2)
-        assert not received.is_alive(), "a call's receive waited on another call's owner"
+        # the other call's receive returns while the held call's owner is still busy with the held change
+        assert journal.receive("other", "t", {})
+        assert not held_ended.is_set(), "a call's receive waited on another call's owner"
     finally:
         release.set()
         holding.join(_BOUND)
