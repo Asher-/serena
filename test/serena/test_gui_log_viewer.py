@@ -6,6 +6,7 @@ an agent opens.
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
 import os
 import platform
@@ -182,12 +183,17 @@ def _on_idle_once_running(monkeypatch: pytest.MonkeyPatch, callbacks: list[Calla
 class _WindowAtClose:
     """
     What the window of the last Tk root destroyed since the test began showed as it was destroyed: the text of its text
-    widgets, the labels of its menu bar and the text on the clipboard. It is recorded on the root's Tk thread through a
-    subclass of :class:`tkinter.Tk`, so a root made by a later :func:`_bind_on_each_root` is recorded too.
+    widgets, the spans of that text highlighted as tool names, the fraction of the text above and below its view, the
+    number of labels showing an image, the labels of its menu bar and the text on the clipboard. It is recorded on the
+    root's Tk thread through a subclass of :class:`tkinter.Tk`, so a root made by a later :func:`_bind_on_each_root` is
+    recorded too.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.text = ""
+        self.highlighted: list[str] = []
+        self.view: tuple[float, float] | None = None
+        self.image_labels = 0
         self.menu_labels: list[str] | None = None
         self.clipboard: str | None = None
         window_at_close = self
@@ -203,7 +209,13 @@ class _WindowAtClose:
         """
         :param root: the root about to be destroyed, on its Tk thread
         """
-        self.text = "".join(widget.get("1.0", "end") for widget in self._descendants(root) if isinstance(widget, tk.Text))
+        widgets = list(self._descendants(root))
+        for text_widget in (widget for widget in widgets if isinstance(widget, tk.Text)):
+            self.text += text_widget.get("1.0", "end")
+            ranges = text_widget.tag_ranges("TOOL_NAME")
+            self.highlighted += [text_widget.get(start, end) for start, end in zip(ranges[::2], ranges[1::2], strict=True)]
+            self.view = text_widget.yview()
+        self.image_labels = sum(1 for widget in widgets if isinstance(widget, tk.Label) and widget.cget("image"))
         menu = root.cget("menu")
         self.menu_labels = _menu_labels(root.nametowidget(menu)) if menu else None
         try:
@@ -548,6 +560,55 @@ class TestProcessTick:
 
         assert "Error loading logo image: the logo is unreadable" in capsys.readouterr().err
         assert "INFO shown without the logo" in window_at_close.text
+        assert window_at_close.image_labels == 0
+
+    def test_a_window_shows_its_logo(self, viewer: GuiLogViewer, window_at_close: _WindowAtClose) -> None:
+        viewer.message_queue.put(None)
+
+        viewer.run_gui()
+
+        assert window_at_close.image_labels == 1
+
+    def test_each_tool_name_in_a_message_is_highlighted_on_whichever_line_it_is(
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose
+    ) -> None:
+        viewer.set_tool_names(["find_symbol", "rename"])
+        viewer.message_queue.put("INFO calling find_symbol\nthen find_symbol again and rename")
+        viewer.message_queue.put(None)
+
+        viewer.run_gui()
+
+        assert window_at_close.highlighted == ["find_symbol", "find_symbol", "rename"]
+
+    def test_a_view_at_the_end_of_the_text_follows_the_messages_added(self, viewer: GuiLogViewer, window_at_close: _WindowAtClose) -> None:
+        for index in range(300):
+            viewer.message_queue.put(f"INFO message {index}")
+        viewer.message_queue.put(None)
+
+        viewer.run_gui()
+
+        assert window_at_close.view is not None and window_at_close.view[1] == 1.0
+        assert window_at_close.highlighted == []
+
+    def test_a_view_scrolled_away_from_the_end_stays_where_it_is_as_messages_are_added(
+        self, viewer: GuiLogViewer, window_at_close: _WindowAtClose, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def scroll_to_the_top_then_add_a_message() -> None:
+            # runs on the Tk thread once the tick that showed the first messages has returned
+            assert viewer.text_widget is not None
+            viewer.text_widget.yview_moveto(0.0)
+            viewer.message_queue.put("INFO added while the view is at the top")
+            viewer.message_queue.put(None)
+
+        for index in range(300):
+            viewer.message_queue.put(f"INFO message {index}")
+        _on_dashboard_shown(monkeypatch, viewer, lambda menubar: menubar.after_idle(scroll_to_the_top_then_add_a_message), None)
+        viewer.post_dashboard_url(self._URL)
+
+        viewer.run_gui()
+
+        assert "INFO added while the view is at the top" in window_at_close.text
+        assert window_at_close.view is not None and window_at_close.view[0] == 0.0
 
     def test_a_message_that_fails_to_render_is_reported_and_the_next_tick_continues(
         self, viewer: GuiLogViewer, window_at_close: _WindowAtClose, capsys: pytest.CaptureFixture[str]
@@ -572,11 +633,16 @@ class TestWindowRelease:
     def _run_on_its_own_thread(viewer: GuiLogViewer) -> threading.Thread:
         """
         :param viewer: a viewer whose event loop the test has arranged to end
-        :return: the thread that ``start()`` ran the viewer on, once it has ended
+        :return: the thread that ``start()`` ran the viewer on, once it has ended; garbage is not collected automatically
+            meanwhile, so a Tk object is released only when its last reference is dropped
         """
-        viewer.start()
-        assert viewer.log_thread is not None
-        viewer.log_thread.join(timeout=5.0)
+        gc.disable()
+        try:
+            viewer.start()
+            assert viewer.log_thread is not None
+            viewer.log_thread.join(timeout=5.0)
+        finally:
+            gc.enable()
         assert not viewer.log_thread.is_alive(), "the viewer's thread did not end"
         return viewer.log_thread
 
