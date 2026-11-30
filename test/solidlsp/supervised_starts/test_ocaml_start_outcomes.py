@@ -97,6 +97,15 @@ def test_the_index_is_not_built_where_opam_cannot_be_started(stand_ins: StandIns
     assert "supervise: start" in caplog.text
 
 
+def test_the_index_is_not_built_where_opam_is_not_executable(stand_ins: StandIns, project: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # an opam on PATH without its execute bit
+    (stand_ins.bin / "opam").write_text("")
+
+    assert OcamlLanguageServer._build_ocaml_index_static(str(project)) is False
+    assert "Error building OCaml index" in caplog.text
+    assert "Permission denied" in caplog.text
+
+
 def test_the_index_is_not_built_where_dune_build_times_out(stand_ins: StandIns, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     timed_out = time_out_runs(monkeypatch)
 
