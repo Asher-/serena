@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import psutil
 from flask import Flask, request
 from PIL import Image
 from sensai.util import logging
+from werkzeug.serving import make_server
 
 from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
@@ -46,6 +48,186 @@ class TrayManagedInstance:
     """ISO 8601 timestamp of when the agent instance was started"""
 
 
+class TrayManagerReadiness:
+    """
+    The report a starting tray manager gives the process that started it once its HTTP server listens: one line on a
+    loopback connection the starter listens for. The manager connects as it starts, so a manager that ends before
+    reporting closes the connection, and that ends the starter's wait at once.
+    """
+
+    _HOST = "127.0.0.1"
+
+    _READY = b"ready\n"
+
+    class Reporter:
+        """The manager's side of the report, connected to the starter when made."""
+
+        def __init__(self, port: int) -> None:
+            """
+            :param port: the loopback port the starter listens on.
+            :raises OSError: when the starter does not accept the connection.
+            """
+            self._connection = socket.create_connection((TrayManagerReadiness._HOST, port))
+
+        def ready(self) -> None:
+            """Reports the manager ready and closes the connection."""
+            with self._connection:
+                self._connection.sendall(TrayManagerReadiness._READY)
+
+        def close(self) -> None:
+            """Closes the connection without reporting."""
+            self._connection.close()
+
+    def __init__(self) -> None:
+        self._listener = socket.create_server((self._HOST, 0))
+
+    def __enter__(self) -> "TrayManagerReadiness":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    @property
+    def port(self) -> int:
+        """The loopback port the manager reports on"""
+        return self._listener.getsockname()[1]
+
+    def await_ready(self, timeout: float) -> bool:
+        """
+        :param timeout: the longest to wait, in seconds.
+        :return: whether a manager reported ready within the timeout; False when none connected within it, or the one
+            that connected closed its connection without reporting.
+        """
+        deadline = time.monotonic() + timeout
+
+        # the manager's connection
+        self._listener.settimeout(timeout)
+        try:
+            connection, _ = self._listener.accept()
+        except TimeoutError:
+            return False
+
+        # its report, or the end of its connection
+        received = b""
+        with connection:
+            while not received.endswith(b"\n"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                connection.settimeout(remaining)
+                try:
+                    chunk = connection.recv(len(self._READY))
+                except TimeoutError:
+                    return False
+                if not chunk:
+                    return False
+                received += chunk
+        return received == self._READY
+
+    def close(self) -> None:
+        """Stops listening."""
+        self._listener.close()
+
+
+class TrayInstances:
+    """
+    The dashboard instances a tray manager serves, each held while its agent's process runs: the kernel's report of
+    that process's exit drops it. The manager is ended once a drop or a removal leaves no instance, or once the process
+    that started the manager exits before any instance was added. The instances are read and changed by single
+    dictionary operations only.
+    """
+
+    def __init__(self, on_empty: Callable[[], None], on_change: Callable[[], None] = lambda: None) -> None:
+        """
+        :param on_empty: ends the manager.
+        :param on_change: shows a change of the instances held.
+        """
+        self._on_empty = on_empty
+        self._on_change = on_change
+        self._instances: dict[int, TrayManagedInstance] = {}
+        self._added = False
+
+    def add(self, instance: TrayManagedInstance) -> None:
+        """
+        Holds an instance, in place of any held on its port, until its process exits or it is removed.
+
+        :param instance: the instance.
+        """
+        self._added = True
+        self._instances[instance.port] = instance
+        self._on_change()
+        threading.Thread(target=self._drop_on_exit, args=(instance,), name=f"tray-instance-{instance.port}", daemon=True).start()
+
+    def remove(self, port: int) -> None:
+        """
+        :param port: the port of the instance no longer held; a port that holds none is ignored.
+        """
+        if self._instances.pop(port, None) is None:
+            return
+        self._on_change()
+        self._end_if_empty()
+
+    def set_project(self, port: int, project: str | None) -> None:
+        """
+        :param port: the port of the instance whose project changed; an instance not held is ignored.
+        :param project: the instance's active project, or None.
+        """
+        instance = self._instances.get(port)
+        if instance is not None:
+            instance.project = project
+        self._on_change()
+
+    def list(self) -> list[TrayManagedInstance]:
+        """:return: the instances held."""
+        return list(self._instances.values())
+
+    def hold_for(self, spawner_pid: int) -> None:
+        """
+        Ends the manager when the process that started it exits before any instance was added.
+
+        :param spawner_pid: the pid of the process that started the manager.
+        """
+        try:
+            spawner = psutil.Process(spawner_pid)
+        except psutil.NoSuchProcess:
+            self._end_unless_added()
+            return
+        threading.Thread(target=self._end_on_spawner_exit, args=(spawner,), name="tray-spawner", daemon=True).start()
+
+    def _drop_on_exit(self, instance: TrayManagedInstance) -> None:
+        try:
+            supervise.await_exit(instance.parent_process)
+        except Exception as e:
+            log.error("Error waiting for the exit of the agent of the instance on port %d: %s", instance.port, e, exc_info=e)
+            return
+
+        # the instance, unless its port holds another by now
+        if self._instances.get(instance.port) is not instance:
+            return
+        self._instances.pop(instance.port, None)
+        log.info("Removed the instance on port %d, whose agent exited", instance.port)
+        self._on_change()
+        self._end_if_empty()
+
+    def _end_on_spawner_exit(self, spawner: psutil.Process) -> None:
+        try:
+            supervise.await_exit(spawner)
+        except Exception as e:
+            log.error("Error waiting for the exit of the tray manager's starter: %s", e, exc_info=e)
+            return
+        self._end_unless_added()
+
+    def _end_unless_added(self) -> None:
+        if not self._added and not self._instances:
+            log.info("The tray manager's starter exited before registering an instance; shutting down tray manager")
+            self._on_empty()
+
+    def _end_if_empty(self) -> None:
+        if not self._instances:
+            log.info("No dashboard instances remaining; shutting down tray manager")
+            self._on_empty()
+
+
 class SerenaDashboardTrayManager:
     """
     Singleton process managing a system tray icon for all Serena dashboard instances.
@@ -67,8 +249,8 @@ class SerenaDashboardTrayManager:
 
     TRUSTED_HOSTS = ["localhost", "127.0.0.1"]
 
-    ALIVE_CHECK_INTERVAL_SECONDS = 3
-    """interval in seconds between alive checks of registered instances"""
+    READY_SECONDS = 3
+    """the longest a starter waits for a manager it started to report ready, in seconds"""
 
     def __init__(self) -> None:
         """
@@ -76,16 +258,10 @@ class SerenaDashboardTrayManager:
         """
         import pystray
 
-        self._instances: dict[int, TrayManagedInstance] = {}
-        """the registered instances by port, read and changed by single dictionary operations only"""
+        self._instances = TrayInstances(on_empty=self._end, on_change=self._update_menu)
         self._tray_icon: Optional["pystray.Icon"] = None
-        self._alive_check_use_pid = True
-        """
-        whether to use the process ID for alive checks of registered instances.
-        If True, the manager will check whether the process with the registered PID is still running.
-        If False, the manager will perform an HTTP request to the instance's heartbeat endpoint to check
-        if it's alive.
-        """
+        self._ended = False
+        """whether the manager was ended, which a tray icon set up after the end stops at once"""
         self._app = Flask(self.__class__.__name__)
         self._app.config["TRUSTED_HOSTS"] = self.TRUSTED_HOSTS
         self._use_pywebview = False
@@ -111,8 +287,7 @@ class SerenaDashboardTrayManager:
                 started_at=data["started_at"],
             )
             log.info("Registering instance on port %d (project=%s)", instance.port, instance.project)
-            self._instances[instance.port] = instance
-            self._update_menu()
+            self._instances.add(instance)
 
             # open a viewer immediately if requested
             if data.get("open_viewer", False):
@@ -125,10 +300,7 @@ class SerenaDashboardTrayManager:
             data = request.get_json()
             port = data["port"]
             project = data.get("project")
-            instance = self._instances.get(port)
-            if instance is not None:
-                instance.project = project
-            self._update_menu()
+            self._instances.set_project(port, project)
             log.info("Updated project for instance on port %d to '%s'", port, project)
             return {"status": "updated"}
 
@@ -136,9 +308,8 @@ class SerenaDashboardTrayManager:
         def unregister() -> dict[str, str]:
             data = request.get_json()
             port = data["port"]
-            self._instances.pop(port, None)
-            self._update_menu()
             log.info("Unregistered instance on port %d", port)
+            self._instances.remove(port)
             return {"status": "unregistered"}
 
     @staticmethod
@@ -176,7 +347,7 @@ class SerenaDashboardTrayManager:
         """
         from pystray import MenuItem as Item
 
-        instances = list(self._instances.values())
+        instances = self._instances.list()
 
         if not instances:
             return (Item("No instances", None, enabled=False),)
@@ -230,65 +401,27 @@ class SerenaDashboardTrayManager:
         """Process target for running a dashboard viewer window."""
         SerenaDashboardViewer(url, tray=False, start_minimized=False).run()
 
-    def _alive_check_loop(self) -> None:
-        """Periodically check whether registered instances are still reachable.
+    def _end(self) -> None:
+        """Ends the manager: stops its tray icon, now if it runs and else as soon as it is set up."""
+        self._ended = True
+        tray_icon = self._tray_icon
+        if tray_icon is not None:
+            tray_icon.stop()
 
-        Removes unreachable instances and terminates the manager when none remain.
+    def _set_up_tray_icon(self, tray_icon: Any) -> None:
+        tray_icon.visible = True
+        if self._ended:
+            tray_icon.stop()
+
+    def run(self, ready_port: int | None = None, spawner_pid: int | None = None) -> None:
         """
-        time.sleep(max(1, 5 - self.ALIVE_CHECK_INTERVAL_SECONDS))  # initial delay to allow instances to start and register
+        Run the tray manager (blocking). Starts the HTTP server and the tray icon.
 
-        while True:
-            time.sleep(self.ALIVE_CHECK_INTERVAL_SECONDS)
-
-            try:
-                dead_ports: list[int] = []
-
-                if self._alive_check_use_pid:
-                    ports_and_processes = [(port, inst.parent_process) for port, inst in list(self._instances.items())]
-
-                    dead_ports = []
-                    for port, process in ports_and_processes:
-                        is_dead = False
-                        try:
-                            if not process.is_running():
-                                is_dead = True
-                        except psutil.NoSuchProcess:
-                            # parent process already exited
-                            is_dead = True
-                        if is_dead:
-                            dead_ports.append(port)
-                else:
-                    # collect ports to check
-                    ports_to_check = list(self._instances.keys())
-
-                    # probe each instance
-                    for port in ports_to_check:
-                        try:
-                            url = f"http://127.0.0.1:{port}/heartbeat"
-                            req = urllib.request.Request(url, method="GET")
-                            urllib.request.urlopen(req, timeout=1)
-                        except Exception:
-                            dead_ports.append(port)
-
-                # remove dead instances
-                if dead_ports:
-                    for port in dead_ports:
-                        self._instances.pop(port, None)
-                        log.info("Removed unreachable instance on port %d", port)
-                    self._update_menu()
-
-                # terminate if no instances remain
-                if not self._instances:
-                    log.info("No dashboard instances remaining; shutting down tray manager")
-                    if self._tray_icon is not None:
-                        self._tray_icon.stop()
-                    return
-
-            except Exception as e:
-                log.error("Error during alive check loop: %s", e, exc_info=e)
-
-    def run(self) -> None:
-        """Run the tray manager (blocking). Starts Flask, alive-check thread, and tray icon."""
+        :param ready_port: the loopback port the process that started the manager waits for its readiness report on
+            (see :class:`TrayManagerReadiness`), or None when nothing waits.
+        :param spawner_pid: the pid of the process that started the manager, which ends the manager by exiting before
+            any instance registered, or None.
+        """
         import pystray
 
         if self.DEBUG:
@@ -297,22 +430,28 @@ class SerenaDashboardTrayManager:
 
         log.info("Starting tray manager")
 
+        # the starter's wait for the readiness report, which the manager's end before reporting ends
+        reporter: TrayManagerReadiness.Reporter | None = None
+        if ready_port is not None:
+            try:
+                reporter = TrayManagerReadiness.Reporter(ready_port)
+            except OSError as e:
+                log.warning("The tray manager's starter no longer waits for its readiness report: %s", e)
+
         dashboard_path = Path(SERENA_DASHBOARD_DIR)
 
         # select the appropriate icon for the platform
         icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
         icon_img = Image.open(dashboard_path / icon_filename)
 
-        # start Flask in a background thread
-        flask_thread = threading.Thread(
-            target=lambda: self._app.run(host=self.HOST, port=self.PORT, debug=False, use_reloader=False, threaded=True),
-            daemon=True,
-        )
-        flask_thread.start()
+        # serve HTTP on a background thread, reporting ready once the server listens
+        server = make_server(self.HOST, self.PORT, self._app, threaded=True)
+        threading.Thread(target=server.serve_forever, name="tray-manager-http", daemon=True).start()
+        if reporter is not None:
+            reporter.ready()
 
-        # start alive-check in a background thread
-        alive_thread = threading.Thread(target=self._alive_check_loop, daemon=True)
-        alive_thread.start()
+        if spawner_pid is not None:
+            self._instances.hold_for(spawner_pid)
 
         # set up tray icon with a dynamic menu (callable returns items on each open)
         kwargs: dict[str, Any] = {}
@@ -333,7 +472,7 @@ class SerenaDashboardTrayManager:
         )
 
         # blocks until stop() is called
-        self._tray_icon.run()
+        self._tray_icon.run(setup=self._set_up_tray_icon)
 
     # ------------------------------------------------------------------
     # Class-level helpers (used by agents to interact with the manager)
@@ -370,12 +509,15 @@ class SerenaDashboardTrayManager:
             log.info("Dashboard tray manager is already running")
             return
 
-        # spawn a detached process
+        # spawn a detached process, which reports its readiness on a loopback port
         log.info("Starting new dashboard tray manager process")
+        readiness = TrayManagerReadiness()
         cmd = [
             sys.executable,
             "-c",
-            "from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager; SerenaDashboardTrayManager().run()",
+            "import sys; from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager; SerenaDashboardTrayManager().run(int(sys.argv[1]), int(sys.argv[2]))",
+            str(readiness.port),
+            str(os.getpid()),
         ]
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -392,13 +534,12 @@ class SerenaDashboardTrayManager:
         else:
             kwargs["start_new_session"] = True
 
-        # no call waits on it
-        supervise.Popen(cmd, call_id="", **kwargs)
+        # wait for the manager's readiness report; a manager another agent started first is running too
+        with readiness:
+            # no call waits on it
+            supervise.Popen(cmd, call_id="", **kwargs)
 
-        # wait for the manager to become available
-        for _ in range(30):
-            time.sleep(0.1)
-            if cls.is_running():
+            if readiness.await_ready(cls.READY_SECONDS) or cls.is_running():
                 log.info("Dashboard tray manager started successfully")
                 return
         log.warning("Dashboard tray manager did not start within the expected time")
