@@ -247,37 +247,26 @@ class OcamlLanguageServer(SolidLanguageServer):
     @staticmethod
     def _build_ocaml_index_static(repository_root_path: str) -> bool:
         """
-        Build the OCaml index for project-wide occurrences.
-        This enables cross-file reference finding on OCaml 5.2+.
-        Must be called BEFORE starting the LSP server.
-        Returns True if successful, False otherwise.
+        Build the OCaml index for project-wide occurrences, which enables cross-file reference finding on OCaml 5.2+.
+        Must be called BEFORE starting the LSP server. Returns True if successful, False otherwise.
         """
         log.info("Building OCaml index for cross-file references (dune build @ocaml-index)...")
+        command = ["opam", "exec", "--", "dune", "build", "@ocaml-index"]
         try:
             result = supervise.run(
-                ["opam", "exec", "--", "dune", "build", "@ocaml-index"],
-                cwd=repository_root_path,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-                **subprocess_kwargs(),
+                command, cwd=repository_root_path, capture_output=True, text=True, timeout=120, check=False, **subprocess_kwargs()
             )
             if result.returncode == 0:
                 log.info("OCaml index built successfully")
                 return True
-            else:
-                log.warning(f"Failed to build OCaml index: {result.stderr}")
-                return False
+            log.warning(f"Failed to build OCaml index: {result.stderr}")
         except subprocess.TimeoutExpired:
             log.warning("OCaml index build timed out after 120 seconds")
-            return False
         except FileNotFoundError as e:
             log.warning(f"opam not found, cannot build OCaml index: {e}")
-            return False
         except Exception as e:
             log.warning(f"Error building OCaml index: {e}")
-            return False
+        return False
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
