@@ -26,6 +26,16 @@ def test_a_pin_in_a_session_holds_the_sessions_project() -> None:
     assert hold.project is project and agent._projects_held_by_calls[id(hold)] is hold
 
 
+def test_every_held_instance_of_one_root_is_held_once_each() -> None:
+    # a project.yml reload leaves a session on the instance it replaced while another session holds its replacement
+    replaced, replacement = SimpleNamespace(project_root="/r"), SimpleNamespace(project_root="/r")
+    agent = SimpleNamespace(
+        _active_projects_by_session={"a": replaced, "b": replacement, "c": replacement}, _legacy_active_project=replaced
+    )
+    held = SerenaAgent._held_projects(agent)
+    assert len(held) == 2 and replaced in held and replacement in held
+
+
 def test_ending_the_owner_of_a_session_without_one_retires_nothing() -> None:
     agent = SimpleNamespace(_session_owners={})
     SerenaAgent._end_session_owner(agent, "gone")

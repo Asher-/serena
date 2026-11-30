@@ -4028,14 +4028,15 @@ class SerenaAgent:
 
     def _held_projects(self) -> list[Project]:
         """
-        :return: every project instance that a session's slot or the legacy slot holds, one per project root, as several
-            sessions may share one instance
+        :return: every project instance that a session's slot or the legacy slot holds, each once, as several sessions may
+            share one instance; two instances of one root, such as one a project.yml reload replaced and its replacement,
+            are both returned
         """
-        projects_by_root: dict[str, Project] = {}
+        projects_by_id: dict[int, Project] = {}
         for project in [*self._active_projects_by_session.values(), self._legacy_active_project]:
             if project is not None:
-                projects_by_root.setdefault(project.project_root, project)
-        return list(projects_by_root.values())
+                projects_by_id.setdefault(id(project), project)
+        return list(projects_by_id.values())
 
     @staticmethod
     def _shut_down_project(project: Project, timeout: float) -> None:
