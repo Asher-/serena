@@ -316,17 +316,25 @@ class TaskExecutor:
         if logged:
             log.info(f"Scheduling {task_name}")
         task_obj = self.Task(function=task, name=task_name, logged=logged, timeout=timeout)
+        self.submit(task_obj)
+        return task_obj
 
+    def submit(self, task: "TaskExecutor.Task") -> None:
+        """
+        Queues a task built by the caller to run after every task queued before it; a task submitted after
+        :meth:`shutdown` is cancelled.
+
+        :param task: the task, not yet submitted to any executor
+        """
         # enqueue it, making sure a worker services the queue
-        self._queued_tasks_by_id[id(task_obj)] = task_obj
-        self._task_queue.put(task_obj)
+        self._queued_tasks_by_id[id(task)] = task
+        self._task_queue.put(task)
         if not self._shutdown_requested.is_set():
             self._start_worker()
 
         # a task enqueued behind the shutdown marker is never taken up
         if self._shutdown_requested.is_set():
-            self._cancel_queued(task_obj)
-        return task_obj
+            self._cancel_queued(task)
 
     def _cancel_queued(self, task: "TaskExecutor.Task") -> None:
         """

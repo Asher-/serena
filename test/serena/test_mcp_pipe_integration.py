@@ -259,7 +259,7 @@ class TestApplyExSessionKeyDerivation:
         # neither id(mock_session) nor anything else should appear; the pipe path
         # leaves _session_close_registrations untouched
         assert id(mock_session) not in agent._session_close_registrations
-        assert agent._session_close_registrations == set()
+        assert agent._session_close_registrations == {}
 
 
 class TestSerenaCatalogProvider:
@@ -392,7 +392,9 @@ class TestSerenaPipeFrameHandler:
         # Serena exposes no prompts; the handler must answer prompts/list with
         # the empty-list shape so hosts that capability-test prompts move on
         handler = SerenaPipeFrameHandler(agent)
-        response = asyncio.run(handler.handle("session-1", {"jsonrpc": "2.0", "id": 7, "method": "prompts/list"}))
+        response = asyncio.run(
+            handler.handle("session-1", {"jsonrpc": "2.0", "id": 7, "method": "prompts/list"})
+        )
         assert response["id"] == 7
         assert response["result"] == {"prompts": []}
 
@@ -400,14 +402,18 @@ class TestSerenaPipeFrameHandler:
         # same shape rule for resources/list -- the host must see {"resources": []}
         # rather than method-not-found, otherwise capability negotiation breaks
         handler = SerenaPipeFrameHandler(agent)
-        response = asyncio.run(handler.handle("session-1", {"jsonrpc": "2.0", "id": 8, "method": "resources/list"}))
+        response = asyncio.run(
+            handler.handle("session-1", {"jsonrpc": "2.0", "id": 8, "method": "resources/list"})
+        )
         assert response["id"] == 8
         assert response["result"] == {"resources": []}
 
     def test_handler_routes_ping(self, agent: SerenaAgent) -> None:
         # ping is the keepalive shape; the response is an empty result object
         handler = SerenaPipeFrameHandler(agent)
-        response = asyncio.run(handler.handle("session-1", {"jsonrpc": "2.0", "id": 9, "method": "ping"}))
+        response = asyncio.run(
+            handler.handle("session-1", {"jsonrpc": "2.0", "id": 9, "method": "ping"})
+        )
         assert response["id"] == 9
         assert response["result"] == {}
 
@@ -717,8 +723,8 @@ class TestSerenaMCPFactoryPipeListener:
     """
 
     def test_build_pipe_listener_returns_pipe_listener(self, agent: SerenaAgent) -> None:
-        from serena.daemon_pipe import PipeListener
         from serena.mcp import build_pipe_listener
+        from serena.daemon_pipe import PipeListener
 
         listener = build_pipe_listener(agent)
         try:

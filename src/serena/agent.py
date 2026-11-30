@@ -1147,9 +1147,9 @@ class DashboardManager:
             if self._port is not None and not self._stopped.is_set():
                 SerenaDashboardTrayManager.update_project(port=self._port, project=self._active_project_name())
 
-        # the owner ends with the shutdown
-        with suppress(SerialExecutor.Ended):
-            tray_manager_work.run(update)
+        # posted, so the activation waits on no exchange with the tray manager; work posted once the owner has ended with
+        # the shutdown is not run
+        tray_manager_work.post(update)
 
     def _active_project_name(self) -> str | None:
         """
@@ -1256,7 +1256,7 @@ class SerenaAgent:
         # shuts down with the agent
         self._projects_started: dict[int, Project] = {}
         # the transport-keyed sessions whose eviction is registered on their connection's close (_register_session_close)
-        self._session_close_registrations: set[str | int] = set()
+        self._session_close_registrations: dict[str | int, object] = {}
 
     def _init_ended_session_index(self) -> None:
         """
@@ -1343,7 +1343,7 @@ class SerenaAgent:
         self._legacy_cursor_manager: "CursorManager | None" = None
         # one-time warning tracker for sessions that arrive without an
         # X-Forwarded-Mcp-Session-Id header (legacy direct-stdio path).
-        self._warned_missing_forwarded_session_keys: set[str | int] = set()
+        self._warned_missing_forwarded_session_keys: dict[str | int, object] = {}
         # the project can surface the real cause instead of a generic "No active project".
         self._startup_activation_error: Exception | None = None
         self._startup_activation_target: str | None = None
@@ -2091,17 +2091,13 @@ class SerenaAgent:
         :param connection: the client's connection of ``mcp_ctx.session``
         :param session_key: the per-session dict key (``id(connection)``)
         """
-        if session_key in self._session_close_registrations:
+        # of the calls registering it at the same time, the one whose token is kept registers; the callback is added on the
+        # calling thread, the transport's event loop, which is the thread that unwinds the exit stack, so none waits
+        token = object()
+        if self._session_close_registrations.setdefault(session_key, token) is not token:
             return
         owner = self._session_owner(session_key)
-
-        def register() -> None:
-            if session_key in self._session_close_registrations:
-                return
-            connection.exit_stack.callback(owner.post, functools.partial(self._evict_session_state, session_key))
-            self._session_close_registrations.add(session_key)
-
-        owner.run(register)
+        connection.exit_stack.callback(owner.post, functools.partial(self._evict_session_state, session_key))
 
     def _session_owner(self, session_key: str | int | None) -> SerialExecutor:
         """
@@ -2900,8 +2896,8 @@ class SerenaAgent:
         # the key restorable from the store.
         if not keep_durable_record:
             self._explicit_project_root_store.discard(session_key)
-        self._warned_missing_forwarded_session_keys.discard(session_key)
-        self._session_close_registrations.discard(session_key)
+        self._warned_missing_forwarded_session_keys.pop(session_key, None)
+        self._session_close_registrations.pop(session_key, None)
         if self._session_owners.get(session_key) is owner:
             del self._session_owners[session_key]
         owner.end()
@@ -2962,15 +2958,9 @@ class SerenaAgent:
         :param session_key: the per-session key
         :return: whether this call recorded it first, so that the warning is to be emitted now
         """
-        if session_key in self._warned_missing_forwarded_session_keys:
-            return False
-
-        def enter() -> bool:
-            entered = session_key not in self._warned_missing_forwarded_session_keys
-            self._warned_missing_forwarded_session_keys.add(session_key)
-            return entered
-
-        return self._session_owner(session_key).run(enter)
+        # of the calls entering it at the same time, the one whose token is kept is the first; none waits on an owner thread
+        token = object()
+        return self._warned_missing_forwarded_session_keys.setdefault(session_key, token) is token
 
     def evict_pipe_session(self, session_id: str) -> None:
         """Drop ``session_id`` from every per-session map.
@@ -3523,12 +3513,21 @@ class SerenaAgent:
         # the session's owner is taken here, as the call starts, and the task's context keeps it, so that a task running on
         # as its session ends starts no owner for it
         owner = self._session_owner_in_context(session_key)
-        executor = self._task_executors_by_session.get(session_key)
-        if executor is None:
-            executor = owner.run(lambda: self._task_executor_of_session(session_key))
         context = _contextvars.copy_context()
         context.run(_SESSION_OWNER_VAR.set, _SessionOwner(session_key, owner))
-        return context.run(executor.issue_task, task, name=name, logged=logged, timeout=timeout)
+        task_name = f"{'SessionTask' if logged else 'BackgroundTask'}:{name or getattr(task, '__name__', 'task')}"
+        task_obj: TaskExecutor.Task[T] = context.run(TaskExecutor.Task, task, task_name, logged, timeout)
+
+        # the task is queued on the session's executor by the session's owner, in the order of issue, so that the caller,
+        # which may be the MCP event loop, waits on no owner thread; a task the owner no longer queues is cancelled
+        def submit() -> None:
+            try:
+                self._task_executor_of_session(session_key).submit(task_obj)
+            except SerialExecutor.Ended:
+                task_obj.cancel()
+
+        owner.post(submit, on_ended=lambda ended: task_obj.cancel())
+        return task_obj
 
     def _task_executor_of_session(self, session_key: str | int) -> TaskExecutor:
         """

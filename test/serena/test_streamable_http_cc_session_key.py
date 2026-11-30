@@ -251,7 +251,7 @@ class TestForwardedHeaderTier:
                 f"unexpected int-keyed finalizer registered alongside str key: {sorted(map(str, agent._session_close_registrations))!r}"
             )
             # no missing-header warning was emitted
-            assert agent._warned_missing_forwarded_session_keys == set()
+            assert agent._warned_missing_forwarded_session_keys == {}
         finally:
             _PIPE_SESSION_ID_VAR.reset(token)
 
@@ -274,7 +274,7 @@ class TestForwardedHeaderTier:
                 f"fallback header probe via mcp_ctx.request.headers must bind the str session key; observed: {tool.observed_session_keys!r}"
             )
             assert cc_session_id not in agent._session_close_registrations, "tier-2 must not register a transport-tied finalizer"
-            assert agent._warned_missing_forwarded_session_keys == set()
+            assert agent._warned_missing_forwarded_session_keys == {}
         finally:
             _PIPE_SESSION_ID_VAR.reset(token)
 
@@ -412,7 +412,7 @@ class TestPipeSessionIdPrecedence:
                 "pipe tier must NOT fall through to id(mcp_ctx.session) finalizer registration"
             )
             # and no missing-header warning was emitted -- the pipe is valid tier 1, not legacy
-            assert agent._warned_missing_forwarded_session_keys == set()
+            assert agent._warned_missing_forwarded_session_keys == {}
         finally:
             _PIPE_SESSION_ID_VAR.reset(token)
 

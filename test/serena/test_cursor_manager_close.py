@@ -560,8 +560,8 @@ def test_a_pipe_eviction_drops_its_keys_close_registration_and_header_warning_an
 
     agent.evict_pipe_session("s")
 
-    assert agent._session_close_registrations == {"other"}
-    assert agent._warned_missing_forwarded_session_keys == {"other"}
+    assert agent._session_close_registrations.keys() == {"other"}
+    assert agent._warned_missing_forwarded_session_keys.keys() == {"other"}
 
 
 def test_the_agents_shutdown_closes_every_manager_it_keeps(agent: SerenaAgent, project: Any) -> None:

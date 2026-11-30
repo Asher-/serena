@@ -1398,6 +1398,8 @@ class TestAgentDashboard:
             assert tray.projects == {port: None}
 
             inactive.agent.activate_project_from_path_or_name(name)
+            # the activation posts the push to the tray owner; the push has run once the owner has run what came before
+            inactive.agent._dashboard_manager._tray_manager_work.run(lambda: None)
 
             assert tray.projects == {port: name}
         finally:
@@ -1466,6 +1468,7 @@ class TestAgentDashboard:
             manager.start()
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
             manager.update_active_project(self._register_project(SerenaConfig(gui_log_window=False, web_dashboard=False)))
+            manager._tray_manager_work.run(lambda: None)  # the update is posted to the tray owner
             assert tray.projects == {port: "dashboard_test"}
         finally:
             manager.shutdown()

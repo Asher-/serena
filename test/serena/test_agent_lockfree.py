@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from pathlib import Path
 from secrets import token_hex
 from typing import Any, ClassVar, TypeVar
@@ -172,8 +172,11 @@ class _QueuedRuns:
             queued.set()
         return result.result()
 
-    def post(self, work: Callable[[], None]) -> None:
-        self._owner.post(work)
+    def post(self, work: Callable[[], None], on_ended: Callable[[SerialExecutor.Ended], None] | None = None) -> None:
+        self._owner.post(work, on_ended)
+        queued = self._queued.get(threading.current_thread().name)
+        if queued is not None:
+            queued.set()
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._owner, name)
@@ -590,17 +593,21 @@ class TestConcurrentTaskExecutors:
         agent._register_session_close(connection, key)  # type: ignore[arg-type]
         order = _QueuedOrder(agent, [key], ["evict", "issue"])
 
-        def executor_made_once_the_eviction_returned(name: str) -> TaskExecutor:
-            order.outcomes["evict"].result(_GATE_TIMEOUT)
-            return TaskExecutor(name)
+        class ExecutorMadeOnceTheEvictionReturned(TaskExecutor):
+            def __init__(self, name: str) -> None:
+                order.outcomes["evict"].result(_GATE_TIMEOUT)
+                super().__init__(name)
 
-        monkeypatch.setattr("serena.agent.TaskExecutor", executor_made_once_the_eviction_returned)
+        monkeypatch.setattr("serena.agent.TaskExecutor", ExecutorMadeOnceTheEvictionReturned)
 
         # the task's executor is asked for after the eviction's first work on the owner and before any work after it
         order.run(evict=lambda: _evict(agent, evict, connection), issue=lambda: _in_session(key, lambda: agent.issue_task(lambda: None)))
 
+        # the issue returns its task at once; the owner, finding the session evicted, cancels it and makes no executor
+        task = order.outcomes["issue"].result(_GATE_TIMEOUT)
+        with pytest.raises(CancelledError):
+            task.result(timeout=_GATE_TIMEOUT)  # type: ignore[attr-defined]
         assert key not in agent._task_executors_by_session
-        assert isinstance(order.outcomes["issue"].exception(), SerialExecutor.Ended)
 
     def test_the_last_executed_task_is_found_across_the_executors_of_concurrent_sessions(self, agent: SerenaAgent) -> None:
         def issue(session_key: str) -> None:

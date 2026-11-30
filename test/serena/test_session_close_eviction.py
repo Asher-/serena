@@ -99,7 +99,7 @@ class TestSessionCloseEviction:
 
         assert agent._active_projects_by_session == {}
         assert agent._cursor_managers_by_session == {}
-        assert agent._session_close_registrations == set()
+        assert agent._session_close_registrations == {}
 
     def test_registration_is_idempotent_per_session(self, agent: SerenaAgent) -> None:
         """Repeated ``apply_ex`` calls from one session register its eviction once."""
@@ -111,7 +111,7 @@ class TestSessionCloseEviction:
         for _ in range(10):
             agent._register_session_close(connection, session_key)
 
-        assert agent._session_close_registrations == {session_key}
+        assert agent._session_close_registrations.keys() == {session_key}
         connection.close()
         run_on_session_owners(agent, lambda: None)
         assert evictions == [session_key]
@@ -156,7 +156,7 @@ class TestSessionCloseEviction:
         agent._register_session_close(connection, session_key)
 
         agent.on_shutdown(timeout=0.1)
-        assert agent._session_close_registrations == set()
+        assert agent._session_close_registrations == {}
 
         connection.close()
         assert agent._active_projects_by_session == {}

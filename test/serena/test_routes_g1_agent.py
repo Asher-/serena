@@ -63,7 +63,7 @@ def test_a_failed_stop_of_a_released_project_is_logged_and_marked_stopped() -> N
 
 
 def test_a_warning_already_entered_for_a_session_is_not_entered_again() -> None:
-    agent = SimpleNamespace(_warned_missing_forwarded_session_keys={"s"})
+    agent = SimpleNamespace(_warned_missing_forwarded_session_keys={"s": object()})
     assert SerenaAgent._enters_missing_forwarded_session_warning(agent, "s") is False
 
 
@@ -121,8 +121,8 @@ def test_forgetting_a_session_whose_key_has_a_new_owner_leaves_that_owner() -> N
     agent = SimpleNamespace(
         **maps,
         _explicit_project_roots_by_session={},
-        _warned_missing_forwarded_session_keys=set(),
-        _session_close_registrations=set(),
+        _warned_missing_forwarded_session_keys={},
+        _session_close_registrations={},
         _session_owners={"s": new_owner},
     )
     SerenaAgent._forget_session(agent, "s", owner, True)
@@ -181,7 +181,7 @@ def test_a_registration_the_stop_meets_is_withdrawn(monkeypatch: pytest.MonkeyPa
 
 def test_an_update_of_a_serving_dashboard_is_pushed_to_the_tray(monkeypatch: pytest.MonkeyPatch) -> None:
     manager, tray = _tray_manager(monkeypatch, [False])
-    manager._port, manager._tray_manager_work = 1, MagicMock(**{"run.side_effect": lambda work: work()})
+    manager._port, manager._tray_manager_work = 1, MagicMock(**{"post.side_effect": lambda work: work()})
     DashboardManager.update_active_project(manager, MagicMock())
     tray.update_project.assert_called_once_with(port=1, project=None)
 
