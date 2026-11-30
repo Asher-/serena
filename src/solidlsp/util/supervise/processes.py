@@ -4,6 +4,7 @@ holds it, the start times that tell a process from a later one given its pid, an
 names as the kernel's event queue reports them.
 """
 
+import contextlib
 import contextvars
 import ctypes
 import errno
@@ -530,6 +531,32 @@ def _pidfd_open(pid: int) -> int:
     :return: a pidfd on the process, as :func:`os.pidfd_open` opens it.
     """
     return os.pidfd_open(pid)
+
+
+def await_exit(process: psutil.Process) -> None:
+    """
+    Waits, in the kernel and without a timeout, until a process exits: on its NOTE_EXIT where the kernel has kqueue, on
+    its pidfd under epoll, and on its process handle on Windows. The exit is registered before the process's identity
+    is checked, so a registration that outlives a check of the process's start time is of that process.
+
+    :param process: the process waited on; one already gone returns at once.
+    :raises OSError: ENOSYS where the kernel has neither kqueue, epoll with pidfds, nor Windows process handles.
+    """
+    if sys.platform == "win32":
+        with contextlib.suppress(psutil.NoSuchProcess):
+            process.wait()
+        return
+    if not EVENT_QUEUES:
+        raise OSError(errno.ENOSYS, f"no kqueue, or epoll with pidfds, to wait on a process's exit on {sys.platform}")
+
+    exits = _FirstReadExits()
+    try:
+        exits.register(process.pid)
+        if not exits.holds(process.pid) or not process.is_running():
+            return
+        exits.await_exit(process.pid)
+    finally:
+        exits.close()
 
 
 def _fields(record: Path) -> dict[str, Any]:
