@@ -144,6 +144,26 @@ class TestRetire:
         executor.post(lambda: ran.append("ran"))
         assert ran == []
 
+    def test_a_retirement_queued_after_the_owner_thread_ended_is_thrown_away_as_later_work_fails(self) -> None:
+        executor = SerialExecutor("test-retire-twice")
+        owner = executor.run(threading.current_thread)
+        executor.retire()
+        owner.join(_WAIT)
+        assert not owner.is_alive()
+        # a second retire queues its retirement to a thread that has ended, so the next submission takes it from the queue
+        executor.retire()
+
+        assert _outcome_of(lambda: executor.run(lambda: "ran")).result(_WAIT) == SerialExecutor.Ended
+        assert executor._queue.empty()
+
+    def test_only_the_owner_thread_is_the_owner_thread(self) -> None:
+        executor = SerialExecutor("test-is-owner")
+        try:
+            assert executor.run(executor.is_owner_thread)
+            assert not executor.is_owner_thread()
+        finally:
+            executor.retire()
+
     def test_work_submitted_while_a_retired_owner_still_holds_fails_at_once_and_the_held_work_still_runs(self) -> None:
         # a submission racing the retirement: queued behind it while the owner thread has yet to end
         executor = SerialExecutor("test-retire-race")

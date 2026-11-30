@@ -518,6 +518,23 @@ class TestIdleStopOfOneProject:
         assert drained.wait(_WAIT)
         server.stop.assert_called_once()
 
+    def test_a_stop_ending_while_another_stop_is_under_way_leaves_that_stop_under_way(
+        self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
+    ) -> None:
+        project = _bind_project(agent_idle_at_once, tmp_path / "project", factory)
+        idle_stop = agent_idle_at_once._language_server_idle_stop
+        ended, under_way = threading.Event(), threading.Event()
+        project.holders_owner.run(lambda: idle_stop._stopping.__setitem__(id(project), under_way))
+        try:
+            idle_stop._end_stop(project, ended)
+
+            # the holders owner runs its work in order, so this runs after the ended stop's withdrawal
+            assert project.holders_owner.run(lambda: idle_stop._stopping.get(id(project))) is under_way
+            assert ended.is_set() and not under_way.is_set()
+        finally:
+            project.holders_owner.run(lambda: idle_stop._stopping.pop(id(project), None))
+            under_way.set()
+
 
 class _ProjectWhoseHoldersOwnerHasEnded:
     """A project double whose holders owner has ended, so that every decision submitted to it fails."""

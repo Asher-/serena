@@ -193,6 +193,23 @@ class TestDiscard:
         store.discard("never-seen")
         assert store.get("never-seen") is None
 
+    def test_a_record_that_cannot_be_removed_is_left_with_a_notice(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = _store(tmp_path)
+        store.set("cc-session-a", "/tmp/project-a")
+
+        def fail_to_remove(self: object) -> None:
+            raise PermissionError("cannot remove")
+
+        monkeypatch.setattr(session_project_roots.RecordFile, "remove", fail_to_remove)
+        with caplog.at_level(logging.WARNING):
+            store.discard("cc-session-a")
+        monkeypatch.undo()
+
+        assert any("Could not remove the explicit-activation record" in record.getMessage() for record in caplog.records)
+        assert store.get("cc-session-a") == "/tmp/project-a"
+
 
 class TestExpiry:
     """decision://serena/lock_removal/audit_e8b83ad6_a_g_h_rulings (A): a record older than the maximum age reads as absent
@@ -232,6 +249,22 @@ class TestExpiry:
         store._retire(_record_file(tmp_path, "cc-session-a"))
         monkeypatch.undo()
         assert store.get("cc-session-a") == "/tmp/project-new"
+        assert os.listdir(_directory(tmp_path)) == [_record_file(tmp_path, "cc-session-a").name]
+
+    def test_a_record_written_after_the_read_took_one_aside_stands(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A write after the rename makes a record of the name, so the record taken aside is not put back over it."""
+        _write_record(tmp_path, "cc-session-a", "/tmp/project-old", time.time() - 100)
+        store, rename = _store(tmp_path, max_age_seconds=10), os.rename
+
+        def write_rename_write(source: str | Path, target: str | Path) -> None:
+            _write_record(tmp_path, "cc-session-a", "/tmp/project-new", time.time())
+            rename(source, target)
+            _write_record(tmp_path, "cc-session-a", "/tmp/project-latest", time.time())
+
+        monkeypatch.setattr(session_project_roots.os, "rename", write_rename_write)
+        store._retire(_record_file(tmp_path, "cc-session-a"))
+        monkeypatch.undo()
+        assert store.get("cc-session-a") == "/tmp/project-latest"
         assert os.listdir(_directory(tmp_path)) == [_record_file(tmp_path, "cc-session-a").name]
 
     def test_a_record_gone_before_the_read_takes_it_aside_stays_gone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
