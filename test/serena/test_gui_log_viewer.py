@@ -675,6 +675,22 @@ class TestWindowRelease:
         assert tk_object_lifetimes.released_on == [thread] * tk_object_lifetimes.created
         assert logged.threads[0] not in (thread, threading.current_thread())
 
+    def test_a_tk_callback_that_raises_is_logged_with_its_traceback_and_the_source_line_that_raised(
+        self, monkeypatch: pytest.MonkeyPatch, real_window: None
+    ) -> None:
+        def fail() -> None:
+            raise RuntimeError("the Tk callback failed")
+
+        viewer, logged = GuiLogViewer("dashboard"), _LoggedMessage("the Tk callback failed")
+        _on_idle_once_running(monkeypatch, [fail, viewer.stop])
+        with logged.attached():
+            self._run_on_its_own_thread(viewer)
+            assert logged.emitted.wait(timeout=5.0), "the callback's exception was not logged"
+
+        assert "Traceback (most recent call last):" in logged.messages[0]
+        assert 'raise RuntimeError("the Tk callback failed")' in logged.messages[0]
+        assert logged.messages[0].rstrip().endswith("RuntimeError: the Tk callback failed")
+
 
 class TestViewerWithoutWindow:
     """
