@@ -87,6 +87,20 @@ def test_issuing_a_sessions_first_task_returns_while_its_owner_is_busy(busy_owne
     agent._task_executors_by_session["k"].shutdown()
 
 
+def test_a_task_whose_session_is_evicted_before_its_owner_queues_it_is_cancelled(
+    busy_owner: tuple[SerialExecutor, threading.Event],
+) -> None:
+    owner, free = busy_owner
+    agent = _session_agent(owner)
+    task = _returns_while_owner_busy(lambda: SerenaAgent._issue_session_task(agent, "k", lambda: 1, name="t", logged=False, timeout=None))
+    # the session is evicted while the task waits for its owner to queue it
+    del agent._session_owners["k"]
+    free.set()
+    with pytest.raises(CancelledError):
+        task.result(timeout=1.0)
+    assert agent._task_executors_by_session == {}
+
+
 def test_a_task_issued_to_a_session_whose_owner_has_ended_is_cancelled() -> None:
     owner = SerialExecutor("Session[k]")
     owner.retire()

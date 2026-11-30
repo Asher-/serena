@@ -1380,6 +1380,8 @@ class TestAgentDashboard:
             assert not activation.is_alive(), "the activation did not return"
             assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration did not complete"
             port = urllib.parse.urlsplit(inactive.agent.wait_for_dashboard_url()).port
+            # the activation posts the push to the tray owner; the push has run once the owner has run what came before
+            inactive.agent._dashboard_manager._tray_manager_work.run(lambda: None)
 
             assert tray.projects == {port: name}
         finally:
