@@ -1,0 +1,132 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from serena.config import serena_config
+from serena.config.serena_config import (
+    BuiltinLanguageBackend,
+    ProjectConfig,
+    ProjectHolds,
+    ProjectRegistry,
+    RegisteredProject,
+    SerenaConfig,
+    _ProjectInstanceSlot,
+)
+from test.serena.ends import config_closed_with_test
+
+
+def _project(root: Path) -> RegisteredProject:
+    return RegisteredProject(str(root), SimpleNamespace(project_name=root.name))  # type: ignore[arg-type]
+
+
+def test_a_closed_registration_takes_no_hold() -> None:
+    holds = ProjectHolds()
+    holds.closed = True
+    with pytest.raises(RuntimeError, match="was closed"):
+        holds.hold(object())
+    assert holds.is_empty()
+
+
+def test_an_election_that_kept_its_pair_withdraws_nothing(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    ProjectRegistry([project])
+    ownership = project.ownership
+    ProjectRegistry([_project(tmp_path), project])
+    assert project.ownership is ownership
+
+
+def test_an_initial_project_losing_its_root_is_not_indexed(tmp_path: Path) -> None:
+    first, second = _project(tmp_path), _project(tmp_path)
+    registry = ProjectRegistry([first, second])
+    assert list(registry) == [first]
+    assert second.ownership is None
+
+
+def test_a_project_indexed_under_no_name_is_unindexed_without_change(tmp_path: Path) -> None:
+    registry = ProjectRegistry()
+    registry._unindex_name(_project(tmp_path))
+    assert registry.find_by_name(tmp_path.name) == []
+
+
+def test_a_registry_is_not_comparable_with_a_non_sequence() -> None:
+    assert ProjectRegistry().__eq__(1) is NotImplemented
+
+
+def test_a_registry_contains_and_shows_its_projects(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    registry = ProjectRegistry([project])
+    assert project in registry
+    assert "x" not in registry
+    assert repr(registry) == repr([project])
+
+
+def test_an_unbuilt_registration_has_no_instance(tmp_path: Path) -> None:
+    assert _project(tmp_path)._project_instance is None
+
+
+def test_a_slot_replaced_before_its_build_yields_its_replacement(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    built = object()
+    replacement = _ProjectInstanceSlot(project.project_config, instance=built)  # type: ignore[arg-type]
+
+    def superseded(build: object) -> None:
+        project._slot = replacement
+
+    project._slot.get = superseded  # type: ignore[method-assign]
+    assert project.get_project_instance(SimpleNamespace()) is built  # type: ignore[arg-type]
+
+
+def test_a_local_file_takes_the_overridden_keys_it_has(tmp_path: Path) -> None:
+    local = tmp_path / "project.local.yml"
+    local.write_text("a: 1\nb: 2\n")
+    config = SimpleNamespace(_local_override_keys=["a", "b"], _load_yaml_dict=ProjectConfig._load_yaml_dict)
+    ProjectConfig._write_project_local_yml(config, str(local), {"a": 5})  # type: ignore[arg-type]
+    assert local.read_text().split() == ["a:", "5", "b:", "2"]
+
+
+def test_a_configuration_overriding_nothing_leaves_the_local_file_alone(tmp_path: Path) -> None:
+    local = tmp_path / "project.local.yml"
+    local.write_text("a: 1\n")
+    config = SimpleNamespace(_local_override_keys=[])
+    ProjectConfig._write_project_local_yml(config, str(local), {"a": 5})  # type: ignore[arg-type]
+    assert local.read_text() == "a: 1\n"
+
+
+def test_initialising_a_configuration_with_no_file_saves_no_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = config_closed_with_test(SerenaConfig())
+    monkeypatch.setattr(SerenaConfig, "from_config_file", classmethod(lambda cls: config))
+    assert SerenaConfig.init(BuiltinLanguageBackend.LSP) is config
+
+
+def test_a_project_with_a_configuration_file_is_registered_on_lookup(tmp_path: Path) -> None:
+    config = config_closed_with_test(SerenaConfig())
+    ProjectConfig.autogenerate(tmp_path, config, languages=[])
+    registered = config.get_registered_project(str(tmp_path), autoregister=True)
+    assert registered is not None and registered.project_root == tmp_path.resolve()
+
+
+def test_a_directory_with_no_configuration_file_is_not_registered_on_lookup(tmp_path: Path) -> None:
+    config = config_closed_with_test(SerenaConfig())
+    assert config.get_registered_project(str(tmp_path), autoregister=True) is None
+
+
+def test_removing_an_unregistered_project_is_refused(tmp_path: Path) -> None:
+    config = config_closed_with_test(SerenaConfig())
+    with pytest.raises(ValueError, match="is not registered"):
+        config.remove_registered_project(_project(tmp_path))
+    with pytest.raises(ValueError, match="not found"):
+        config.remove_project("absent")
+
+
+def test_a_configuration_with_a_file_makes_its_registrations_once(tmp_path: Path) -> None:
+    config = config_closed_with_test(SerenaConfig())
+    config._config_file_path = str(tmp_path / SerenaConfig.CONFIG_FILE)
+    registrations = config._registrations()
+    assert registrations is not None and config._registrations() is registrations
+
+
+def test_renewing_the_config_owners_drops_every_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(serena_config._ProjectFileOwners, "_owners", {"x": object()})
+    serena_config._renew_config_owners()
+    assert serena_config._ProjectFileOwners._owners == {}
