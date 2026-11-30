@@ -54,18 +54,18 @@ class _CapturedException:
     _CONTEXT: ClassVar[str] = "\nDuring handling of the above exception, another exception occurred:\n\n"
 
     @classmethod
-    def capture(cls, exception: BaseException, follows_another: bool) -> "_CapturedException":
+    def capture(cls, exception: BaseException, predecessor: BaseException | None) -> "_CapturedException":
         """
         Captures an exception and releases its traceback's frames, clearing the local variables of each frame that has
         finished, so that no reference cycle through them keeps a Tk object for a collection on another thread.
 
         :param exception: the exception to capture
-        :param follows_another: whether the exception before it in the chain is rendered before it
+        :param predecessor: the exception rendered before it, which it was raised from or while handling, if any
         :return: the captured exception
         """
         introduction = ""
-        if follows_another:
-            introduction = cls._CAUSE if exception.__cause__ is not None else cls._CONTEXT
+        if predecessor is not None:
+            introduction = cls._CAUSE if predecessor is exception.__cause__ else cls._CONTEXT
         frames = [
             traceback.FrameSummary(frame.f_code.co_filename, line_number, frame.f_code.co_name, lookup_line=False)
             for frame, line_number in traceback.walk_tb(exception.__traceback__)
@@ -109,28 +109,31 @@ class _CallbackFailure:
     def capture(cls, exception: BaseException) -> "_CallbackFailure":
         """
         :param exception: the exception the callback raised
-        :return: the captured chain, which ends at an exception with none before it or at one already captured
+        :return: the captured chain, which ends at an exception with no predecessor not already captured
         """
         chain: list[_CapturedException] = []
         captured: set[int] = set()
         current: BaseException | None = exception
-        while current is not None and id(current) not in captured:
+        while current is not None:
             captured.add(id(current))
-            predecessor = cls._predecessor(current)
-            chain.append(_CapturedException.capture(current, predecessor is not None and id(predecessor) not in captured))
+            predecessor = cls._predecessor(current, captured)
+            chain.append(_CapturedException.capture(current, predecessor))
             current = predecessor
         return cls(tuple(reversed(chain)))
 
     @staticmethod
-    def _predecessor(exception: BaseException) -> BaseException | None:
+    def _predecessor(exception: BaseException, captured: set[int]) -> BaseException | None:
         """
         :param exception: an exception
-        :return: the exception before it in its chain: the one it was raised from, else, unless suppressed, the one being
-            handled when it was raised
+        :param captured: the identities of the exceptions of the chain already captured
+        :return: the exception before it in its chain, unless already captured: the one it was raised from, else, unless
+            suppressed, the one being handled when it was raised
         """
-        if exception.__cause__ is not None:
+        if exception.__cause__ is not None and id(exception.__cause__) not in captured:
             return exception.__cause__
-        return None if exception.__suppress_context__ else exception.__context__
+        if exception.__context__ is not None and not exception.__suppress_context__ and id(exception.__context__) not in captured:
+            return exception.__context__
+        return None
 
     def __str__(self) -> str:
         return "".join(str(captured) for captured in self.chain)
@@ -330,9 +333,9 @@ class GuiLogViewer:
                 self.set_dashboard_url(url)
                 if self.menubar is not None:
                     self.root.event_generate("<<DashboardMenuShown>>")
-            except tk.TclError as e:
+            except tk.TclError as error:
                 # the error's text, so that no traceback carries this thread's frames and their Tk objects to the listener
-                self._off_tk_log.log(logging.ERROR, "Could not apply the dashboard URL %s: %s", url, str(e))
+                self._off_tk_log.log(logging.ERROR, "Could not apply the dashboard URL %s: %s", url, str(error))
         self._process_queue()
 
     def _process_queue(self):
@@ -353,8 +356,8 @@ class GuiLogViewer:
             if self.running:
                 self.root.after(100, self._process_tick)
 
-        except Exception as e:
-            print(f"Error processing message queue: {e}", file=sys.stderr)
+        except Exception as error:
+            print(f"Error processing message queue: {error}", file=sys.stderr)
             if self.running:
                 self.root.after(100, self._process_tick)
 
@@ -385,18 +388,18 @@ class GuiLogViewer:
         :param message: a log message just inserted into the text widget
         :param start_index: the text widget's index at which the message was inserted, in line.char format
         """
-        line, char = map(int, start_index.split("."))
+        line, column = map(int, start_index.split("."))
         for tool_name in self.tool_names:
             start_offset = 0
             while (found_at := message.find(tool_name, start_offset)) != -1:
                 # line/column of the tool name, from its offset in the message
-                offset_line, offset_char = line, char
-                for c in message[:found_at]:
-                    if c == "\n":
-                        offset_line, offset_char = offset_line + 1, 0
+                offset_line, offset_column = line, column
+                for character in message[:found_at]:
+                    if character == "\n":
+                        offset_line, offset_column = offset_line + 1, 0
                     else:
-                        offset_char += 1
-                text_widget.tag_add("TOOL_NAME", f"{offset_line}.{offset_char}", f"{offset_line}.{offset_char + len(tool_name)}")
+                        offset_column += 1
+                text_widget.tag_add("TOOL_NAME", f"{offset_line}.{offset_column}", f"{offset_line}.{offset_column + len(tool_name)}")
                 start_offset = found_at + len(tool_name)
 
     def run_gui(self):
@@ -413,8 +416,8 @@ class GuiLogViewer:
             self.root.report_callback_exception = self._report_callback_exception
             self._build_window(self.root)
             self.root.mainloop()
-        except Exception as e:
-            print(f"Error in GUI thread: {e}", file=sys.stderr)
+        except Exception as error:
+            print(f"Error in GUI thread: {error}", file=sys.stderr)
         finally:
             self._off_tk_log.stop()
             root = self.root
@@ -470,8 +473,8 @@ class GuiLogViewer:
             self.logo_image = tk.PhotoImage(master=root, file=dashboard_path / "serena-logs.png")
             self.logo_label = tk.Label(root, image=self.logo_image)
             self.logo_label.grid(row=0, column=0, sticky="ew")
-        except Exception as e:
-            print(f"Error loading logo image: {e}", file=sys.stderr)
+        except Exception as error:
+            print(f"Error loading logo image: {error}", file=sys.stderr)
 
     def _build_text_widget(self, root: tk.Tk) -> tk.Text:
         """
@@ -482,17 +485,13 @@ class GuiLogViewer:
         frame.grid(row=1, column=0, sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
-        h_scrollbar = tk.Scrollbar(frame, orient=tk.HORIZONTAL)
-        h_scrollbar.grid(row=1, column=0, sticky="ew")
-        v_scrollbar = tk.Scrollbar(frame, orient=tk.VERTICAL)
-        v_scrollbar.grid(row=0, column=1, sticky="ns")
-        text_widget = tk.Text(
-            frame, wrap=tk.NONE, width=self.width, height=self.height, xscrollcommand=h_scrollbar.set, yscrollcommand=v_scrollbar.set
-        )
+        text_widget = tk.Text(frame, wrap=tk.NONE, width=self.width, height=self.height)
         text_widget.grid(row=0, column=0, sticky="nsew")
-        text_widget.configure(state=tk.DISABLED)
-        h_scrollbar.config(command=text_widget.xview)
-        v_scrollbar.config(command=text_widget.yview)
+        horizontal_scrollbar = tk.Scrollbar(frame, orient=tk.HORIZONTAL, command=text_widget.xview)
+        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        vertical_scrollbar = tk.Scrollbar(frame, orient=tk.VERTICAL, command=text_widget.yview)
+        vertical_scrollbar.grid(row=0, column=1, sticky="ns")
+        text_widget.configure(xscrollcommand=horizontal_scrollbar.set, yscrollcommand=vertical_scrollbar.set, state=tk.DISABLED)
         for level, color in self.log_colors.items():
             text_widget.tag_configure(level.name, foreground=color)
         text_widget.tag_configure("TOOL_NAME", background="#ffff00")

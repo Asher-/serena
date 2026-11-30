@@ -644,6 +644,20 @@ def _raise_caused_by_a_failure_it_caused() -> None:
     raise failure from first_failure
 
 
+def _raise_caused_by_a_failure_it_caused_while_handling_a_first_failure() -> None:
+    failure = RuntimeError("the Tk callback failed")
+    try:
+        raise KeyError("the first failure")
+    except KeyError:
+        try:
+            raise ValueError("the second failure")
+        except ValueError as second_failure:
+            second_failure.__cause__ = failure
+            second_failure.__suppress_context__ = False
+            failure.__cause__ = second_failure
+    raise failure
+
+
 class _UnprintableError(Exception):
     def __str__(self) -> str:
         raise ValueError("this exception cannot be printed")
@@ -723,6 +737,10 @@ class TestWindowRelease:
             (_raise_caused_by_a_first_failure, "The above exception was the direct cause of the following exception:"),
             (_raise_while_handling_a_first_failure, "During handling of the above exception, another exception occurred:"),
             (_raise_caused_by_a_failure_it_caused, "The above exception was the direct cause of the following exception:"),
+            (
+                _raise_caused_by_a_failure_it_caused_while_handling_a_first_failure,
+                "During handling of the above exception, another exception occurred:",
+            ),
         ],
     )
     def test_a_tk_callback_that_raises_from_another_exception_is_logged_with_each_exception_once_in_the_order_raised(
