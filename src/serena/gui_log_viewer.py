@@ -39,15 +39,101 @@ class _LogMessage:
 
 
 @dataclass(frozen=True)
-class _CallbackFailure:
+class _CapturedException:
     """
-    An exception a Tk callback raised, captured without its frames, which renders as its formatted traceback.
+    An exception of the chain a Tk callback raised, captured on the Tk thread without reading a file: the summaries of
+    its traceback's frames, the line naming its type and message, and the text that joins it to the exception rendered
+    before it. It renders as its part of the formatted traceback, reading the source lines.
     """
 
-    exception: traceback.TracebackException
+    introduction: str
+    stack: traceback.StackSummary
+    line: str
+
+    _CAUSE: ClassVar[str] = "\nThe above exception was the direct cause of the following exception:\n\n"
+    _CONTEXT: ClassVar[str] = "\nDuring handling of the above exception, another exception occurred:\n\n"
+
+    @classmethod
+    def capture(cls, exception: BaseException, follows_another: bool) -> "_CapturedException":
+        """
+        Captures an exception and releases its traceback's frames, clearing the local variables of each frame that has
+        finished, so that no reference cycle through them keeps a Tk object for a collection on another thread.
+
+        :param exception: the exception to capture
+        :param follows_another: whether the exception before it in the chain is rendered before it
+        :return: the captured exception
+        """
+        introduction = ""
+        if follows_another:
+            introduction = cls._CAUSE if exception.__cause__ is not None else cls._CONTEXT
+        frames = [
+            traceback.FrameSummary(frame.f_code.co_filename, line_number, frame.f_code.co_name, lookup_line=False)
+            for frame, line_number in traceback.walk_tb(exception.__traceback__)
+        ]
+        traceback.clear_frames(exception.__traceback__)
+        exception.__traceback__ = None
+        return cls(introduction, traceback.StackSummary.from_list(frames), cls._line(exception))
+
+    @staticmethod
+    def _line(exception: BaseException) -> str:
+        """
+        :param exception: an exception
+        :return: the line naming the exception's type, qualified by its module unless it is built in, and its message
+        """
+        exception_type = type(exception)
+        name = exception_type.__qualname__
+        if exception_type.__module__ not in ("__main__", "builtins"):
+            name = f"{exception_type.__module__}.{name}"
+        try:
+            message = str(exception)
+        except Exception:
+            message = "<exception str() failed>"
+        return f"{name}: {message}\n" if message else f"{name}\n"
 
     def __str__(self) -> str:
-        return "".join(self.exception.format())
+        header = "Traceback (most recent call last):\n" if self.stack else ""
+        return self.introduction + header + "".join(self.stack.format()) + self.line
+
+
+@dataclass(frozen=True)
+class _CallbackFailure:
+    """
+    An exception a Tk callback raised, captured on the Tk thread with the exceptions it was raised from or while
+    handling, without their frames and without reading a file. It renders as their formatted traceback, the exception
+    raised first rendered first, reading the source lines.
+    """
+
+    chain: tuple[_CapturedException, ...]
+
+    @classmethod
+    def capture(cls, exception: BaseException) -> "_CallbackFailure":
+        """
+        :param exception: the exception the callback raised
+        :return: the captured chain, which ends at an exception with none before it or at one already captured
+        """
+        chain: list[_CapturedException] = []
+        captured: set[int] = set()
+        current: BaseException | None = exception
+        while current is not None and id(current) not in captured:
+            captured.add(id(current))
+            predecessor = cls._predecessor(current)
+            chain.append(_CapturedException.capture(current, predecessor is not None and id(predecessor) not in captured))
+            current = predecessor
+        return cls(tuple(reversed(chain)))
+
+    @staticmethod
+    def _predecessor(exception: BaseException) -> BaseException | None:
+        """
+        :param exception: an exception
+        :return: the exception before it in its chain: the one it was raised from, else, unless suppressed, the one being
+            handled when it was raised
+        """
+        if exception.__cause__ is not None:
+            return exception.__cause__
+        return None if exception.__suppress_context__ else exception.__context__
+
+    def __str__(self) -> str:
+        return "".join(str(captured) for captured in self.chain)
 
 
 class _OffTkThreadLog:
@@ -441,10 +527,10 @@ class GuiLogViewer:
         """
         Reports an exception that a Tk callback of the window raised from the listener's thread, in place of tkinter's
         report, which keeps the traceback, and with it the callback's Tk objects, in ``sys.last_traceback`` past the
-        window's end. The Tk thread only captures the traceback without its frames or source lines; the listener's log
-        handlers format it, reading the source lines.
+        window's end. The Tk thread only captures the exception and its chain, without reading a file; the listener's
+        log handlers format it, reading the source lines.
         """
-        failure = _CallbackFailure(traceback.TracebackException(exception_type, exception_value, exception_traceback, lookup_lines=False))
+        failure = _CallbackFailure.capture(exception_value)
         self._off_tk_log.log(logging.ERROR, "Exception in a Tk callback of the GUI log viewer:\n%s", failure)
 
     def _shutdown_server(self) -> None:

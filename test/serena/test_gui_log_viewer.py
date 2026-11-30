@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import linecache
 import logging
 import os
 import platform
@@ -623,6 +624,31 @@ class TestProcessTick:
         assert "INFO after the failure" in window_at_close.text
 
 
+def _raise_caused_by_a_first_failure() -> None:
+    try:
+        raise KeyError("the first failure")
+    except KeyError as error:
+        raise RuntimeError("the Tk callback failed") from error
+
+
+def _raise_while_handling_a_first_failure() -> None:
+    try:
+        raise KeyError("the first failure")
+    except KeyError:
+        raise RuntimeError("the Tk callback failed")
+
+
+def _raise_caused_by_a_failure_it_caused() -> None:
+    failure, first_failure = RuntimeError("the Tk callback failed"), KeyError("the first failure")
+    first_failure.__cause__ = failure
+    raise failure from first_failure
+
+
+class _UnprintableError(Exception):
+    def __str__(self) -> str:
+        raise ValueError("this exception cannot be printed")
+
+
 class TestWindowRelease:
     """
     The Tk objects of a viewer's window run on a thread of its own, observed through the thread each is released on.
@@ -690,6 +716,76 @@ class TestWindowRelease:
         assert "Traceback (most recent call last):" in logged.messages[0]
         assert 'raise RuntimeError("the Tk callback failed")' in logged.messages[0]
         assert logged.messages[0].rstrip().endswith("RuntimeError: the Tk callback failed")
+
+    @pytest.mark.parametrize(
+        ("fail", "joint"),
+        [
+            (_raise_caused_by_a_first_failure, "The above exception was the direct cause of the following exception:"),
+            (_raise_while_handling_a_first_failure, "During handling of the above exception, another exception occurred:"),
+            (_raise_caused_by_a_failure_it_caused, "The above exception was the direct cause of the following exception:"),
+        ],
+    )
+    def test_a_tk_callback_that_raises_from_another_exception_is_logged_with_each_exception_once_in_the_order_raised(
+        self, monkeypatch: pytest.MonkeyPatch, real_window: None, fail: Callable[[], None], joint: str
+    ) -> None:
+        viewer, logged = GuiLogViewer("dashboard"), _LoggedMessage("the Tk callback failed")
+        _on_idle_once_running(monkeypatch, [fail, viewer.stop])
+        with logged.attached():
+            self._run_on_its_own_thread(viewer)
+            assert logged.emitted.wait(timeout=5.0), "the callback's exception was not logged"
+
+        lines = logged.messages[0].splitlines()
+        first_failure, joined, failure = (
+            lines.index("KeyError: 'the first failure'"),
+            lines.index(joint),
+            lines.index("RuntimeError: the Tk callback failed"),
+        )
+        assert first_failure < joined < failure
+        assert lines.count("RuntimeError: the Tk callback failed") == lines.count("KeyError: 'the first failure'") == 1
+
+    @pytest.mark.parametrize(
+        ("exception", "last_line"),
+        [
+            (RuntimeError(), "RuntimeError"),
+            (_UnprintableError(), f"{__name__}._UnprintableError: <exception str() failed>"),
+        ],
+    )
+    def test_a_tk_callback_that_raises_an_exception_without_a_printable_message_is_logged_with_its_type_last(
+        self, monkeypatch: pytest.MonkeyPatch, real_window: None, exception: Exception, last_line: str
+    ) -> None:
+        def fail() -> None:
+            raise exception
+
+        viewer, logged = GuiLogViewer("dashboard"), _LoggedMessage("Exception in a Tk callback")
+        _on_idle_once_running(monkeypatch, [fail, viewer.stop])
+        with logged.attached():
+            self._run_on_its_own_thread(viewer)
+            assert logged.emitted.wait(timeout=5.0), "the callback's exception was not logged"
+
+        assert logged.messages[0].splitlines()[-1] == last_line
+
+    def test_a_tk_callback_that_raises_is_reported_without_the_tk_thread_reading_a_source_file(
+        self, monkeypatch: pytest.MonkeyPatch, real_window: None
+    ) -> None:
+        def fail() -> None:
+            raise RuntimeError("the Tk callback failed")
+
+        stat, read_on = os.stat, []
+
+        def recording_stat(path: Any, *arguments: Any, **keyword_arguments: Any) -> os.stat_result:
+            if isinstance(path, str) and path == __file__:
+                read_on.append(threading.current_thread())
+            return stat(path, *arguments, **keyword_arguments)
+
+        linecache.getline(__file__, 1)
+        monkeypatch.setattr(os, "stat", recording_stat)
+        viewer, logged = GuiLogViewer("dashboard"), _LoggedMessage("the Tk callback failed")
+        _on_idle_once_running(monkeypatch, [fail, viewer.stop])
+        with logged.attached():
+            thread = self._run_on_its_own_thread(viewer)
+            assert logged.emitted.wait(timeout=5.0), "the callback's exception was not logged"
+
+        assert thread not in read_on
 
 
 class TestViewerWithoutWindow:
