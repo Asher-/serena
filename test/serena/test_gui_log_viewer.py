@@ -172,8 +172,8 @@ def _on_idle_once_running(monkeypatch: pytest.MonkeyPatch, callbacks: list[Calla
     """
 
     class _IdleTk(tk.Tk):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
+        def __init__(self, *arguments: Any, **keyword_arguments: Any) -> None:
+            super().__init__(*arguments, **keyword_arguments)
             for callback in callbacks:
                 self.after_idle(callback)
 
@@ -183,10 +183,10 @@ def _on_idle_once_running(monkeypatch: pytest.MonkeyPatch, callbacks: list[Calla
 class _WindowAtClose:
     """
     What the window of the last Tk root destroyed since the test began showed as it was destroyed: the text of its text
-    widgets, the spans of that text highlighted as tool names, the fraction of the text above and below its view, the
-    number of labels showing an image, the labels of its menu bar and the text on the clipboard. It is recorded on the
-    root's Tk thread through a subclass of :class:`tkinter.Tk`, so a root made by a later :func:`_bind_on_each_root` is
-    recorded too.
+    widgets, the spans of that text highlighted as tool names, the fractions of the text at which its view begins and
+    ends, the number of labels showing an image, the labels of its menu bar and the text on the clipboard. It is
+    recorded on the root's Tk thread through a subclass of :class:`tkinter.Tk`, so a root made by a later
+    :func:`_bind_on_each_root` is recorded too.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,18 +249,18 @@ class _TkObjectLifetimes:
         for constructed_type in self._CONSTRUCTED_TYPES:
             monkeypatch.setattr(constructed_type, "__init__", self._counting(constructed_type.__init__))
 
-    def _counting(self, init: Callable[..., None]) -> Callable[..., None]:
+    def _counting(self, constructor: Callable[..., None]) -> Callable[..., None]:
         """
-        :param init: a tkinter constructor
+        :param constructor: a tkinter constructor
         :return: the constructor, counting each object it constructs and recording the thread that releases it
         """
 
-        def counting_init(obj: object, *args: Any, **kwargs: Any) -> None:
-            init(obj, *args, **kwargs)
+        def counting_constructor(instance: object, *arguments: Any, **keyword_arguments: Any) -> None:
+            constructor(instance, *arguments, **keyword_arguments)
             self.created += 1
-            weakref.finalize(obj, lambda: self.released_on.append(threading.current_thread()))
+            weakref.finalize(instance, lambda: self.released_on.append(threading.current_thread()))
 
-        return counting_init
+        return counting_constructor
 
 
 _TCL_TK_LIBRARIES = (("TCL_LIBRARY", "tcl", tk.TclVersion, "init.tcl"), ("TK_LIBRARY", "tk", tk.TkVersion, "tk.tcl"))

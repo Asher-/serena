@@ -322,7 +322,7 @@ class GuiLogViewer:
         self.running = True
         try:
             self._off_tk_log.start()
-            self._set_app_id()
+            self._set_application_identifier()
             self.root = tk.Tk()
             self.root.report_callback_exception = self._report_callback_exception
             self._build_window(self.root)
@@ -338,10 +338,10 @@ class GuiLogViewer:
             self.running = False
 
     @staticmethod
-    def _set_app_id() -> None:
+    def _set_application_identifier() -> None:
         """
-        Sets the process's app id on Windows, so that the app is not lumped together with other Python-based apps in the
-        taskbar; does nothing on any other platform.
+        Sets the process's application user model identifier on Windows, so that the taskbar does not group the
+        application with other Python-based applications; does nothing on any other platform.
         """
         if sys.platform == "win32":
             import ctypes
@@ -436,7 +436,7 @@ class GuiLogViewer:
         root.iconphoto(False, icon_48, icon_32, icon_16)
 
     def _report_callback_exception(
-        self, exc_type: type[BaseException], exc_value: BaseException, exc_traceback: TracebackType | None
+        self, exception_type: type[BaseException], exception_value: BaseException, exception_traceback: TracebackType | None
     ) -> None:
         """
         Reports an exception that a Tk callback of the window raised from the listener's thread, in place of tkinter's
@@ -444,7 +444,7 @@ class GuiLogViewer:
         window's end. The Tk thread only captures the traceback without its frames or source lines; the listener's log
         handlers format it, reading the source lines.
         """
-        failure = _CallbackFailure(traceback.TracebackException(exc_type, exc_value, exc_traceback, lookup_lines=False))
+        failure = _CallbackFailure(traceback.TracebackException(exception_type, exception_value, exception_traceback, lookup_lines=False))
         self._off_tk_log.log(logging.ERROR, "Exception in a Tk callback of the GUI log viewer:\n%s", failure)
 
     def _shutdown_server(self) -> None:
