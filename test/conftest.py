@@ -47,9 +47,14 @@ from solidlsp.util.symbol_store import SymbolStore
 from .fixture_repositories import FixtureRepositories
 from .language_server_installation import TestLanguageServerInstallation
 from .owner_leak_guard import _owner_threads_end_with_their_test, pytest_fixture_setup  # noqa: F401  (the guard, installed here)
+from .restart_root import isolate_restart_root
 from .solidlsp.clojure import is_clojure_cli_available
 from .solidlsp.elixir import EXPERT_UNAVAILABLE
 from .solidlsp.erlang import ERLANG_UNAVAILABLE
+
+# the restart root of this process and of every process a test starts, so that no supervised process a test starts, such
+# as a language server, is recorded under the daemon's restart root
+isolate_restart_root(SCRATCH_ROOT)
 
 configure(level=logging.INFO)
 
