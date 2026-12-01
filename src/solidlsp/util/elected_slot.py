@@ -13,8 +13,7 @@ class ElectedSlot(Generic[T]):
     slot exactly one takes it, and each learns the value that holds it, so the slot elects one of them without a lock.
 
     A claim is one ``dict.setdefault`` and a vacating one ``dict.pop`` on a dictionary private to the slot, under one fixed
-    key; each is a single atomic step of the interpreter (under the GIL, and under the free-threaded build's per-object
-    locking of a dictionary), which is what makes the election safe.
+    key; under CPython's global interpreter lock each is a single atomic step, which is what makes the election safe.
     """
 
     __slots__ = ("_holder",)
