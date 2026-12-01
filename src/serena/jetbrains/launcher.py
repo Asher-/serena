@@ -23,6 +23,7 @@ from typing import ClassVar
 from overrides import override
 
 from solidlsp.util.claim_file import ClaimFile
+from solidlsp.util.elected_slot import ElectedSlot
 from solidlsp.util.serial_executor import SerialExecutor
 
 log = logging.getLogger(__name__)
@@ -309,8 +310,8 @@ class _LocalLauncher(_Launcher):
         self._launches: dict[str, Future[None]] = {}
         """the launches under way by project root; each is removed as it ends"""
         self._claim: ClaimFile | None = None
-        self._closing: dict[str, object] = {}
-        """the election of the call that closes the launcher, by one setdefault"""
+        self._closing: ElectedSlot[object] = ElectedSlot()
+        """the token of the call elected to close the launcher"""
         self._ending = False
         self._ended = False
 
@@ -339,7 +340,7 @@ class _LocalLauncher(_Launcher):
         already started is not ended.
         """
         token = object()
-        if self._closing.setdefault("closer", token) is not token:
+        if self._closing.claim(token) is not token:
             return
         self._ending = True
         self._stop_accepting()
@@ -513,8 +514,10 @@ class _Election:
 
     def __init__(self) -> None:
         self._found: Future[_Launcher] = Future()
-        self._electing: dict[str, object] = {}
-        self._successors: dict[str, _Election] = {}
+        self._finder: ElectedSlot[object] = ElectedSlot()
+        """the token of the caller elected to find the launcher"""
+        self._successor: ElectedSlot[_Election] = ElectedSlot()
+        """the election that follows this one"""
 
     @property
     def decided(self) -> bool:
@@ -530,7 +533,7 @@ class _Election:
         """
         :return: the election that follows this one, the same for every caller
         """
-        return self._successors.setdefault("next", _Election())
+        return self._successor.claim(_Election())
 
     def launcher(self, command: LaunchCommand) -> _Launcher:
         """
@@ -539,7 +542,7 @@ class _Election:
         :raises LaunchError: when the launcher could not be found
         """
         token = object()
-        if self._electing.setdefault("elected", token) is token:
+        if self._finder.claim(token) is token:
             try:
                 self._found.set_result(self._find(command))
             except LaunchError as e:

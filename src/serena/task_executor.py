@@ -15,6 +15,8 @@ from sensai.util import logging
 from sensai.util.logging import LogTime
 from sensai.util.string import ToStringMixin
 
+from solidlsp.util.elected_slot import ElectedSlot
+
 log = logging.getLogger(__name__)
 T = TypeVar("T")
 R = TypeVar("R")
@@ -45,17 +47,15 @@ class TaskExecutor:
         self._queued_tasks_by_id: dict[int, TaskExecutor.Task] = {}
         # set by :meth:`shutdown` to stop the worker permanently (distinct from idle relinquishment).
         self._shutdown_requested = threading.Event()
-        # the thread servicing the queue, under _WORKER_KEY, while there is one. A worker idle past
-        # _idle_keepalive_seconds withdraws itself and exits, so per-session threads do not accumulate
-        # one-per-ever-connected-session; issue_task starts a new one when none is present.
-        self._workers: dict[str, Thread] = {}
+        # the thread servicing the queue, while there is one. A worker idle past _idle_keepalive_seconds
+        # withdraws itself and exits, so per-session threads do not accumulate one-per-ever-connected-session;
+        # issue_task starts a new one when none is present.
+        self._worker: ElectedSlot[Thread] = ElectedSlot()
         self._task_indices: Iterator[int] = itertools.count(1)
         self._task_executor_current_task: TaskExecutor.Task | None = None
         self._task_executor_last_executed_task_info: TaskExecutor.TaskInfo | None = None
         self._task_completion_callback = task_completion_callback
         self._start_worker()
-
-    _WORKER_KEY = "worker"
 
     def _start_worker(self) -> None:
         """
@@ -68,14 +68,14 @@ class TaskExecutor:
             except RuntimeError as e:
                 # the claim is withdrawn, so the next task issued starts a worker that takes the tasks queued meanwhile
                 log.error(f"No worker of {self._name} could start: {e}")
-                self._workers.pop(self._WORKER_KEY, None)
+                self._worker.vacate()
 
     def _claim_queue(self, worker: Thread) -> bool:
         """
         :param worker: the thread to service the queue
         :return: whether the thread is now the queue's worker; False if another thread is
         """
-        return self._workers.setdefault(self._WORKER_KEY, worker) is worker
+        return self._worker.claim(worker) is worker
 
     class Task(ToStringMixin, Generic[T]):
         def __init__(self, function: Callable[[], T], name: str, logged: bool = True, timeout: float | None = None):
@@ -241,7 +241,7 @@ class TaskExecutor:
             try:
                 return self._task_queue.get(timeout=self._idle_keepalive_seconds)
             except queue.Empty:
-                self._workers.pop(self._WORKER_KEY, None)
+                self._worker.vacate()
                 if self._task_queue.empty() or not self._claim_queue(threading.current_thread()):
                     return None
 

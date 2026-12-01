@@ -664,11 +664,12 @@ class TestSessionOwners:
     def test_every_task_executor_ends_at_shutdown(self, agent: SerenaAgent) -> None:
         session_executor = agent._session_owner("session-one").run(lambda: agent._task_executor_of_session("session-one"))
         # each executor's queue worker; the tasks it takes up run on threads of their own
-        workers = [executor._workers[TaskExecutor._WORKER_KEY] for executor in (agent._task_executor, session_executor)]
+        workers = [executor._worker.held() for executor in (agent._task_executor, session_executor)]
 
         agent.on_shutdown(timeout=0.1)
 
         for worker in workers:
+            assert worker is not None
             worker.join(_GATE_TIMEOUT)
         assert not any(worker.is_alive() for worker in workers)
 

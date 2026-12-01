@@ -13,6 +13,7 @@ from concurrent.futures import Future
 from typing import TypeVar
 
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.elected_slot import ElectedSlot
 
 log = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ class SerialExecutor:
         self._process_lived = process_lived
         # the outcome of the owner thread's election, decided once: the token of the submitter that started it, or
         # _NEVER_STARTED if the executor was retired first
-        self._start: dict[str, object] = {}
+        self._start: ElectedSlot[object] = ElectedSlot()
         if not starts_on_first_work:
             self._start_owner()
 
@@ -117,7 +118,7 @@ class SerialExecutor:
         :return: False if the executor was retired before its owner thread started, True otherwise
         """
         token = object()
-        elected = self._start.setdefault("owner", token)
+        elected = self._start.claim(token)
         if elected is token:
             if not self._process_lived:
                 SerialExecutor._unretired.add(self._thread)
@@ -158,7 +159,7 @@ class SerialExecutor:
         once with :class:`SerialExecutor.Ended`.
         """
         SerialExecutor._unretired.discard(self._thread)
-        if self._start.setdefault("owner", SerialExecutor._NEVER_STARTED) is SerialExecutor._NEVER_STARTED:
+        if self._start.claim(SerialExecutor._NEVER_STARTED) is SerialExecutor._NEVER_STARTED:
             # no work ever came, so no owner thread exists to end; the work submitted from now on fails at once
             self._exit.begun = True
             SerialExecutor._fail_queued(self._queue)
@@ -316,7 +317,9 @@ class SerialExecutor:
 
     @staticmethod
     def _resumption(
-        work_queue: "queue.SimpleQueue[SerialExecutor._Work | SerialExecutor._Resumption | None]", name: str, continuation: Callable[[], None]
+        work_queue: "queue.SimpleQueue[SerialExecutor._Work | SerialExecutor._Resumption | None]",
+        name: str,
+        continuation: Callable[[], None],
     ) -> None:
         """
         Queues the end of a hold: the continuation, run on the owner thread in the context variables of the caller, its
@@ -403,7 +406,7 @@ class IdleEndingExecutor:
     remains; the next work starts another. Work submitted from the owner thread itself runs at once. The executor is retired
     at its user's end (see :meth:`retire`); work submitted after that fails at once with :class:`SerialExecutor.Ended`.
 
-    The work is a list of nodes, each of which is followed by one other, decided once, by one setdefault. After a piece of
+    The work is a list of nodes, each of which is followed by one other, elected once in an :class:`ElectedSlot`. After a piece of
     work comes the next piece, or the end of the owner that ran it. The submitter whose work follows an owner's end starts
     the next owner, so one owner runs at a time, and work that meets an ending owner is run by it or follows its end.
     """
@@ -414,14 +417,14 @@ class IdleEndingExecutor:
         """
 
         def __init__(self) -> None:
-            self._followed: dict[str, IdleEndingExecutor._Node] = {}
+            self._followed: ElectedSlot[IdleEndingExecutor._Node] = ElectedSlot()
 
         def follow(self, successor: "IdleEndingExecutor._Node") -> "IdleEndingExecutor._Node":
             """
             :param successor: the node to follow this one unless another already does
             :return: the node that follows this one
             """
-            return self._followed.setdefault("by", successor)
+            return self._followed.claim(successor)
 
     class _Work(_Node):
         """

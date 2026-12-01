@@ -90,6 +90,7 @@ from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates, StructuralBridge
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.elected_slot import ElectedSlot
 from solidlsp.util.serial_executor import SerialExecutor
 from solidlsp.util.subprocess_util import terminate_process_tree_with_kill_fallback
 
@@ -236,9 +237,10 @@ class _IdleDeadlines:
         # a deadline armed (key, project), a deadline cancelled (key, None), or the shutdown (None)
         self._messages: queue.SimpleQueue[tuple[int, Project | None] | None] = queue.SimpleQueue()
         self._thread = threading.Thread(target=self._serve, name="LanguageServerIdleDeadlines", daemon=True)
-        # whether a deadline was ever armed, and the start of the thread, elected by a single setdefault and withdrawn if
-        # the start fails
-        self._start: dict[str, object] = {}
+        # holds True once a deadline was ever armed
+        self._armed: ElectedSlot[bool] = ElectedSlot()
+        # the token of the arming that starts the thread, vacated if the start fails
+        self._starter: ElectedSlot[object] = ElectedSlot()
 
     def arm(self, project: Project) -> None:
         """
@@ -246,17 +248,17 @@ class _IdleDeadlines:
 
         :param project: the project
         """
-        self._start.setdefault("armed", True)
+        self._armed.claim(True)
         self._messages.put((id(project), project))
         token = object()
-        if self._start.setdefault("thread", token) is token:
+        if self._starter.claim(token) is token:
             try:
                 self._thread.start()
             except RuntimeError as e:
                 # the next arming starts the thread anew, and the messages queued meanwhile wait on the queue for it
                 log.error(f"The thread of the idle deadlines could not start: {e}")
                 self._thread = threading.Thread(target=self._serve, name="LanguageServerIdleDeadlines", daemon=True)
-                del self._start["thread"]
+                self._starter.vacate()
 
     def cancel(self, project: Project) -> None:
         """
@@ -264,7 +266,7 @@ class _IdleDeadlines:
 
         :param project: the project
         """
-        if "armed" in self._start:
+        if self._armed.held():
             self._messages.put((id(project), None))
 
     def shutdown(self) -> None:
