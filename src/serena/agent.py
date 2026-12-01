@@ -2090,22 +2090,32 @@ class SerenaAgent:
 
     def _register_session_close(self, connection: "Connection", session_key: str | int) -> None:
         """
-        Registers, once per session, the eviction of a transport-keyed session's per-session entries at its connection's
-        close: the MCP SDK unwinds the connection's ``exit_stack`` when the connection closes, and the eviction of
-        ``session_key`` (see :meth:`_evict_session_state`) is posted to the session's owner from there, without waiting,
-        since the close runs on the transport's event loop. Without this, per-session entries accumulate for every session
-        that ever connected, and ``id()`` reuse lets a later session inherit a closed session's state.
+        Registers, once per connection, the eviction of a transport-keyed session's per-session entries at its connection's
+        close: the MCP SDK unwinds the connection's ``exit_stack`` on the transport's event loop when the connection closes,
+        and from there the eviction of ``session_key`` (see :meth:`_evict_session_state`) is posted, without waiting, to the
+        owner the session has then. A session that has no owner then has no state; only its registration and its
+        missing-header warning's record are withdrawn, so that a later connection reusing the key registers its own and is
+        warned of again. Without this, per-session entries accumulate for every
+        session that ever connected, and ``id()`` reuse lets a later session inherit a closed session's state. Neither the
+        registration nor the close starts an owner.
 
         :param connection: the client's connection of ``mcp_ctx.session``
         :param session_key: the per-session dict key (``id(connection)``)
         """
-        # of the calls registering it at the same time, the one whose token is kept registers; the callback is added on the
-        # calling thread, the transport's event loop, which is the thread that unwinds the exit stack, so none waits
+        # of the calls registering it at the same time, the one whose token is kept registers
         token = object()
         if self._session_close_registrations.setdefault(session_key, token) is not token:
             return
-        owner = self._session_owner(session_key)
-        connection.exit_stack.callback(owner.post, functools.partial(self._evict_session_state, session_key))
+
+        def end_at_close() -> None:
+            owner = self._session_owners.get(session_key)
+            if owner is not None:
+                owner.post(functools.partial(self._evict_session_state, session_key))
+            elif self._session_close_registrations.get(session_key) is token:
+                del self._session_close_registrations[session_key]
+                self._warned_missing_forwarded_session_keys.pop(session_key, None)
+
+        connection.exit_stack.callback(end_at_close)
 
     def _session_owner(self, session_key: str | int | None) -> SerialExecutor:
         """

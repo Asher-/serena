@@ -656,11 +656,13 @@ class Tool(Component):
     async def apply_ex_async(self, log_call: bool = True, catch_exceptions: bool = True, mcp_ctx: Context | None = None, **kwargs) -> str:  # type: ignore
         """
         Applies the tool like :meth:`apply_ex`, awaiting the call's task without blocking the event loop, so that the
-        calls of other sessions are served while it runs.
+        calls of other sessions are served while it runs. The event loop only awaits: the session key is derived and the
+        call's task issued on the loop's default executor, whose thread is free again once the task is issued
+        (decision://serena/lock_removal/event_loop_only_awaits).
         """
         try:
             deadline = self.agent.serena_config.tool_timeout
-            task_exec = self._issue_call(log_call, catch_exceptions, mcp_ctx, **kwargs)
+            task_exec = await asyncio.to_thread(self._issue_call, log_call, catch_exceptions, mcp_ctx, **kwargs)
         except Exception as e:
             return self._error_result(e)
         try:

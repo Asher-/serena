@@ -555,6 +555,8 @@ def test_a_late_change_of_a_sessions_modes_gets_ended_and_leaves_no_state(
 
 def test_a_pipe_eviction_drops_its_keys_close_registration_and_header_warning_and_no_others(agent: SerenaAgent) -> None:
     for key in ("s", "other"):
+        # the session's owner, which its first call starts
+        agent._session_owner(key)
         agent._register_session_close(MagicMock(), key)
         agent._warn_missing_forwarded_session_id_once(key)
 

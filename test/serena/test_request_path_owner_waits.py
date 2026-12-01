@@ -1,6 +1,6 @@
 """
-The agent's steps on a call's request path, which Tool.apply_ex_async takes on the MCP event loop, wait on no owner thread:
-each returns while the session's owner is held busy, and what it hands that owner runs once the owner is free.
+The agent's steps on a call's request path, which Tool.apply_ex_async takes on the event loop's default executor, wait on no
+owner thread: each returns while the session's owner is held busy, and what it hands that owner runs once the owner is free.
 """
 
 import contextlib
@@ -38,9 +38,24 @@ def _returns_while_owner_busy(step: Callable[[], object]) -> object:
     return outcome[0]
 
 
+def _closing_agent(session_owners: dict[str, SerialExecutor]) -> SimpleNamespace:
+    """:return: a stand-in agent whose sessions are owned as ``session_owners`` holds them, and which starts no owner"""
+
+    def no_owner_started(key: str) -> SerialExecutor:
+        raise AssertionError(f"an owner of the session {key} was started")
+
+    return SimpleNamespace(
+        _session_close_registrations={},
+        _warned_missing_forwarded_session_keys={},
+        _session_owners=session_owners,
+        _session_owner=no_owner_started,
+        _evict_session_state=MagicMock(),
+    )
+
+
 def test_registering_a_sessions_close_returns_while_its_owner_is_busy(busy_owner: tuple[SerialExecutor, threading.Event]) -> None:
     owner, free = busy_owner
-    agent = SimpleNamespace(_session_close_registrations={}, _session_owner=lambda key: owner, _evict_session_state=MagicMock())
+    agent = _closing_agent({"k": owner})
     connection = SimpleNamespace(exit_stack=contextlib.ExitStack())
     _returns_while_owner_busy(lambda: SerenaAgent._register_session_close(agent, connection, "k"))
     _returns_while_owner_busy(lambda: SerenaAgent._register_session_close(agent, connection, "k"))
@@ -48,6 +63,42 @@ def test_registering_a_sessions_close_returns_while_its_owner_is_busy(busy_owner
     free.set()
     owner.run(lambda: None)
     agent._evict_session_state.assert_called_once_with("k")
+
+
+def test_registering_a_sessions_close_starts_no_owner_and_its_close_ends_the_owner_found_then() -> None:
+    session_owners: dict[str, SerialExecutor] = {}
+    agent = _closing_agent(session_owners)
+    connection = SimpleNamespace(exit_stack=contextlib.ExitStack())
+    SerenaAgent._register_session_close(agent, connection, "k")
+
+    owner = SerialExecutor("Session[k]")
+    session_owners["k"] = owner
+    connection.exit_stack.close()
+    owner.run(lambda: None)
+    agent._evict_session_state.assert_called_once_with("k")
+    owner.retire()
+
+
+def test_a_close_that_finds_no_owner_ends_nothing_and_a_later_connection_of_the_key_registers_its_own() -> None:
+    session_owners: dict[str, SerialExecutor] = {}
+    agent = _closing_agent(session_owners)
+    first = SimpleNamespace(exit_stack=contextlib.ExitStack())
+    SerenaAgent._register_session_close(agent, first, "k")
+    assert SerenaAgent._enters_missing_forwarded_session_warning(agent, "k")
+    first.exit_stack.close()
+    agent._evict_session_state.assert_not_called()
+    # the later connection is warned of again
+    assert SerenaAgent._enters_missing_forwarded_session_warning(agent, "k")
+
+    # a later connection reusing the key (an id() reused) has its own close registered
+    owner = SerialExecutor("Session[k]")
+    session_owners["k"] = owner
+    second = SimpleNamespace(exit_stack=contextlib.ExitStack())
+    SerenaAgent._register_session_close(agent, second, "k")
+    second.exit_stack.close()
+    owner.run(lambda: None)
+    agent._evict_session_state.assert_called_once_with("k")
+    owner.retire()
 
 
 def test_entering_the_missing_header_warning_returns_while_the_owner_is_busy(

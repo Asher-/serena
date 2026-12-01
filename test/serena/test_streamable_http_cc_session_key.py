@@ -27,11 +27,14 @@ synchronously on return regardless of whether the inner task succeeds.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import logging
 import os
+import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -137,6 +140,15 @@ def _make_mcp_ctx(
     else:
         raise ValueError(f"unknown header_attr_path: {header_attr_path}")
     return ctx
+
+
+def _legacy_mcp_ctx() -> MagicMock:
+    """:return: a mock ``mcp_ctx`` without the forwarded header, whose session holds a client's connection"""
+    session = _FakeSession()
+    connection = Connection.__new__(Connection)
+    connection.exit_stack = contextlib.AsyncExitStack()
+    session._connection = connection  # type: ignore[attr-defined]
+    return _make_mcp_ctx(forwarded_header=None, session=session)
 
 
 @pytest.fixture
@@ -354,6 +366,29 @@ class TestLegacyIdFallbackTier:
                 f"expected exactly one missing-header warning across 3 apply_ex calls on the same session; "
                 f"got {len(warning_msgs)}: {warning_msgs!r}"
             )
+        finally:
+            _PIPE_SESSION_ID_VAR.reset(token)
+
+    def test_the_missing_header_warning_is_emitted_off_the_event_loop(
+        self, agent: SerenaAgent, tool: _NoOpProbeTool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A call awaited on the server's event loop emits the missing-header warning on a thread other than the loop's,
+        so the loop serves other requests while the log's handlers write it.
+        """
+        token = _reset_pipe_var()
+        try:
+            ctx = _legacy_mcp_ctx()
+
+            async def call_on_the_loop() -> int:
+                await tool.apply_ex_async(mcp_ctx=ctx, log_call=False)
+                return threading.get_ident()
+
+            with caplog.at_level(logging.WARNING, logger="serena.agent"):
+                loop_thread = asyncio.run(call_on_the_loop())
+
+            warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "X-Forwarded-Mcp-Session-Id" in r.getMessage()]
+            assert len(warnings) == 1
+            assert warnings[0].thread != loop_thread
         finally:
             _PIPE_SESSION_ID_VAR.reset(token)
 
@@ -1020,3 +1055,87 @@ class TestExecutorLabelInTheLog:
 
         starts = [record.threadName for record in caplog.records if "Starting execution of" in record.getMessage()]
         assert starts == [f"SerenaAgentTaskExecutor[{label}]"], f"the call of {caller_ids!r} started on {starts!r}"
+
+
+class _WaitsForSessionBTool(Tool, ToolMarkerDoesNotRequireActiveProject):
+    """A tool whose call of session ``cc-session-a`` returns once a call of any other session has run."""
+
+    def __init__(self, agent: SerenaAgent) -> None:
+        super().__init__(agent)
+        self.other_session_ran = threading.Event()
+
+    def apply(self) -> str:
+        if _SESSION_KEY_VAR.get(None) == "cc-session-a":
+            return "OK" if self.other_session_ran.wait(timeout=5.0) else "the other session's call never ran"
+        self.other_session_ran.set()
+        return "OK"
+
+
+class TestEventLoopOnlyAwaits:
+    """
+    decision://serena/lock_removal/event_loop_only_awaits: a call awaited on the server's event loop constructs no owner and
+    starts no thread on the loop's thread; its session key is derived and its task issued on the loop's default executor,
+    which the issue leaves as soon as the task is issued.
+    """
+
+    @pytest.mark.parametrize("forwarded_header", [None, "cc-session-a"])
+    def test_a_call_constructs_no_owner_and_starts_no_thread_on_the_loops_thread(
+        self, tool: _NoOpProbeTool, monkeypatch: pytest.MonkeyPatch, forwarded_header: str | None
+    ) -> None:
+        on_the_loop: list[str] = []
+        loop_threads: list[threading.Thread] = []
+        thread_start, owner_init = threading.Thread.start, SerialExecutor.__init__
+
+        def recording_start(thread: threading.Thread) -> None:
+            if threading.current_thread() in loop_threads:
+                on_the_loop.append(f"thread {thread.name} started")
+            thread_start(thread)
+
+        def recording_init(owner: SerialExecutor, name: str, *args: Any, **kwargs: Any) -> None:
+            if threading.current_thread() in loop_threads:
+                on_the_loop.append(f"owner {name} constructed")
+            owner_init(owner, name, *args, **kwargs)
+
+        monkeypatch.setattr(threading.Thread, "start", recording_start)
+        monkeypatch.setattr(SerialExecutor, "__init__", recording_init)
+        ctx = _legacy_mcp_ctx() if forwarded_header is None else _make_mcp_ctx(forwarded_header=forwarded_header)
+
+        async def call_on_the_loop() -> str:
+            # the default executor's one worker is started before the call, as it is by the server's earlier calls
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            await loop.run_in_executor(None, lambda: None)
+            loop_threads.append(threading.current_thread())
+            try:
+                return await tool.apply_ex_async(mcp_ctx=ctx, log_call=False)
+            finally:
+                loop_threads.clear()
+
+        token = _reset_pipe_var()
+        try:
+            assert asyncio.run(call_on_the_loop()) == "OK"
+        finally:
+            _PIPE_SESSION_ID_VAR.reset(token)
+        assert on_the_loop == []
+
+    def test_a_calls_issue_leaves_the_default_executor_before_its_task_ends(
+        self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With a default executor of one thread, a call that ends only once another session's call has run returns: the
+        first call's issue does not hold the executor's thread while its task runs.
+        """
+        tool = _WaitsForSessionBTool(agent)
+        monkeypatch.setattr(tool, "is_active", lambda: True)
+        monkeypatch.setattr(agent, "record_tool_usage", lambda *a, **kw: None)
+
+        async def two_calls_on_the_loop() -> list[str]:
+            asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+            first = asyncio.create_task(tool.apply_ex_async(mcp_ctx=_make_mcp_ctx(forwarded_header="cc-session-a"), log_call=False))
+            second = asyncio.create_task(tool.apply_ex_async(mcp_ctx=_make_mcp_ctx(forwarded_header="cc-session-b"), log_call=False))
+            return list(await asyncio.gather(first, second))
+
+        token = _reset_pipe_var()
+        try:
+            assert asyncio.run(two_calls_on_the_loop()) == ["OK", "OK"]
+        finally:
+            _PIPE_SESSION_ID_VAR.reset(token)

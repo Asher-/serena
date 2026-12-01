@@ -107,6 +107,8 @@ class TestSessionCloseEviction:
         session_key = id(connection)
         evictions: list[object] = []
         agent._evict_session_state = lambda key, keep_durable_record=False: evictions.append(key)  # type: ignore[method-assign]
+        # the session's owner, which its first call starts
+        agent._session_owner(session_key)
 
         for _ in range(10):
             agent._register_session_close(connection, session_key)
