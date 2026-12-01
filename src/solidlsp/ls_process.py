@@ -784,7 +784,9 @@ class StdioLanguageServer(LanguageServerInterface):
         except (BrokenPipeError, ConnectionResetError) as e:
             exception = LanguageServerTerminatedException("Language server process terminated while reading stdout", self.ls_id, cause=e)
         except BaseException as e:
-            exception = LanguageServerTerminatedException("Unexpected error while reading stdout from language server process", self.ls_id, cause=e)
+            exception = LanguageServerTerminatedException(
+                "Unexpected error while reading stdout from language server process", self.ls_id, cause=e
+            )
             DescriptorExhaustion.report(e, f"the stdout reader of language server {self.ls_id.get_key()}")
         log.info("Language server stdout reader thread has terminated")
         if not self._is_stopping:
