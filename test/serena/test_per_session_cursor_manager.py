@@ -66,7 +66,6 @@ def agent() -> Iterator[SerenaAgent]:
     yield a
     for session_key in list(a._session_owners):
         a._end_session_owner(session_key)
-    a._ended_session_index.retire()
 
 
 def _project_stub(project_root: str) -> Project:
