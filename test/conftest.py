@@ -614,28 +614,20 @@ def _is_ocaml_lsp_available() -> bool:
 
 
 def _is_nextflow_jdk_available() -> bool:
-    """Whether a working JDK recent enough for the Nextflow language server is found where it looks (``JAVA_HOME``, then PATH).
+    """Whether the Nextflow language server, with no settings of its own, finds a JDK it can run on.
 
     A ``java`` on PATH is not enough -- macOS ships ``/usr/bin/java`` as a stub that fails when no JDK is installed --
-    so run it and check the version it reports.
+    so the server's own resolution decides, which runs the java it finds and checks the version it reports.
     """
-    from solidlsp.language_servers.nextflow_language_server import MIN_JDK_VERSION
+    from solidlsp.language_servers.nextflow_language_server import NextflowLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
 
-    java_exe: str | None = None
-    if java_home := os.environ.get("JAVA_HOME"):
-        candidate = Path(java_home) / "bin" / ("java.exe" if is_windows else "java")
-        if candidate.is_file():
-            java_exe = str(candidate)
-    if java_exe is None:
-        java_exe = _sh.which("java")
-    if java_exe is None:
-        return False
+    provider = NextflowLanguageServer.DependencyProvider(SolidLSPSettings.CustomLSSettings(None), str(SERENA_HOME))
     try:
-        result = subprocess.run([java_exe, "-version"], capture_output=True, text=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError):
+        provider._resolve_java()
+    except SolidLSPException:
         return False
-    version_match = re.search(r'version "(\d+)', result.stderr + result.stdout)
-    return result.returncode == 0 and version_match is not None and int(version_match.group(1)) >= MIN_JDK_VERSION
+    return True
 
 
 def _determine_disabled_language_servers() -> list[LanguageServerId]:
