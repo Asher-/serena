@@ -30,8 +30,8 @@ def _directory(tmp_path: Path) -> Path:
     return tmp_path / "state" / "session_project_roots"
 
 
-def _store(tmp_path: Path) -> ExplicitProjectRootStore:
-    return ExplicitProjectRootStore(_directory(tmp_path))
+def _store(tmp_path: Path, **kwargs: float) -> ExplicitProjectRootStore:
+    return ExplicitProjectRootStore(_directory(tmp_path), **kwargs)
 
 
 def _root(tmp_path: Path, name: str) -> str:
@@ -221,16 +221,25 @@ class TestDiscard:
 
 class TestRecordEnds:
     """
-    A record is removed only by the event that ends it: the discard of its session, or a read that finds the record's
-    root directory gone. Its age removes nothing, and nothing scans the store (considered-harmful://global/maintenance/collection).
+    decision://serena/lock_removal/audit_e8b83ad6_a_g_h_rulings (A): a read that finds a record older than the maximum
+    age (30 days by default) treats it as absent and removes its file. A read that finds a record's root directory gone
+    does the same, and the discard of its session removes it. Nothing scans the store, at construction or otherwise.
     """
 
-    _A_YEAR = 365 * 24 * 60 * 60
+    def test_the_default_maximum_age_is_30_days(self) -> None:
+        assert session_project_roots.DEFAULT_MAX_AGE_SECONDS == 30 * 24 * 60 * 60
 
-    def test_an_old_record_whose_root_exists_survives_a_read(self, tmp_path: Path) -> None:
+    def test_a_record_older_than_the_max_age_reads_as_absent_and_its_file_is_removed(self, tmp_path: Path) -> None:
         root = _root(tmp_path, "project-a")
-        record = _write_record(tmp_path, "cc-session-old", root, time.time() - 10 * self._A_YEAR)
-        assert _store(tmp_path).get("cc-session-old") == root
+        stale = _write_record(tmp_path, "cc-session-stale", root, time.time() - 100)
+        assert _store(tmp_path, max_age_seconds=10).get("cc-session-stale") is None
+        assert not stale.exists()
+        assert os.listdir(_directory(tmp_path)) == []
+
+    def test_a_record_within_the_max_age_whose_root_exists_is_kept_by_a_read(self, tmp_path: Path) -> None:
+        root = _root(tmp_path, "project-a")
+        record = _write_record(tmp_path, "cc-session-fresh", root, time.time() - 100)
+        assert _store(tmp_path, max_age_seconds=3600).get("cc-session-fresh") == root
         assert record.exists()
 
     def test_a_record_whose_root_is_gone_reads_as_absent_and_its_file_is_removed(self, tmp_path: Path) -> None:
@@ -254,13 +263,24 @@ class TestRecordEnds:
         store.discard("cc-session-a")
         assert not _record_file(tmp_path, "cc-session-a").exists()
 
-    def test_the_store_takes_no_maximum_age(self, tmp_path: Path) -> None:
-        with pytest.raises(TypeError):
-            ExplicitProjectRootStore(_directory(tmp_path), max_age_seconds=10)  # type: ignore[call-arg]
+    def test_a_record_replaced_after_the_read_found_it_expired_is_put_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A write that replaces an expired record after the read judged it, and before the read's rename, stands."""
+        _write_record(tmp_path, "cc-session-a", _root(tmp_path, "project-old"), time.time() - 100)
+        store, rename = _store(tmp_path, max_age_seconds=10), os.rename
+
+        def write_then_rename(source: str | Path, target: str | Path) -> None:
+            _write_record(tmp_path, "cc-session-a", _root(tmp_path, "project-new"), time.time())
+            rename(source, target)
+
+        monkeypatch.setattr(session_project_roots.os, "rename", write_then_rename)
+        store._retire(_record_file(tmp_path, "cc-session-a"))
+        monkeypatch.undo()
+        assert store.get("cc-session-a") == _root(tmp_path, "project-new")
 
     def test_no_operation_lists_the_store(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Building a store, and its reads, writes and discards, each touch the files of their own key and list nothing."""
         gone = _write_record(tmp_path, "cc-session-gone", str(tmp_path / "gone"), time.time())
+        expired = _write_record(tmp_path, "cc-session-expired", _root(tmp_path, "project-old"), time.time() - 100 * 24 * 60 * 60)
         corrupt = _record_file(tmp_path, "cc-session-corrupt")
         corrupt.write_text("{not json at all", encoding="utf-8")
 
@@ -279,7 +299,7 @@ class TestRecordEnds:
         store.discard("cc-session-a")
         monkeypatch.undo()
 
-        assert gone.exists() and corrupt.exists()
+        assert gone.exists() and expired.exists() and corrupt.exists()
 
     def test_a_record_replaced_after_the_read_found_its_root_gone_is_put_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A write that replaces an ended record after the read judged it, and before the read's rename, stands."""
@@ -345,11 +365,11 @@ class TestMigration:
         assert reloaded.get("cc-session-a") == _root(tmp_path, "project-a")
         assert reloaded.get("F1/session/S1") == _root(tmp_path, "project-s1")
 
-    def test_malformed_records_of_an_old_store_are_not_taken_over_and_old_ones_are(self, tmp_path: Path) -> None:
+    def test_expired_and_malformed_records_of_an_old_store_are_not_taken_over(self, tmp_path: Path) -> None:
         _legacy_file(
             tmp_path,
             {
-                "old": {"root": _root(tmp_path, "project-old"), "updated_at": time.time() - 10 * 365 * 24 * 60 * 60},
+                "stale": {"root": _root(tmp_path, "project-old"), "updated_at": time.time() - 100},
                 "no-root": {"updated_at": time.time()},
                 "root-not-a-string": {"root": 17, "updated_at": time.time()},
                 "no-timestamp": {"root": _root(tmp_path, "project-a")},
@@ -358,11 +378,10 @@ class TestMigration:
             },
         )
 
-        store = _store(tmp_path)
+        store = _store(tmp_path, max_age_seconds=10)
 
         assert store.get("good") == _root(tmp_path, "project-c")
-        assert store.get("old") == _root(tmp_path, "project-old")
-        assert sorted(os.listdir(_directory(tmp_path))) == sorted(_record_file(tmp_path, key).name for key in ("good", "old"))
+        assert sorted(os.listdir(_directory(tmp_path))) == [_record_file(tmp_path, "good").name]
 
     def test_a_record_of_an_old_store_does_not_replace_a_newer_record(self, tmp_path: Path) -> None:
         _store(tmp_path).set("cc-session-a", _root(tmp_path, "project-new"))
