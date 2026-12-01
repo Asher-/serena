@@ -388,7 +388,9 @@ def test_an_executor_nothing_references_ends_only_at_its_retire() -> None:
     gc.collect()
 
     assert owner.is_alive()
-    # the end of the owner as its retire ends it: its record as unretired goes, then the queue ends the thread
+    # Garbage collection is no end event, so no public handle outlives the executor's collection: the assertion above,
+    # owner.is_alive(), is public, and the private calls below only clean up the unreferenced owner thread after it.
+    # The end of the owner as its retire ends it: its record as unretired goes, then the queue ends the thread.
     SerialExecutor._unretired.discard(owner)
     work_queue.put(None)
     owner.join(1.0)

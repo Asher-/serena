@@ -43,32 +43,38 @@ def test_a_constructed_server_holds_its_dependencies_and_no_warm_up(tmp_path: Pa
         assert server.tsdk_path == "/tsdk"
         assert server._ts_ls_cmd == "ts-ls"
         assert Path(server._vue_ls_dir).name == "vue-lsp"
-        # no warm-up has begun, so the operational wait finds the server not started
+        # no warm-up has begun, so a request finds the server not started
         with pytest.raises(SolidLSPException, match="not started"):
-            server._ensure_ls_operational()
+            server.request_text_document_diagnostics("App.vue")
     finally:
         server.stop()
 
 
 def _start(server: VueLanguageServer, ready_signalled: bool, warm_up: Mock) -> Mock:
     """
-    Starts the server with its processes replaced, the given warm-up run in place of the real one.
+    Starts the server with its processes replaced, the given warm-up run in place of the real one, and makes a request.
 
     :return: the server's ready signal
     """
+    ts_server = Mock()
+
+    def start_typescript_server() -> None:
+        server._ts_server = ts_server
+
     server.server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
     server_ready = Mock()
     server_ready.wait.return_value = ready_signalled
     server.server_ready = server_ready
     with (
-        patch.object(VueLanguageServer, "_start_typescript_server") as start_ts,
+        patch.object(VueLanguageServer, "_start_typescript_server", side_effect=start_typescript_server) as start_ts,
         patch.object(VueLanguageServer, "_create_initialize_params", return_value={}),
         patch.object(VueLanguageServer, "_run_ls_operational_warm_up", warm_up),
     ):
         server._start_server()
         server.server_started = True
-        # the operational wait returns once the warm-up the start began has ended
-        server._ensure_ls_operational()
+        # a request is answered by the companion server once the warm-up the start began has ended
+        diagnostics = server.request_text_document_diagnostics("App.vue")
+    assert diagnostics is ts_server.request_text_document_diagnostics.return_value
     start_ts.assert_called_once_with()
     server.server.notify.initialized.assert_called_once_with({})
     return server_ready
@@ -121,9 +127,9 @@ def test_a_stop_lets_the_running_warm_up_end_first(server: VueLanguageServer) ->
         server.stop()
     assert ended.is_set()
     assert not server.server_started
-    # the stopped server is no longer operational
+    # the stopped server answers no request
     with pytest.raises(SolidLSPException, match="not started"):
-        server._ensure_ls_operational()
+        server.request_text_document_diagnostics("App.vue")
 
 
 def test_a_stop_without_a_warm_up_stops_the_server(server: VueLanguageServer) -> None:
@@ -131,4 +137,4 @@ def test_a_stop_without_a_warm_up_stops_the_server(server: VueLanguageServer) ->
     server.server.stop.assert_called_once()
     assert not server.server_started
     with pytest.raises(SolidLSPException, match="not started"):
-        server._ensure_ls_operational()
+        server.request_text_document_diagnostics("App.vue")
