@@ -2090,14 +2090,10 @@ class SerenaAgent:
 
     def _register_session_close(self, connection: "Connection", session_key: str | int) -> None:
         """
-        Registers, once per connection, the eviction of a transport-keyed session's per-session entries at its connection's
-        close: the MCP SDK unwinds the connection's ``exit_stack`` on the transport's event loop when the connection closes,
-        and from there the eviction of ``session_key`` (see :meth:`_evict_session_state`) is posted, without waiting, to the
-        owner the session has then. A session that has no owner then has no state; only its registration and its
-        missing-header warning's record are withdrawn, so that a later connection reusing the key registers its own and is
-        warned of again. Without this, per-session entries accumulate for every
-        session that ever connected, and ``id()`` reuse lets a later session inherit a closed session's state. Neither the
-        registration nor the close starts an owner.
+        Registers, once per connection, the eviction of a transport-keyed session (see :meth:`_evict_session_state`) at its
+        connection's close, posted without waiting to the owner the session has then; a session without one has no state,
+        and only its registration and warning record are withdrawn, so a connection reusing the key registers anew. Neither
+        the registration nor the close starts an owner.
 
         :param connection: the client's connection of ``mcp_ctx.session``
         :param session_key: the per-session dict key (``id(connection)``)
