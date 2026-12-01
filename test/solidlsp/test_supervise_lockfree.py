@@ -75,6 +75,10 @@ def test_each_kept_process_held_while_first_uses_take_them_is_taken_exactly_once
     records.mkdir()
     start = supervise.start_time(os.getpid())
     held = [LanguageServerState(record=str(_live_record(records, index, start)), instance_pid=0) for index in range(_THREADS)]
+    # each state names this instance and is saved, as a hold's caller leaves it
+    for state in held:
+        state.hold()
+        states.save(state)
     holdings = Holdings()
     taken: list[LanguageServerState] = []
 

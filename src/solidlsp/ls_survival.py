@@ -458,10 +458,21 @@ def _won(release: Path, by: str) -> Path | None:
         first: the name is then gone, and nothing is waited for.
     """
     won = release.with_name(f"{release.name}.{by}")
+    # the enders contend for one marker by exclusive create, so one renames at a time: a rename alone elects no one, since
+    # one whose source another rename already moved to the same name returns success having done nothing
+    ending = release.with_name(f"{release.name}.ending")
+    try:
+        with DescriptorExhaustion.watched(f"ending the hold of {release}"):
+            os.close(os.open(ending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+    except FileExistsError:
+        # another ender is ending the hold
+        return None
     try:
         release.rename(won)
     except FileNotFoundError:
         return None
+    finally:
+        ending.unlink(missing_ok=True)
     return won
 
 

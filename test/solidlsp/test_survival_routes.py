@@ -476,6 +476,25 @@ def test_every_name_of_a_hold_beside_a_state_file_is_removed_and_a_name_already_
     assert sorted(path.name for path in tmp_path.iterdir()) == [state_file.name]
 
 
+def test_a_first_use_while_another_ender_elects_itself_takes_nothing_and_the_hold_stands(tmp_path: Path) -> None:
+    states, state, process = _held(tmp_path)
+    holdings = Holdings()
+    holdings.hold(states, state)
+    # another ender, a first use or the watcher, has made the hold's one election marker and is ending the hold
+    ending = release_path(states.path_of(state)).with_name(f"{release_path(states.path_of(state)).name}.ending")
+    ending.write_text("")
+
+    taken_while_elected = holdings.take(states)
+    ending.unlink()
+    taken_after = holdings.take(states)
+
+    # the first use that found the marker took nothing and left the hold to that ender; once it is gone the state is taken
+    assert taken_while_elected is None
+    assert taken_after == state
+    process.kill()
+    process.wait()
+
+
 class _HandOff:
     """
     A hand-off between a test and a thread of the code under test, through pipes: the thread entering it writes a byte
