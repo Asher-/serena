@@ -641,6 +641,23 @@ def _is_ocaml_lsp_available() -> bool:
         return False
 
 
+def _is_nextflow_jdk_available() -> bool:
+    """Whether the Nextflow language server, with no settings of its own, finds a JDK it can run on.
+
+    A ``java`` on PATH is not enough -- macOS ships ``/usr/bin/java`` as a stub that fails when no JDK is installed --
+    so the server's own resolution decides, which runs the java it finds and checks the version it reports.
+    """
+    from solidlsp.language_servers.nextflow_language_server import NextflowLanguageServer
+    from solidlsp.ls_exceptions import SolidLSPException
+
+    provider = NextflowLanguageServer.DependencyProvider(SolidLSPSettings.CustomLSSettings(None), str(SERENA_HOME))
+    try:
+        provider._resolve_java()
+    except SolidLSPException:
+        return False
+    return True
+
+
 def _determine_disabled_language_servers() -> list[LanguageServerId]:
     """
     Determine which language server tests are disabled in the current environment.
@@ -744,6 +761,10 @@ def _determine_disabled_language_servers() -> list[LanguageServerId]:
 
 
 _disabled_language_servers = _determine_disabled_language_servers()
+# disabled wherever the precondition is missing, including on CI: a java on PATH isn't enough -- macOS's /usr/bin/java
+# is a stub without a JDK
+if not _is_nextflow_jdk_available():
+    _disabled_language_servers.append(LanguageServerId.NEXTFLOW)
 
 
 def language_server_tests_enabled(ls_id: LanguageServerId) -> bool:

@@ -1,5 +1,4 @@
 import os
-import shutil
 from pathlib import Path
 
 import pytest
@@ -7,9 +6,11 @@ import pytest
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_utils import SymbolUtils
-from test.conftest import start_default_ls_context
+from test.conftest import language_server_tests_enabled, start_default_ls_context
 
-pytestmark = pytest.mark.skipif(shutil.which("java") is None, reason="Nextflow language server requires a Java runtime")
+pytestmark = pytest.mark.skipif(
+    not language_server_tests_enabled(LanguageServerId.NEXTFLOW), reason="Nextflow tests are disabled (no working JDK 17+ found)"
+)
 
 
 @pytest.mark.nextflow

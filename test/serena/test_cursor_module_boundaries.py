@@ -24,6 +24,12 @@ _STRUCTURAL_ADMITTED_MODULES = {
     "solidlsp.util.serial_executor",
     "solidlsp.util.claim_file",
 }
+"""
+The modules outside the structural package that it may import: the supervised starts; the process's response to running
+out of file descriptors, which a supervised process reports its failures to so that its supervisor starts a fresh one;
+and the single-owner executor and claim files the structural package's owners are built from. None of them imports a
+module of serena, so admitting them widens the package's reach by themselves only.
+"""
 
 
 def _is_source_module(name: str) -> bool:
