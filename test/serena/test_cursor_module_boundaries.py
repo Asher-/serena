@@ -15,7 +15,12 @@ from serena.agent import SerenaAgent
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _CURSOR_MODULES = [_SRC / "serena" / "cursor.py", _SRC / "serena" / "tools" / "cursor_tools.py"]
 _STRUCTURAL = _SRC / "solidlsp" / "structural"
-_STRUCTURAL_SUPERVISION_MODULES = {"solidlsp.util.supervise", "solidlsp.ls_survival"}
+_STRUCTURAL_SUPERVISION_MODULES = {"solidlsp.util.supervise", "solidlsp.ls_survival", "solidlsp.util.descriptor_exhaustion"}
+"""
+The modules outside the structural package that it may import: the supervised starts, and the process's response to
+running out of file descriptors, which a supervised process reports its failures to so that its supervisor starts a
+fresh one. The latter imports no module of serena or solidlsp, so admitting it widens the package's reach by itself only.
+"""
 
 
 def _is_source_module(name: str) -> bool:
