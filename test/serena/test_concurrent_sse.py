@@ -55,7 +55,7 @@ pytestmark = pytest.mark.swift
 
 # parameters of the concurrent stress run
 N_CLIENTS = 8
-SERVER_BIND_TIMEOUT_S = 30.0
+SERVER_BIND_TIMEOUT_SECONDS = 30.0
 END_TO_END_TIMEOUT_S = 180.0  # sourcekit-lsp index time + 8 client cursor_overview calls
 
 
@@ -73,14 +73,14 @@ def _find_free_port() -> int:
 
 def _executable_name(fields: dict[str, Any]) -> str:
     """The name of the executable a supervise record runs: the first word of the command a shell record runs."""
-    args = fields.get("args") or [fields["path"]]
-    if len(args) == 3 and args[1] == "-c":
-        args = shlex.split(args[2])
-    return Path(args[0]).name
+    arguments = fields.get("args") or [fields["path"]]
+    if len(arguments) == 3 and arguments[1] == "-c":
+        arguments = shlex.split(arguments[2])
+    return Path(arguments[0]).name
 
 
-def _project_sourcekit_processes(repo_path: Path, port: int) -> list[dict[str, Any]]:
-    """The records of the live ``sourcekit-lsp`` processes running in ``repo_path`` that the server on ``port`` started.
+def _project_sourcekit_processes(repository_path: Path, port: int) -> list[dict[str, Any]]:
+    """The records of the live sourcekit-lsp processes running in ``repository_path`` that the server on ``port`` started.
 
     The server records each process it starts, with its working directory, under the owner ``daemon_owner(port)`` in
     the restart root it inherits from this process, so the count reads the server's own records and walks no host
@@ -88,62 +88,63 @@ def _project_sourcekit_processes(repo_path: Path, port: int) -> list[dict[str, A
     """
     with mock.patch.object(supervise, "OWNER", daemon_owner(port)):
         records = supervise.records()
-    target = repo_path.resolve()
+    target = repository_path.resolve()
     found: list[dict[str, Any]] = []
     for record in records:
-        fields = json.loads(record.path.read_text())
-        if _executable_name(fields) != "sourcekit-lsp" or Path(fields["dir"]).resolve() != target:
-            continue
-        if supervise.alive(fields["pid"], fields["start"]):
-            found.append(fields)
+        with contextlib.suppress(FileNotFoundError):  # a record discarded once its outcome was consumed is no process
+            fields = json.loads(record.path.read_text())
+            in_repository = _executable_name(fields) == "sourcekit-lsp" and Path(fields["dir"]).resolve() == target
+            if in_repository and supervise.alive(fields["pid"], fields["start"]):
+                found.append(fields)
     return found
 
 
-def _wait_for_http_server(port: int, proc: subprocess.Popen, log_file: Path, timeout_s: float) -> None:
-    """Poll the listening socket until the HTTP server is accepting connections, for at most ``timeout_s`` seconds.
+def _wait_for_http_server(port: int, process: subprocess.Popen, log_file: Path, timeout_seconds: float) -> None:
+    """Poll the listening socket until the HTTP server is accepting connections, for at most ``timeout_seconds``.
 
     A server that ends before it binds fails the wait at once. Either failure names the end of the server's log, since a
     server the fixture terminates at the deadline ends without a traceback, its log stopping at the step it had reached.
     """
-    deadline = time.monotonic() + timeout_s
+    deadline = time.monotonic() + timeout_seconds
     last_error: Exception | None = None
-    while time.monotonic() < deadline and proc.poll() is None:
+    while time.monotonic() < deadline and process.poll() is None:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0):
                 return
-        except OSError as exc:
-            last_error = exc
+        except OSError as error:
+            last_error = error
             time.sleep(0.2)
 
     # the failure, with the last lines of the server's log
     log_tail = "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
-    if proc.poll() is not None:
-        raise RuntimeError(f"server exited with {proc.returncode} before binding to 127.0.0.1:{port}; its log ends:\n{log_tail}")
-    raise TimeoutError(f"server did not bind to 127.0.0.1:{port} within {timeout_s} s: {last_error!r}; its log ends:\n{log_tail}")
+    if process.poll() is not None:
+        raise RuntimeError(f"server exited with {process.returncode} before binding to 127.0.0.1:{port}; its log ends:\n{log_tail}")
+    raise TimeoutError(f"server did not bind to 127.0.0.1:{port} within {timeout_seconds} s: {last_error!r}; its log ends:\n{log_tail}")
 
 
-def _start_server(repo_path: Path, port: int, log_handle: BinaryIO) -> subprocess.Popen:
+def _start_server(repository_path: Path, port: int, log_handle: BinaryIO) -> subprocess.Popen:
     """Start ``serena start-mcp-server`` in streamable-http mode on the project, its output going to ``log_handle``."""
-    options = {"--project": str(repo_path), "--transport": "streamable-http", "--host": "127.0.0.1", "--port": str(port)}
+    options = {"--project": str(repository_path), "--transport": "streamable-http", "--host": "127.0.0.1", "--port": str(port)}
     options |= {"--log-level": "INFO", "--enable-web-dashboard": "false", "--enable-gui-log-window": "false"}
-    cmd = ["uv", "run", "serena", "start-mcp-server", *(part for option in options.items() for part in option)]
+    command = ["uv", "run", "serena", "start-mcp-server", *(part for option in options.items() for part in option)]
     project_root = Path(__file__).resolve().parents[2]
-    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    return subprocess.Popen(cmd, cwd=str(project_root), stdout=log_handle, stderr=subprocess.STDOUT, env=env)
+    environment = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    return subprocess.Popen(command, cwd=str(project_root), stdout=log_handle, stderr=subprocess.STDOUT, env=environment)
 
 
-def _stop_server(proc: subprocess.Popen) -> None:
-    """End the server, killing it if it has not ended 10 s after it was asked to."""
-    # SIGINT ends the server through KeyboardInterrupt, so its atexit handler runs agent.on_shutdown(), which stops
-    # the LSP child; uvicorn re-raises SIGTERM with its default action, which skips atexit
-    # (bug://serena/mcp/http/sigterm/atexit/teardown/skipped)
+def _stop_server(process: subprocess.Popen, grace_seconds: float = 10.0) -> None:
+    """End the server, killing it if it has not ended ``grace_seconds`` after it was asked to."""
+    # SIGINT ends the server through KeyboardInterrupt (uv run passes it on to serena, as
+    # test_the_started_server_serves_streamable_http_on_the_port_and_logs_to_the_handle shows), so its atexit handler
+    # runs agent.on_shutdown(), which stops the LSP child; uvicorn re-raises SIGTERM with its default action, which skips
+    # atexit (bug://serena/mcp/http/sigterm/atexit/teardown/skipped)
     with contextlib.suppress(ProcessLookupError):
-        proc.send_signal(signal.SIGINT)
+        process.send_signal(signal.SIGINT)
     try:
-        proc.wait(timeout=10)
+        process.wait(timeout=grace_seconds)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
+        process.kill()
+        process.wait(timeout=5)
 
 
 # ---------------------------------------------------------------------------
@@ -162,18 +163,18 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
     if not language_tests_enabled(LanguageServerId.SWIFT):
         pytest.skip("Swift tests not enabled (xcrun toolchain unavailable)")
 
-    repo_path = Path(_project_root_stating_its_language(LanguageServerId.SWIFT))
+    repository_path = Path(_project_root_stating_its_language(LanguageServerId.SWIFT))
     port = _find_free_port()
     log_file = tmp_path / "serena-mcp.log"
 
     log_handle = log_file.open("wb")
-    proc = _start_server(repo_path, port, log_handle)
+    process = _start_server(repository_path, port, log_handle)
     try:
         # bring up the HTTP listener before yielding control to the test
-        _wait_for_http_server(port, proc, log_file, SERVER_BIND_TIMEOUT_S)
-        yield {"port": port, "repo_path": repo_path, "log_file": log_file, "process": proc}
+        _wait_for_http_server(port, process, log_file, SERVER_BIND_TIMEOUT_SECONDS)
+        yield {"port": port, "repository_path": repository_path, "log_file": log_file, "process": process}
     finally:
-        _stop_server(proc)
+        _stop_server(process)
         log_handle.close()
 
 
@@ -300,16 +301,16 @@ def _assert_clients_survived(ok_results: list[str], errors: list[BaseException],
     )
 
 
-def _assert_one_sourcekit_lsp(repo_path: Path, port: int, log_file: Path) -> None:
+def _assert_one_sourcekit_lsp(repository_path: Path, port: int, log_file: Path) -> None:
     """Assert that exactly one sourcekit-lsp runs for the project."""
     # IRONCLAD: only ONE sourcekit-lsp child for this project
-    procs = _project_sourcekit_processes(repo_path, port)
-    pids = [p["pid"] for p in procs]
-    cmdlines = [" ".join(p["args"]) for p in procs]
-    assert len(procs) == 1, (
-        f"expected exactly 1 sourcekit-lsp process for {repo_path}; found {len(procs)}.\n"
-        f"  pids: {pids}\n"
-        f"  cmdlines: {cmdlines}\n"
+    processes = _project_sourcekit_processes(repository_path, port)
+    process_ids = [fields["pid"] for fields in processes]
+    command_lines = [" ".join(fields["args"]) for fields in processes]
+    assert len(processes) == 1, (
+        f"expected exactly 1 sourcekit-lsp process for {repository_path}; found {len(processes)}.\n"
+        f"  process ids: {process_ids}\n"
+        f"  command lines: {command_lines}\n"
         f"  server log: {log_file}\n"
         "Multiple LSPs imply LanguageServerManager._language_servers does not "
         "deduplicate across concurrent HTTP sessions — shared-Serena rollout is "
@@ -328,14 +329,14 @@ def test_concurrent_sse_clients_share_one_swift_lsp(
     failure mode previously observed.
     """
     port = serena_http_server["port"]
-    repo_path: Path = serena_http_server["repo_path"]
+    repository_path: Path = serena_http_server["repository_path"]
     log_file: Path = serena_http_server["log_file"]
     url = f"http://127.0.0.1:{port}/mcp"
 
     ok_results, errors = _run_concurrent_workload(url)
 
     _assert_clients_survived(ok_results, errors, log_file)
-    _assert_one_sourcekit_lsp(repo_path, port, log_file)
+    _assert_one_sourcekit_lsp(repository_path, port, log_file)
 
 
 if __name__ == "__main__":
