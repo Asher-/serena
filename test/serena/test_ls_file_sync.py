@@ -8,17 +8,67 @@ Also covers a Roslyn-specific Created regression (test_new_csharp_file_is_folded
 
 import json
 import os
+import queue
 import shutil
+import time
+from pathlib import Path
 
 import pytest
 
 from serena.agent import SerenaAgent
+from serena.ls_manager import FileChangeRecordListener, LanguageServerManager
 from serena.project import Project
 from serena.tools import FindReferencingSymbolsTool, FindSymbolTool
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
 from test.conftest import agent_for_project_context, get_repo_path
 
 pytestmark = pytest.mark.python
+
+_REPORT_TIMEOUT_SECONDS = 10.0
+
+
+class _ChangeReports(FileChangeRecordListener):
+    """
+    The changes the file change notifier records, so that a test can wait for the watch's report of a change before
+    the sync that is to deliver it.
+    """
+
+    def __init__(self, ls_manager: LanguageServerManager) -> None:
+        self._recorded: queue.SimpleQueue[tuple[str, FileChangeType]] = queue.SimpleQueue()
+        ls_manager.add_file_change_listener(self)
+
+    def on_change_recorded(self, rel_path: str, change: FileChangeType) -> None:
+        self._recorded.put((rel_path, change))
+
+    def await_change(self, rel_path: str, change: FileChangeType) -> None:
+        """
+        Blocks until the notifier records the given change to the given file.
+        """
+        deadline = time.monotonic() + _REPORT_TIMEOUT_SECONDS
+        others: list[tuple[str, FileChangeType]] = []
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                recorded = self._recorded.get(timeout=max(remaining, 0.0))
+            except queue.Empty:
+                raise AssertionError(
+                    f"the notifier recorded no {change.name} of {rel_path} within {_REPORT_TIMEOUT_SECONDS}s; it recorded {others}"
+                ) from None
+            if recorded == (rel_path, change):
+                return
+            others.append(recorded)
+
+    def forget_recorded(self) -> None:
+        """
+        Forgets the changes recorded so far. Called after a sync, it forgets every change that sync delivered, since the
+        notifier tells its listeners of a change before it answers the sync that takes it.
+        """
+        while True:
+            try:
+                self._recorded.get_nowait()
+            except queue.Empty:
+                return
 
 
 class FileSystemSyncTestCase:
@@ -80,34 +130,46 @@ class FileSystemSyncTestCase:
 
         with agent_for_project_context(LanguageServerId.PYTHON, str(repo_root)) as agent:
             project = agent.get_active_project_or_raise()
+            reports = _ChangeReports(project.get_language_server_manager_or_raise())
 
-            # Warm the reference index, then establish the freshness baseline (first poll never notifies).
+            # Warm the reference index; nothing has changed on disk since the project was activated.
             self._referencing_symbol_names(agent)
             self._sync_fs(project, 0, "<baseline>")
+            assert agent.get_file_change_watch_failure() is None
+            assert agent.get_file_change_events_lost() is None
 
-            # --- Created -------------------------------------------------------------------------------
-            caller_abs.write_text(self._caller_source(self._CALLER_ONE), encoding="utf-8")
+            self._check_created(agent, project, reports, caller_abs)
+            self._check_changed(agent, project, reports, caller_abs)
+            self._check_deleted(agent, project, reports, caller_abs)
 
-            if not self._use_serena_tool:
-                # Adversarial: without the poll, the warm server has never seen the new file -> stale.
-                assert self._CALLER_ONE not in self._referencing_symbol_names(agent), "expected the new caller to be invisible before poll"
+    def _check_created(self, agent: SerenaAgent, project: Project, reports: _ChangeReports, caller_abs: Path) -> None:
+        caller_abs.write_text(self._caller_source(self._CALLER_ONE), encoding="utf-8")
+        reports.await_change(self._CALLER_REL_PATH, FileChangeType.Created)
 
-            self._sync_fs(project, 1, "Created")
-            assert self._CALLER_ONE in self._referencing_symbol_names(agent), "new caller must be visible after poll"
+        if not self._use_serena_tool:
+            # Adversarial: without the sync, the warm server has never seen the new file -> stale.
+            assert self._CALLER_ONE not in self._referencing_symbol_names(agent), "expected the new caller to be invisible before sync"
 
-            # --- Changed -------------------------------------------------------------------------------
-            caller_abs.write_text(self._caller_source(self._CALLER_ONE, self._CALLER_TWO), encoding="utf-8")
-            self._sync_fs(project, 1, "Changed")
-            names_after_change = self._referencing_symbol_names(agent)
-            assert self._CALLER_TWO in names_after_change, "appended caller must be visible after poll"
-            assert self._CALLER_ONE in names_after_change
+        self._sync_fs(project, 1, "Created")
+        assert self._CALLER_ONE in self._referencing_symbol_names(agent), "new caller must be visible after sync"
+        reports.forget_recorded()
 
-            # --- Deleted -------------------------------------------------------------------------------
-            caller_abs.unlink()
-            self._sync_fs(project, 1, "Deleted")
-            names_after_delete = self._referencing_symbol_names(agent)
-            assert self._CALLER_ONE not in names_after_delete, "deleted caller must disappear after poll"
-            assert self._CALLER_TWO not in names_after_delete
+    def _check_changed(self, agent: SerenaAgent, project: Project, reports: _ChangeReports, caller_abs: Path) -> None:
+        caller_abs.write_text(self._caller_source(self._CALLER_ONE, self._CALLER_TWO), encoding="utf-8")
+        reports.await_change(self._CALLER_REL_PATH, FileChangeType.Changed)
+        self._sync_fs(project, 1, "Changed")
+        names_after_change = self._referencing_symbol_names(agent)
+        assert self._CALLER_TWO in names_after_change, "appended caller must be visible after sync"
+        assert self._CALLER_ONE in names_after_change
+        reports.forget_recorded()
+
+    def _check_deleted(self, agent: SerenaAgent, project: Project, reports: _ChangeReports, caller_abs: Path) -> None:
+        caller_abs.unlink()
+        reports.await_change(self._CALLER_REL_PATH, FileChangeType.Deleted)
+        self._sync_fs(project, 1, "Deleted")
+        names_after_delete = self._referencing_symbol_names(agent)
+        assert self._CALLER_ONE not in names_after_delete, "deleted caller must disappear after sync"
+        assert self._CALLER_TWO not in names_after_delete
 
     def _sync_fs(self, project: Project, num_expected_events: int, event_type: str):
         # apply sync only if Serena's tool is not being used
@@ -163,27 +225,32 @@ class SymbolPositionStaleAfterExternalEditTestCase:
         target_abs = repo_root / self._TARGET_FILE
 
         with agent_for_project_context(LanguageServerId.PYTHON, str(repo_root)) as agent:
-            project = agent.get_active_project_or_raise()
-            ls_manager = project.language_server_manager
-            assert ls_manager is not None
-            ls = next(iter(ls_manager.iter_language_servers()))
-            tool = agent.get_tool(FindSymbolTool)
-
-            # Hold the file's buffer open across the external edit, mirroring the state left
-            # behind by a multi-step editing sequence that keeps a buffer open between calls.
-            with ls.open_file(self._TARGET_FILE):
-                baseline_start_line = self._find(tool)["body_location"]["start_line"]
-
-                original = target_abs.read_text(encoding="utf-8")
-                target_abs.write_text(("# pad\n" * self._PAD_LINES) + original, encoding="utf-8")
-
-                after_start_line = self._find(tool)["body_location"]["start_line"]
+            baseline_start_line, after_start_line = self._start_lines_around_external_edit(agent, target_abs)
 
         assert after_start_line == baseline_start_line + self._PAD_LINES, (
             f"expected {self._TARGET_SYMBOL} to have shifted by {self._PAD_LINES} lines after the "
             f"external edit ({baseline_start_line} -> {baseline_start_line + self._PAD_LINES}), "
             f"but FindSymbolTool reported {after_start_line}"
         )
+
+    def _start_lines_around_external_edit(self, agent: SerenaAgent, target_abs: Path) -> tuple[int, int]:
+        """
+        :return: the target symbol's start line before and after an external edit pads the file
+        """
+        ls_manager = agent.get_active_project_or_raise().language_server_manager
+        assert ls_manager is not None
+        reports = _ChangeReports(ls_manager)
+        ls = next(iter(ls_manager.iter_language_servers()))
+        tool = agent.get_tool(FindSymbolTool)
+
+        # Hold the file's buffer open across the external edit, mirroring the state left
+        # behind by a multi-step editing sequence that keeps a buffer open between calls.
+        with ls.open_file(self._TARGET_FILE):
+            baseline_start_line = self._find(tool)["body_location"]["start_line"]
+            original = target_abs.read_text(encoding="utf-8")
+            target_abs.write_text(("# pad\n" * self._PAD_LINES) + original, encoding="utf-8")
+            reports.await_change(self._TARGET_FILE, FileChangeType.Changed)
+            return baseline_start_line, self._find(tool)["body_location"]["start_line"]
 
 
 def test_find_symbol_tool_reflects_external_change_to_open_buffer(tmp_path):
@@ -200,7 +267,7 @@ def test_new_csharp_file_is_folded_into_compilation(tmp_path):
     """
     Regression test for oraios/serena#1961: a .cs file created after the project has already
     been indexed used to stay a standalone Miscellaneous Files document to Roslyn, since the
-    generic didChangeWatchedFiles/open-close cycle that poll_and_notify sends for every backend
+    generic didChangeWatchedFiles/open-close cycle that LanguageServerFileChangeNotifier sends for every backend
     is not enough to make Roslyn's project system re-evaluate which files belong to the already-
     loaded .csproj. The tell is a phantom 'Using directive is unnecessary' (IDE0005) on a using
     the new file genuinely needs, since Roslyn cannot resolve the type it imports.
@@ -208,31 +275,29 @@ def test_new_csharp_file_is_folded_into_compilation(tmp_path):
     repo_root = tmp_path / "repo"
     shutil.copytree(get_repo_path(LanguageServerId.CSHARP), repo_root)
     new_file_rel = "UsesPerson.cs"
-    new_file_abs = repo_root / new_file_rel
-
     with agent_for_project_context(LanguageServerId.CSHARP, str(repo_root)) as agent:
         project = agent.get_active_project_or_raise()
+        reports = _ChangeReports(agent.get_language_server_manager_or_raise())
         ls = next(iter(agent.get_language_server_manager_or_raise().iter_language_servers()))
-
-        new_file_abs.write_text(
-            "using TestProject.Models;\n\n"
-            "namespace TestProject;\n\n"
-            "public class UsesPerson\n"
-            "{\n"
-            "    public Person Get() => new Person();\n"
-            "}\n",
-            encoding="utf-8",
-        )
+        (repo_root / new_file_rel).write_text(_USES_PERSON_SOURCE, encoding="utf-8")
+        reports.await_change(new_file_rel, FileChangeType.Created)
         assert project.ls_sync_file_system_changes() == 1, "expected exactly one Created event"
 
         diagnostics = ls.request_text_document_diagnostics(new_file_rel, min_severity=4)
-        messages = [d["message"] for d in diagnostics]
+        _assert_folded_into_compilation([d["message"] for d in diagnostics])
 
-        assert not any("unnecessary" in m.lower() for m in messages), (
-            f"new file was analyzed as a standalone document instead of being folded into the "
-            f"already-loaded project (phantom 'using directive is unnecessary'): {messages}"
-        )
-        assert any("Person" in m and "name" in m for m in messages), (
-            f"expected the real compiler diagnostic for the missing Person(name, age, email) "
-            f"argument, which only fires once the file is actually part of the compilation: {messages}"
-        )
+
+_USES_PERSON_SOURCE = (
+    "using TestProject.Models;\n\nnamespace TestProject;\n\npublic class UsesPerson\n{\n    public Person Get() => new Person();\n}\n"
+)
+
+
+def _assert_folded_into_compilation(messages: list[str]) -> None:
+    assert not any("unnecessary" in m.lower() for m in messages), (
+        f"new file was analyzed as a standalone document instead of being folded into the "
+        f"already-loaded project (phantom 'using directive is unnecessary'): {messages}"
+    )
+    assert any("Person" in m and "name" in m for m in messages), (
+        f"expected the real compiler diagnostic for the missing Person(name, age, email) "
+        f"argument, which only fires once the file is actually part of the compilation: {messages}"
+    )

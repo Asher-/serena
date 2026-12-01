@@ -326,6 +326,24 @@ class Project(ToStringMixin):
 
         return self._is_ignored_relative_path(str(relative_path), ignore_non_source_files=ignore_non_source_files, is_file=is_file)
 
+    def includes_source_file(self, rel_path: str, is_link: bool) -> bool:
+        """
+        Determines, by the rules of :meth:`gather_source_files`, whether it includes the file at the given path, without
+        walking the project: it does not enter an ignored directory, leaves out a link in an untrusted project and
+        leaves out an ignored or non-source file.
+
+        :param rel_path: the path of the file relative to the project root
+        :param is_link: whether the file is a symbolic link
+        """
+        ancestor = os.path.dirname(rel_path)
+        while ancestor:
+            if self._is_ignored_relative_path(ancestor, is_file=False):
+                return False
+            ancestor = os.path.dirname(ancestor)
+        if is_link and not self.is_trusted():
+            return False
+        return not self._is_ignored_relative_path(rel_path, ignore_non_source_files=True, is_file=True)
+
     def scan_directory(
         self,
         relative_path: str = "",

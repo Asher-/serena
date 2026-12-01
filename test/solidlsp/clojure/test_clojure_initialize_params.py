@@ -17,7 +17,7 @@ def test_declares_did_change_watched_files_capability(monkeypatch: pytest.Monkey
 
     Serena notifies language servers about files changed outside its own edit tools
     (git checkout, another editor, a build step) via that notification
-    (LanguageServerManager.poll_and_notify). A server that was never told the client
+    (LanguageServerFileChangeNotifier). A server that was never told the client
     supports it may keep answering symbol queries from its own stale analysis, which
     surfaces as find_symbol returning a body from the wrong location.
     """

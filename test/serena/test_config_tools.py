@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 
+from serena.ls_manager import FileChangeEventsLost
 from serena.tools.config_tools import GetLanguageServerStatusTool
 from solidlsp.ls_config import LanguageServerId
 
@@ -26,9 +27,13 @@ class _DummyAgent:
         self,
         active_lsp_languages: list[LanguageServerId] | None = None,
         unavailable_lsp_languages: dict[LanguageServerId, Exception] | None = None,
+        file_change_watch_failure: Exception | None = None,
+        file_change_events_lost: FileChangeEventsLost | None = None,
     ) -> None:
         self._active_lsp_languages = list(active_lsp_languages or [])
         self._unavailable_lsp_languages = dict(unavailable_lsp_languages or {})
+        self._file_change_watch_failure = file_change_watch_failure
+        self._file_change_events_lost = file_change_events_lost
 
     def get_configured_lsp_languages(self) -> list[LanguageServerId]:
         return list(self._active_lsp_languages) + list(self._unavailable_lsp_languages)
@@ -39,14 +44,24 @@ class _DummyAgent:
     def get_unavailable_lsp_languages(self) -> dict[LanguageServerId, Exception]:
         return dict(self._unavailable_lsp_languages)
 
+    def get_file_change_watch_failure(self) -> Exception | None:
+        return self._file_change_watch_failure
+
+    def get_file_change_events_lost(self) -> FileChangeEventsLost | None:
+        return self._file_change_events_lost
+
 
 def _make_tool(
     active_lsp_languages: list[LanguageServerId] | None = None,
     unavailable_lsp_languages: dict[LanguageServerId, Exception] | None = None,
+    file_change_watch_failure: Exception | None = None,
+    file_change_events_lost: FileChangeEventsLost | None = None,
 ) -> GetLanguageServerStatusTool:
     agent = _DummyAgent(
         active_lsp_languages=active_lsp_languages,
         unavailable_lsp_languages=unavailable_lsp_languages,
+        file_change_watch_failure=file_change_watch_failure,
+        file_change_events_lost=file_change_events_lost,
     )
     # Tool's base constructor only stores ``agent`` on self — SimpleNamespace-style duck typing is
     # enough for apply() because it never touches tool_registry, execute_task, or project state.
@@ -58,7 +73,13 @@ def test_get_language_server_status_returns_empty_when_no_manager_state() -> Non
 
     payload = json.loads(tool.apply())
 
-    assert payload == {"configured": [], "active": [], "unavailable": {}}
+    assert payload == {
+        "configured": [],
+        "active": [],
+        "unavailable": {},
+        "file_change_watch_failure": None,
+        "file_change_events_lost": None,
+    }
 
 
 def test_get_language_server_status_reports_active_and_unavailable() -> None:
@@ -77,6 +98,8 @@ def test_get_language_server_status_reports_active_and_unavailable() -> None:
         "configured": sorted([LanguageServerId.PYTHON.value, LanguageServerId.SCALA.value]),
         "active": [LanguageServerId.PYTHON.value],
         "unavailable": {LanguageServerId.SCALA.value: "Metals crashed on startup"},
+        "file_change_watch_failure": None,
+        "file_change_events_lost": None,
     }
 
 
@@ -106,3 +129,19 @@ def test_get_language_server_status_serializes_language_keys_as_values() -> None
     assert set(payload["unavailable"].keys()) == {LanguageServerId.SCALA.value, LanguageServerId.GO.value}
     assert payload["unavailable"][LanguageServerId.SCALA.value] == "boom"
     assert payload["unavailable"][LanguageServerId.GO.value] == "nope"
+
+
+def test_get_language_server_status_reports_a_failed_file_change_watch() -> None:
+    tool = _make_tool(active_lsp_languages=[LanguageServerId.PYTHON], file_change_watch_failure=OSError("inotify watch limit reached"))
+
+    payload = json.loads(tool.apply())
+
+    assert payload["file_change_watch_failure"] == "inotify watch limit reached"
+
+
+def test_get_language_server_status_reports_the_events_the_file_change_watch_lost() -> None:
+    tool = _make_tool(active_lsp_languages=[LanguageServerId.PYTHON], file_change_events_lost=FileChangeEventsLost(count=2, last_time=0.0))
+
+    payload = json.loads(tool.apply())
+
+    assert payload["file_change_events_lost"] == {"count": 2, "last_time": "1970-01-01T00:00:00+00:00"}

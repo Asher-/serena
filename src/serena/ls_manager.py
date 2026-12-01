@@ -2,13 +2,32 @@
 
 import logging
 import os.path
+import queue
+import sys
+import tempfile
 import threading
+import time
+import uuid
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pathspec import PathSpec
 from sensai.util.logging import LogTime
+from watchdog.events import (
+    EVENT_TYPE_CREATED,
+    EVENT_TYPE_DELETED,
+    EVENT_TYPE_EVENTS_LOST,
+    EVENT_TYPE_MODIFIED,
+    EVENT_TYPE_MOVED,
+    FileSystemEvent,
+    FileSystemEventHandler,
+)
+from watchdog.observers import Observer
+from watchdog.observers.api import BaseObserver
 
 from serena.config.serena_config import ProjectConfig, SerenaPaths
 from solidlsp import SolidLanguageServer
@@ -119,10 +138,40 @@ class LanguageServerManager:
         """
         self._language_servers = language_servers
         self._language_server_factory = language_server_factory
-        self._file_change_notifier = LanguageServerFileChangeNotifier(project, self) if project is not None else None
+        self._file_change_watch_failure: Exception | None = None
+        self._file_change_notifier = self._watch_file_changes(project) if project is not None else None
         self._unavailable_languages: dict[LanguageServerIdLike, BaseException] = dict(unavailable_languages or {})
         self._restart_locks: dict[LanguageServerIdLike, threading.RLock] = {}
         self._restart_locks_guard = threading.Lock()
+
+    def _watch_file_changes(self, project: "Project") -> "LanguageServerFileChangeNotifier | None":
+        """
+        :return: the notifier of the changes in the project's tree, or None if its watch fails to start (e.g. at the
+            inotify watch limit), in which case the language servers serve the project without being told of changes
+            and the failure is reported by :meth:`get_file_change_watch_failure`
+        """
+        try:
+            return LanguageServerFileChangeNotifier(project, self)
+        except Exception as e:
+            log.error(f"Failed to watch {project.project_root} for file changes", exc_info=e)
+            self._file_change_watch_failure = e
+            return None
+
+    def get_file_change_events_lost(self) -> "FileChangeEventsLost | None":
+        """
+        :return: the watch's reports that the kernel lost events of the project's tree, each answered by a rescan; None
+            if it reported none or there is no watch
+        """
+        if self._file_change_notifier is None:
+            return None
+        return self._file_change_notifier.events_lost()
+
+    def get_file_change_watch_failure(self) -> Exception | None:
+        """
+        :return: the exception that kept the watch for file changes in the project's tree from starting, if any; while
+            there is one, the language servers are not told of changes made on disk other than through Serena's tools
+        """
+        return self._file_change_watch_failure
 
     @property
     def _default_language_server(self) -> SolidLanguageServer:
@@ -420,34 +469,50 @@ class LanguageServerManager:
         stopped as well, so whatever of it is left is released. A stop that raises does not keep the servers after it
         from being stopped; the first such exception is raised once every server's stop has been attempted. A cache
         save that raises does not keep its server from being stopped; when no stop raised, the first such exception
-        is raised instead.
+        is raised instead. The watch for file changes is stopped first.
 
-        :param save_cache: whether to save the cache of each server, running or not (a crashed server's cache is still
-            held in memory), before stopping it
+        :param save_cache: whether to save the cache of each server, running or not, before stopping it
         :param timeout: timeout for shutdown of each language server
         """
-        save_failure: Exception | None = None
-        stop_failure: Exception | None = None
-        for ls in list(self._language_servers.values()):
-            if save_cache:
-                try:
-                    ls.save_cache()
-                except Exception as exception:
-                    log.error(f"Failed to save the cache of the language server for language {ls.ls_id}: {exception}", exc_info=exception)
-                    if save_failure is None:
-                        save_failure = exception
-            try:
-                log.info(f"Stopping language server for language {ls.ls_id} ...")
-                ls.stop(shutdown_timeout=timeout)
-            except Exception as exception:
-                log.error(f"Failed to stop the language server for language {ls.ls_id}: {exception}", exc_info=exception)
-                if stop_failure is None:
-                    stop_failure = exception
+        if self._file_change_notifier is not None:
+            self._file_change_notifier.stop()
 
+        # each server's save and stop are attempted whatever an earlier one raised
+        save_failures: list[Exception | None] = []
+        stop_failures: list[Exception | None] = []
+        for ls in list(self._language_servers.values()):
+            save_failures.append(self._save_cache_reporting_failure(ls) if save_cache else None)
+            stop_failures.append(self._stop_reporting_failure(ls, timeout))
         # a failed stop is reported in preference to a failed cache save
-        failure = stop_failure if stop_failure is not None else save_failure
+        failure = next((f for f in stop_failures + save_failures if f is not None), None)
         if failure is not None:
             raise failure
+
+    @staticmethod
+    def _save_cache_reporting_failure(ls: SolidLanguageServer) -> Exception | None:
+        """
+        :return: the exception the save of the server's cache raised, if any; a crashed server's cache is still held in
+            memory and is saved as well
+        """
+        try:
+            ls.save_cache()
+        except Exception as exception:
+            log.error(f"Failed to save the cache of the language server for language {ls.ls_id}: {exception}", exc_info=exception)
+            return exception
+        return None
+
+    @staticmethod
+    def _stop_reporting_failure(ls: SolidLanguageServer, timeout: float) -> Exception | None:
+        """
+        :return: the exception the server's stop raised, if any
+        """
+        try:
+            log.info(f"Stopping language server for language {ls.ls_id} ...")
+            ls.stop(shutdown_timeout=timeout)
+        except Exception as exception:
+            log.error(f"Failed to stop the language server for language {ls.ls_id}: {exception}", exc_info=exception)
+            return exception
+        return None
 
     def save_all_caches(self) -> None:
         """
@@ -462,116 +527,504 @@ class LanguageServerManager:
 
     def sync_file_system_changes(self) -> int:
         """
-        Polls the file system for changes to source files and notifies the language servers of any changes
-        (particularly changes that happened outside of Serena's own file tools, which are not covered by
-        the notifications sent by those tools/CodeEditor).
+        Notifies the language servers of the changes to source files on disk since the last call (particularly changes
+        that happened outside of Serena's own file tools, which are not covered by the notifications sent by those
+        tools/CodeEditor).
 
-        :return: the number of individual file change events detected (0 if nothing changed).
+        :return: the number of individual file change events sent (0 if nothing changed).
         """
-        log.info("Polling file system for changes to source files ...")
         if self._file_change_notifier is None:
             return 0
-        num_changes = self._file_change_notifier.poll_and_notify()
-        log.info(f"File system polling complete; {num_changes} change events sent to language servers.")
+        num_changes = self._file_change_notifier.sync()
+        log.info(f"{num_changes} file change events sent to language servers.")
         return num_changes
+
+    def add_file_change_listener(self, listener: "FileChangeRecordListener") -> None:
+        """
+        Registers a listener to every change to a source file on disk recorded from now on (none without a project).
+        """
+        if self._file_change_notifier is not None:
+            self._file_change_notifier.add_listener(listener)
+
+
+@dataclass(frozen=True)
+class FileChangeEventsLost:
+    """
+    The file-system watch's reports that the kernel lost events of the watched tree (e.g. at an inotify queue
+    overflow), each answered by one rescan of the project's source files.
+    """
+
+    count: int
+    """
+    the number of reports
+    """
+    last_time: float
+    """
+    the time of the last report, in seconds since the epoch
+    """
+
+    def to_json_dict(self) -> dict[str, Any]:
+        """
+        :return: the reports as a JSON object: the count and the last report's time in ISO 8601 (UTC)
+        """
+        return {"count": self.count, "last_time": datetime.fromtimestamp(self.last_time, tz=UTC).isoformat()}
+
+
+class FileChangeRecordListener(ABC):
+    """
+    A listener to the changes a :class:`LanguageServerFileChangeNotifier` records, called on the notifier's owner thread.
+    """
+
+    @abstractmethod
+    def on_change_recorded(self, rel_path: str, change: FileChangeType) -> None:
+        """
+        :param rel_path: the path of the changed file, relative to the root of the watched tree
+        :param change: the change as recorded
+        """
 
 
 class LanguageServerFileChangeNotifier:
     """
-    Detects changes to source files on disk and notifies language servers of those changes.
+    Records the changes to a project's source files that the kernel reports (FSEvents on macOS, inotify on Linux) and
+    notifies the project's language servers of the recorded changes on request.
+
+    Serena's own file and symbol tools notify the language server inline (via didOpen/didChange/didClose) when they edit
+    a file, but edits made through any other channel (another editor, a second agent, a git checkout, a build step) are
+    otherwise invisible to a warm language server, causing symbolic queries to answer from a stale index.
+
+    A change is recorded only for a file that :meth:`Project.gather_source_files` would include. The recorded changes
+    are held by a single owner thread, which every other thread reaches through its inbox. A request is handed the
+    changes recorded so far, which it sends; a change the watch has not reported yet goes to a later request.
     """
 
-    def __init__(self, project: "Project", language_server_manager: LanguageServerManager, initial_poll: bool = True) -> None:
+    _START_MARKER_PREFIX = ".serena-ls-watch-start-"
+
+    @dataclass(frozen=True)
+    class _SyncRequest:
+        """
+        A request for the changes recorded so far.
+        """
+
+        reply: "queue.SimpleQueue[list[tuple[str, FileChangeType]]]"
+        """
+        the queue that receives the changes
+        """
+
+    @dataclass(frozen=True)
+    class _AddListener:
+        """
+        A request to register a listener.
+        """
+
+        listener: "FileChangeRecordListener"
+
+    class _Stop:
+        """
+        The inbox item that ends the owner thread.
+        """
+
+    class _PendingChanges:
+        """
+        The changes recorded since the last request, one per path, in the order the paths first changed.
+
+        Successive changes to one path coalesce into the change between the path's state at the last request and its
+        current state.
+        """
+
+        def __init__(self) -> None:
+            self._changes: dict[str, FileChangeType] = {}
+
+        def record(self, rel_path: str, change: FileChangeType) -> None:
+            previous = self._changes.get(rel_path)
+            if previous is None:
+                self._changes[rel_path] = change
+            elif previous == FileChangeType.Created:
+                if change == FileChangeType.Deleted:
+                    del self._changes[rel_path]
+            elif previous == FileChangeType.Deleted:
+                # the path exists again, whether its reappearance is reported as a creation or a modification
+                if change != FileChangeType.Deleted:
+                    self._changes[rel_path] = FileChangeType.Changed
+            elif change == FileChangeType.Deleted:
+                self._changes[rel_path] = FileChangeType.Deleted
+
+        def take(self) -> list[tuple[str, FileChangeType]]:
+            """
+            :return: the recorded changes, which are no longer recorded afterwards
+            """
+            changes = list(self._changes.items())
+            self._changes = {}
+            return changes
+
+    class _KnownFiles:
+        """
+        The project's source files, as the names of the files of each directory, by the directory's path: enumerated
+        once when the watch starts and kept up to date from the watch's events.
+        """
+
+        def __init__(self) -> None:
+            self._files: dict[str, set[str]] = {}
+
+        def __contains__(self, rel_path: str) -> bool:
+            directory, name = os.path.split(rel_path)
+            return name in self._files.get(directory, ())
+
+        def add(self, rel_path: str) -> None:
+            directory, name = os.path.split(rel_path)
+            self._files.setdefault(directory, set()).add(name)
+
+        def __iter__(self) -> Iterator[str]:
+            return (os.path.join(directory, name) for directory, names in self._files.items() for name in names)
+
+        def discard(self, rel_path: str) -> None:
+            directory, name = os.path.split(rel_path)
+            self._files.get(directory, set()).discard(name)
+
+        def remove_tree(self, rel_dir: str) -> list[str]:
+            """
+            :return: the files under the given directory, which are no longer known afterwards
+            """
+            subdir_prefix = rel_dir + os.sep
+            removed_dirs = [d for d in self._files if d == rel_dir or d.startswith(subdir_prefix)]
+            return [os.path.join(d, name) for d in removed_dirs for name in self._files.pop(d)]
+
+    class _EventForwarder(FileSystemEventHandler):
+        """
+        Forwards every event of the file-system watch to the owner thread's inbox.
+        """
+
+        def __init__(self, inbox: "queue.SimpleQueue[object]") -> None:
+            self._inbox = inbox
+
+        def on_any_event(self, event: FileSystemEvent) -> None:
+            self._inbox.put(event)
+
+    def __init__(self, project: "Project", language_server_manager: LanguageServerManager) -> None:
         self._project = project
         self._language_server_manager = language_server_manager
-        self._freshness_last_seen_mtimes: dict[str, float] | None = None
-        self._freshness_lock = threading.Lock()
+        self._watched_root = os.path.realpath(project.project_root)
+        self._marker_dir = self._choose_marker_dir()
+        self._stopped = False
 
-        if initial_poll:
-            # Establish the baseline for the first poll; no notifications are sent on the first call.
-            with LogTime("Initialising file change notifier (polling for baseline)"):
-                self.poll_and_notify()
+        # state owned by the owner thread
+        self._pending = self._PendingChanges()
+        self._known_files = self._KnownFiles()
+        self._known_files_complete = True
+        self._listeners: list[FileChangeRecordListener] = []
 
-    def poll_and_notify(self) -> int:
+        # written by the owner thread only, read by any thread
+        self._events_lost: FileChangeEventsLost | None = None
+
+        # the watch, which fills the inbox, and the owner thread, which enumerates the known files before reading it
+        self._inbox: queue.SimpleQueue[object] = queue.SimpleQueue()
+        self._observer = self._create_observer()
+        self._observer.daemon = True
+        self._observer.schedule(self._EventForwarder(self._inbox), self._watched_root, recursive=True)
+        self._watch_start_time = self._read_file_system_time()
+        self._owner = threading.Thread(target=self._run_owner, name="ls-file-change-notifier", daemon=True)
+        self._start_threads()
+
+    def _start_threads(self) -> None:
         """
-        Detects source files that were changed, created or deleted on disk since the last call
-        and notifies every language server managed for this project via the LSP
-        ``workspace/didChangeWatchedFiles`` notification.
-
-        This exists because Serena's own file and symbol tools notify the language server inline
-        (via didOpen/didChange/didClose) when they edit a file, but edits made through any other
-        channel (another editor, a second agent, a git checkout, a build step) are otherwise
-        invisible to a warm language server, causing symbolic queries to answer from a stale index.
-
-        The set of files considered is exactly the set Serena itself tracks (see
-        :meth:`gather_source_files`), so no separate file-discovery logic has to be kept in sync.
-        The dominant cost is the directory walk plus one ``os.stat`` per tracked file; this is
-        intended to be called before symbolic tool invocations rather than on a timer.
-
-        :return: the number of change events sent (0 if nothing changed, if no language server is
-            running yet, or on the first call, which only establishes the baseline).
+        Starts the watch and then the owner thread; if the owner thread fails to start, the watch is stopped again
+        before the failure is raised, so that no event is put into an inbox no thread reads.
         """
-        current: dict[str, float] = {}
+        self._observer.start()
+        try:
+            self._owner.start()
+        except BaseException:
+            self._observer.stop()
+            self._observer.join()
+            raise
+
+    @staticmethod
+    def _create_observer() -> BaseObserver:
+        """
+        :return: the observer of the kernel's file-system events; on macOS, one whose FSEvents stream delivers each event
+            without waiting to coalesce it with later ones, so that a change is recorded as soon as it is reported
+        """
+        if sys.platform == "darwin":
+            from watchdog.observers.fsevents import FSEventsObserver
+
+            return FSEventsObserver(latency=0.0)
+        return Observer()
+
+    def _choose_marker_dir(self) -> str:
+        """
+        :return: the project's data folder if it lies inside the watched tree, else the root of the watched tree
+        """
+        data_folder = os.path.realpath(self._project.path_to_serena_data_folder())
+        if os.path.isdir(data_folder) and self._relative_to_root(data_folder) is not None:
+            return data_folder
+        return self._watched_root
+
+    def _read_file_system_time(self) -> float:
+        """
+        :return: the time the file system stamps on a file created now, from the clock it stamps files with (which can
+            lag the system clock); read from the temporary directory's file system if the marker directory is not
+            writable
+        """
+        try:
+            return self._stamp_marker(self._marker_dir)
+        except OSError as e:
+            log.warning(f"Cannot mark the watch's start in {self._marker_dir}; marking it in the temporary directory", exc_info=e)
+            return self._stamp_marker(tempfile.gettempdir())
+
+    def _stamp_marker(self, directory: str) -> float:
+        """
+        :return: the ctime of a marker file created in the given directory, which is removed again
+        """
+        marker_path = os.path.join(directory, self._START_MARKER_PREFIX + uuid.uuid4().hex)
+        os.close(os.open(marker_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        try:
+            return os.stat(marker_path).st_ctime
+        finally:
+            os.remove(marker_path)
+
+    def _relative_to_root(self, abs_path: str) -> str | None:
+        """
+        :return: the path relative to the root of the watched tree, or None if it lies outside of it
+        """
+        rel_path = os.path.relpath(abs_path, self._watched_root)
+        if rel_path == os.pardir or rel_path.startswith(os.pardir + os.sep):
+            return None
+        return rel_path
+
+    def sync(self) -> int:
+        """
+        Notifies every language server managed for this project, via the LSP ``workspace/didChangeWatchedFiles``
+        notification, of the changes on disk recorded since the last call. A change the watch has not reported yet goes
+        to a later call.
+
+        :return: the number of change events the language servers were notified of, counting a notification that failed
+            (0 if nothing changed or once the notifier is stopped)
+        """
+        if self._stopped:
+            return 0
+        reply: queue.SimpleQueue[list[tuple[str, FileChangeType]]] = queue.SimpleQueue()
+        self._inbox.put(self._SyncRequest(reply))
+        if self._stopped:
+            self._owner.join()
+            self._release_queued_requests()
+        return self._notify(reply.get())
+
+    def add_listener(self, listener: FileChangeRecordListener) -> None:
+        """
+        Registers a listener to every change recorded from now on.
+        """
+        self._inbox.put(self._AddListener(listener))
+
+    def stop(self) -> None:
+        """
+        Ends the file-system watch; every later request sends nothing.
+        """
+        if self._stopped:
+            return
+        self._stopped = True
+        self._observer.stop()
+        self._observer.join()
+        self._inbox.put(self._Stop())
+        self._owner.join()
+
+    def _run_owner(self) -> None:
+        try:
+            self._enumerate_known_files()
+        except Exception as e:
+            # the owner still serves requests, delivering every change to an existing file as Changed, which a deletion
+            # before the next sync does not cancel
+            self._known_files_complete = False
+            log.error(f"Failed to enumerate the source files of {self._watched_root}", exc_info=e)
+        while True:
+            item = self._inbox.get()
+            if isinstance(item, self._Stop):
+                self._release_queued_requests()
+                return
+            try:
+                if isinstance(item, self._SyncRequest):
+                    item.reply.put(self._pending.take())
+                elif isinstance(item, self._AddListener):
+                    self._listeners.append(item.listener)
+                elif isinstance(item, FileSystemEvent):
+                    self._on_event(item)
+            except Exception as e:
+                log.error(f"Failed to process {item!r} from the file-system watch of {self._watched_root}", exc_info=e)
+
+    def _enumerate_known_files(self) -> None:
+        """
+        Enumerates the project's source files into the known files, leaving out a file whose creation time shows it was
+        created after the watch started, which the watch reports. A file that cannot be shown to have been created after
+        the watch started is known, so that its deletion is delivered: one gone before its creation time is read, one
+        created in the clock tick in which the watch started, and every file on a file system that records no creation
+        time.
+        """
         for source_file in self._project.gather_source_files():
             try:
-                stat = source_file.dir_entry.stat()
-                current[source_file.rel_path] = stat.st_mtime
+                stat = os.lstat(os.path.join(self._watched_root, source_file.rel_path))
             except OSError:
+                self._known_files.add(source_file.rel_path)
                 continue
+            if getattr(stat, "st_birthtime", self._watch_start_time) <= self._watch_start_time:
+                self._known_files.add(source_file.rel_path)
 
-        # Read-diff-swap under the lock only; the filesystem walk above and the LSP notifications
-        # below stay outside it so concurrent callers do not serialize on I/O.
-        with self._freshness_lock:
-            previous = self._freshness_last_seen_mtimes
-            self._freshness_last_seen_mtimes = current
+    def _release_queued_requests(self) -> None:
+        """
+        Answers every request left in the inbox with no changes; called by the owner thread as it ends, and by a sync
+        that finds the notifier stopped once the owner thread has ended.
+        """
+        while True:
+            try:
+                item = self._inbox.get_nowait()
+            except queue.Empty:
+                return
+            if isinstance(item, self._SyncRequest):
+                item.reply.put([])
 
-            if previous is None:
-                return 0
+    def events_lost(self) -> "FileChangeEventsLost | None":
+        """
+        :return: the watch's reports of lost events so far, or None if it reported none
+        """
+        return self._events_lost
 
-            # compute the set of individual events (created, changed, deleted)
-            events: list[tuple[str, FileChangeType]] = []
-            for rel_path, mtime in current.items():
-                prev_mtime = previous.get(rel_path)
-                if prev_mtime is None:
-                    events.append((rel_path, FileChangeType.Created))
-                elif mtime > prev_mtime:
-                    events.append((rel_path, FileChangeType.Changed))
-            events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
+    def _on_event(self, event: FileSystemEvent) -> None:
+        if event.event_type == EVENT_TYPE_EVENTS_LOST:
+            self._on_events_lost()
+            return
+        src_path = os.fsdecode(event.src_path)
+        if os.path.dirname(src_path) == self._marker_dir and os.path.basename(src_path).startswith(self._START_MARKER_PREFIX):
+            return
+        if event.is_directory:
+            self._on_directory_event(event, src_path)
+        else:
+            self._on_file_event(event, src_path)
 
+    def _on_events_lost(self) -> None:
+        """
+        Catches up with the changes whose events the kernel reports lost, by rescanning the project's source files
+        once: a known file that is gone is recorded as Deleted, and a present file as
+        :meth:`_change_since_watch_start` determines, so that a known file changed since the watch started is
+        recorded as Changed (a change that cannot be ruled out rather than one missed).
+        """
+        count = 1 if self._events_lost is None else self._events_lost.count + 1
+        self._events_lost = FileChangeEventsLost(count=count, last_time=time.time())
+        log.warning(f"The file-system watch of {self._watched_root} lost events (report {count}); rescanning its source files")
+        present = {source_file.rel_path for source_file in self._project.gather_source_files()}
+        for rel_path in [known for known in self._known_files if known not in present]:
+            self._known_files.discard(rel_path)
+            self._publish(rel_path, FileChangeType.Deleted)
+        for rel_path in sorted(present):
+            change = self._change_since_watch_start(os.path.join(self._watched_root, rel_path))
+            if change is not None:
+                self._known_files.add(rel_path)
+                self._publish(rel_path, change)
+
+    def _on_directory_event(self, event: FileSystemEvent, src_path: str) -> None:
+        # a removed or moved directory's known files are gone from its path; watchdog reports the files of a directory
+        # moved within the tree as moved on their own, unless the directory is gone again before it lists them
+        rel_dir = self._relative_to_root(src_path)
+        if rel_dir is not None and event.event_type in (EVENT_TYPE_DELETED, EVENT_TYPE_MOVED):
+            for rel_path in self._known_files.remove_tree(rel_dir):
+                self._publish(rel_path, FileChangeType.Deleted)
+
+    def _on_file_event(self, event: FileSystemEvent, src_path: str) -> None:
+        if event.event_type in (EVENT_TYPE_CREATED, EVENT_TYPE_MODIFIED):
+            change = self._change_since_watch_start(src_path)
+            if change is not None:
+                self._record(src_path, change)
+        elif event.event_type == EVENT_TYPE_DELETED:
+            self._record(src_path, FileChangeType.Deleted)
+        elif event.event_type == EVENT_TYPE_MOVED:
+            self._record(src_path, FileChangeType.Deleted)
+            # a file moved over a known one, e.g. by an editor's atomic save, replaces its content
+            dest_path = os.fsdecode(event.dest_path)
+            dest_rel_path = self._relative_to_root(dest_path)
+            known = dest_rel_path is not None and dest_rel_path in self._known_files
+            self._record(dest_path, FileChangeType.Changed if known else FileChangeType.Created)
+
+    def _change_since_watch_start(self, abs_path: str) -> FileChangeType | None:
+        """
+        Determines the change a reported creation or modification of a file made since the watch started. FSEvents
+        carries a file's changes from shortly before the watch started into its first event after; watchdog reports the
+        creation of a file that reuses an inode it saw as a modification only, and a file in a new directory as created twice.
+
+        :param abs_path: the absolute path of the file
+        :return: Created for an unknown file, which appeared after the enumeration, created or moved in with any ctime,
+            whether or not it is gone again (Changed if the enumeration failed); None for a known file that is gone (a
+            creation reported with its deletion is from before the watch started) or whose inode has not changed since
+            the watch started; else Changed
+        """
+        rel_path = self._relative_to_root(abs_path)
+        if rel_path is None or rel_path not in self._known_files:
+            return FileChangeType.Created if self._known_files_complete else FileChangeType.Changed
+        try:
+            stat = os.lstat(abs_path)
+        except FileNotFoundError:
+            return None
+        if stat.st_ctime < self._watch_start_time:
+            return None
+        return FileChangeType.Changed
+
+    def _record(self, abs_path: str, change: FileChangeType) -> None:
+        rel_path = self._relative_to_root(abs_path)
+        # the link rule applies to a path that still exists: a gone path is no link
+        if rel_path is None or not self._project.includes_source_file(rel_path, is_link=os.path.islink(abs_path)):
+            return
+        if change == FileChangeType.Deleted:
+            self._known_files.discard(rel_path)
+        else:
+            self._known_files.add(rel_path)
+        self._publish(rel_path, change)
+
+    def _publish(self, rel_path: str, change: FileChangeType) -> None:
+        """
+        Records the change and tells every listener of it.
+        """
+        self._pending.record(rel_path, change)
+        for listener in self._listeners:
+            # a failing listener keeps neither the other listeners nor the changes recorded after this one from happening
+            try:
+                listener.on_change_recorded(rel_path, change)
+            except Exception as e:
+                log.error(f"File change listener {listener!r} failed on {change.name} of {rel_path}", exc_info=e)
+
+    def _notify(self, events: list[tuple[str, FileChangeType]]) -> int:
+        """
+        Notifies every language server managed for this project of the given changes.
+
+        :return: the number of change events notified, counting a notification that failed, which is logged
+        """
         if not events:
             return 0
-
-        # create the change didChangeWatchedFiles notification
         changes: list[FileEvent] = [
-            {"uri": Path(self._project.project_root, rel_path).resolve().as_uri(), "type": change_type} for rel_path, change_type in events
+            {"uri": Path(self._watched_root, rel_path).as_uri(), "type": change_type} for rel_path, change_type in events
         ]
         params: DidChangeWatchedFilesParams = {"changes": changes}
         created_paths = [rel_path for rel_path, change_type in events if change_type == FileChangeType.Created]
-
         for ls in self._language_server_manager.iter_language_servers():
-            # send the didChangeWatchedFiles notification to the language server
             try:
                 ls.server.notify.did_change_watched_files(params)
             except Exception as e:
                 log.error("Failed to notify language server of watched file changes", exc_info=e)
-
-            # A didChangeWatchedFiles(Created) notification alone is not enough for every backend
-            # (observed with pyright) to fold a brand-new file into its cross-file reference graph;
-            # an open/close cycle forces the parse+bind that Serena's own file tools trigger via
-            # SolidLanguageServer.open_file().
-            relevant_created_paths = [
-                rel_path for rel_path in created_paths if not ls.is_ignored_path(rel_path, ignore_unsupported_files=True)
-            ]
-            if relevant_created_paths:
-                try:
-                    ls.notify_files_created(relevant_created_paths)
-                except Exception as e:
-                    log.error("Failed to notify language server of newly created files", exc_info=e)
-            for rel_path in relevant_created_paths:
-                try:
-                    with ls.open_file(rel_path):
-                        pass
-                except Exception as e:
-                    log.error(f"Failed to refresh newly created file {rel_path!r} in language server", exc_info=e)
-
+            self._refresh_created_files(ls, created_paths)
         return len(events)
+
+    @staticmethod
+    def _refresh_created_files(ls: SolidLanguageServer, created_paths: list[str]) -> None:
+        """
+        Makes the language server parse the given created files: a didChangeWatchedFiles(Created) notification alone is
+        not enough for every backend (observed with pyright) to fold a brand-new file into its cross-file reference
+        graph, while an open/close cycle forces the parse+bind that Serena's own file tools trigger.
+        """
+        # the project's ignore rules were applied when the changes were recorded; only the open/close cycle below reads
+        # the created files
+        relevant_created_paths = [p for p in created_paths if not ls.is_ignored_classified_path(p, is_file=True, is_dir=False)]
+        if relevant_created_paths:
+            try:
+                ls.notify_files_created(relevant_created_paths)
+            except Exception as e:
+                log.error("Failed to notify language server of newly created files", exc_info=e)
+        for rel_path in relevant_created_paths:
+            try:
+                with ls.open_file(rel_path):
+                    pass
+            except Exception as e:
+                log.error(f"Failed to refresh newly created file {rel_path!r} in language server", exc_info=e)

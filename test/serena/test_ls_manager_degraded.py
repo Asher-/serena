@@ -726,6 +726,8 @@ class TestLanguageServerStatus:
         assert payload["configured"] == [python]
         assert payload["active"] == []
         assert "Tool timeout must be at least 10 seconds" in payload["unavailable"].get(python, "")
+        assert payload["file_change_watch_failure"] is None
+        assert payload["file_change_events_lost"] is None
 
     def test_activation_statement_reports_each_configured_language_with_the_construction_failure(
         self, agent_whose_manager_construction_fails: _InactiveAgent
@@ -820,7 +822,13 @@ class TestLanguageServerStatus:
         finally:
             agent.on_shutdown(timeout=5)
 
-        assert payload == {"configured": [], "active": [], "unavailable": {}}
+        assert payload == {
+            "configured": [],
+            "active": [],
+            "unavailable": {},
+            "file_change_watch_failure": None,
+            "file_change_events_lost": None,
+        }
 
     def _project(self, languages: list[LanguageServerId], config: SerenaConfig | None = None) -> Project:
         """

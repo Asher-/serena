@@ -1745,53 +1745,56 @@ class SolidLanguageServer(ABC):
         check_path_for_ignored_dirnames: bool = True,
     ) -> bool:
         """
-        Determine if a path should be ignored based on file type
-        and ignore patterns.
+        Determines, by the rules of :meth:`is_ignored_classified_path`, whether a path should be ignored. A missing path is
+        classified without raising, since language servers may report locations of generated files that are not present on
+        disk (e.g. compiled classes under build output): it is treated as a file if its name has a suffix and as a directory
+        otherwise, so directory-only ignore patterns (e.g. ``build/``) match only existing directories.
 
-        Missing paths are classified without raising, since language servers may report
-        locations of generated files that are not present on disk (e.g. compiled classes
-        under build output). A missing path is treated as a file if its name has a suffix
-        and as a directory otherwise; directory-only ignore patterns (e.g. ``build/``)
-        match only existing directories.
-
-        :param relative_path: Relative path to check
-        :param ignore_unsupported_files: whether files that are not supported source files should be ignored
-        :param dir_entry: optional os.DirEntry for the path, if available
-        :param check_path_for_ignored_dirnames: whether to check each directory component of the path against the always-ignored
-            directory names (expensive, so disable this if it is known that the containing directories are not subject to
-            the ignored directories rule)
-
-        :return: True if the path should be ignored, False otherwise
+        :param dir_entry: optional os.DirEntry for the path, if available; the other parameters are those of
+            :meth:`is_ignored_classified_path`
         """
         if dir_entry is None:
             project_entry = self.ProjectEntryFromRelPath(relative_path, self.repository_root_path)
         else:
             project_entry = self.ProjectEntryFromDirEntry(dir_entry, relative_path)
+        return self.is_ignored_classified_path(
+            relative_path, project_entry.is_file(), project_entry.is_dir(), ignore_unsupported_files, check_path_for_ignored_dirnames
+        )
 
-        # determine whether the path is a file
-        is_file = project_entry.is_file()
+    def is_ignored_classified_path(
+        self,
+        relative_path: str,
+        is_file: bool,
+        is_dir: bool,
+        ignore_unsupported_files: bool = True,
+        check_path_for_ignored_dirnames: bool = True,
+    ) -> bool:
+        """
+        Determines whether a path of a kind the caller knows should be ignored, by the path alone, without file system access.
 
-        # check each directory component against always-ignored dirnames
-        if check_path_for_ignored_dirnames:
-            rel_path_obj = project_entry.get_rel_path_obj()
-            dir_parts = rel_path_obj.parts
-            if project_entry.is_file():
-                dir_parts = dir_parts[:-1]
-            for part in dir_parts:
-                if not part:  # Skip empty parts (e.g., from leading '/')
-                    continue
-                if self.is_ignored_dirname(part):
-                    return True
+        :param ignore_unsupported_files: whether files that are not supported source files should be ignored
+        :param check_path_for_ignored_dirnames: whether to check the path's directories against the always-ignored names (costly)
+        """
+        # always-ignored directory names
+        if check_path_for_ignored_dirnames and self._has_ignored_dirname(relative_path, is_file):
+            return True
 
-        # apply the unsupported-extension rule to files
+        # the unsupported-extension rule, which applies to files
         if is_file and ignore_unsupported_files:
-            fn_matcher = self.get_source_fn_matcher()
-            if not fn_matcher.is_relevant_filename(project_entry.get_abs_path()):
+            if not self.get_source_fn_matcher().is_relevant_filename(os.path.join(self.repository_root_path, relative_path)):
                 return True
 
-        return match_path(
-            relative_path, self.config.ignore_spec_of(relative_path), root_path=self.repository_root_path, is_dir=project_entry.is_dir()
-        )
+        return match_path(relative_path, self.config.ignore_spec_of(relative_path), root_path=self.repository_root_path, is_dir=is_dir)
+
+    def _has_ignored_dirname(self, relative_path: str, is_file: bool) -> bool:
+        """
+        :return: whether a directory of the path (the path itself, unless it is a file) has an always-ignored name; an
+            empty part (e.g., from a leading '/') is skipped
+        """
+        dir_parts = Path(relative_path).parts
+        if is_file:
+            dir_parts = dir_parts[:-1]
+        return any(part and self.is_ignored_dirname(part) for part in dir_parts)
 
     @contextmanager
     def start_server_context(self) -> Iterator["SolidLanguageServer"]:
