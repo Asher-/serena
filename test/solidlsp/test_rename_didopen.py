@@ -42,11 +42,6 @@ def test_request_rename_symbol_edit_opens_file_before_rename(tmp_path) -> None:
 
     language_server = DummyLanguageServer(tmp_path, server)
 
-    result = language_server.request_rename_symbol_edit(
-        relative_file_path="index.ts",
-        line=0,
-        column=0,
-        new_name="y",
-    )
+    result = language_server.request_rename_symbol_edit(relative_file_path="index.ts", line=0, column=0, new_name="y")
     assert result is None
     assert events == ["didOpen", "rename", "didClose"]

@@ -2,13 +2,22 @@
 The gate that enables the Nextflow language-server tests only where the server finds a JDK it can run on.
 """
 
+import os
+import shutil
 from pathlib import Path
 
 import pytest
 
+from solidlsp.util import supervise
 from test.conftest import _is_nextflow_jdk_available, is_windows
 
-pytestmark = pytest.mark.skipif(is_windows, reason="the fake java executables are POSIX shell scripts")
+pytestmark = [
+    pytest.mark.skipif(is_windows, reason="the fake java executables are POSIX shell scripts"),
+    pytest.mark.skipif(
+        not (os.environ.get(supervise.PROGRAM_ENV) or shutil.which("brain-supervise")),
+        reason="the server runs java through brain-supervise, which is neither named by BRAIN_SUPERVISE nor on PATH",
+    ),
+]
 
 _STUB_OUTPUT = "The operation couldn't be completed. Unable to locate a Java Runtime."
 """what macOS's /usr/bin/java prints when no JDK is installed."""
@@ -33,7 +42,11 @@ def _jdk(home: Path, version: str) -> Path:
 
 
 def _environment(monkeypatch: pytest.MonkeyPatch, java_home: Path | None, path: Path) -> None:
-    """Sets JAVA_HOME (or removes it) and makes ``path`` the only directory on PATH."""
+    """
+    Sets JAVA_HOME (or removes it) and makes ``path`` the only directory on PATH, naming the brain-supervise program the
+    server runs java through by BRAIN_SUPERVISE first, since the new PATH no longer reaches it.
+    """
+    monkeypatch.setenv(supervise.PROGRAM_ENV, supervise.program())
     if java_home is None:
         monkeypatch.delenv("JAVA_HOME", raising=False)
     else:
