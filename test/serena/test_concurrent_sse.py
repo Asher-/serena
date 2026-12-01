@@ -54,9 +54,9 @@ pytestmark = pytest.mark.swift
 
 
 # parameters of the concurrent stress run
-N_CLIENTS = 8
+CLIENT_COUNT = 8
 SERVER_BIND_TIMEOUT_SECONDS = 30.0
-END_TO_END_TIMEOUT_S = 180.0  # sourcekit-lsp index time + 8 client cursor_overview calls
+END_TO_END_TIMEOUT_SECONDS = 180.0  # sourcekit-lsp index time + 8 client cursor_overview calls
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +73,7 @@ def _find_free_port() -> int:
 
 def _executable_name(fields: dict[str, Any]) -> str:
     """The name of the executable a supervise record runs: the first word of the command a shell record runs."""
-    arguments = fields.get("args") or [fields["path"]]
+    arguments = fields["args"]
     if len(arguments) == 3 and arguments[1] == "-c":
         arguments = shlex.split(arguments[2])
     return Path(arguments[0]).name
@@ -263,8 +263,8 @@ def _run_concurrent_workload(url: str) -> tuple[list[str], list[BaseException]]:
 
     async def driver() -> tuple[list[str], list[BaseException]]:
         survivors = [
-            asyncio.create_task(_run_overview(url, f"c{i}"))
-            for i in range(N_CLIENTS - 1)
+            asyncio.create_task(_run_overview(url, f"c{index}"))
+            for index in range(CLIENT_COUNT - 1)
         ]
         # start the dropper last so it is most likely to land its cancellation
         # while the LSP is still busy answering the survivors' overviews
@@ -273,22 +273,22 @@ def _run_concurrent_workload(url: str) -> tuple[list[str], list[BaseException]]:
         )
         all_tasks = [dropper, *survivors]
         results = await asyncio.gather(*all_tasks, return_exceptions=True)
-        ok_results = [r for r in results if isinstance(r, str)]
-        errors = [r for r in results if isinstance(r, BaseException)]
+        ok_results = [result for result in results if isinstance(result, str)]
+        errors = [result for result in results if isinstance(result, BaseException)]
         return ok_results, errors
 
-    return asyncio.run(asyncio.wait_for(driver(), timeout=END_TO_END_TIMEOUT_S))
+    return asyncio.run(asyncio.wait_for(driver(), timeout=END_TO_END_TIMEOUT_SECONDS))
 
 
 def _assert_clients_survived(ok_results: list[str], errors: list[BaseException], log_file: Path) -> None:
     """Assert that the 7 survivors completed, the dropper disconnected, and nothing raised."""
     # Survivors (7 clients) all finished cleanly
-    survivor_oks = sorted(r for r in ok_results if r.endswith(":ok"))
-    expected_survivors = sorted(f"c{i}:ok" for i in range(N_CLIENTS - 1))
-    assert survivor_oks == expected_survivors, (
+    completed_survivors = sorted(result for result in ok_results if result.endswith(":ok"))
+    expected_survivors = sorted(f"c{index}:ok" for index in range(CLIENT_COUNT - 1))
+    assert completed_survivors == expected_survivors, (
         "surviving clients did not all complete successfully after the "
         f"mid-flight disconnect — be2ecc7f regression suspected.\n"
-        f"  got: {survivor_oks!r}\n"
+        f"  got: {completed_survivors!r}\n"
         f"  errors: {errors!r}\n"
         f"  server log: {log_file}"
     )
