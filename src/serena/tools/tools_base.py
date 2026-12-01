@@ -361,13 +361,15 @@ class Tool(Component):
         #      multiplexer<->serena session do not collide on _active_projects_by_session.
         #      The slot persists for the daemon's lifetime; it is no longer evicted
         #      by a periodic idle-TTL sweeper (removed).
-        #      No weakref.finalize is registered against mcp_ctx.session for this tier,
-        #      so SSE-connection churn between the multiplexer and serena does NOT
-        #      wipe a still-named CC owner's per-session slot.
+        #      No connection-close eviction is registered for this tier, so SSE-connection
+        #      churn between the multiplexer and serena does NOT wipe a still-named CC
+        #      owner's per-session slot; the forwarded session's end evicts it
+        #      (SerenaAgent.evict_forwarded_session).
         #   3. legacy direct-stdio / streamable-http without the multiplexer -- falls back
-        #      to id(mcp_ctx.session) and emits a one-time warning per session. Eviction
-        #      is driven by mcp_ctx.session GC via weakref.finalize, which is the correct
-        #      trigger here because the SDK session IS the CC session boundary on this path.
+        #      to id(connection) and emits a one-time warning per session. Eviction is
+        #      registered at the connection's close (SerenaAgent._register_session_close):
+        #      the SDK unwinds the connection's exit stack, which posts the eviction to the
+        #      session's owner. The connection IS the CC session boundary on this path.
         from serena.agent import _ACTIVE_PROJECT_VAR, _CALL_HOLD_VAR, _MCP_CALL_IN_FLIGHT, _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR
 
         pipe_session_id = _PIPE_SESSION_ID_VAR.get()
