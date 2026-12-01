@@ -431,6 +431,9 @@ class TestIdleStopOfOneProject:
         contextvars.copy_context().run(bind)
 
         agent_idle_at_once._language_server_idle_stop._stop(project)
+        # the project's manager is back before the call, so the call takes the project up with no activation, which would
+        # start a real language server in the background that nothing waits for
+        project.language_server_manager = LanguageServerManager.from_languages([LanguageServerId.PYTHON], factory, project=None)
 
         # a call taking the project up afterwards is not held back by the ended stop
         call_hold = agent_idle_at_once._pin_session_project_for_call("session-1")
