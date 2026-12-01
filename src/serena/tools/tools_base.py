@@ -396,10 +396,9 @@ class Tool(Component):
                 # tier 2: read X-Forwarded-Mcp-Session-Id from the inbound HTTP request.
                 # FastMCP exposes the underlying transport request via either
                 # request_context.request or request -- both case-insensitive
-                # Starlette-style header maps. weakref.finalize admits multiple
-                # finalizers per target, so distinct CC session ids seen on the same
-                # persistent mcp_ctx.session each get their own finalizer that fires
-                # when the multiplexer disconnects and the persistent session is GC'd.
+                # Starlette-style header maps. Distinct CC session ids seen on the same
+                # persistent mcp_ctx.session key distinct slots, which the forwarded
+                # session's end evicts (SerenaAgent.evict_forwarded_session).
                 forwarded_cc_session_id: str | None = None
                 req_candidates: list = []
                 request_context = getattr(mcp_ctx, "request_context", None)
