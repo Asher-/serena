@@ -1,9 +1,22 @@
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from solidlsp.ls import SolidLanguageServer
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_process import LanguageServerInterface
+from solidlsp.settings import SolidLSPSettings
 
 
 class DummyLanguageServer(SolidLanguageServer):
+    def __init__(self, repository_root_path: Path, server: MagicMock) -> None:
+        self._server = server
+        settings = SolidLSPSettings(solidlsp_dir=str(repository_root_path / ".solidlsp"), project_data_path=str(repository_root_path))
+        super().__init__(LanguageServerConfig(LanguageServerId.TYPESCRIPT), str(repository_root_path), None, "typescript", settings)
+        self.server_started = True
+
+    def _create_language_server_interface(self, logging_fn: object) -> LanguageServerInterface:
+        return self._server
+
     def _start_server(self) -> None:
         raise AssertionError("Not used in this test")
 
@@ -27,13 +40,7 @@ def test_request_rename_symbol_edit_opens_file_before_rename(tmp_path) -> None:
     server.notify = notify
     server.send = send
 
-    language_server = object.__new__(DummyLanguageServer)
-    language_server.repository_root_path = str(tmp_path)
-    language_server.server_started = True
-    language_server.open_file_buffers = {}
-    language_server._encoding = "utf-8"
-    language_server.language_id = "typescript"
-    language_server.server = server
+    language_server = DummyLanguageServer(tmp_path, server)
 
     result = language_server.request_rename_symbol_edit(
         relative_file_path="index.ts",
