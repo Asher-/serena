@@ -105,7 +105,7 @@ class TestConftestIsolationGuardIsInEffect:
         store = ExplicitProjectRootStore(path)
         key = "conftest-isolation-guard-probe"
         try:
-            # a root that exists, as a read removes a record whose root is gone
+            # a root that exists
             store.set(key, str(path.parent))
             assert path.is_dir(), "the redirected store path was not written through"
             assert ExplicitProjectRootStore(path).get(key) == str(path.parent)
@@ -222,8 +222,8 @@ class TestDiscard:
 class TestRecordEnds:
     """
     decision://serena/lock_removal/audit_e8b83ad6_a_g_h_rulings (A): a read that finds a record older than the maximum
-    age (30 days by default) treats it as absent and removes its file. A read that finds a record's root directory gone
-    does the same, and the discard of its session removes it. Nothing scans the store, at construction or otherwise.
+    age (30 days by default) treats it as absent and removes its file, and the discard of its session removes it. A
+    record whose root directory is gone is read as it is, as main reads it, since ruling (A) orders the age alone. Nothing scans the store, at construction or otherwise.
     """
 
     def test_the_default_maximum_age_is_30_days(self) -> None:
@@ -242,20 +242,19 @@ class TestRecordEnds:
         assert _store(tmp_path, max_age_seconds=3600).get("cc-session-fresh") == root
         assert record.exists()
 
-    def test_a_record_whose_root_is_gone_reads_as_absent_and_its_file_is_removed(self, tmp_path: Path) -> None:
+    def test_a_record_whose_root_is_gone_is_read_and_its_file_kept(self, tmp_path: Path) -> None:
         root = _root(tmp_path, "project-a")
         record = _write_record(tmp_path, "cc-session-a", root, time.time())
         os.rmdir(root)
-        assert _store(tmp_path).get("cc-session-a") is None
-        assert not record.exists()
-        assert os.listdir(_directory(tmp_path)) == []
+        assert _store(tmp_path).get("cc-session-a") == root
+        assert record.exists()
 
-    def test_a_record_whose_root_is_a_file_reads_as_absent_and_its_file_is_removed(self, tmp_path: Path) -> None:
+    def test_a_record_whose_root_is_a_file_is_read_and_its_file_kept(self, tmp_path: Path) -> None:
         root = tmp_path / "not-a-directory"
         root.write_text("", encoding="utf-8")
         record = _write_record(tmp_path, "cc-session-a", str(root), time.time())
-        assert _store(tmp_path).get("cc-session-a") is None
-        assert not record.exists()
+        assert _store(tmp_path).get("cc-session-a") == str(root)
+        assert record.exists()
 
     def test_the_discard_of_its_session_removes_the_record(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
@@ -301,7 +300,9 @@ class TestRecordEnds:
 
         assert gone.exists() and expired.exists() and corrupt.exists()
 
-    def test_a_record_replaced_after_the_read_found_its_root_gone_is_put_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_record_replaced_after_the_read_found_its_root_gone_is_put_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A write that replaces an ended record after the read judged it, and before the read's rename, stands."""
         _write_record(tmp_path, "cc-session-a", str(tmp_path / "gone"), time.time())
         store, rename = _store(tmp_path), os.rename
@@ -333,7 +334,9 @@ class TestRecordEnds:
         assert os.listdir(_directory(tmp_path)) == [_record_file(tmp_path, "cc-session-a").name]
 
     def test_a_record_gone_before_the_read_takes_it_aside_stays_gone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        record = _write_record(tmp_path, "cc-session-a", str(tmp_path / "gone"), time.time())
+        record = _write_record(
+            tmp_path, "cc-session-a", _root(tmp_path, "project-a"), time.time() - session_project_roots.DEFAULT_MAX_AGE_SECONDS - 60
+        )
         store = _store(tmp_path)
 
         def remove_then_rename(source: str | Path, target: str | Path) -> None:
@@ -444,7 +447,9 @@ class TestDegradesRatherThanRaises:
         store = _store(tmp_path)
         path = _record_file(tmp_path, "cc-session-a")
         path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"key": "cc-session-b", "root": _root(tmp_path, "project-b"), "updated_at": time.time()}), encoding="utf-8")
+        path.write_text(
+            json.dumps({"key": "cc-session-b", "root": _root(tmp_path, "project-b"), "updated_at": time.time()}), encoding="utf-8"
+        )
         assert store.get("cc-session-a") is None
 
     def test_an_unwritable_directory_does_not_raise(self, tmp_path: Path) -> None:

@@ -208,9 +208,10 @@ class ExplicitProjectRootStore:
     def _ended(self, entry: dict[str, Any]) -> bool:
         """
         :param entry: a well-formed record
-        :return: whether the record is expired or its root directory no longer exists
+        :return: whether the record is expired; a record whose root directory is gone is not ended, as ruling (A) orders
+            the age alone
         """
-        return self._expired(entry) or not os.path.isdir(entry["root"])
+        return self._expired(entry)
 
     def _migrate(self, legacy_path: Path) -> None:
         """
