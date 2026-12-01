@@ -1961,28 +1961,36 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             but have an existing project configuration file. Project configuration files are never auto-generated.
         :return: the registered project, or None if not found
         """
-        # look for project by name
-        project_candidates = self.projects.find_by_name(project_root_or_name)
-        if len(project_candidates) == 1:
-            return project_candidates[0]
-        elif len(project_candidates) > 1:
-            raise ValueError(
-                f"Multiple projects found with name '{project_root_or_name}'. Please reference it by location instead. "
-                f"Locations: {[p.project_root for p in project_candidates]}"
-            )
-        # no project found by name; check if it's a path
-        if os.path.isdir(project_root_or_name):
+        project = self._find_registered_by_name(project_root_or_name)
+        if project is None and os.path.isdir(project_root_or_name):
             project = self.projects.find_by_root(project_root_or_name)
-            if project is not None:
-                return project
-        # no registered project found; optionally auto-register if a project configuration already exists
-        if autoregister:
-            config_path = self.get_project_yml_location(project_root_or_name)
-            if os.path.isfile(config_path):
-                registered_project = RegisteredProject.from_project_root(project_root_or_name, serena_config=self)
-                return self.add_registered_project(registered_project)
-        # nothing found
-        return None
+        if project is None and autoregister:
+            project = self._autoregister(project_root_or_name)
+        return project
+
+    def _find_registered_by_name(self, name: str) -> Optional[RegisteredProject]:
+        """
+        :param name: a name that may be a project's
+        :return: the one registered project of that name, or None if no registered project has it
+        :raises ValueError: if several registered projects have the name
+        """
+        candidates = self.projects.find_by_name(name)
+        if len(candidates) > 1:
+            raise ValueError(
+                f"Multiple projects found with name '{name}'. Please reference it by location instead. "
+                f"Locations: {[p.project_root for p in candidates]}"
+            )
+        return candidates[0] if candidates else None
+
+    def _autoregister(self, project_root: str) -> Optional[RegisteredProject]:
+        """
+        :param project_root: the root of a project that is not registered
+        :return: the project registered from the project configuration file it has, or None if it has none; no project
+            configuration file is generated
+        """
+        if not os.path.isfile(self.get_project_yml_location(project_root)):
+            return None
+        return self.add_registered_project(RegisteredProject.from_project_root(project_root, serena_config=self))
 
     def get_project(self, project_root_or_name: str) -> Optional["Project"]:
         registered_project = self.get_registered_project(project_root_or_name)

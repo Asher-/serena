@@ -905,31 +905,65 @@ class StdioLanguageServer(LanguageServerInterface):
         if method not in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
             return True
 
+        admit = self._track_document(state, method, params)
+        self._save_state()
+        return admit
+
+    def _track_document(self, state: LanguageServerState, method: str, params: dict) -> bool:
+        """
+        Keeps the server's record of a document it holds in step with an open, change or close of the document; runs on the
+        owner thread.
+
+        :param state: the server's state.
+        :param method: the notification's method: textDocument/didOpen, textDocument/didChange or textDocument/didClose.
+        :param params: the notification's parameters.
+        :return: whether to send the notification.
+        """
         document = params["textDocument"]
         uri = document["uri"]
-        admit = True
         known = state.open_documents.get(uri)
         if method == "textDocument/didClose":
             state.open_documents.pop(uri, None)
         elif method == "textDocument/didChange":
-            changes = params.get("contentChanges", [])
-            whole = len(changes) == 1 and "range" not in changes[0]
-
-            # a server's versions only rise, and a client that reopened a document an adopted server holds counts from 0
-            document["version"] = max(document.get("version", 0), known.version + 1 if known is not None else 0)
-            state.open_documents[uri] = OpenDocument(document["version"], text_digest(changes[0]["text"]) if whole else None)
+            self._record_change(state, document, params.get("contentChanges", []), known)
         elif known is None or not self._adopted:
             state.open_documents[uri] = OpenDocument(document.get("version", 0), text_digest(document["text"]))
         else:
-            admit = False
-            digest = text_digest(document["text"])
-            if known.digest != digest:
-                version = known.version + 1
-                change = {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": document["text"]}]}
-                self._send_payload(make_notification("textDocument/didChange", change))
-                state.open_documents[uri] = OpenDocument(version, digest)
-        self._save_state()
-        return admit
+            self._resend_reopened(state, document, known)
+            return False
+        return True
+
+    @staticmethod
+    def _record_change(state: LanguageServerState, document: dict, changes: list[dict], known: OpenDocument | None) -> None:
+        """
+        Records a change to a document the server holds.
+
+        :param state: the server's state.
+        :param document: the changed document's identifier, whose version is raised to the server's next in place.
+        :param changes: the change's content changes.
+        :param known: the server's record of the document, or None if it has none.
+        """
+        whole = len(changes) == 1 and "range" not in changes[0]
+
+        # a server's versions only rise, and a client that reopened a document an adopted server holds counts from 0
+        document["version"] = max(document.get("version", 0), known.version + 1 if known is not None else 0)
+        state.open_documents[document["uri"]] = OpenDocument(document["version"], text_digest(changes[0]["text"]) if whole else None)
+
+    def _resend_reopened(self, state: LanguageServerState, document: dict, known: OpenDocument) -> None:
+        """
+        Sends an adopted server that holds a document a client opened again the opened text, as a change, unless the server
+        holds that text already.
+
+        :param state: the server's state.
+        :param document: the opened document.
+        :param known: the server's record of the document.
+        """
+        digest = text_digest(document["text"])
+        if known.digest != digest:
+            version = known.version + 1
+            change = {"textDocument": {"uri": document["uri"], "version": version}, "contentChanges": [{"text": document["text"]}]}
+            self._send_payload(make_notification("textDocument/didChange", change))
+            state.open_documents[document["uri"]] = OpenDocument(version, digest)
 
     def _send_payload(self, payload: StringDict) -> None:
         # Read the process and its stdin once: `_stop` closes stdin, waits for the process to
