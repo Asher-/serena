@@ -7,6 +7,7 @@ and passed at upstream, carried onto the branch's API.
 import inspect
 import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -14,6 +15,9 @@ from serena.agent import SerenaAgent
 from serena.task_executor import TaskExecutor
 from serena.util.text_utils import search_files, search_text
 from solidlsp.ls import SolidLanguageServer
+from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_process import LanguageServerInterface
+from solidlsp.settings import SolidLSPSettings
 
 LIVENESS_BOUND_SECONDS = 30.0
 """how long a test gives a thread before it opens the gate that thread may be blocked behind; no assertion reads a duration"""
@@ -102,16 +106,18 @@ def test_execute_task_timeout_returns_while_task_is_held_on_gate() -> None:
 # bug://serena/language_server/file/buffer/reference/release
 def test_open_file_whose_body_raises_leaves_no_buffer(tmp_path) -> None:
     class BareServer(SolidLanguageServer):
-        def _get_language_id_for_file(self, relative_file_path: str) -> str:
-            return "python"
+        def _create_language_server_interface(self, logging_fn: object) -> LanguageServerInterface:
+            return MagicMock()
 
-    # only open_file runs, so the abstract methods, which differ between the sides, stay unimplemented
-    BareServer.__abstractmethods__ = frozenset()
-    server = BareServer.__new__(BareServer)
+        def _start_server(self) -> None:
+            raise AssertionError("open_file reads the file without the language server")
+
+        def _create_base_initialize_params(self) -> dict:
+            return {}
+
+    settings = SolidLSPSettings(solidlsp_dir=str(tmp_path / ".solidlsp"), project_data_path=str(tmp_path))
+    server = BareServer(LanguageServerConfig(LanguageServerId.PYTHON), str(tmp_path), None, "python", settings)
     server.server_started = True
-    server.repository_root_path = str(tmp_path)
-    server.open_file_buffers = {}
-    server._encoding = "utf-8"
     _write(tmp_path, "a.py", "x = 1\n")
 
     class BodyFailure(Exception):
