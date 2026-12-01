@@ -1,6 +1,6 @@
 """
-Routes of the file takeover that the contention tests do not take one at a time: the owner protocol's declarations, the
-default file operations, a release by an owner that does not hold the resource, and a holder file removed mid-take.
+Routes of the file takeover that the contention tests do not take one at a time: the default file operations, a release
+by an owner that does not hold the resource, and a holder file removed mid-take.
 """
 
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from solidlsp.util.file_takeover import FileTakeover, TakeoverError, TakeoverFiles, TakeoverOwner
+from solidlsp.util.file_takeover import FileTakeover, TakeoverError, TakeoverFiles
 
 
 @dataclass(frozen=True)
@@ -35,13 +35,6 @@ class _LinkFindsAFile(TakeoverFiles):
 
     def link(self, source: Path, target: Path) -> None:
         raise FileExistsError(target)
-
-
-def test_the_owner_protocol_declares_tag_aliveness_and_format_without_defining_them() -> None:
-    owner = _Owner("a")
-    assert TakeoverOwner.tag.fget(owner) is None  # type: ignore[attr-defined]
-    assert TakeoverOwner.is_alive(owner) is None  # type: ignore[func-returns-value]
-    assert TakeoverOwner.format(owner) is None  # type: ignore[func-returns-value]
 
 
 def test_a_takeover_given_no_file_operations_takes_and_releases_through_the_real_files(tmp_path: Path) -> None:

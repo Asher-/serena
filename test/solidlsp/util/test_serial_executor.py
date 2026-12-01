@@ -154,7 +154,7 @@ class TestRetire:
         executor.retire()
 
         assert _outcome_of(lambda: executor.run(lambda: "ran")).result(_WAIT) == SerialExecutor.Ended
-        assert executor._queue.empty()
+        assert _outcome_of(lambda: executor.run(lambda: "ran again")).result(_WAIT) == SerialExecutor.Ended
 
     def test_only_the_owner_thread_is_the_owner_thread(self) -> None:
         executor = SerialExecutor("test-is-owner")
