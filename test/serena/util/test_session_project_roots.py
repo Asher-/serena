@@ -291,7 +291,7 @@ class TestRecordEnds:
             rename(source, target)
 
         monkeypatch.setattr(session_project_roots.os, "rename", write_then_rename)
-        assert store.get("cc-session-a") is None
+        store._retire(_record_file(tmp_path, "cc-session-a"))
         monkeypatch.undo()
         assert store.get("cc-session-a") == _root(tmp_path, "project-new")
         assert os.listdir(_directory(tmp_path)) == [_record_file(tmp_path, "cc-session-a").name]
@@ -307,7 +307,7 @@ class TestRecordEnds:
             _write_record(tmp_path, "cc-session-a", _root(tmp_path, "project-latest"), time.time())
 
         monkeypatch.setattr(session_project_roots.os, "rename", write_rename_write)
-        assert store.get("cc-session-a") is None
+        store._retire(_record_file(tmp_path, "cc-session-a"))
         monkeypatch.undo()
         assert store.get("cc-session-a") == _root(tmp_path, "project-latest")
         assert os.listdir(_directory(tmp_path)) == [_record_file(tmp_path, "cc-session-a").name]

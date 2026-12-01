@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import logging
+import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -540,7 +541,10 @@ class TestActiveProjectSelfHeal:
         try:
             tool = self._requires_project_tool(agent, monkeypatch)
             cc_a, cc_b = "cc-session-A-heal", "cc-session-B-heal"
-            root_a, root_b = "/tmp/proj-A", "/tmp/proj-B"
+            # roots that exist, as a read of the store removes a record whose root is gone
+            root_a, root_b = str(tmp_path / "proj-A"), str(tmp_path / "proj-B")
+            os.makedirs(root_a)
+            os.makedirs(root_b)
             proj_a = MagicMock(name="project-A")
             proj_b = MagicMock(name="project-B")
             by_root = {root_a: proj_a, root_b: proj_b}
@@ -684,11 +688,14 @@ class TestActiveProjectSelfHeal:
         store_path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
 
-        _activate_as_session(agent, "cc-session-record", _double_project("/tmp/serena-recorded-root", "recorded"), record_explicit=True)
-        assert agent._explicit_project_roots_by_session.get("cc-session-record") == "/tmp/serena-recorded-root", (
+        # a root that exists, as a read of the store removes a record whose root is gone
+        recorded_root = str(tmp_path / "serena-recorded-root")
+        os.makedirs(recorded_root)
+        _activate_as_session(agent, "cc-session-record", _double_project(recorded_root, "recorded"), record_explicit=True)
+        assert agent._explicit_project_roots_by_session.get("cc-session-record") == recorded_root, (
             "a session-bound activation must record its explicit root for later self-heal"
         )
-        assert ExplicitProjectRootStore(store_path).get("cc-session-record") == "/tmp/serena-recorded-root", (
+        assert ExplicitProjectRootStore(store_path).get("cc-session-record") == recorded_root, (
             "the same activation must reach the durable store, read back through a fresh instance"
         )
 
@@ -729,7 +736,9 @@ class TestExplicitRootSurvivesDaemonRestart:
         """
         store_path = str(tmp_path / "session_project_roots")
         cc_session_id = "cc-session-across-restart"
-        explicit_root = "/tmp/serena-explicit-W"
+        # a root that exists, as a read of the store removes a record whose root is gone
+        explicit_root = str(tmp_path / "serena-explicit-W")
+        os.makedirs(explicit_root)
         forwarded_root = "/tmp/serena-forwarded-O"
 
         # --- before the restart -------------------------------------------
@@ -788,12 +797,14 @@ class TestExplicitRootSurvivesDaemonRestart:
         store_path = str(tmp_path / "session_project_roots")
         agent = self._fresh_agent()
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
-        agent._explicit_project_root_store.set("cc-session-shutdown", "/tmp/serena-kept")
+        kept_root = str(tmp_path / "serena-kept")
+        os.makedirs(kept_root)
+        agent._explicit_project_root_store.set("cc-session-shutdown", kept_root)
 
         agent.on_shutdown(timeout=0.5)
 
         assert agent._explicit_project_roots_by_session == {}
-        assert ExplicitProjectRootStore(store_path).get("cc-session-shutdown") == "/tmp/serena-kept", (
+        assert ExplicitProjectRootStore(store_path).get("cc-session-shutdown") == kept_root, (
             "on_shutdown must not delete the durable record; doing so restores the pre-fix behaviour"
         )
 
@@ -803,22 +814,28 @@ class TestExplicitRootSurvivesDaemonRestart:
         """
         store_path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
-        agent._explicit_project_root_store.set("cc-session-evict", "/tmp/serena-evicted")
+        evicted_root = str(tmp_path / "serena-evicted")
+        os.makedirs(evicted_root)
+        agent._explicit_project_root_store.set("cc-session-evict", evicted_root)
 
         agent._session_owner("cc-session-evict")
         agent._evict_session_state("cc-session-evict")
 
         assert ExplicitProjectRootStore(store_path).get("cc-session-evict") is None
+        assert os.listdir(store_path) == []
 
     def test_evicting_a_pipe_session_drops_its_durable_record(self, agent: SerenaAgent, tmp_path: Path) -> None:
         store_path = str(tmp_path / "session_project_roots")
         agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
-        agent._explicit_project_root_store.set("/tmp/serena-pipe-root", "/tmp/serena-pipe-root")
+        pipe_root = str(tmp_path / "serena-pipe-root")
+        os.makedirs(pipe_root)
+        agent._explicit_project_root_store.set(pipe_root, pipe_root)
 
-        agent._session_owner("/tmp/serena-pipe-root")
-        agent.evict_pipe_session("/tmp/serena-pipe-root")
+        agent._session_owner(pipe_root)
+        agent.evict_pipe_session(pipe_root)
 
-        assert ExplicitProjectRootStore(store_path).get("/tmp/serena-pipe-root") is None
+        assert ExplicitProjectRootStore(store_path).get(pipe_root) is None
+        assert os.listdir(store_path) == []
 
     def test_record_explicit_false_writes_no_durable_record(
         self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
