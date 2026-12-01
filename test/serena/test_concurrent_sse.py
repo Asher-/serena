@@ -42,8 +42,7 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from solidlsp.ls_config import LanguageServerId
-from test.conftest import get_repo_path, language_tests_enabled
-
+from test.conftest import _project_root_stating_its_language, language_tests_enabled
 
 pytestmark = pytest.mark.swift
 
@@ -60,46 +59,61 @@ END_TO_END_TIMEOUT_S = 180.0  # sourcekit-lsp index time + 8 client cursor_overv
 
 
 def _find_free_port() -> int:
-    """ask the OS for a free localhost TCP port and release it immediately."""
+    """Ask the OS for a free localhost TCP port and release it immediately."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
 
 
-def _project_sourcekit_processes(scratch_path: Path) -> list[psutil.Process]:
-    """all ``sourcekit-lsp`` processes whose command line references ``scratch_path``.
+def _project_sourcekit_processes(repo_path: Path) -> list[psutil.Process]:
+    """All ``sourcekit-lsp`` processes that run in ``repo_path``.
 
-    sourcekit-lsp is invoked with ``--scratch-path <project>/.build/sourcekit-lsp``,
-    so filtering on that string identifies the LSP for this specific project
-    even when multiple Serena instances are running on the host.
+    sourcekit-lsp runs with the project root as its working directory, and each
+    pytest process has a repository copy of its own, so the working directory
+    identifies the LSP of this test's project even when other Serena instances
+    and test runs are running sourcekit-lsp on the host.
     """
-    target = str(scratch_path.resolve())
+    target = str(repo_path.resolve())
     found: list[psutil.Process] = []
     for proc in psutil.process_iter(["name", "cmdline"]):
         try:
-            name = proc.info["name"] or ""
             cmdline = proc.info["cmdline"] or []
+            # match the executable only: the build tools sourcekit-lsp runs name its scratch path in their arguments
+            if proc.info["name"] != "sourcekit-lsp" and not (cmdline and Path(cmdline[0]).name == "sourcekit-lsp"):
+                continue
+            if proc.cwd() == target:
+                found.append(proc)
         except psutil.Error:
             continue
-        # match either by exe name or by any cmdline part containing 'sourcekit-lsp'
-        if "sourcekit-lsp" not in name and not any("sourcekit-lsp" in part for part in cmdline):
-            continue
-        if any(target in part for part in cmdline):
-            found.append(proc)
     return found
 
 
-def _wait_for_http_server(port: int, deadline: float) -> None:
-    """poll the listening socket until the HTTP server is accepting connections."""
+def _wait_for_http_server(port: int, proc: subprocess.Popen, log_file: Path, deadline: float) -> None:
+    """Poll the listening socket until the HTTP server is accepting connections.
+
+    A server that ends before it binds fails the wait at once. Either failure names the end of the server's log, since a
+    server the fixture terminates at the deadline ends without a traceback, its log stopping at the step it had reached.
+    """
     last_error: Exception | None = None
     while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"server exited with {proc.returncode} before binding to 127.0.0.1:{port}; its log ends:\n{_log_tail(log_file)}"
+            )
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0):
                 return
         except OSError as exc:
             last_error = exc
             time.sleep(0.2)
-    raise TimeoutError(f"server did not bind to 127.0.0.1:{port}: {last_error!r}")
+    raise TimeoutError(
+        f"server did not bind to 127.0.0.1:{port} within {SERVER_BIND_TIMEOUT_S} s: {last_error!r}; its log ends:\n{_log_tail(log_file)}"
+    )
+
+
+def _log_tail(log_file: Path) -> str:
+    """The last lines of the server's log."""
+    return "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +123,7 @@ def _wait_for_http_server(port: int, deadline: float) -> None:
 
 @pytest.fixture
 def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
-    """start a fresh Serena MCP server in streamable-http mode for the Swift test repo.
+    """Start a fresh Serena MCP server in streamable-http mode for the Swift test repo.
 
     Uses the same CLI invocation Asher will run from ``launchd`` once shared
     Serena is shipped, so the test exercises the production code path rather
@@ -118,7 +132,7 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
     if not language_tests_enabled(LanguageServerId.SWIFT):
         pytest.skip("Swift tests not enabled (xcrun toolchain unavailable)")
 
-    repo_path = get_repo_path(LanguageServerId.SWIFT)
+    repo_path = Path(_project_root_stating_its_language(LanguageServerId.SWIFT))
     port = _find_free_port()
     log_file = tmp_path / "serena-mcp.log"
 
@@ -153,7 +167,7 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
     )
     try:
         # bring up the HTTP listener before yielding control to the test
-        _wait_for_http_server(port, time.monotonic() + SERVER_BIND_TIMEOUT_S)
+        _wait_for_http_server(port, proc, log_file, time.monotonic() + SERVER_BIND_TIMEOUT_S)
         yield {
             "port": port,
             "repo_path": repo_path,
@@ -170,8 +184,8 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
             proc.kill()
             proc.wait(timeout=5)
         log_handle.close()
-        # belt-and-suspenders: nuke any straggler sourcekit-lsp tied to this scratch dir
-        for stray in _project_sourcekit_processes(repo_path / ".build" / "sourcekit-lsp"):
+        # belt-and-suspenders: nuke any straggler sourcekit-lsp of this project
+        for stray in _project_sourcekit_processes(repo_path):
             with contextlib.suppress(psutil.Error):
                 stray.kill()
 
@@ -182,7 +196,7 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
 
 
 async def _run_overview(url: str, label: str) -> str:
-    """open one streamable-HTTP session, run ``cursor_overview`` against the Swift fixture.
+    """Open one streamable-HTTP session, run ``cursor_overview`` against the Swift fixture.
 
     cursor_overview drives the language server's symbol retriever, which forces
     the LSP child to spawn (or reuses the cached one). If the per-session
@@ -212,7 +226,7 @@ async def _run_overview(url: str, label: str) -> str:
 
 
 async def _run_overview_then_disconnect_midflight(url: str, label: str) -> str:
-    """drive ``cursor_overview`` to completion then drop the connection ungracefully.
+    """Drive ``cursor_overview`` to completion then drop the connection ungracefully.
 
     Cancellation propagates through the streamable-HTTP context manager; the
     server's ``server_lifespan`` finally-block runs (logs "MCP session closed").
@@ -257,7 +271,7 @@ async def _run_overview_then_disconnect_midflight(url: str, label: str) -> str:
 
 
 def _run_concurrent_workload(url: str) -> tuple[list[str], list[BaseException]]:
-    """drive 8 concurrent clients (1 disconnects mid-flight, 7 run to completion)."""
+    """Drive 8 concurrent clients (1 disconnects mid-flight, 7 run to completion)."""
 
     async def driver() -> tuple[list[str], list[BaseException]]:
         survivors = [
@@ -313,13 +327,12 @@ def test_concurrent_sse_clients_share_one_swift_lsp(
         f"server log: {log_file}"
     )
 
-    # IRONCLAD: only ONE sourcekit-lsp child for this project's scratch path
-    scratch = repo_path / ".build" / "sourcekit-lsp"
-    procs = _project_sourcekit_processes(scratch)
+    # IRONCLAD: only ONE sourcekit-lsp child for this project
+    procs = _project_sourcekit_processes(repo_path)
     pids = [p.pid for p in procs]
     cmdlines = [" ".join(p.cmdline()) for p in procs]
     assert len(procs) == 1, (
-        f"expected exactly 1 sourcekit-lsp process for {scratch}; found {len(procs)}.\n"
+        f"expected exactly 1 sourcekit-lsp process for {repo_path}; found {len(procs)}.\n"
         f"  pids: {pids}\n"
         f"  cmdlines: {cmdlines}\n"
         f"  server log: {log_file}\n"
