@@ -3,6 +3,7 @@ The concurrent SSE test's wait for its server to bind and its count of its proje
 and sockets.
 """
 
+import json
 import socket
 import subprocess
 import sys
@@ -11,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from serena.call_journal import daemon_owner
+from solidlsp.util import supervise
 from test.serena.test_concurrent_sse import _find_free_port, _project_sourcekit_processes, _wait_for_http_server
 
 
@@ -52,23 +55,30 @@ def test_a_server_that_does_not_bind_in_time_fails_the_wait_with_its_log(log_fil
         _wait_for_http_server(_find_free_port(), sleeper, log_file, timeout_s=0.5)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in sourcekit-lsp is a symlink to the Python interpreter")
-def test_the_count_takes_the_sourcekit_lsp_executables_running_in_the_repository_only(tmp_path: Path) -> None:
-    repo_path, elsewhere = tmp_path / "repo", tmp_path / "elsewhere"
-    repo_path.mkdir()
-    elsewhere.mkdir()
-    sourcekit_lsp = tmp_path / "bin" / "sourcekit-lsp"
-    sourcekit_lsp.parent.mkdir()
-    sourcekit_lsp.symlink_to(Path(sys.executable).resolve())
-    sleep = ["-c", "import time; time.sleep(60)"]
-    processes = [
-        subprocess.Popen([str(sourcekit_lsp), *sleep], cwd=repo_path),
-        subprocess.Popen([str(sourcekit_lsp), *sleep], cwd=elsewhere),
-        subprocess.Popen([sys.executable, *sleep, "--scratch-path", str(tmp_path / "sourcekit-lsp")], cwd=repo_path),
-    ]
-    try:
-        assert [process.pid for process in _project_sourcekit_processes(repo_path)] == [processes[0].pid]
-    finally:
-        for process in processes:
-            process.kill()
-            process.wait()
+def _write_record(root: Path, owner: str, identifier: str, args: list[str], pid: int, start: str) -> None:
+    """Writes a supervise record of a process under ``owner`` and names it in the owner's index of live records."""
+    records = root / owner / "process"
+    records.mkdir(parents=True, exist_ok=True)
+    fields = {"owner": owner, "id": identifier, "path": args[0], "args": args, "pid": pid, "start": start}
+    (records / f"{identifier}.json").write_text(json.dumps(fields))
+    index = root / owner / "live" / "process.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_text(json.dumps([*(json.loads(index.read_text()) if index.exists() else []), identifier]))
+
+
+def test_the_count_takes_the_live_sourcekit_lsp_records_of_the_server_on_the_port_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sleeper: subprocess.Popen
+) -> None:
+    monkeypatch.setenv(supervise.ROOT_ENV, str(tmp_path))
+    ended = subprocess.Popen([sys.executable, "-c", "pass"])
+    ended_start = supervise.start_time(ended.pid)
+    ended.wait()
+    live_start = supervise.start_time(sleeper.pid)
+    lsp = ["/bin/sh", "-c", "/usr/bin/sourcekit-lsp --scratch-path /tmp/sourcekit-lsp"]
+    build = ["/usr/bin/swift-build", "--scratch-path", "/tmp/sourcekit-lsp"]
+    _write_record(tmp_path, daemon_owner(63030), "lsp", lsp, sleeper.pid, live_start)
+    _write_record(tmp_path, daemon_owner(63030), "build", build, sleeper.pid, live_start)
+    _write_record(tmp_path, daemon_owner(63030), "ended", lsp, ended.pid, ended_start)
+    _write_record(tmp_path, daemon_owner(63031), "other", lsp, sleeper.pid, live_start)
+
+    assert [fields["id"] for fields in _project_sourcekit_processes(63030)] == ["lsp"]
