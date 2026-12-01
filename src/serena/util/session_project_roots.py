@@ -66,8 +66,8 @@ class ExplicitProjectRootStore:
     write replaces one record and reads no other, so no write can lose another's record and writes need no ordering; a
     read reads the record's file each time, so it sees every write that ended before it, in this process or another
     sharing ``SERENA_HOME``. A discard, which the end of the record's session makes, removes the record's file. A record older than the store's
-    maximum age, or whose root directory no longer exists, reads as absent, and the read that finds it removes its file
-    (:meth:`_retire`); no operation lists or scans the store.
+    maximum age reads as absent, and the read that finds it removes its file (:meth:`_retire`); a record whose root
+    directory no longer exists is read as it is. No operation lists or scans the store.
     """
 
     def __init__(self, directory: str | Path, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
@@ -86,7 +86,7 @@ class ExplicitProjectRootStore:
         """
         :param session_key: the per-session key :meth:`Tool.apply_ex` derived.
         :return: the project root this session explicitly activated, or None if
-            the key is non-durable, unknown, discarded or expired, or the root no longer exists. The record
+            the key is non-durable, unknown, discarded or expired. The record
             under the session's record key is read first, and one under the
             session key itself second.
         """
