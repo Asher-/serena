@@ -10,12 +10,13 @@ a process of its own, killed with its whole group as serena is.
 import json
 import logging
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import textwrap
-import time
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from secrets import token_hex
@@ -67,14 +68,17 @@ SERVER = textwrap.dedent(
 
 FIRST_INSTANCE = textwrap.dedent(
     """
-    import json, logging, sys, threading, time
+    import json, logging, os, sys, threading, time
     from solidlsp.ls_config import LanguageServerId
     from solidlsp.ls_process import StdioLanguageServer, ProcessLaunchInfo
     command, directory, servers, big = json.loads(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+    # held read-write, the FIFO the test reads a byte from after each save neither blocks the open nor a write on the test
+    saved = os.open(sys.argv[5], os.O_RDWR)
     started = []
     for _ in range(servers):
         process = StdioLanguageServer(ProcessLaunchInfo(cmd=command, cwd=directory), LanguageServerId.PYTHON, lambda _: logging.INFO)
         process.start()
+        process._save_state = lambda save=process._save_state: (save(), os.write(saved, b"\\0"))
         started.append(process)
         if "silent" in command:
             threading.Thread(target=process.send_request, args=("initialize", {}), daemon=True).start()
@@ -122,8 +126,9 @@ def _first_instance(
 
     :return: the servers' pids.
     """
+    os.mkfifo(scratch / "saved")
     instance = subprocess.Popen(
-        [sys.executable, "-c", FIRST_INSTANCE, json.dumps(command), str(scratch), str(servers), str(big)],
+        [sys.executable, "-c", FIRST_INSTANCE, json.dumps(command), str(scratch), str(servers), str(big), str(scratch / "saved")],
         env={**os.environ, supervise.ROOT_ENV: str(root)},
         stdout=subprocess.PIPE,
         text=True,
@@ -131,7 +136,7 @@ def _first_instance(
     )
     assert instance.stdout is not None
     pids = json.loads(instance.stdout.readline())
-    _await(settled, "the first instance did not settle")
+    _await_settled(scratch / "saved", settled)
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
     return pids
@@ -145,21 +150,32 @@ def _state_files(root: Path) -> list[Path]:
     return sorted(LanguageServerStates.kind_directory().rglob("*.json"))
 
 
-def _await(condition: object, what: str) -> None:
-    deadline = time.monotonic() + _DEADLINE_SECONDS
-    while not condition():  # type: ignore[operator]
-        assert time.monotonic() < deadline, what
-        time.sleep(0.01)
+def _await_settled(saved: Path, settled: Callable[[], bool]) -> None:
+    """
+    Waits until ``settled`` holds, looking again each time the first instance has saved a state, for up to the deadline for
+    each save.
+
+    :param saved: the FIFO the first instance writes a byte to after each save of a state.
+    """
+    saves = os.open(saved, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        while not settled():
+            assert select.select([saves], [], [], _DEADLINE_SECONDS)[0], "the first instance did not settle"
+            assert os.read(saves, 4096), "the first instance ended before it settled"
+    finally:
+        os.close(saves)
 
 
 def test_a_server_whose_instance_pid_the_kernel_gave_another_process_is_adopted(scratch: Path, root: Path) -> None:
     command = _command(scratch)
     [pid] = _first_instance(scratch, root, command)
 
-    # the ended instance's pid, now a live process's that started at another time
+    # the ended instance's pid, now a live process's that started at another time, in the state and in its file's name
     [path] = _state_files(root)
     fields = json.loads(path.read_text())
     path.write_text(json.dumps({**fields, "instance_pid": os.getppid()}))
+    record_stem, _, start = path.name.removesuffix(".json").split("@")
+    path.rename(path.with_name(f"{record_stem}@{os.getppid()}@{start}.json"))
 
     client = _client(command, scratch)
     client.start()
@@ -202,9 +218,14 @@ def test_every_live_server_is_owned_from_startup_and_one_that_ends_unused_has_it
 
     LanguageServerStates.hold_everywhere()
 
+    # the take-over renamed the state file to a name that says this instance holds it
+    [path] = _state_files(root)
     assert json.loads(path.read_text())["instance_pid"] == os.getpid()
+    [watcher] = [thread for thread in threading.enumerate() if thread.name == f"held-{record.stem}"]
     subprocess.run([supervise.program(), "stop", "-signal", "SIGTERM", str(record)], check=True)
-    _await(lambda: not path.exists() and not record.exists(), "the ended server's state and record were not consumed")
+    # the watcher consumes the ended server's outcome, as the instance that started it would have, and then ends
+    watcher.join(_DEADLINE_SECONDS)
+    assert not path.exists() and not record.exists(), "the ended server's state and record were not consumed"
     assert not supervise.start_time(pid)
 
 
@@ -222,19 +243,22 @@ def test_the_first_use_of_a_command_attaches_to_the_server_held_since_startup(sc
     client.stop()
 
 
-def test_the_consumed_prefix_of_a_servers_stdout_is_freed_and_a_next_instance_reads_on_from_its_offset(scratch: Path, root: Path) -> None:
-    command = _command(scratch)
-
-    def offset_saved_through_stdout() -> bool:
-        # a caller has its answer before the reader saves the offset past it, so the instance is killed only once that is saved
-        [path] = _state_files(root)
-        state = json.loads(path.read_text())
-        return state["stdout_offset"] == os.stat(supervise.Record.load(Path(state["record"])).stdout).st_size
-
-    [pid] = _first_instance(scratch, root, command, big=5, settled=offset_saved_through_stdout)
+def _offset_saved_through_stdout(root: Path) -> bool:
+    """:return: whether the one state under root holds an stdout offset at the end of its record's stdout."""
     [path] = _state_files(root)
     state = json.loads(path.read_text())
-    stdout = Path(supervise.Record.load(Path(state["record"])).stdout)
+    with supervise.Record.load(Path(state["record"])) as record:
+        return state["stdout_offset"] == os.stat(record.stdout).st_size
+
+
+def test_the_consumed_prefix_of_a_servers_stdout_is_freed_and_a_next_instance_reads_on_from_its_offset(scratch: Path, root: Path) -> None:
+    command = _command(scratch)
+    # a caller has its answer before the reader saves the offset past it, so the instance is killed only once that is saved
+    [pid] = _first_instance(scratch, root, command, big=5, settled=lambda: _offset_saved_through_stdout(root))
+    [path] = _state_files(root)
+    state = json.loads(path.read_text())
+    with supervise.Record.load(Path(state["record"])) as record:
+        stdout = Path(record.stdout)
 
     status = os.stat(stdout)
     assert state["stdout_offset"] == status.st_size

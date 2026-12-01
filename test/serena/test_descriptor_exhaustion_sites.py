@@ -156,9 +156,7 @@ def test_a_record_discarded_with_no_descriptor_left_ends_the_daemon(ending: _End
     live = root / supervise.OWNER / "live" / "process.json"
     live.parent.mkdir(parents=True, exist_ok=True)
     live.write_text(json.dumps(["discarded"]))
-    record = supervise.Record.load(process / "discarded.json")
-
-    with _descriptors_exhausted(), pytest.raises(OSError) as raised:
+    with supervise.Record.load(process / "discarded.json") as record, _descriptors_exhausted(), pytest.raises(OSError) as raised:
         record.discard()
 
     assert raised.value.errno == errno.EMFILE
@@ -528,10 +526,14 @@ def test_a_symbol_name_that_cannot_be_resolved_for_want_of_descriptors_ends_the_
 def test_a_process_start_time_that_cannot_be_read_for_want_of_descriptors_ends_the_daemon(
     ending: _Ending, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A process's start time that cannot be read from /proc for want of file descriptors reads as no live process, and the daemon is ended."""
-    monkeypatch.setattr(Path, "read_text", _exhausted)
+    """
+    A process's start time that cannot be read from /proc for want of file descriptors reads as unknown, which shows
+    nothing of whether the process lives (decision://serena/supervise_reader_wakeup/failed_liveness_read_is_never_an_end),
+    and the daemon is ended.
+    """
+    processes = supervise.Processes(read_stat=_exhausted, linux=True)
 
-    assert supervise._linux_start_time(os.getpid()) == ""
+    assert processes.start_time(os.getpid()) is None
     _assert_ended(ending)
 
 

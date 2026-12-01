@@ -1,22 +1,29 @@
 """
 What the next instance needs to take over a kept process: a supervised language server or structural bridge outlives
 serena, so the next instance adopts it and takes over its state rather than starting a second process
-(pg://brain/daemon/restart/readoption). Each kept process has a state file of its own, which an instance claims by
-rename, so of the instances reaching one file one takes it. Serena takes over every abandoned one when it starts and holds
-it for the first use of its command, which attaches to it; one that ends first has its outcome consumed.
+(pg://brain/daemon/restart/readoption). Each kept process has a state file of its own, whose name says which instance
+holds it. No claim is ever held: every change of hands is one rename, which of all the instances making it one makes,
+and the others see its source gone at once and wait for nothing
+(decision://serena/supervise_reader_wakeup/audit_f14aa0ce_a_claim_redesign). Serena takes over every abandoned one when
+it starts and holds it for the first use of its command, which attaches to it; one that ends first has its outcome
+consumed.
 """
 
+import contextlib
+import errno
 import hashlib
 import json
 import logging
 import os
+import select
 import threading
-import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Generic, TypeVar
 
 from solidlsp.util import supervise
+from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 
 log = logging.getLogger(__name__)
 
@@ -43,17 +50,16 @@ class KeptState:
         """
         return cls(**fields)
 
-    def held(self) -> bool:
+    def hold(self, processes: supervise.Processes = supervise.PROCESSES) -> None:
         """
-        :return: whether the instance that last held the process is alive, this one included, so the process is that
-            instance's.
-        """
-        return supervise.alive(self.instance_pid, self.instance_start)
+        Names this instance as the one holding the process.
 
-    def hold(self) -> None:
-        """Names this instance as the one holding the process."""
+        :param processes: the reader of this instance's start time.
+        :raises OSError: when this instance's start time could not be read; the state then names no new holder.
+        """
+        start = supervise.own_start_time(processes)
         self.instance_pid = os.getpid()
-        self.instance_start = supervise.start_time(self.instance_pid)
+        self.instance_start = start
 
     def adoptable(self) -> bool:
         """
@@ -76,12 +82,14 @@ class KeptStates(Generic[S]):
     STATE_TYPE: ClassVar[type[KeptState]]
     """the type of the states."""
 
-    def __init__(self, key: Any) -> None:
+    def __init__(self, key: Any, processes: supervise.Processes = supervise.PROCESSES) -> None:
         """
         :param key: what names the command, as JSON.
+        :param processes: the reader of the start times of the instances the states name, this one included.
         """
         digest = hashlib.sha256(json.dumps(key, default=str).encode()).hexdigest()[:32]
         self._directory = self.kind_directory() / digest
+        self._processes = processes
 
     @classmethod
     def kind_directory(cls) -> Path:
@@ -101,6 +109,7 @@ class KeptStates(Generic[S]):
             if command_directory.is_dir():
                 states = cls.__new__(cls)
                 states._directory = command_directory
+                states._processes = supervise.PROCESSES
                 found.append(states)
         return found
 
@@ -127,7 +136,44 @@ class KeptStates(Generic[S]):
         return str(self._directory)
 
     def _states(self) -> list[S]:
-        return [state for path in sorted(self._directory.glob("*.json")) if (state := self._load(path)) is not None]
+        return [state for path in self.paths() if (state := self.load(path)) is not None]
+
+    def paths(self) -> list[Path]:
+        """
+        :return: the command's state files, in order.
+        """
+        return sorted(self._directory.glob("*.json"))
+
+    def own_paths(self) -> list[Path]:
+        """
+        :return: the command's state files whose names say this instance holds them, in order.
+        :raises OSError: when this instance's start time could not be read.
+        """
+        mark = f"@{os.getpid()}@{supervise.own_start_time(self._processes)}.json"
+        return [path for path in self.paths() if path.name.endswith(mark)]
+
+    def _with_holders_name(self, path: Path) -> Path:
+        """
+        :param path: a state file, as a listing of the command's state files reads it.
+        :return: the path naming the instance that holds it. A file an earlier serena named by its process's record alone
+            is renamed there as it is read: of the instances renaming one file, one renames it and the others find it
+            gone and read it at the name it was given. A file holding no whole state keeps its name.
+        """
+        if self._holder(path) is not None or (state := self.load(path)) is None:
+            return path
+        named = self.path_of(state)
+        with contextlib.suppress(FileNotFoundError):
+            path.rename(named)
+        return named
+
+    @staticmethod
+    def _holder(path: Path) -> tuple[int, str] | None:
+        """
+        :param path: a state file.
+        :return: the pid and start time of the instance its name says holds it; None when its name says no holder.
+        """
+        named = path.name.removesuffix(".json").split("@")
+        return (int(named[1]), named[2]) if len(named) == 3 and named[1].isdigit() else None
 
     def take_over(self) -> S | None:
         """
@@ -140,13 +186,14 @@ class KeptStates(Generic[S]):
             if record is None:
                 self.remove(state)
                 continue
-            if not record.outcome().ended and not state.adoptable():
-                log.info("Stopping %s, which no instance can take over", state.record)
-                record.stop()
-            if record.outcome().ended:
-                record.discard()
-                self.remove(state)
-                continue
+            with record:
+                if not record.outcome().ended and not state.adoptable():
+                    log.info("Stopping %s, which no instance can take over", state.record)
+                    record.stop()
+                if record.outcome().ended:
+                    record.discard()
+                    self.remove(state)
+                    continue
             return state
         return None
 
@@ -155,35 +202,41 @@ class KeptStates(Generic[S]):
         :return: the state of a process whose last instance has ended, now held by this instance, or None when there is
             none. A process another live instance holds is that instance's.
         """
-        for path in sorted(self._directory.glob("*.json")):
-            state = self._claimed(path)
+        for path in self.paths():
+            state = self._taken_over(self._with_holders_name(path))
             if state is not None:
                 return state
         return None
 
-    def _claimed(self, path: Path) -> S | None:
-        state = self._load(path)
-        if state is None or state.held():
+    def _taken_over(self, path: Path) -> S | None:
+        """
+        :param path: a state file.
+        :return: its state, now this instance's, when the instance its name says holds it has ended and this instance's
+            rename of the file to a name saying it holds it is the one made; None when its holder is alive, or another
+            instance's rename came first. The name, not what the file holds, says who holds it, so a file another instance
+            has just renamed to its own name is never taken from it before it has written its state there.
+        """
+        holder = self._holder(path)
+        if holder is None or supervise.alive(*holder, self._processes):
             return None
-
-        # the rename takes the file from every other instance while this one looks again: an instance that finished
-        # claiming before the rename has written the file back under its own identity, so it is read once more here
-        claim = path.with_name(f"{path.name}.{os.getpid()}.claim")
+        state = self.load(path)
+        if state is None:
+            return None
+        state.hold(self._processes)
         try:
-            path.rename(claim)
+            # of the instances renaming the ended holder's file, one renames it: the others find it gone
+            path.rename(self.path_of(state))
         except FileNotFoundError:
             return None
-        current = self._load(claim)
-        if current is None or current.held():
-            claim.rename(path)
-            return None
+        self.save(state)
+        _unlink_hold_names(path)
+        return state
 
-        current.hold()
-        self.save(current)
-        claim.unlink()
-        return current
-
-    def _load(self, path: Path) -> S | None:
+    def load(self, path: Path) -> S | None:
+        """
+        :param path: a state file.
+        :return: the state it holds, or None when it is gone or holds no whole state.
+        """
         try:
             return self.STATE_TYPE.from_fields(json.loads(path.read_text()))  # type: ignore[return-value]
         except (FileNotFoundError, ValueError, TypeError):
@@ -194,40 +247,74 @@ class KeptStates(Generic[S]):
         :param state: the state to hold, written by rename so a reader sees one whole state.
         """
         self._directory.mkdir(parents=True, exist_ok=True)
-        path = self._path(state)
+        path = self.path_of(state)
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps(asdict(state)))
         temporary.replace(path)
 
     def remove(self, state: S) -> None:
         """
-        :param state: the state of a process that is gone.
+        :param state: the state of a process that is gone, removed with any release FIFO an ended watcher left beside it.
         """
-        self._path(state).unlink(missing_ok=True)
+        self.path_of(state).unlink(missing_ok=True)
+        _unlink_hold_names(self.path_of(state))
 
-    def _path(self, state: S) -> Path:
-        return self._directory / f"{Path(state.record).stem}.json"
+    def path_of(self, state: S) -> Path:
+        """
+        :param state: a state of the command's.
+        :return: the path of its state file, named by its process's record and by the instance holding it.
+        """
+        return self._directory / f"{Path(state.record).stem}@{state.instance_pid}@{state.instance_start}.json"
 
 
 class Holdings:
     """
     The kept processes this instance took over when it started that no first use of their command has attached yet. Each
     is owned from the start: its state names this instance, and a watcher consumes the outcome of one that ends unattached,
-    as the instance that started it would have (pg://brain/daemon/restart/readoption).
+    as the instance that started it would have (pg://brain/daemon/restart/readoption). A watcher waits on the process's
+    end through the kernel's event queue, and a first use that takes the process ends its wait
+    (decision://serena/supervise_reader_wakeup/audit_40ff44f8_rulings).
+
+    Nothing of a holding is shared between threads in memory, and nothing holds a claim: a held state is one whose state
+    file has a release FIFO beside it, whose reader is the state's watcher. A first use and the watcher each end the hold
+    by renaming the FIFO's name, which one of them renames; the other finds the name gone and leaves the state to it
+    (decision://serena/supervise_reader_wakeup/audit_f14aa0ce_a_claim_redesign,
+    decision://serena/supervise_reader_wakeup/holdings_release_fifo_discovery).
     """
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._held: dict[str, list[KeptState]] = {}
+    def __init__(
+        self,
+        watching: Callable[..., Any] = supervise.Wakeup.watching,
+        processes: supervise.Processes = supervise.PROCESSES,
+        opener: Callable[[str, int], int] = os.open,
+    ) -> None:
+        """
+        :param watching: the factory of the wakeups the watchers wait on, as :class:`supervise.Popen` takes it.
+        :param processes: the reader of the processes the held records name.
+        :param opener: opens a release FIFO, for a hold's read and write as :meth:`hold` opens it and for a first use's
+            write as :meth:`_release` takes it.
+        """
+        self._watching = watching
+        self._processes = processes
+        self._opener = opener
 
     def hold(self, states: KeptStates[S], state: S) -> None:
         """
         :param states: the state files of the process's command.
-        :param state: the process's state, which names this instance.
+        :param state: the process's state, which names this instance and whose file is saved.
         """
-        with self._lock:
-            self._held.setdefault(states.key, []).append(state)
-        threading.Thread(target=self._watch, args=(states, state), name=f"held-{Path(state.record).stem}", daemon=True).start()
+        release = release_path(states.path_of(state))
+        # a FIFO an ended instance left is no reader's; the watcher holds both ends of its own, so the FIFO never reads end
+        # of file, turns readable only on a first use's byte, and refuses a first use's open with ENXIO once it is closed
+        release.unlink(missing_ok=True)
+        with DescriptorExhaustion.watched(f"holding {state.record}"):
+            os.mkfifo(release)
+            try:
+                released = self._opener(str(release), os.O_RDWR | os.O_NONBLOCK)
+            except FileNotFoundError:
+                # a first use's rename of the FIFO's name ended the hold before it was watched: the state is that first use's
+                return
+        threading.Thread(target=self._watch, args=(states, state, released), name=f"held-{Path(state.record).stem}", daemon=True).start()
 
     def take(self, states: KeptStates[S]) -> S | None:
         """
@@ -235,43 +322,168 @@ class Holdings:
         :return: the state of a live process of that command this instance holds, now the caller's, or None. A held
             process found ended has its outcome consumed.
         """
-        while True:
-            with self._lock:
-                held = self._held.get(states.key)
-                state = held.pop(0) if held else None
-            if state is None:
-                return None
-            record = Path(state.record)
-            if record.exists() and not supervise.Record.load(record).outcome().ended:
-                return state  # type: ignore[return-value]
-            if record.exists():
-                supervise.Record.load(record).discard()
-            states.remove(state)  # type: ignore[arg-type]
+        for path in states.own_paths():
+            state = self._take_one(states, path) if release_path(path).exists() else None
+            if state is not None:
+                return state
+        return None
 
-    def _watch(self, states: KeptStates[S], state: S) -> None:
-        # the process's end, unless a first use takes the process first
+    def _take_one(self, states: KeptStates[S], path: Path) -> S | None:
+        """
+        :param states: the state files of a command.
+        :param path: one of them that this instance holds, with a release FIFO beside it.
+        :return: the state, now the caller's, of a live process this instance holds, or None when the watcher ended the
+            hold first or the process has ended, its outcome then consumed as the instance that started it would have.
+        """
+        taken = _won(release_path(path), "take")
+        if taken is None:
+            return None
+        # the watcher's wait ends on the byte, or it has ended its wait already; the FIFO is then nobody's
         try:
-            record: supervise.Record | None = supervise.Record.load(Path(state.record))
+            self._release(taken, self._opener)
+        except OSError as error:
+            # the won rename is final: the state is this first use's, and its watcher, left waiting, loses its own rename
+            log.warning("Taking %s with its watcher not released: %s", path, error)
+        taken.unlink(missing_ok=True)
+        state = states.load(path)
+        if state is None or not self._ended(Path(state.record)):
+            return state
+        self._discard(Path(state.record))
+        path.unlink(missing_ok=True)
+        return None
+
+    @staticmethod
+    def _release(release: Path, opener: Callable[[str, int], int] = os.open) -> None:
+        """
+        Ends the wait of the watcher reading the FIFO, if one still reads it.
+
+        :param release: the path of the FIFO.
+        :param opener: opens a path with the flags given and returns the descriptor, as :func:`os.open` does.
+        :raises OSError: what the open raises, unless it shows no watcher reads the FIFO.
+        """
+        try:
+            with DescriptorExhaustion.watched(f"releasing {release}"):
+                descriptor = opener(str(release), os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            # ENXIO: no watcher holds it; ENOENT: its watcher has ended and removed it
+            if error.errno in (errno.ENXIO, errno.ENOENT):
+                return
+            raise
+        try:
+            os.write(descriptor, b"\0")
+        except BrokenPipeError:
+            # the watcher closed its FIFO after the open: its wait has ended already
+            pass
+        finally:
+            os.close(descriptor)
+
+    def _watch(self, states: KeptStates[S], state: S, released: int) -> None:
+        """
+        Waits for the held process's end, unless a first use takes the process first, and consumes the outcome of a
+        process that ended held.
+
+        :param states: the state files of the process's command.
+        :param state: the process's state.
+        :param released: both ends of the state's release FIFO, which turns readable once a first use takes the process;
+            this watcher closes it and removes the FIFO.
+        """
+        record = Path(state.record)
+        # the FIFO's name marks the state held until a first use or this watcher renames it; a watcher whose wait raises
+        # leaves it, so a first use still takes the state
+        try:
+            supervise.await_end(record, lambda: _readable(released) or self._ended(record), None, self._watching, self._processes, released)
+            if not _readable(released):
+                self._settle(states.path_of(state), record)
+        finally:
+            os.close(released)
+
+    def _settle(self, path: Path, record: Path) -> None:
+        """
+        Consumes the outcome of a held process whose wait ended on its end, unless a first use's rename ended the hold
+        first: that first use then consumes it.
+
+        :param path: the process's state file.
+        :param record: the process's record.
+        """
+        consumed = _won(release_path(path), "watch")
+        if consumed is None:
+            return
+        self._discard(record)
+        path.unlink(missing_ok=True)
+        consumed.unlink(missing_ok=True)
+
+    def _discard(self, record: Path) -> None:
+        """
+        :param record: the record of a held process whose outcome is consumed, removed with its streams; a record that is
+            gone, or rewritten torn, is left to whoever removed or rewrites it.
+        """
+        try:
+            loaded = supervise.Record.load(record, self._watching, self._processes)
+        except (FileNotFoundError, ValueError):
+            return
+        with loaded:
+            loaded.discard()
+
+    def _ended(self, record: Path) -> bool:
+        """
+        :param record: a held process's record.
+        :return: whether the process has ended, or its record is gone, so nothing is left to watch; a record read torn
+            holds no end until the change that completes it.
+        """
+        try:
+            return supervise.read_outcome(record, self._processes).ended
         except FileNotFoundError:
-            record = None
-        while record is not None and not record.outcome().ended:
-            if not self._holds(states, state):
-                return
-            time.sleep(supervise.WATCH_SECONDS)
+            return True
+        except ValueError:
+            return False
 
-        # its outcome consumed, as the instance that started it would have
-        with self._lock:
-            held = self._held.get(states.key, [])
-            if not any(entry is state for entry in held):
-                return
-            held.remove(state)
-        if record is not None:
-            record.discard()
-        states.remove(state)
 
-    def _holds(self, states: KeptStates[S], state: S) -> bool:
-        with self._lock:
-            return any(entry is state for entry in self._held.get(states.key, []))
+def release_path(state_file: Path) -> Path:
+    """
+    :param state_file: the path of a held state's file.
+    :return: the path of the FIFO beside it whose reader is the state's watcher.
+    """
+    return state_file.with_name(f"{state_file.name}.release")
+
+
+_ENDERS = ("take", "watch")
+"""what ends a hold by renaming its release FIFO's name: a first use, or the state's watcher."""
+
+
+def _won(release: Path, by: str) -> Path | None:
+    """
+    :param release: the name of a held state's release FIFO.
+    :param by: what ends the hold, one of :data:`_ENDERS`.
+    :return: the FIFO's new name when this caller's rename is the one that ended the hold, or None when another's came
+        first: the name is then gone, and nothing is waited for.
+    """
+    won = release.with_name(f"{release.name}.{by}")
+    try:
+        release.rename(won)
+    except FileNotFoundError:
+        return None
+    return won
+
+
+def _unlink_hold_names(state_file: Path) -> None:
+    """
+    Removes the release FIFO's name beside a state file that is gone or renamed, and the names an end of its hold gave it.
+
+    :param state_file: the path of the state file.
+    """
+    release = release_path(state_file)
+    for name in (release, *(release.with_name(f"{release.name}.{by}") for by in _ENDERS)):
+        name.unlink(missing_ok=True)
+
+
+def _readable(descriptor: int) -> bool:
+    """
+    :param descriptor: the reader of a release FIFO.
+    :return: whether a first use's byte is in it, looked at once with no wait.
+    """
+    poll = select.poll()
+    poll.register(descriptor, select.POLLIN)
+    return bool(poll.poll(0))
 
 
 HOLDINGS = Holdings()
@@ -319,12 +531,13 @@ class LanguageServerStates(KeptStates[LanguageServerState]):
     KIND = "language_server"
     STATE_TYPE = LanguageServerState
 
-    def __init__(self, command: Any, directory: str | None) -> None:
+    def __init__(self, command: Any, directory: str | None, processes: supervise.Processes = supervise.PROCESSES) -> None:
         """
         :param command: the command that starts the servers.
         :param directory: the directory they run in.
+        :param processes: the reader of the start times of the instances the states name, this one included.
         """
-        super().__init__([command, directory])
+        super().__init__([command, directory], processes)
 
 
 def text_digest(text: str) -> str:

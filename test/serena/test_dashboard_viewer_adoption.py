@@ -139,8 +139,16 @@ def _manager(agent: SerenaAgent) -> DashboardManager:
     return agent._dashboard_manager
 
 
+def _records() -> list[supervise.Record]:
+    """:return: the records serena holds, each closed, for what they state."""
+    records = supervise.records()
+    for record in records:
+        record.close()
+    return records
+
+
 def _live_viewers(root: Path) -> list[supervise.Record]:
-    return [record for record in supervise.records() if record.waiting.kind == "serena.dashboard_viewer" and not record.outcome().ended]
+    return [record for record in _records() if record.waiting.kind == "serena.dashboard_viewer" and not record.outcome().ended]
 
 
 def _received(listener: socket.socket) -> list[str]:
@@ -242,7 +250,7 @@ def test_a_record_of_another_kind_another_url_or_a_live_instance_is_passed_over(
     waiting = (supervise.Waiting.of if started_here else supervise.Waiting)(kind, {"url": url})
     process = supervise.Popen(["/bin/sleep", "300"], call_id="", waiting=waiting, keep=True)
 
-    assert [record.path for record in supervise.records()] == [process.record]
+    assert [record.path for record in _records()] == [process.record]
     assert DashboardManager._adopt_dashboard_viewer(_URL) is None
 
 
@@ -250,7 +258,7 @@ def test_a_viewer_of_the_url_whose_process_has_ended_is_passed_over(root: Path) 
     process = supervise.Popen(["/bin/sh", "-c", ":"], call_id="", waiting=supervise.Waiting(_VIEWER_KIND, {"url": _URL}), keep=True)
     process.wait()
 
-    assert [record.outcome().ended for record in supervise.records()] == [True]
+    assert [record.outcome().ended for record in _records()] == [True]
     assert DashboardManager._adopt_dashboard_viewer(_URL) is None
 
 
@@ -258,7 +266,7 @@ def test_nothing_is_started_where_no_display_is_usable(agent: SerenaAgent, root:
     monkeypatch.setattr(serena.agent, "system_has_usable_display", lambda: False)
 
     assert _manager(agent)._start_dashboard_viewer(minimized=False) is None
-    assert supervise.records() == []
+    assert _records() == []
 
 
 def test_where_the_platform_has_no_viewer_the_dashboard_opens_in_the_browser(
@@ -280,4 +288,4 @@ def test_where_the_platform_has_no_viewer_a_minimized_start_opens_nothing(
     monkeypatch.setattr(SerenaDashboardViewer, "is_current_platform_supported", staticmethod(lambda: False))
 
     assert _manager(agent)._start_dashboard_viewer(minimized=True) is None
-    assert supervise.records() == []
+    assert _records() == []

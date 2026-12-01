@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 
 SOURCE_ROOT = Path(__file__).parents[2] / "src"
-SUPERVISOR_CLIENT = SOURCE_ROOT / "solidlsp" / "util" / "supervise.py"
+SUPERVISOR_CLIENTS = {SOURCE_ROOT / "solidlsp" / "util" / "supervise" / name for name in ("record.py", "popen.py")}
+"""The modules of :mod:`solidlsp.util.supervise` that start the brain-supervise program."""
 
 DIRECT_STARTS = {
     "subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
@@ -78,7 +79,9 @@ PID_READS = {"getpid", "getppid"}
 """The attributes of os that read a pid of serena's."""
 
 PID_BOOKKEEPING = {
-    ("solidlsp/util/supervise.py", "of"),
+    ("solidlsp/util/supervise/record.py", "of"),
+    ("solidlsp/util/supervise/processes.py", "own_start_time"),
+    ("solidlsp/ls_survival.py", "own_paths"),
     ("solidlsp/ls_survival.py", "hold"),
     ("solidlsp/ls_survival.py", "_claimed"),
     ("solidlsp/ls_survival.py", "save"),
@@ -231,7 +234,7 @@ def test_only_the_supervisor_client_starts_a_process_directly() -> None:
     offenders = {}
     for path in SOURCE_ROOT.rglob("*.py"):
         relative = path.relative_to(SOURCE_ROOT).as_posix()
-        if path == SUPERVISOR_CLIENT:
+        if path in SUPERVISOR_CLIENTS:
             continue
         starts = [start.name for start in find_starts(path.read_text(encoding="utf-8")) if (relative, start.function) not in EXEMPT]
         if starts:
@@ -240,7 +243,8 @@ def test_only_the_supervisor_client_starts_a_process_directly() -> None:
 
 
 def test_the_supervisor_client_starts_the_program_and_nothing_else() -> None:
-    assert sorted(direct_starts(SUPERVISOR_CLIENT.read_text(encoding="utf-8"))) == ["subprocess.Popen", "subprocess.run"]
+    starts = [start for client in SUPERVISOR_CLIENTS for start in direct_starts(client.read_text(encoding="utf-8"))]
+    assert sorted(starts) == ["subprocess.Popen", "subprocess.run"]
 
 
 def test_the_command_line_editor_starts_the_editor_directly_and_is_the_one_exemption() -> None:

@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import IO, Any, AnyStr
+from typing import IO, Any, AnyStr, ClassVar
 
 from sensai.util.string import ToStringMixin
 
@@ -528,6 +528,9 @@ class StdioLanguageServer(LanguageServerInterface):
     and communication takes place over the process' stdin/stdout streams.
     """
 
+    _SEAMS: ClassVar[supervise.Seams] = supervise.Seams()
+    """what the server process's waits, reads and FIFO writes go through, which a subclass replaces."""
+
     def __init__(
         self,
         process_launch_info: ProcessLaunchInfo,
@@ -581,7 +584,7 @@ class StdioLanguageServer(LanguageServerInterface):
         cmd = subprocess_util.convert_shell_cmd(self._process_launch_info.cmd)
         log.info("Starting language server process via command: %s", self._process_launch_info.cmd)
         kwargs = subprocess_util.subprocess_kwargs()
-        kwargs["start_new_session"] = self._start_independent_lsp_process
+        kwargs.update(start_new_session=self._start_independent_lsp_process, seams=self._SEAMS)
 
         # a live server this instance took over when it started or an ended instance held, or else a new one, which
         # outlives the call that starts it and so names none
@@ -590,7 +593,7 @@ class StdioLanguageServer(LanguageServerInterface):
         self._reclaimed = 0
         if adoptable is not None:
             log.info("Adopting language server %s from its record", adoptable.record)
-            process = supervise.Popen.adopt(pathlib.Path(adoptable.record), adoptable.stdout_offset)
+            process = supervise.Popen.adopt(pathlib.Path(adoptable.record), adoptable.stdout_offset, self._SEAMS)
             self.request_id = adoptable.request_id
             self._state, self._adopted = adoptable, True
         else:
@@ -640,14 +643,19 @@ class StdioLanguageServer(LanguageServerInterface):
             # a server that had already ended is released here as well
             process = self._process
             self._process = None
-            if process is not None:
-                self._safely_close_pipe(process.stdin)
-                self._safely_close_pipe(process.stdout)
-                self._safely_close_pipe(process.stderr)
-                process.release()
-            if self._states is not None and self._state is not None:
-                self._states.remove(self._state)
-            self._state = None
+            try:
+                # the release stops a server that still runs, which an interrupted stop leaves; a close of an output waits
+                # on the thread reading it, whose read ends only as the server does, so the streams are closed after it
+                if process is not None:
+                    process.release()
+            finally:
+                if process is not None:
+                    self._safely_close_pipe(process.stdin)
+                    self._safely_close_pipe(process.stdout)
+                    self._safely_close_pipe(process.stderr)
+                if self._states is not None and self._state is not None:
+                    self._states.remove(self._state)
+                self._state = None
 
     def _stop(self, timeout: float) -> None:
         if self._process is None:
@@ -685,14 +693,14 @@ class StdioLanguageServer(LanguageServerInterface):
         while len(data) < num_bytes:
             chunk = stream.read(num_bytes - len(data))
             if not chunk:
-                if process.poll() is not None:
-                    raise LanguageServerTerminatedException(
-                        f"Process terminated while trying to read response (read {len(data)} of {num_bytes} bytes before termination)",
-                        ls_id=self.ls_id,
-                    )
-                # Process still running but no data available yet, retry after a short delay
-                time.sleep(0.01)
-                continue
+                # a supervised process's output reads end of file only once it has ended, or every process its record
+                # names has exited: the end is the one the reader kept, or is waited for on the kernel's exit events of
+                # the processes its record named when its readers were made, with no retry
+                process.wait()
+                raise LanguageServerTerminatedException(
+                    f"Process terminated while trying to read response (read {len(data)} of {num_bytes} bytes before termination)",
+                    ls_id=self.ls_id,
+                )
             data += chunk
         return data
 

@@ -71,8 +71,7 @@ def execute_shell_command(command: str, cwd: str | None = None, capture_stderr: 
     :param capture_stderr: Whether to capture the stderr output.
     :return: The output of the command.
     """
-    if cwd is None:
-        cwd = os.getcwd()
+    cwd = os.getcwd() if cwd is None else cwd
 
     # the command, under the call it serves, whose result is computed from its record as a next instance computes it
     shell_command = ShellCommand(cwd=cwd, capture_stderr=capture_stderr)
@@ -88,7 +87,8 @@ def execute_shell_command(command: str, cwd: str | None = None, capture_stderr: 
         **subprocess_kwargs(),
     ) as process:
         process.wait()
-        result = shell_command.result(supervise.Record.load(process.record))
+        with supervise.Record.load(process.record) as record:
+            result = shell_command.result(record)
     process.release()
     return result
 

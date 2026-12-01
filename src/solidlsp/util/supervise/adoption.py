@@ -1,0 +1,201 @@
+"""
+Serena's adoption, when it starts, of the records an ended instance left, and the continuations that compute the
+result of the call that waited on a process.
+"""
+
+import contextlib
+import logging
+import threading
+from abc import ABC, abstractmethod
+from collections.abc import Collection
+from pathlib import Path
+from typing import Any, Protocol
+
+from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.supervise.record import Record, records
+
+log = logging.getLogger(__name__)
+
+
+class Continuation(ABC):
+    """
+    A tool's own code for the result of the call that waited on a process, computed from what the process's record
+    holds for it and from its ended record. The instance that started the process computes the call's result through it
+    too, so a restart cannot change the answer (decision://brain/daemon_restart_survival/journal/continuation).
+    """
+
+    @abstractmethod
+    def result(self, state: Any, record: Record) -> Any:
+        """
+        :param state: the state the record holds for the continuation.
+        :param record: the record of the process, which has ended.
+        :return: the call's result, in the form serena answers calls with.
+        """
+
+    @abstractmethod
+    def failure(self, error: Exception) -> Any:
+        """
+        :param error: what :meth:`result` raised.
+        :return: the call's result when its result could not be computed, in the same form.
+        """
+
+
+class Continuations:
+    """The registry of :class:`Continuation` objects by the waiting kind that names each."""
+
+    def __init__(self) -> None:
+        self._by_kind: dict[str, Continuation] = {}
+
+    def register(self, kind: str, continuation: Continuation) -> None:
+        """
+        :param kind: the waiting kind of the processes whose calls the continuation answers.
+        :param continuation: the continuation.
+        """
+        self._by_kind[kind] = continuation
+
+    def get(self, kind: str) -> Continuation | None:
+        """
+        :param kind: a waiting kind.
+        :return: the continuation registered for it, or None.
+        """
+        return self._by_kind.get(kind)
+
+
+CONTINUATIONS = Continuations()
+"""The continuations of serena's tools, each registered by the module that starts its processes."""
+
+
+class Calls(Protocol):
+    """The journal of the calls serena serves, as startup adoption answers them: serena's ``CallJournal``."""
+
+    def claim(self, call_id: str) -> None:
+        """
+        :param call_id: a call an ended instance received, which this instance now answers: a resume of it waits for
+            :meth:`finish`.
+        """
+
+    def finish(self, call_id: str, result: Any) -> None:
+        """
+        :param call_id: the call.
+        :param result: its result.
+        """
+
+    def resume(self, call_id: str) -> Any:
+        """
+        :param call_id: the call.
+        :return: its result; for a call no live instance answers and none answered, the failure naming the restart,
+            journaled as its result.
+        """
+
+
+class Adoption:
+    """
+    Serena's adoption, when it starts, of every record an ended instance left whose outcome no instance has consumed
+    (pg://brain/daemon/restart/readoption), but those of kept processes, whose own states take them over. A record naming
+    a registered continuation has the continuation's result written to its call's entry once its process has ended; a
+    record naming none is waited on and discarded, and its call, if it has one, is answered with the restart failure
+    (decision://brain/daemon_restart_survival/journal/continuation). A kept process no state names can never be taken
+    over, so it is stopped. Every record is discarded once its outcome has been consumed.
+    """
+
+    def __init__(
+        self, calls: Calls, kept_kinds: Collection[str], kept_records: Collection[Path], continuations: Continuations = CONTINUATIONS
+    ) -> None:
+        """
+        :param calls: the journal of the calls serena serves.
+        :param kept_kinds: the waiting kinds of kept processes.
+        :param kept_records: the records some state of a kept process names.
+        :param continuations: the registry of continuations.
+        """
+        self._calls = calls
+        self._kept_kinds = set(kept_kinds)
+        self._kept_records = {Path(record) for record in kept_records}
+        self._continuations = continuations
+
+    def adopt(self, skip: Collection[Path] = ()) -> list[threading.Thread]:
+        """
+        Takes up every such record. The call of each process still running is claimed before this returns, so this runs
+        before serena serves a call.
+
+        :param skip: the records of processes this instance holds already.
+        :return: the threads waiting on the processes still running, each ending once it has consumed its process's
+            outcome.
+        """
+        watchers = []
+        held = {Path(record) for record in skip}
+        # each record is closed here unless it is handed to _consume, which closes it
+        pending = records()
+        try:
+            while pending:
+                watcher = self._adopt_one(pending.pop(0), held)
+                if watcher is not None:
+                    watchers.append(watcher)
+        finally:
+            for record in pending:
+                record.close()
+        return watchers
+
+    def _adopt_one(self, record: Record, held: set[Path]) -> threading.Thread | None:
+        """
+        :param record: a record listed at startup, closed here unless handed to :meth:`_consume`.
+        :param held: the records of processes this instance holds already.
+        :return: the thread waiting on its process, when it is taken up and still runs.
+        """
+        with contextlib.ExitStack() as unconsumed:
+            unconsumed.callback(record.close)
+            if record.path in held or record.path in self._kept_records or record.waiting.started_by_a_live_instance():
+                return None
+            try:
+                ended = self._take_up(record)
+            except Exception as e:
+                DescriptorExhaustion.report(e, f"taking up the process of {record.path}")
+                log.exception("Could not take up the process of %s: %s", record.path, e)
+                return None
+            if ended:
+                unconsumed.pop_all()
+                self._consume(record)
+                return None
+            watcher = threading.Thread(target=self._consume, args=(record,), name=f"adopted-{record.path.stem}", daemon=True)
+            watcher.start()
+            unconsumed.pop_all()
+            return watcher
+
+    def _take_up(self, record: Record) -> bool:
+        """
+        :param record: a record an ended instance left.
+        :return: whether its process has ended.
+        """
+        # a kept process no state names: nothing can take it over
+        if record.waiting.kind in self._kept_kinds:
+            return record.stop().ended
+
+        # the call, claimed when a continuation answers it, and otherwise answered with the restart failure unless it holds a result
+        if self._continuation(record) is not None:
+            self._calls.claim(record.call_id)
+        elif record.call_id:
+            self._calls.resume(record.call_id)
+        return record.outcome().ended
+
+    def _consume(self, record: Record) -> None:
+        """
+        :param record: a record taken up, whose process is waited on, whose call the continuation answers, and which is
+            then discarded and closed.
+        """
+        with record:
+            record.wait()
+            continuation = self._continuation(record)
+            if continuation is not None:
+                try:
+                    result = continuation.result(record.waiting.state, record)
+                except Exception as error:
+                    log.exception("The continuation of %s failed: %s", record.path, error)
+                    DescriptorExhaustion.report(error, f"the continuation of the adopted process of {record.path}")
+                    result = continuation.failure(error)
+                try:
+                    self._calls.finish(record.call_id, result)
+                except Exception as error:
+                    log.exception("Could not answer the call %s of %s: %s", record.call_id, record.path, error)
+            record.discard()
+
+    def _continuation(self, record: Record) -> Continuation | None:
+        return self._continuations.get(record.waiting.kind) if record.call_id else None
