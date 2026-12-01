@@ -203,29 +203,32 @@ class TaskExecutor:
                 task.cancel()
                 continue
 
-            # start task execution asynchronously; the task becomes current before it leaves the queued tasks
-            self._task_executor_current_task = task
-            self._queued_tasks_by_id.pop(id(task), None)
-            if task.logged:
-                log.info("Starting execution of %s", task.name)
-            task.start()
+            self._run_task(task)
 
-            # wait for task completion
-            is_done = task.wait_until_done()
-            if not is_done:
-                log.warning("Task %s did not complete within the timeout of %s seconds; continuing ...", task.name, task.timeout)
-            if task.logged:
-                self._task_executor_last_executed_task_info = self.TaskInfo.from_task(
-                    task, is_running=False, completion_index=next(TaskExecutor._completion_indices)
-                )
-            self._task_executor_current_task = None
+    def _run_task(self, task: "TaskExecutor.Task") -> None:
+        """Runs a taken task, current before it leaves the queued tasks, to its end or timeout; records it; calls back."""
+        self._task_executor_current_task = task
+        self._queued_tasks_by_id.pop(id(task), None)
+        if task.logged:
+            log.info("Starting execution of %s", task.name)
+        task.start()
 
-            # call the task completion callback if provided
-            if self._task_completion_callback is not None:
-                try:
-                    self._task_completion_callback()
-                except Exception as e:
-                    log.error(f"Error in task completion callback after executing {task.name}: {e}", exc_info=e)
+        # wait for task completion
+        is_done = task.wait_until_done()
+        if not is_done:
+            log.warning("Task %s did not complete within the timeout of %s seconds; continuing ...", task.name, task.timeout)
+        if task.logged:
+            self._task_executor_last_executed_task_info = self.TaskInfo.from_task(
+                task, is_running=False, completion_index=next(TaskExecutor._completion_indices)
+            )
+        self._task_executor_current_task = None
+
+        # call the task completion callback if provided
+        if self._task_completion_callback is not None:
+            try:
+                self._task_completion_callback()
+            except Exception as e:
+                log.error(f"Error in task completion callback after executing {task.name}: {e}", exc_info=e)
 
     def _take_task(self) -> "TaskExecutor.Task | None":
         """
