@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -44,6 +45,7 @@ from mcp.client.streamable_http import streamable_http_client
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import _project_root_stating_its_language, language_tests_enabled
 
+
 pytestmark = pytest.mark.swift
 
 
@@ -59,7 +61,7 @@ END_TO_END_TIMEOUT_S = 180.0  # sourcekit-lsp index time + 8 client cursor_overv
 
 
 def _find_free_port() -> int:
-    """Ask the OS for a free localhost TCP port and release it immediately."""
+    """ask the OS for a free localhost TCP port and release it immediately."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
@@ -78,7 +80,8 @@ def _project_sourcekit_processes(repo_path: Path) -> list[psutil.Process]:
     for proc in psutil.process_iter(["name", "cmdline"]):
         try:
             cmdline = proc.info["cmdline"] or []
-            # match the executable only: the build tools sourcekit-lsp runs name its scratch path in their arguments
+            # match the executable only: the swift-package processes sourcekit-lsp starts run in the same directory and
+            # name sourcekit-lsp in their arguments
             if proc.info["name"] != "sourcekit-lsp" and not (cmdline and Path(cmdline[0]).name == "sourcekit-lsp"):
                 continue
             if proc.cwd() == target:
@@ -88,12 +91,13 @@ def _project_sourcekit_processes(repo_path: Path) -> list[psutil.Process]:
     return found
 
 
-def _wait_for_http_server(port: int, proc: subprocess.Popen, log_file: Path, deadline: float) -> None:
-    """Poll the listening socket until the HTTP server is accepting connections.
+def _wait_for_http_server(port: int, proc: subprocess.Popen, log_file: Path, timeout_s: float) -> None:
+    """Poll the listening socket until the HTTP server is accepting connections, for at most ``timeout_s`` seconds.
 
     A server that ends before it binds fails the wait at once. Either failure names the end of the server's log, since a
     server the fixture terminates at the deadline ends without a traceback, its log stopping at the step it had reached.
     """
+    deadline = time.monotonic() + timeout_s
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -107,7 +111,7 @@ def _wait_for_http_server(port: int, proc: subprocess.Popen, log_file: Path, dea
             last_error = exc
             time.sleep(0.2)
     raise TimeoutError(
-        f"server did not bind to 127.0.0.1:{port} within {SERVER_BIND_TIMEOUT_S} s: {last_error!r}; its log ends:\n{_log_tail(log_file)}"
+        f"server did not bind to 127.0.0.1:{port} within {timeout_s} s: {last_error!r}; its log ends:\n{_log_tail(log_file)}"
     )
 
 
@@ -123,7 +127,7 @@ def _log_tail(log_file: Path) -> str:
 
 @pytest.fixture
 def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
-    """Start a fresh Serena MCP server in streamable-http mode for the Swift test repo.
+    """start a fresh Serena MCP server in streamable-http mode for the Swift test repo.
 
     Uses the same CLI invocation Asher will run from ``launchd`` once shared
     Serena is shipped, so the test exercises the production code path rather
@@ -167,7 +171,7 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
     )
     try:
         # bring up the HTTP listener before yielding control to the test
-        _wait_for_http_server(port, proc, log_file, time.monotonic() + SERVER_BIND_TIMEOUT_S)
+        _wait_for_http_server(port, proc, log_file, SERVER_BIND_TIMEOUT_S)
         yield {
             "port": port,
             "repo_path": repo_path,
@@ -175,19 +179,17 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
             "process": proc,
         }
     finally:
-        # SIGTERM triggers the atexit handler => agent.on_shutdown() => LSP child cleaned up
+        # SIGINT ends the server through KeyboardInterrupt, so its atexit handler runs agent.on_shutdown(), which stops
+        # the LSP child; uvicorn re-raises SIGTERM with its default action, which skips atexit
+        # (bug://serena/mcp/http/sigterm/atexit/teardown/skipped)
         with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
+            proc.send_signal(signal.SIGINT)
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
         log_handle.close()
-        # belt-and-suspenders: nuke any straggler sourcekit-lsp of this project
-        for stray in _project_sourcekit_processes(repo_path):
-            with contextlib.suppress(psutil.Error):
-                stray.kill()
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +198,7 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
 
 
 async def _run_overview(url: str, label: str) -> str:
-    """Open one streamable-HTTP session, run ``cursor_overview`` against the Swift fixture.
+    """open one streamable-HTTP session, run ``cursor_overview`` against the Swift fixture.
 
     cursor_overview drives the language server's symbol retriever, which forces
     the LSP child to spawn (or reuses the cached one). If the per-session
@@ -226,7 +228,7 @@ async def _run_overview(url: str, label: str) -> str:
 
 
 async def _run_overview_then_disconnect_midflight(url: str, label: str) -> str:
-    """Drive ``cursor_overview`` to completion then drop the connection ungracefully.
+    """drive ``cursor_overview`` to completion then drop the connection ungracefully.
 
     Cancellation propagates through the streamable-HTTP context manager; the
     server's ``server_lifespan`` finally-block runs (logs "MCP session closed").
@@ -271,7 +273,7 @@ async def _run_overview_then_disconnect_midflight(url: str, label: str) -> str:
 
 
 def _run_concurrent_workload(url: str) -> tuple[list[str], list[BaseException]]:
-    """Drive 8 concurrent clients (1 disconnects mid-flight, 7 run to completion)."""
+    """drive 8 concurrent clients (1 disconnects mid-flight, 7 run to completion)."""
 
     async def driver() -> tuple[list[str], list[BaseException]]:
         survivors = [
