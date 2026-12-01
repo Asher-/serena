@@ -42,6 +42,14 @@ def test_a_holder_whose_start_time_cannot_be_read_keeps_its_claim(tmp_path: Path
 
 
 def test_a_wait_on_a_holder_that_has_closed_its_signal_returns_at_once(tmp_path: Path) -> None:
-    claim = ClaimFile(tmp_path / "claim", signalled=True)
-    os.mkfifo(claim._signal("ended"))
-    claim._await_signal("ended")
+    holder = psutil.Process(os.getppid())
+    start_time = holder.create_time()
+    claim_path = tmp_path / "claim"
+    claim_path.write_text(f"{holder.pid} {start_time!r}")
+    claim = ClaimFile(claim_path, signalled=True)
+    refused = claim.claim()
+    assert not refused.took
+
+    # the holder's signal, a FIFO no process holds open for writing any more
+    os.mkfifo(claim_path.with_name(f"{claim_path.name}.{holder.pid}-{start_time!r}.held"))
+    claim.await_holder(refused)
