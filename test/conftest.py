@@ -713,8 +713,6 @@ def _determine_disabled_language_servers() -> list[LanguageServerId]:
         result.append(LanguageServerId.PERL)
     if _sh.which("deno") is None:  # deno bundles the language server (`deno lsp`); skip where the CLI is absent
         result.append(LanguageServerId.DENO)
-    if not _is_nextflow_jdk_available():  # a java on PATH isn't enough -- macOS's /usr/bin/java is a stub without a JDK
-        result.append(LanguageServerId.NEXTFLOW)
 
     # === 4. Enabled everywhere: every language NOT listed in this function (python, go, java, ...) ===
 
@@ -735,6 +733,10 @@ def _determine_disabled_language_servers() -> list[LanguageServerId]:
 
 
 _disabled_language_servers = _determine_disabled_language_servers()
+# disabled wherever the precondition is missing, including on CI: a java on PATH isn't enough -- macOS's /usr/bin/java
+# is a stub without a JDK
+if not _is_nextflow_jdk_available():
+    _disabled_language_servers.append(LanguageServerId.NEXTFLOW)
 
 
 def language_server_tests_enabled(ls_id: LanguageServerId) -> bool:

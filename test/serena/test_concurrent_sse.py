@@ -99,25 +99,19 @@ def _wait_for_http_server(port: int, proc: subprocess.Popen, log_file: Path, tim
     """
     deadline = time.monotonic() + timeout_s
     last_error: Exception | None = None
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(
-                f"server exited with {proc.returncode} before binding to 127.0.0.1:{port}; its log ends:\n{_log_tail(log_file)}"
-            )
+    while time.monotonic() < deadline and proc.poll() is None:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1.0):
                 return
         except OSError as exc:
             last_error = exc
             time.sleep(0.2)
-    raise TimeoutError(
-        f"server did not bind to 127.0.0.1:{port} within {timeout_s} s: {last_error!r}; its log ends:\n{_log_tail(log_file)}"
-    )
 
-
-def _log_tail(log_file: Path) -> str:
-    """The last lines of the server's log."""
-    return "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+    # the failure, with the last lines of the server's log
+    log_tail = "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+    if proc.poll() is not None:
+        raise RuntimeError(f"server exited with {proc.returncode} before binding to 127.0.0.1:{port}; its log ends:\n{log_tail}")
+    raise TimeoutError(f"server did not bind to 127.0.0.1:{port} within {timeout_s} s: {last_error!r}; its log ends:\n{log_tail}")
 
 
 # ---------------------------------------------------------------------------
