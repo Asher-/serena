@@ -317,25 +317,34 @@ def test_a_bridge_that_ended_while_no_instance_ran_leaves_nothing_to_adopt(comma
     bridge.close()
 
 
-def test_of_two_instances_reaching_one_state_file_one_claims_it(
-    command: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    states = BridgeStates(command)
-    states.save(BridgeState(record=str(tmp_path / "20261031T000000-a.json"), instance_pid=1))
-    rival: list[BridgeState | None] = []
+class _RivalClaimsFirst(supervise.Processes):
+    """
+    The kernel's reports of processes, where reading the start time of the ended instance a state names lets a rival
+    instance claim the state first, once; every other process is as it is.
+    """
 
-    # the rival claims between this instance reading the state and claiming it; every other process is as it is
-    real_alive = supervise.alive
+    def __init__(self, command: list[str], ended_instance: int) -> None:
+        super().__init__()
+        self._command = command
+        self._ended_instance = ended_instance
+        self.rival: list[BridgeState | None] = []
+        """what the rival claimed, once it has tried."""
 
-    def rival_claims_first(pid: int, start: str) -> bool:
-        if pid != 1:
-            return real_alive(pid, start)
-        if not rival:
-            rival.append(None)
-            rival[0] = BridgeStates(command).claim()
-        return False
+    def start_time(self, pid: int) -> str | None:
+        if pid != self._ended_instance:
+            return supervise.PROCESSES.start_time(pid)
+        if not self.rival:
+            self.rival.append(None)
+            self.rival[0] = BridgeStates(self._command).claim()
+        return ""
 
-    monkeypatch.setattr(supervise, "alive", rival_claims_first)
+
+def test_of_two_instances_reaching_one_state_file_one_claims_it(command: list[str], tmp_path: Path) -> None:
+    # the rival claims between this instance reading the state and claiming it
+    processes = _RivalClaimsFirst(command, 1)
+    states = BridgeStates(command, processes)
+    states.save(BridgeState(record=str(tmp_path / "20261031T000000-a.json"), instance_pid=1, instance_start="1.000000"))
+    rival = processes.rival
 
     mine = states.claim()
 

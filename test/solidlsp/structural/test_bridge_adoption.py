@@ -160,7 +160,8 @@ def test_the_consumed_prefix_of_a_bridges_stdout_is_freed_and_a_next_instance_re
     pid = _first_instance(root, command, large_calls=40)
     [path] = _state_files()
     state = json.loads(path.read_text())
-    stdout = Path(supervise.Record.load(Path(state["record"])).stdout)
+    with supervise.Record.load(Path(state["record"])) as record:
+        stdout = Path(record.stdout)
 
     status = os.stat(stdout)
     assert state["stdout_offset"] > 1 << 20

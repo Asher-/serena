@@ -64,11 +64,12 @@ class BridgeStates(KeptStates[BridgeState]):
     KIND = "bridge"
     STATE_TYPE = BridgeState
 
-    def __init__(self, command: Sequence[str]) -> None:
+    def __init__(self, command: Sequence[str], processes: supervise.Processes = supervise.PROCESSES) -> None:
         """
         :param command: the command the bridges run.
+        :param processes: the reader of the start times of the instances the states name, this one included.
         """
-        super().__init__(list(command))
+        super().__init__(list(command), processes)
 
 
 class StructuralBridge:

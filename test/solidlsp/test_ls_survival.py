@@ -186,6 +186,28 @@ def _quiet() -> bool:
     return state["stdout_offset"] == Path(stdout).stat().st_size
 
 
+def _await_quiet(deadline_seconds: float = 120, quiet_seconds: float = 3) -> None:
+    """
+    Waits until the one kept server's first instance has consumed everything the server wrote and the server has
+    written nothing more for the quiet time given, on the wakeup of the server's output.
+    """
+    [state_file] = LanguageServerStates.kind_directory().rglob("*.json")
+    record = Path(json.loads(state_file.read_text())["record"])
+    stdout = Path(json.loads(record.read_text())["stdout"])
+    deadline = time.monotonic() + deadline_seconds
+    with stdout.open("rb") as output:
+        wakeup = supervise.Wakeup.watching(output.fileno(), record)
+        try:
+            while True:
+                assert time.monotonic() < deadline, "the server never went quiet"
+                size, since = stdout.stat().st_size, time.monotonic()
+                wakeup.wait(quiet_seconds)
+                if time.monotonic() - since >= quiet_seconds and stdout.stat().st_size == size and _quiet():
+                    return
+        finally:
+            wakeup.close()
+
+
 RUST_FIRST_INSTANCE = textwrap.dedent(
     """
     import sys, time
@@ -197,13 +219,11 @@ RUST_FIRST_INSTANCE = textwrap.dedent(
     time.sleep(300)
     """
 )
-"""an instance that starts rust-analyzer on the repository it is given, reports the server's pid, and runs on"""
+"""A first instance that starts rust-analyzer on the repo its argument names, prints the server's pid and sleeps."""
 
 
-@pytest.mark.skipif(shutil.which("rust-analyzer") is None, reason="no rust-analyzer on PATH")
-def test_a_server_adopted_after_it_went_quiet_starts_without_the_signal_it_gave_the_ended_instance(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    shutil.copytree(get_repo_path(LanguageServerId.RUST), repo)
+def _start_a_rust_first_instance_and_kill_it_once_quiet(repo: Path) -> int:
+    """:return: the pid of the rust-analyzer a first instance started on repo, the instance killed once it went quiet."""
     first = subprocess.Popen(
         [sys.executable, "-c", RUST_FIRST_INSTANCE, str(repo)],
         stdout=subprocess.PIPE,
@@ -215,13 +235,17 @@ def test_a_server_adopted_after_it_went_quiet_starts_without_the_signal_it_gave_
     pid = next(int(line.split()[1]) for line in first.stdout if line.startswith("STARTED"))
 
     # the kill comes once the instance has consumed all the server said, the ready signal among it
-    deadline, quiet_since = time.monotonic() + 120, None
-    while quiet_since is None or time.monotonic() < quiet_since + 3:
-        assert time.monotonic() < deadline, "the server never went quiet"
-        quiet_since = (quiet_since or time.monotonic()) if _quiet() else None
-        time.sleep(0.1)
+    _await_quiet()
     os.killpg(first.pid, signal.SIGKILL)
     first.wait()
+    return pid
+
+
+@pytest.mark.skipif(shutil.which("rust-analyzer") is None, reason="no rust-analyzer on PATH")
+def test_a_server_adopted_after_it_went_quiet_starts_without_the_signal_it_gave_the_ended_instance(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    shutil.copytree(get_repo_path(LanguageServerId.RUST), repo)
+    pid = _start_a_rust_first_instance_and_kill_it_once_quiet(repo)
 
     ls = _create_ls(LanguageServerId.RUST, repo_path=str(repo))
     starting = threading.Thread(target=ls.start, daemon=True)
@@ -235,7 +259,8 @@ def test_a_server_adopted_after_it_went_quiet_starts_without_the_signal_it_gave_
         # the adopted server's instance ends with the test, its owners with it
         ls.stop()
         for record in supervise.records():
-            record.stop()
+            with record:
+                record.stop()
 
 
 def test_no_language_server_waits_with_no_limit_on_what_an_adopted_server_will_not_say_again() -> None:

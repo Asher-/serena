@@ -1062,13 +1062,18 @@ class DashboardManager:
         :return: a live viewer of that URL an ended instance started, now this instance's, so that no second viewer is
             started (pg://brain/daemon/restart/readoption), or None when there is none.
         """
-        for record in supervise.records():
-            waiting = record.waiting
-            if waiting.kind != _DASHBOARD_VIEWER_KIND or waiting.state != {"url": url} or waiting.started_by_a_live_instance():
-                continue
-            if not record.outcome().ended:
-                return supervise.Popen.adopt(record.path)
-        return None
+        found = supervise.records()
+        try:
+            for record in found:
+                waiting = record.waiting
+                if waiting.kind != _DASHBOARD_VIEWER_KIND or waiting.state != {"url": url} or waiting.started_by_a_live_instance():
+                    continue
+                if not record.outcome().ended:
+                    return supervise.Popen.adopt(record.path)
+            return None
+        finally:
+            for record in found:
+                record.close()
 
     @property
     def viewer_process(self) -> supervise.Popen | None:

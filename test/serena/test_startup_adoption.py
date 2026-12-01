@@ -9,13 +9,13 @@ left to it. Each first instance here is a process of its own, killed with its wh
 import contextvars
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import textwrap
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from secrets import token_hex
@@ -83,30 +83,69 @@ def _journal() -> CallJournal:
     return journal
 
 
-def _await(condition: object, what: str) -> None:
-    deadline = time.monotonic() + _DEADLINE_SECONDS
-    while not condition():  # type: ignore[operator]
-        assert time.monotonic() < deadline, what
-        time.sleep(0.01)
+def _announcing(command: str, started: Path) -> str:
+    """
+    :param command: a shell command.
+    :param started: where to make the FIFO the command writes a line to as it starts.
+    :return: the command, writing that line first.
+    """
+    os.mkfifo(started)
+    return f'echo > "{started}"; {command}'
+
+
+def _await_started(started: Path) -> None:
+    """Waits until the command announcing itself on the FIFO given runs, for up to the deadline."""
+    # held read-write, the FIFO neither blocks the open of either end nor reads end of file before the line
+    fd = os.open(started, os.O_RDWR)
+    try:
+        assert select.select([fd], [], [], _DEADLINE_SECONDS)[0], "the command did not start"
+    finally:
+        os.close(fd)
+
+
+def _await_ended(root: Path) -> None:
+    """Waits until every process the records under the root name has ended, on each record's wait."""
+    for path in sorted((root / supervise.OWNER / "process").glob("*.json")):
+        with supervise.Record.load(path) as record:
+            record.wait()
 
 
 def _records(root: Path) -> list[supervise.Record]:
-    return [supervise.Record.load(path) for path in sorted((root / supervise.OWNER / "process").glob("*.json"))]
+    """:return: the records under the root, each read and closed, for what they state."""
+    records = []
+    for path in sorted((root / supervise.OWNER / "process").glob("*.json")):
+        with supervise.Record.load(path) as record:
+            records.append(record)
+    return records
 
 
 def _first_instance_killed_while(root: Path, call_id: str, how: str, command: str) -> None:
     """Runs a first instance that serves the call by starting the command, and kills its group once the command runs."""
+    started = root.parent / f"{call_id}.started"
     instance = subprocess.Popen(
-        [sys.executable, "-c", FIRST_INSTANCE, call_id, how, command],
+        [sys.executable, "-c", FIRST_INSTANCE, call_id, how, _announcing(command, started)],
         env={**os.environ, supervise.ROOT_ENV: str(root)},
         stdout=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
     assert instance.stdout is not None and instance.stdout.readline() == "started\n"
-    _await(lambda: any(record.call_id == call_id and record.waiting.kind for record in _records(root)), "the command did not start")
+    _await_started(started)
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
+
+
+def _go(scratch: Path) -> Path:
+    """:return: a FIFO a command waits on with a read of one line, until :func:`_let_on` writes it."""
+    go = scratch / "go"
+    os.mkfifo(go)
+    return go
+
+
+def _let_on(go: Path) -> None:
+    """Writes the line the command reading the FIFO given waits for; the open waits for the command's read to open it."""
+    with open(go, "w") as fifo:
+        fifo.write("\n")
 
 
 def _adoption(journal: CallJournal) -> supervise.Adoption:
@@ -133,10 +172,10 @@ def test_a_shell_command_running_at_the_kill_has_its_real_outcome_delivered_to_r
 
 
 def test_a_shell_command_that_ended_while_no_instance_ran_has_its_outcome_delivered_at_startup(root: Path, scratch: Path) -> None:
-    marker = scratch / "go"
-    _first_instance_killed_while(root, "shell-2", "shell", f"while [ ! -e {marker} ]; do sleep 0.01; done; echo done")
-    marker.touch()
-    _await(lambda: all(record.outcome().ended for record in _records(root)), "the command did not end")
+    go = _go(scratch)
+    _first_instance_killed_while(root, "shell-2", "shell", f'read line < "{go}"; echo done')
+    _let_on(go)
+    _await_ended(root)
 
     journal = _journal()
     watchers = _adoption(journal).adopt()
@@ -149,10 +188,10 @@ def test_a_shell_command_that_ended_while_no_instance_ran_has_its_outcome_delive
 def test_a_shell_command_whose_output_cannot_be_read_has_its_call_answered_with_the_failure_and_its_record_discarded(
     root: Path, scratch: Path
 ) -> None:
-    marker = scratch / "go"
-    _first_instance_killed_while(root, "shell-4", "shell", f"while [ ! -e {marker} ]; do sleep 0.01; done; echo done")
-    marker.touch()
-    _await(lambda: all(record.outcome().ended for record in _records(root)), "the command did not end")
+    go = _go(scratch)
+    _first_instance_killed_while(root, "shell-4", "shell", f'read line < "{go}"; echo done')
+    _let_on(go)
+    _await_ended(root)
     [record] = _records(root)
     Path(record.stdout).chmod(0)
 
@@ -246,19 +285,20 @@ def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root:
 
 
 def test_a_shell_command_names_the_call_it_serves_and_its_continuation(root: Path, scratch: Path) -> None:
-    marker = scratch / "go"
+    go, started = _go(scratch), scratch / "started"
+    shell_command = _announcing(f'read line < "{go}"; echo out', started)
     results = []
 
     # the command run in a context serving a call, as serena's task executor runs a tool in the call's context
     def serve() -> None:
         supervise.CALL_ID.set("shell-3")
-        results.append(execute_shell_command(f"while [ ! -e {marker} ]; do sleep 0.01; done; echo out", cwd=str(scratch)))
+        results.append(execute_shell_command(shell_command, cwd=str(scratch)))
 
     command = threading.Thread(target=contextvars.copy_context().run, args=(serve,))
     command.start()
-    _await(lambda: _records(root), "the command did not start")
+    _await_started(started)
     record = _records(root)[0]
-    marker.touch()
+    _let_on(go)
     command.join(_DEADLINE_SECONDS)
 
     assert (record.call_id, record.waiting.kind, record.waiting.state) == (

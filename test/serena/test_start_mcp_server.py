@@ -3,7 +3,7 @@
 Each test invokes the command with the daemon it builds replaced by doubles, so no server, language server, watchdog or
 pipe forwarder starts, and with ``HOME`` under the test's own directory, so the operator log the command opens lies there
 too. The tests take the arms of the command that no other test takes: the setting aside of an oversized operator log,
-the registration of the SIGUSR1 fault handler, the resolution of ``--project-from-cwd``, the refusal of a pipe project that
+the registration of the SIGUSR1 fault handler, the ignored SIGPIPE it serves with, the resolution of ``--project-from-cwd``, the refusal of a pipe project that
 is not a directory, the registration of the session-end route on the daemon's server (pg://serena/session/eviction), the
 warning on a positional project argument, and the serving of the server beside a pipe listener.
 """
@@ -176,6 +176,23 @@ class TestFaultHandler:
         daemon.serve_over_http.assert_awaited_once_with(
             daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000
         )
+
+
+class TestBrokenPipeSignal:
+    """
+    verifies that start-mcp-server serves with SIGPIPE ignored, so a write to a pipe or FIFO whose reader is gone raises
+    :class:`BrokenPipeError` rather than ending or interrupting the daemon
+    (decision://serena/supervise_reader_wakeup/sigpipe_withheld_where_descriptor_flag_exists).
+    """
+
+    def test_the_daemon_serves_with_sigpipe_ignored(self, daemon: _Daemon) -> None:
+        serving_with: list[object] = []
+        daemon.serve_over_http.side_effect = lambda *args: serving_with.append(signal.getsignal(signal.SIGPIPE))
+
+        result = daemon.invoke("--transport", "streamable-http")
+
+        assert result.exit_code == 0, repr(result.exception)
+        assert serving_with == [signal.SIG_IGN]
 
 
 class TestProjectFromCwd:
