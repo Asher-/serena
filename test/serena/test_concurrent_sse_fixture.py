@@ -4,6 +4,7 @@ and sockets.
 """
 
 import json
+import signal
 import socket
 import subprocess
 import sys
@@ -14,7 +15,13 @@ import pytest
 
 from serena.call_journal import daemon_owner
 from solidlsp.util import supervise
-from test.serena.test_concurrent_sse import _find_free_port, _project_sourcekit_processes, _wait_for_http_server
+from test.serena.test_concurrent_sse import (
+    _find_free_port,
+    _project_sourcekit_processes,
+    _start_server,
+    _stop_server,
+    _wait_for_http_server,
+)
 
 
 @pytest.fixture
@@ -55,30 +62,76 @@ def test_a_server_that_does_not_bind_in_time_fails_the_wait_with_its_log(log_fil
         _wait_for_http_server(_find_free_port(), sleeper, log_file, timeout_s=0.5)
 
 
-def _write_record(root: Path, owner: str, identifier: str, args: list[str], pid: int, start: str) -> None:
-    """Writes a supervise record of a process under ``owner`` and names it in the owner's index of live records."""
+def test_the_started_server_serves_streamable_http_on_the_port_and_logs_to_the_handle(tmp_path: Path) -> None:
+    port, log_file = _find_free_port(), tmp_path / "server.log"
+    with log_file.open("wb") as log_handle:
+        process = _start_server(tmp_path, port, log_handle)
+        try:
+            _wait_for_http_server(port, process, log_file, timeout_s=60.0)
+        finally:
+            _stop_server(process)
+
+    assert f"Uvicorn running on http://127.0.0.1:{port}" in log_file.read_text(encoding="utf-8")
+
+
+def test_a_server_that_ends_on_sigint_is_stopped_by_it() -> None:
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+    _stop_server(process)
+
+    assert process.returncode == -signal.SIGINT
+
+
+def test_a_server_that_ignores_sigint_is_killed() -> None:
+    ignoring = "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+    process = subprocess.Popen([sys.executable, "-c", ignoring], stdout=subprocess.PIPE, text=True)
+    assert process.stdout is not None
+    assert process.stdout.readline() == "ready\n"
+
+    _stop_server(process)
+
+    assert process.returncode == -signal.SIGKILL
+
+
+def test_a_server_that_has_ended_keeps_its_exit_code() -> None:
+    process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+    process.wait()
+
+    _stop_server(process)
+
+    assert process.returncode == 3
+
+
+LSP = ["/bin/sh", "-c", "/usr/bin/sourcekit-lsp --scratch-path /tmp/sourcekit-lsp"]
+"""How the server records the sourcekit-lsp it starts: through the shell."""
+
+BUILD = ["/usr/bin/swift-build", "--scratch-path", "/tmp/sourcekit-lsp"]
+"""A process of another executable that names sourcekit-lsp in its arguments."""
+
+
+def _write_record(root: Path, owner: str, identifier: str, process: subprocess.Popen, args: list[str], cwd: Path) -> None:
+    """Writes a supervise record of ``process`` under ``owner`` and names it in the owner's index of live records."""
     records = root / owner / "process"
     records.mkdir(parents=True, exist_ok=True)
-    fields = {"owner": owner, "id": identifier, "path": args[0], "args": args, "pid": pid, "start": start}
+    start = supervise.start_time(process.pid)
+    fields = {"owner": owner, "id": identifier, "path": args[0], "args": args, "dir": str(cwd), "pid": process.pid, "start": start}
     (records / f"{identifier}.json").write_text(json.dumps(fields))
     index = root / owner / "live" / "process.json"
     index.parent.mkdir(parents=True, exist_ok=True)
     index.write_text(json.dumps([*(json.loads(index.read_text()) if index.exists() else []), identifier]))
 
 
-def test_the_count_takes_the_live_sourcekit_lsp_records_of_the_server_on_the_port_only(
+def test_the_count_takes_the_live_sourcekit_lsp_records_in_the_repository_of_the_server_on_the_port_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sleeper: subprocess.Popen
 ) -> None:
     monkeypatch.setenv(supervise.ROOT_ENV, str(tmp_path))
-    ended = subprocess.Popen([sys.executable, "-c", "pass"])
-    ended_start = supervise.start_time(ended.pid)
-    ended.wait()
-    live_start = supervise.start_time(sleeper.pid)
-    lsp = ["/bin/sh", "-c", "/usr/bin/sourcekit-lsp --scratch-path /tmp/sourcekit-lsp"]
-    build = ["/usr/bin/swift-build", "--scratch-path", "/tmp/sourcekit-lsp"]
-    _write_record(tmp_path, daemon_owner(63030), "lsp", lsp, sleeper.pid, live_start)
-    _write_record(tmp_path, daemon_owner(63030), "build", build, sleeper.pid, live_start)
-    _write_record(tmp_path, daemon_owner(63030), "ended", lsp, ended.pid, ended_start)
-    _write_record(tmp_path, daemon_owner(63031), "other", lsp, sleeper.pid, live_start)
+    repo_path, elsewhere = tmp_path / "repo", tmp_path / "elsewhere"
+    ended = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    _write_record(tmp_path, daemon_owner(63030), "ended", ended, LSP, repo_path)
+    ended.communicate()
+    _write_record(tmp_path, daemon_owner(63030), "lsp", sleeper, LSP, repo_path)
+    _write_record(tmp_path, daemon_owner(63030), "build", sleeper, BUILD, repo_path)
+    _write_record(tmp_path, daemon_owner(63030), "elsewhere", sleeper, LSP, elsewhere)
+    _write_record(tmp_path, daemon_owner(63031), "other", sleeper, LSP, repo_path)
 
-    assert [fields["id"] for fields in _project_sourcekit_processes(63030)] == ["lsp"]
+    assert [fields["id"] for fields in _project_sourcekit_processes(repo_path, 63030)] == ["lsp"]

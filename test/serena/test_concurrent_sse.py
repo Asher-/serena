@@ -79,18 +79,22 @@ def _executable_name(fields: dict[str, Any]) -> str:
     return Path(args[0]).name
 
 
-def _project_sourcekit_processes(port: int) -> list[dict[str, Any]]:
-    """The records of the live ``sourcekit-lsp`` processes that the server listening on ``port`` started.
+def _project_sourcekit_processes(repo_path: Path, port: int) -> list[dict[str, Any]]:
+    """The records of the live ``sourcekit-lsp`` processes running in ``repo_path`` that the server on ``port`` started.
 
-    The server records each process it starts under the owner ``daemon_owner(port)`` in the restart root it inherits
-    from this process, so its records name its own LSPs only, whatever else runs sourcekit-lsp on the host.
+    The server records each process it starts, with its working directory, under the owner ``daemon_owner(port)`` in
+    the restart root it inherits from this process, so the count reads the server's own records and walks no host
+    processes.
     """
     with mock.patch.object(supervise, "OWNER", daemon_owner(port)):
         records = supervise.records()
+    target = repo_path.resolve()
     found: list[dict[str, Any]] = []
     for record in records:
         fields = json.loads(record.path.read_text())
-        if _executable_name(fields) == "sourcekit-lsp" and supervise.alive(fields["pid"], fields["start"]):
+        if _executable_name(fields) != "sourcekit-lsp" or Path(fields["dir"]).resolve() != target:
+            continue
+        if supervise.alive(fields["pid"], fields["start"]):
             found.append(fields)
     return found
 
@@ -296,14 +300,14 @@ def _assert_clients_survived(ok_results: list[str], errors: list[BaseException],
     )
 
 
-def _assert_one_sourcekit_lsp(port: int, log_file: Path) -> None:
-    """Assert that exactly one sourcekit-lsp runs for the server's project."""
+def _assert_one_sourcekit_lsp(repo_path: Path, port: int, log_file: Path) -> None:
+    """Assert that exactly one sourcekit-lsp runs for the project."""
     # IRONCLAD: only ONE sourcekit-lsp child for this project
-    procs = _project_sourcekit_processes(port)
+    procs = _project_sourcekit_processes(repo_path, port)
     pids = [p["pid"] for p in procs]
     cmdlines = [" ".join(p["args"]) for p in procs]
     assert len(procs) == 1, (
-        f"expected exactly 1 sourcekit-lsp process for the server on port {port}; found {len(procs)}.\n"
+        f"expected exactly 1 sourcekit-lsp process for {repo_path}; found {len(procs)}.\n"
         f"  pids: {pids}\n"
         f"  cmdlines: {cmdlines}\n"
         f"  server log: {log_file}\n"
@@ -324,13 +328,14 @@ def test_concurrent_sse_clients_share_one_swift_lsp(
     failure mode previously observed.
     """
     port = serena_http_server["port"]
+    repo_path: Path = serena_http_server["repo_path"]
     log_file: Path = serena_http_server["log_file"]
     url = f"http://127.0.0.1:{port}/mcp"
 
     ok_results, errors = _run_concurrent_workload(url)
 
     _assert_clients_survived(ok_results, errors, log_file)
-    _assert_one_sourcekit_lsp(port, log_file)
+    _assert_one_sourcekit_lsp(repo_path, port, log_file)
 
 
 if __name__ == "__main__":
