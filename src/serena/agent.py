@@ -347,7 +347,8 @@ class _LanguageServerIdleStop:
 
     def record_use(self, project: Project) -> None:
         """
-        Records that a project is in use now: a session bound it, or a tool call on it ended.
+        Records that a project is in use now: a session bound it, or a tool call on it ended. The record is posted to the
+        project's holders owner, after the work submitted there before it; the caller does not wait for it.
 
         :param project: the project in use
         """
@@ -356,7 +357,8 @@ class _LanguageServerIdleStop:
             self._last_use[id(project)] = time.monotonic()
             self._arm(project)
 
-        project.holders_owner.run(record)
+        project.holders_owner.post(record)
+        project.holders_owner.post(record)
 
     def forget(self, project: Project) -> None:
         """
@@ -2241,13 +2243,14 @@ class SerenaAgent:
     def _unhold_for_call(self, project: Project | None) -> bool:
         """
         Counts a tool call as one holder fewer of a project instance and as a call no longer in flight on it, the
-        counterpart of :meth:`_hold_for_call`.
+        counterpart of :meth:`_hold_for_call`. The call's end is posted to the registration's owner ahead of the count,
+        without waiting for it.
 
         :param project: the project the call left, or None
         :return: as :meth:`_unhold`
         """
         if project is not None:
-            project.holders_owner.run(lambda: self._language_server_idle_stop.end_call(project))
+            project.holders_owner.post(lambda: self._language_server_idle_stop.end_call(project))
         return self._unhold(project)
 
     def _unhold(self, project: Project | None) -> bool:
@@ -2300,8 +2303,9 @@ class SerenaAgent:
         session_keys_by_project: dict[int, set[str | int]], session_key: str | int, previous: Project | None, current: Project | None
     ) -> None:
         """
-        Moves a session from the index entry of the project it held to that of the project it holds now, each entry
-        changed on its project's holders owner. Must be called on the session's owner.
+        Moves a session from the index entry of the project it held to that of the project it holds now, each change
+        posted to its project's holders owner, after the work submitted there before it; the caller does not wait for
+        them. Must be called on the session's owner.
 
         :param session_keys_by_project: the index
         :param session_key: the key of the session
@@ -2311,9 +2315,9 @@ class SerenaAgent:
         if previous is current:
             return
         if previous is not None:
-            previous.holders_owner.run(lambda: SerenaAgent._leave_index(session_keys_by_project, session_key, id(previous)))
+            previous.holders_owner.post(lambda: SerenaAgent._leave_index(session_keys_by_project, session_key, id(previous)))
         if current is not None:
-            current.holders_owner.run(lambda: session_keys_by_project.setdefault(id(current), set()).add(session_key))
+            current.holders_owner.post(lambda: session_keys_by_project.setdefault(id(current), set()).add(session_key))
 
     @staticmethod
     def _leave_index(session_keys_by_project: dict[int, set[str | int]], session_key: str | int, project_id: int) -> None:
