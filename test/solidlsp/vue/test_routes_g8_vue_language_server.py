@@ -3,8 +3,8 @@
 
 import threading
 from collections.abc import Iterator
-from concurrent.futures import Future
 from pathlib import Path
+from typing import cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -12,6 +12,7 @@ import pytest
 from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
 from solidlsp.language_servers.vue_language_server import VueLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.settings import SolidLSPSettings
 
 
@@ -42,42 +43,49 @@ def test_a_constructed_server_holds_its_dependencies_and_no_warm_up(tmp_path: Pa
         assert server.tsdk_path == "/tsdk"
         assert server._ts_ls_cmd == "ts-ls"
         assert Path(server._vue_ls_dir).name == "vue-lsp"
-        assert server._ts_server is None
-        assert not server._ls_operational_ready_event.is_set()
-        assert server._ls_operational_attempts == {}
-        assert server._ls_operational_attempt == 0
+        # no warm-up has begun, so the operational wait finds the server not started
+        with pytest.raises(SolidLSPException, match="not started"):
+            server._ensure_ls_operational()
     finally:
         server.stop()
 
 
-def _start(server: VueLanguageServer, ready_signalled: bool) -> tuple[Mock, Mock]:
+def _start(server: VueLanguageServer, ready_signalled: bool, warm_up: Mock) -> Mock:
+    """
+    Starts the server with its processes replaced, the given warm-up run in place of the real one.
+
+    :return: the server's ready signal
+    """
     server.server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
     server_ready = Mock()
     server_ready.wait.return_value = ready_signalled
     server.server_ready = server_ready
-    server._ls_operational_attempts = {7: Future()}
     with (
         patch.object(VueLanguageServer, "_start_typescript_server") as start_ts,
         patch.object(VueLanguageServer, "_create_initialize_params", return_value={}),
-        patch.object(VueLanguageServer, "_begin_ls_operational_warm_up") as begin,
+        patch.object(VueLanguageServer, "_run_ls_operational_warm_up", warm_up),
     ):
         server._start_server()
+        server.server_started = True
+        # the operational wait returns once the warm-up the start began has ended
+        server._ensure_ls_operational()
     start_ts.assert_called_once_with()
     server.server.notify.initialized.assert_called_once_with({})
-    assert server._ls_operational_attempts == {}
-    return server_ready, begin
+    return server_ready
 
 
 def test_a_start_with_a_ready_signal_begins_the_first_warm_up(server: VueLanguageServer) -> None:
-    server_ready, begin = _start(server, ready_signalled=True)
+    warm_up = Mock()
+    server_ready = _start(server, True, warm_up)
     server_ready.set.assert_not_called()
-    begin.assert_called_once_with(0)
+    warm_up.assert_called_once_with()
 
 
 def test_a_start_without_a_ready_signal_marks_the_server_ready_and_begins_the_first_warm_up(server: VueLanguageServer) -> None:
-    server_ready, begin = _start(server, ready_signalled=False)
+    warm_up = Mock()
+    server_ready = _start(server, False, warm_up)
     server_ready.set.assert_called_once_with()
-    begin.assert_called_once_with(0)
+    warm_up.assert_called_once_with()
 
 
 @pytest.mark.parametrize("signalled", [True, False])
@@ -92,20 +100,35 @@ def test_the_indexing_wait_waits_on_the_companion_progress(server: VueLanguageSe
 
 
 def test_a_stop_lets_the_running_warm_up_end_first(server: VueLanguageServer) -> None:
-    settled: Future[None] = Future()
-    server._ls_operational_attempts = {0: settled}
-    server._ls_operational_ready_event.set()
-    timer = threading.Timer(0.05, settled.set_result, args=(None,))
-    timer.start()
-    server.stop()
-    assert settled.done()
-    assert not server._ls_operational_ready_event.is_set()
-    assert server._ls_operational_attempts == {}
+    release, ended = threading.Event(), threading.Event()
+
+    def held_warm_up() -> None:
+        # the warm-up runs until the timer lets it end
+        release.wait()
+        ended.set()
+
+    cast(Mock, server.server).send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
+    server.server_ready.set()
+    with (
+        patch.object(VueLanguageServer, "_start_typescript_server"),
+        patch.object(VueLanguageServer, "_create_initialize_params", return_value={}),
+        patch.object(VueLanguageServer, "_run_ls_operational_warm_up", side_effect=held_warm_up),
+    ):
+        server._start_server()
+        server.server_started = True
+        timer = threading.Timer(0.05, release.set)
+        timer.start()
+        server.stop()
+    assert ended.is_set()
     assert not server.server_started
+    # the stopped server is no longer operational
+    with pytest.raises(SolidLSPException, match="not started"):
+        server._ensure_ls_operational()
 
 
 def test_a_stop_without_a_warm_up_stops_the_server(server: VueLanguageServer) -> None:
     server.stop()
     server.server.stop.assert_called_once()
-    assert server._ls_operational_attempts == {}
     assert not server.server_started
+    with pytest.raises(SolidLSPException, match="not started"):
+        server._ensure_ls_operational()
