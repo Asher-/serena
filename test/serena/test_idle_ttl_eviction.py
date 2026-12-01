@@ -157,7 +157,9 @@ class TestTier2SurvivesTransportGC:
     evict the slot.
     """
 
-    def test_tier_2_slot_survives_mcp_ctx_session_gc(self, agent: SerenaAgent) -> None:
+    def test_tier_2_slot_survives_mcp_ctx_session_gc(
+        self, agent: SerenaAgent
+    ) -> None:
         cc_session_id = "cc-session-tier-2-survives-gc"
         project = MagicMock()
         project.project_root = "/tmp/test-tier-2-survives"
@@ -182,7 +184,8 @@ class TestTier2SurvivesTransportGC:
 
         # the tier-2 slot is intact (the named CC owner is still alive).
         assert cc_session_id in agent._active_projects_by_session, (
-            "tier-2 slot was evicted by mcp_ctx.session GC; the regression bug this plan fixes has reappeared"
+            "tier-2 slot was evicted by mcp_ctx.session GC; the regression bug "
+            "this plan fixes has reappeared"
         )
         assert agent._active_projects_by_session[cc_session_id] is project
         # and the id()-typed key from the transport object is NOT present.
@@ -229,7 +232,9 @@ class TestNoSessionSweeperThread:
     """
 
     def test_no_session_sweeper_thread_is_started(self, agent: SerenaAgent) -> None:
-        sweeper_threads = [t for t in threading.enumerate() if t.name == "SerenaSessionSweeper"]
+        sweeper_threads = [
+            t for t in threading.enumerate() if t.name == "SerenaSessionSweeper"
+        ]
         assert sweeper_threads == [], (
             "the idle-TTL sweeper was removed; no SerenaSessionSweeper thread "
             f"may run after agent construction; found: {[t.name for t in sweeper_threads]!r}"

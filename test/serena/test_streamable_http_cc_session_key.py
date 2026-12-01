@@ -1079,44 +1079,36 @@ class TestEventLoopOnlyAwaits:
     """
 
     @pytest.mark.parametrize("forwarded_header", [None, "cc-session-a"])
-    def test_a_call_constructs_no_owner_and_starts_no_thread_on_the_loops_thread(
+    def test_the_loop_serves_other_work_while_a_calls_session_owner_is_slow_to_start(
         self, tool: _NoOpProbeTool, monkeypatch: pytest.MonkeyPatch, forwarded_header: str | None
     ) -> None:
-        on_the_loop: list[str] = []
-        loop_threads: list[threading.Thread] = []
-        thread_start, owner_init = threading.Thread.start, SerialExecutor.__init__
+        """A call of a new session whose owner is slow to start leaves the loop free: other work on the loop runs, and is
+        what lets the owner start.
+        """
+        owner_may_start = threading.Event()
+        waits_ended_by_the_loop: list[bool] = []
+        owner_init = SerialExecutor.__init__
 
-        def recording_start(thread: threading.Thread) -> None:
-            if threading.current_thread() in loop_threads:
-                on_the_loop.append(f"thread {thread.name} started")
-            thread_start(thread)
-
-        def recording_init(owner: SerialExecutor, name: str, *args: Any, **kwargs: Any) -> None:
-            if threading.current_thread() in loop_threads:
-                on_the_loop.append(f"owner {name} constructed")
+        def slow_init(owner: SerialExecutor, name: str, *args: Any, **kwargs: Any) -> None:
+            waits_ended_by_the_loop.append(owner_may_start.wait(timeout=2.0))
             owner_init(owner, name, *args, **kwargs)
 
-        monkeypatch.setattr(threading.Thread, "start", recording_start)
-        monkeypatch.setattr(SerialExecutor, "__init__", recording_init)
+        monkeypatch.setattr(SerialExecutor, "__init__", slow_init)
         ctx = _legacy_mcp_ctx() if forwarded_header is None else _make_mcp_ctx(forwarded_header=forwarded_header)
 
-        async def call_on_the_loop() -> str:
-            # the default executor's one worker is started before the call, as it is by the server's earlier calls
-            loop = asyncio.get_running_loop()
-            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-            await loop.run_in_executor(None, lambda: None)
-            loop_threads.append(threading.current_thread())
-            try:
-                return await tool.apply_ex_async(mcp_ctx=ctx, log_call=False)
-            finally:
-                loop_threads.clear()
+        async def call_beside_other_work() -> str:
+            call = asyncio.create_task(tool.apply_ex_async(mcp_ctx=ctx, log_call=False))
+            # other work the loop serves while the call's session owner waits to start; it then lets the owner start
+            await asyncio.sleep(0.05)
+            owner_may_start.set()
+            return await call
 
         token = _reset_pipe_var()
         try:
-            assert asyncio.run(call_on_the_loop()) == "OK"
+            assert asyncio.run(call_beside_other_work()) == "OK"
         finally:
             _PIPE_SESSION_ID_VAR.reset(token)
-        assert on_the_loop == []
+        assert waits_ended_by_the_loop and all(waits_ended_by_the_loop)
 
     def test_a_calls_issue_leaves_the_default_executor_before_its_task_ends(
         self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch

@@ -60,7 +60,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _MAX_CONTENT_WIDTH = 200
-_LOG_LEVEL_CHOICE = click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
 _MODES_EXPLANATION = """\b\nBuilt-in mode names or paths to custom mode YAMLs with which to 
 override the default_modes defined in the global Serena configuration or 
 the active project.
@@ -466,7 +465,12 @@ class TopLevelCommands(AutoRegisteringGroup):
         default=None,
         help="Open Serena's dashboard in your browser after MCP server startup (overriding the setting in Serena's config).",
     )
-    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default=None, help="Override log level in config.")
+    @click.option(
+        "--log-level",
+        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
+        default=None,
+        help="Override log level in config.",
+    )
     @click.option("--trace-lsp-communication", type=bool, is_flag=False, default=None, help="Whether to trace LSP communication.")
     @click.option("--tool-timeout", type=float, default=None, help="Override tool execution timeout in config.")
     @click.option(
@@ -741,7 +745,12 @@ class TopLevelCommands(AutoRegisteringGroup):
         default=None,
         help="Listen port for the project server (default: ProjectServer.PORT).",
     )
-    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default=None, help="Override log level in config.")
+    @click.option(
+        "--log-level",
+        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
+        default=None,
+        help="Override log level in config.",
+    )
     def start_project_server(
         host: str,
         port: int | None,
@@ -1036,7 +1045,12 @@ class ProjectCommands(AutoRegisteringGroup):
         help="Language server(s). Without it, a linked git worktree takes the language servers of its registered main checkout, and any other project gets none. Can be passed multiple times.",
     )
     @click.option("--index", is_flag=True, help="Index the project after creation.")
-    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default="WARNING", help="Log level for indexing (only used if --index is set).")
+    @click.option(
+        "--log-level",
+        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
+        default="WARNING",
+        help="Log level for indexing (only used if --index is set).",
+    )
     @click.option("--timeout", type=float, default=10, help="Timeout for indexing a single file (only used if --index is set).")
     def create(project_path: str, name: str | None, language: tuple[str, ...], index: bool, log_level: str, timeout: float) -> None:
         with _command_serena_config() as serena_config:
@@ -1090,7 +1104,12 @@ class ProjectCommands(AutoRegisteringGroup):
         multiple=True,
         help="Language server(s) (only used if auto-creating project.yml). Inferred if not specified.",
     )
-    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default="WARNING", help="Log level for indexing.")
+    @click.option(
+        "--log-level",
+        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
+        default="WARNING",
+        help="Log level for indexing.",
+    )
     @click.option("--timeout", type=float, default=10, help="Timeout for indexing a single file.")
     def index(project: str, name: str | None, language: tuple[str, ...], log_level: str, timeout: float) -> None:
         with _command_serena_config() as serena_config:
