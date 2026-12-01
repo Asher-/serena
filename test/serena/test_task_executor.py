@@ -552,3 +552,38 @@ def test_a_task_built_by_its_caller_is_named_and_its_scheduling_logged_as_it_is_
     assert "Scheduling Task-1:first" in caplog.text
     assert "Scheduling BackgroundTask:second" not in caplog.text
     executor.shutdown()
+
+
+def test_an_executor_built_without_an_idle_window_takes_the_class_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without ``idle_keepalive_seconds`` the executor's worker relinquishes itself after the class's default window."""
+    monkeypatch.setattr(TaskExecutor, "IDLE_KEEPALIVE_SECONDS", 0.05)
+    ex = TaskExecutor("DefaultWindow")
+    workers = _queue_workers("DefaultWindow")
+    assert len(workers) == 1
+    workers[0].join(timeout=1)
+    assert _queue_workers("DefaultWindow") == []
+    ex.shutdown()
+
+
+def test_an_executor_built_with_an_idle_window_takes_it_over_the_class_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A given ``idle_keepalive_seconds`` overrides the class's default window, here one the test would never outlive."""
+    monkeypatch.setattr(TaskExecutor, "IDLE_KEEPALIVE_SECONDS", 3600.0)
+    ex = TaskExecutor("GivenWindow", idle_keepalive_seconds=0.05)
+    workers = _queue_workers("GivenWindow")
+    assert len(workers) == 1
+    workers[0].join(timeout=1)
+    assert _queue_workers("GivenWindow") == []
+    ex.shutdown()
+
+
+def test_the_last_executed_task_is_none_until_a_logged_task_has_run_and_then_names_it() -> None:
+    """
+    A new executor has no last executed task; once a logged task has run, the record names it. The record is read by a
+    task issued after it, so the queue, never the clock, fixes the order.
+    """
+    ex = TaskExecutor("LastExecuted")
+    assert ex.get_last_executed_task() is None
+    ex.issue_task(lambda: None, name="recorded").result()
+    recorded = ex.issue_task(ex.get_last_executed_task, name="reader", logged=False).result()
+    assert recorded is not None and recorded.name.endswith(":recorded")
+    ex.shutdown()
