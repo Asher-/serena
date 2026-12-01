@@ -191,15 +191,12 @@ class TestAChangeOvertakenOnItsCall:
         yield journal
         journal.close()
 
-    def test_a_resume_overtaken_by_a_claim_of_a_call_an_ended_instance_received_answers_with_the_claimer_s_answer(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        ended = CallJournal()
-        ended.receive("call-1", "the_tool", {})
-        ended.close()
-        journal = CallJournal()
-
-        # the claim lands after the resume found the call unclaimed and before it journals the restart
+    @staticmethod
+    def _claim_after_the_lookup(monkeypatch: pytest.MonkeyPatch, journal: CallJournal) -> tuple[list[CallResult | None], threading.Event]:
+        """
+        Makes a claim of the call land after a resume found it unclaimed and before it journals the restart.
+        :return: what the resume's loss of the call returned, and the event set once it returned
+        """
         entry, lose = journal._entry, journal._lose
         claimed: list[str] = []
         lost: list[CallResult | None] = []
@@ -218,6 +215,16 @@ class TestAChangeOvertakenOnItsCall:
 
         monkeypatch.setattr(journal, "_entry", entry_claimed_meanwhile)
         monkeypatch.setattr(journal, "_lose", lose_observed)
+        return lost, resumed
+
+    def test_a_resume_overtaken_by_a_claim_of_a_call_an_ended_instance_received_answers_with_the_claimer_s_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ended = CallJournal()
+        ended.receive("call-1", "the_tool", {})
+        ended.close()
+        journal = CallJournal()
+        lost, resumed = self._claim_after_the_lookup(monkeypatch, journal)
         answers: list[CallResult] = []
         resume = threading.Thread(target=lambda: answers.append(journal.resume("call-1")), daemon=True)
         resume.start()

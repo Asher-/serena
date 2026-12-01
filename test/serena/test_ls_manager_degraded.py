@@ -546,6 +546,22 @@ class TestActivationMessageDoesNotWaitForLsInit:
 
         assert statement == "Programming languages: none. No language servers are configured for this project.\n"
 
+    @staticmethod
+    def _switch_project(tmp_path: Path, index: int, first: Project) -> Project:
+        """
+        :return: the project to switch to at the given index, in a directory of its own, with the first project's
+            language servers and configuration
+        """
+        return Project(
+            project_root=str(_new_directory(tmp_path / f"switch_test_{index}")),
+            project_config=ProjectConfig(
+                project_name=f"switch_test_{index}",
+                language_servers=first.project_config.language_servers,
+                language_backend=BuiltinLanguageBackend.LSP.get_instance(),
+            ),
+            serena_config=first.serena_config,
+        )
+
     @pytest.fixture
     def switching_agent(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_SwitchingAgent]:
         """
@@ -556,18 +572,7 @@ class TestActivationMessageDoesNotWaitForLsInit:
         """
         _ScriptedManagerConstruction().install(monkeypatch)
         agent, first = self._build_agent()
-        projects = [
-            Project(
-                project_root=str(_new_directory(tmp_path / f"switch_test_{index}")),
-                project_config=ProjectConfig(
-                    project_name=f"switch_test_{index}",
-                    language_servers=first.project_config.language_servers,
-                    language_backend=BuiltinLanguageBackend.LSP.get_instance(),
-                ),
-                serena_config=first.serena_config,
-            )
-            for index in range(50)
-        ]
+        projects = [self._switch_project(tmp_path, index, first) for index in range(50)]
         for project in projects:
             first.serena_config.projects.register(RegisteredProject.from_project_instance(project))
         yield _SwitchingAgent(agent=agent, first=first, projects=projects)

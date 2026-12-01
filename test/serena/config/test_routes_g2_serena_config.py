@@ -143,35 +143,54 @@ def _exit_code_within(pid: int, bound: float) -> int | None:
     return os.waitstatus_to_exitcode(statuses[0])
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_a_forked_child_saves_a_project_file_whose_save_the_parent_has_under_way(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    config = config_closed_with_test(SerenaConfig())
+def _hold_saves_of_this_process(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, threading.Event]:
+    """
+    Makes every save_yaml of this process wait, once begun, until released; the saves of a process forked from it go on.
+
+    :return: the event set as a save of this process begins, and the event that releases it
+    """
     parent = os.getpid()
-    parent_save_started, parent_save_released = threading.Event(), threading.Event()
+    started, released = threading.Event(), threading.Event()
     save_yaml = serena_config.save_yaml
 
     def held_in_parent(*args: object, **kwargs: object) -> None:
         if os.getpid() == parent:
-            parent_save_started.set()
-            parent_save_released.wait()
+            started.set()
+            released.wait()
         save_yaml(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(serena_config, "save_yaml", held_in_parent)
+    return started, released
+
+
+def _fork_a_saving_child(project_root: Path, config: SerenaConfig) -> int:
+    """
+    Forks a child that saves the project file under the name forked-child and exits 0 only if the file then holds that name.
+
+    :return: the child's pid
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        saved = False
+        try:
+            ProjectConfig.autogenerate(project_root, config, project_name="forked-child", languages=[])
+            saved = "forked-child" in Path(config.get_project_yml_location(project_root)).read_text()
+        finally:
+            os._exit(0 if saved else 1)
+    return pid
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_saves_a_project_file_whose_save_the_parent_has_under_way(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    config = config_closed_with_test(SerenaConfig())
+    parent_save_started, parent_save_released = _hold_saves_of_this_process(monkeypatch)
     parent_save = threading.Thread(target=ProjectConfig.autogenerate, args=(tmp_path, config), kwargs={"languages": []})
     parent_save.start()
     try:
         assert parent_save_started.wait(FORKED_SAVE_HANG_THRESHOLD)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            pid = os.fork()
-        if pid == 0:
-            saved = False
-            try:
-                ProjectConfig.autogenerate(tmp_path, config, project_name="forked-child", languages=[])
-                saved = "forked-child" in Path(config.get_project_yml_location(tmp_path)).read_text()
-            finally:
-                os._exit(0 if saved else 1)
-        assert _exit_code_within(pid, FORKED_SAVE_HANG_THRESHOLD) == 0
+        assert _exit_code_within(_fork_a_saving_child(tmp_path, config), FORKED_SAVE_HANG_THRESHOLD) == 0
     finally:
         parent_save_released.set()
         parent_save.join()

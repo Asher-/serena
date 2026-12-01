@@ -133,14 +133,13 @@ class TestProjectRegistryGetOrRegister:
 
 class TestProjectRegistryRemoveRacingRegister:
     @staticmethod
-    def _remove_between_publication_and_index(registry: ProjectRegistry, project: RegisteredProject) -> None:
+    def _hold_registration_once_published(
+        project: RegisteredProject, registrant_thread: list[threading.Thread], published: threading.Event, removed: threading.Event
+    ) -> None:
         """
-        Registers the project on another thread and removes it once it is published and before its index is submitted.
-        The registration's owner is patched to hold the registering thread at that instant: it is reached only there, and
-        a parameter for it would be production surface that nothing but these tests uses.
+        Patches the project's owner election so that the registering thread, once the project is published, sets
+        ``published`` and waits for ``removed`` before its index is submitted.
         """
-        published, removed = threading.Event(), threading.Event()
-        registrant_thread: list[threading.Thread] = []
         elect_owner = project._elect_owner
 
         def elect_held_owner() -> Any:
@@ -157,6 +156,17 @@ class TestProjectRegistryRemoveRacingRegister:
             return election
 
         project._elect_owner = elect_held_owner  # type: ignore[method-assign]
+
+    @classmethod
+    def _remove_between_publication_and_index(cls, registry: ProjectRegistry, project: RegisteredProject) -> None:
+        """
+        Registers the project on another thread and removes it once it is published and before its index is submitted.
+        The registration's owner is patched to hold the registering thread at that instant: it is reached only there, and
+        a parameter for it would be production surface that nothing but these tests uses.
+        """
+        published, removed = threading.Event(), threading.Event()
+        registrant_thread: list[threading.Thread] = []
+        cls._hold_registration_once_published(project, registrant_thread, published, removed)
 
         def register() -> RegisteredProject:
             registrant_thread.append(threading.current_thread())
@@ -250,6 +260,20 @@ class TestProjectRegistryCloseRoutes:
         with pytest.raises(SerialExecutor.Ended):
             next(iter(registry)).owner.run(lambda: None)
 
+    @staticmethod
+    def _remove_once_listed(registry: ProjectRegistry, project: RegisteredProject) -> None:
+        """Replaces the registry's root index so that the project is removed as soon as the registry's projects are listed."""
+        by_root = registry._by_root
+
+        class RemovedOnceListed(dict):
+            def values(self) -> Any:
+                listed = list(super().values())
+                registry._by_root = by_root
+                registry.remove(project)
+                return listed
+
+        registry._by_root = RemovedOnceListed(by_root)
+
     def test_a_close_overtaken_by_the_removal_of_a_held_project_leaves_its_owner_to_the_last_holder(self, tmp_path: Path) -> None:
         """
         The registry's root index is replaced so that the removal runs between the close's listing of the projects and its
@@ -261,16 +285,7 @@ class TestProjectRegistryCloseRoutes:
         ownership = project.ownership
         assert ownership is not None
         ownership.owner.run(lambda: ownership.holds.hold(project))
-        by_root = registry._by_root
-
-        class RemovedOnceListed(dict):
-            def values(self) -> Any:
-                listed = list(super().values())
-                registry._by_root = by_root
-                registry.remove(project)
-                return listed
-
-        registry._by_root = RemovedOnceListed(by_root)
+        self._remove_once_listed(registry, project)
 
         registry.close()
 
@@ -333,6 +348,26 @@ class TestRegisteredProjectLeaveHeldInstances:
 
 
 class TestRegisteredProjectReplaceSlot:
+    @staticmethod
+    def _register_anew_and_remove_on_first_run(registry: ProjectRegistry, project: RegisteredProject, owner: SerialExecutor) -> list[bool]:
+        """
+        Patches the owner's run to register the project anew and remove it again on the run's first call.
+
+        :return: the list that holds one True once that has happened
+        """
+        run = owner.run
+        reregistered: list[bool] = []
+
+        def run_once_registered_anew_and_removed(work: Callable[[], Any]) -> Any:
+            if not reregistered:
+                reregistered.append(True)
+                registry.register(project)
+                registry.remove(project)
+            return run(work)
+
+        owner.run = run_once_registered_anew_and_removed  # type: ignore[method-assign]
+        return reregistered
+
     def test_a_replacement_whose_fresh_owner_ended_too_says_that_the_project_is_gone(self, tmp_path: Path) -> None:
         """
         The ended owner's run is patched to register the project anew and remove it again before it refuses the
@@ -345,17 +380,7 @@ class TestRegisteredProjectReplaceSlot:
         registry.remove(project)
         ended = project.owner
         assert ended is not None
-        run = ended.run
-        reregistered: list[bool] = []
-
-        def run_once_registered_anew_and_removed(work: Callable[[], Any]) -> Any:
-            if not reregistered:
-                reregistered.append(True)
-                registry.register(project)
-                registry.remove(project)
-            return run(work)
-
-        ended.run = run_once_registered_anew_and_removed  # type: ignore[method-assign]
+        reregistered = self._register_anew_and_remove_on_first_run(registry, project, ended)
         slot = project._slot
 
         with pytest.raises(serena_config.ProjectGoneError):

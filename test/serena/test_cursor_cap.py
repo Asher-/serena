@@ -146,11 +146,11 @@ def test_an_id_with_a_leading_zero_is_not_the_generated_id_of_its_number(manager
         manager.get_cursor("c01")
 
 
-@pytest.mark.python
-@pytest.mark.parametrize("uncapped", [True, False], ids=["uncapped", "above_the_cap"])
-def test_a_grep_over_more_symbols_than_the_cap_opens_cursors_up_to_the_cap_and_keeps_every_one(tmp_path: Path, uncapped: bool) -> None:
-    # a Python project whose matches lie in one more function than the cursors a session holds
-    root = tmp_path / "project"
+def _agent_on_matches_beyond_the_cap(root: Path) -> SerenaAgent:
+    """
+    :param root: the directory to make the project in.
+    :return: an agent on a Python project whose matches of 'needle' lie in one more function than the cursors a session holds
+    """
     (root / ".serena").mkdir(parents=True)
     (root / ".serena" / "project.yml").write_text(
         f"project_name: {root.name}\nlanguage_servers:\n- {LanguageServerId.PYTHON.get_key()}\nlanguage_backend: LSP\n", encoding="utf-8"
@@ -158,12 +158,18 @@ def test_a_grep_over_more_symbols_than_the_cap_opens_cursors_up_to_the_cap_and_k
     (root / "module.py").write_text(
         "".join(f"def function_{index}():\n    return 'needle'\n\n\n" for index in range(CursorManager.MAX_CURSORS + 1)), encoding="utf-8"
     )
-    agent = SerenaAgent(
+    return SerenaAgent(
         project=str(root),
         serena_config=SerenaConfig(
             gui_log_window=False, web_dashboard=False, log_level=logging.ERROR, language_backend=BuiltinLanguageBackend.LSP.get_instance()
         ),
     )
+
+
+@pytest.mark.python
+@pytest.mark.parametrize("uncapped", [True, False], ids=["uncapped", "above_the_cap"])
+def test_a_grep_over_more_symbols_than_the_cap_opens_cursors_up_to_the_cap_and_keeps_every_one(tmp_path: Path, uncapped: bool) -> None:
+    agent = _agent_on_matches_beyond_the_cap(tmp_path / "project")
     try:
         # a grep uncapped, or capped above the cursors a session holds
         max_matches = -1 if uncapped else CursorManager.MAX_CURSORS + 1

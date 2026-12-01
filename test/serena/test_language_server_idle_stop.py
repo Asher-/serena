@@ -464,6 +464,20 @@ class TestIdleStopOfOneProject:
         manager = project.language_server_manager
         assert manager is not None and manager.get_language_server("main.py") is server
 
+    @staticmethod
+    def _waiter_for_the_stop(idle_stop: Any, project: Project, stop_gate: _Gate) -> tuple[threading.Thread, list[bool]]:
+        """
+        :return: an unstarted thread that waits for the project's stop, and the list it appends to, once its wait ends,
+            whether the servers' stop had been let go
+        """
+        stop_released_at_wait_end: list[bool] = []
+
+        def wait() -> None:
+            idle_stop.wait_for_stop(project)
+            stop_released_at_wait_end.append(stop_gate.release.is_set())
+
+        return threading.Thread(target=wait, daemon=True), stop_released_at_wait_end
+
     def test_a_deadline_refused_for_a_call_in_flight_during_a_stop_keeps_later_calls_waiting_for_that_stop(
         self, agent_idle_at_once: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path
     ) -> None:
@@ -471,14 +485,7 @@ class TestIdleStopOfOneProject:
         idle_stop = agent_idle_at_once._language_server_idle_stop
         stop_gate = _Gate()
         factory.stop_gate = stop_gate
-        # whether the servers' stop had been let go when a wait for the stop ended
-        stop_released_at_wait_end: list[bool] = []
-
-        def wait() -> None:
-            idle_stop.wait_for_stop(project)
-            stop_released_at_wait_end.append(stop_gate.release.is_set())
-
-        waiter = threading.Thread(target=wait, daemon=True)
+        waiter, stop_released_at_wait_end = self._waiter_for_the_stop(idle_stop, project, stop_gate)
         try:
             idle_stop._stop(project)
             assert stop_gate.entered.wait(_WAIT)

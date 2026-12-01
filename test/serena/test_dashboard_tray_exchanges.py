@@ -50,6 +50,24 @@ class _TrayManager:
         self.exchanges.append("unregister")
 
 
+def _update_in_a_thread(manager: DashboardManager, failures: list[BaseException]) -> threading.Thread:
+    """
+    :param manager: the dashboard manager whose active project to update.
+    :param failures: the list to append what the update raises to.
+    :return: the started thread that updates the manager's active project
+    """
+
+    def update() -> None:
+        try:
+            manager.update_active_project(None)
+        except BaseException as failure:
+            failures.append(failure)
+
+    updater = threading.Thread(target=update, daemon=True)
+    updater.start()
+    return updater
+
+
 def test_an_update_meeting_the_shutdown_raises_nothing_and_reaches_no_unregistered_instance(monkeypatch: pytest.MonkeyPatch) -> None:
     tray = _TrayManager().install(monkeypatch)
     manager = DashboardManager(open_dashboard_on_launch=False, mode_str="tray_manager")
@@ -61,14 +79,7 @@ def test_an_update_meeting_the_shutdown_raises_nothing_and_reaches_no_unregister
     assert tray.unregistering.wait(_WAIT)
     failures: list[BaseException] = []
 
-    def update() -> None:
-        try:
-            manager.update_active_project(None)
-        except BaseException as failure:
-            failures.append(failure)
-
-    updater = threading.Thread(target=update, daemon=True)
-    updater.start()
+    updater = _update_in_a_thread(manager, failures)
     tray.end_unregistration.set()
     shutdown.join(_WAIT)
     updater.join(_WAIT)
