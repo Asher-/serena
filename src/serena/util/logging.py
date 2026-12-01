@@ -122,11 +122,18 @@ class LogBuffer:
     def __init__(self, max_messages: int | None = None) -> None:
         self._entries: deque[LogBuffer._Entry] = deque(maxlen=max_messages)
         self._emissions = itertools.count()
-        self._floor = 0
-        """the lowest emission number still reported; raised by each clear"""
+        self._clears: list[int] = [0]
+        """the emission number each clear took, appended in any order; the highest is the lowest number still reported"""
         self._origin = LogBuffer._Origin(floor=0, position=0)
         """the start of the reported history, maintained by the writing thread"""
         self._next_position = 0
+
+    @property
+    def _floor(self) -> int:
+        """
+        :return: the lowest emission number still reported, which only rises, however the clears interleave
+        """
+        return max(self._clears)
 
     def number_emission(self) -> int:
         """
@@ -156,7 +163,7 @@ class LogBuffer:
         """
         Stops reporting every message emitted before the call, and restarts the reported index count.
         """
-        self._floor = self.number_emission()
+        self._clears.append(self.number_emission())
 
     def get_log_messages(self, from_idx: int = 0) -> LogMessages:
         """
