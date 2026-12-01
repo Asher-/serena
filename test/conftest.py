@@ -613,6 +613,31 @@ def _is_ocaml_lsp_available() -> bool:
         return False
 
 
+def _is_nextflow_jdk_available() -> bool:
+    """Whether a working JDK recent enough for the Nextflow language server is found where it looks (``JAVA_HOME``, then PATH).
+
+    A ``java`` on PATH is not enough -- macOS ships ``/usr/bin/java`` as a stub that fails when no JDK is installed --
+    so run it and check the version it reports.
+    """
+    from solidlsp.language_servers.nextflow_language_server import MIN_JDK_VERSION
+
+    java_exe: str | None = None
+    if java_home := os.environ.get("JAVA_HOME"):
+        candidate = Path(java_home) / "bin" / ("java.exe" if is_windows else "java")
+        if candidate.is_file():
+            java_exe = str(candidate)
+    if java_exe is None:
+        java_exe = _sh.which("java")
+    if java_exe is None:
+        return False
+    try:
+        result = subprocess.run([java_exe, "-version"], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    version_match = re.search(r'version "(\d+)', result.stderr + result.stdout)
+    return result.returncode == 0 and version_match is not None and int(version_match.group(1)) >= MIN_JDK_VERSION
+
+
 def _determine_disabled_language_servers() -> list[LanguageServerId]:
     """
     Determine which language server tests are disabled in the current environment.
@@ -696,6 +721,8 @@ def _determine_disabled_language_servers() -> list[LanguageServerId]:
         result.append(LanguageServerId.PERL)
     if _sh.which("deno") is None:  # deno bundles the language server (`deno lsp`); skip where the CLI is absent
         result.append(LanguageServerId.DENO)
+    if not _is_nextflow_jdk_available():  # a java on PATH isn't enough -- macOS's /usr/bin/java is a stub without a JDK
+        result.append(LanguageServerId.NEXTFLOW)
 
     # === 4. Enabled everywhere: every language NOT listed in this function (python, go, java, ...) ===
 
