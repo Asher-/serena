@@ -358,7 +358,6 @@ class _LanguageServerIdleStop:
             self._arm(project)
 
         project.holders_owner.post(record)
-        project.holders_owner.post(record)
 
     def forget(self, project: Project) -> None:
         """
