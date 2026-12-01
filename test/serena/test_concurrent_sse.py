@@ -34,7 +34,7 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx2
 import psutil
@@ -114,6 +114,30 @@ def _wait_for_http_server(port: int, proc: subprocess.Popen, log_file: Path, tim
     raise TimeoutError(f"server did not bind to 127.0.0.1:{port} within {timeout_s} s: {last_error!r}; its log ends:\n{log_tail}")
 
 
+def _start_server(repo_path: Path, port: int, log_handle: BinaryIO) -> subprocess.Popen:
+    """Start ``serena start-mcp-server`` in streamable-http mode on the project, its output going to ``log_handle``."""
+    options = {"--project": str(repo_path), "--transport": "streamable-http", "--host": "127.0.0.1", "--port": str(port)}
+    options |= {"--log-level": "INFO", "--enable-web-dashboard": "false", "--enable-gui-log-window": "false"}
+    cmd = ["uv", "run", "serena", "start-mcp-server", *(part for option in options.items() for part in option)]
+    project_root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    return subprocess.Popen(cmd, cwd=str(project_root), stdout=log_handle, stderr=subprocess.STDOUT, env=env)
+
+
+def _stop_server(proc: subprocess.Popen) -> None:
+    """End the server, killing it if it has not ended 10 s after it was asked to."""
+    # SIGINT ends the server through KeyboardInterrupt, so its atexit handler runs agent.on_shutdown(), which stops
+    # the LSP child; uvicorn re-raises SIGTERM with its default action, which skips atexit
+    # (bug://serena/mcp/http/sigterm/atexit/teardown/skipped)
+    with contextlib.suppress(ProcessLookupError):
+        proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 # ---------------------------------------------------------------------------
 # Fixture — spawn ``serena start-mcp-server`` in streamable-http mode
 # ---------------------------------------------------------------------------
@@ -134,55 +158,14 @@ def serena_http_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
     port = _find_free_port()
     log_file = tmp_path / "serena-mcp.log"
 
-    project_root = Path(__file__).resolve().parents[2]
-    cmd = [
-        "uv",
-        "run",
-        "serena",
-        "start-mcp-server",
-        "--project",
-        str(repo_path),
-        "--transport",
-        "streamable-http",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--log-level",
-        "INFO",
-        "--enable-web-dashboard",
-        "false",
-        "--enable-gui-log-window",
-        "false",
-    ]
     log_handle = log_file.open("wb")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(project_root),
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        env={**os.environ, "PYTHONUNBUFFERED": "1"},
-    )
+    proc = _start_server(repo_path, port, log_handle)
     try:
         # bring up the HTTP listener before yielding control to the test
         _wait_for_http_server(port, proc, log_file, SERVER_BIND_TIMEOUT_S)
-        yield {
-            "port": port,
-            "repo_path": repo_path,
-            "log_file": log_file,
-            "process": proc,
-        }
+        yield {"port": port, "repo_path": repo_path, "log_file": log_file, "process": proc}
     finally:
-        # SIGINT ends the server through KeyboardInterrupt, so its atexit handler runs agent.on_shutdown(), which stops
-        # the LSP child; uvicorn re-raises SIGTERM with its default action, which skips atexit
-        # (bug://serena/mcp/http/sigterm/atexit/teardown/skipped)
-        with contextlib.suppress(ProcessLookupError):
-            proc.send_signal(signal.SIGINT)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+        _stop_server(proc)
         log_handle.close()
 
 
@@ -288,23 +271,8 @@ def _run_concurrent_workload(url: str) -> tuple[list[str], list[BaseException]]:
     return asyncio.run(asyncio.wait_for(driver(), timeout=END_TO_END_TIMEOUT_S))
 
 
-def test_concurrent_sse_clients_share_one_swift_lsp(
-    serena_http_server: dict[str, Any],
-) -> None:
-    """8 HTTP clients share one sourcekit-lsp; mid-flight disconnect does not break others.
-
-    This is the verification gate for the shared-Serena rollout: until this
-    test is green, swapping the Claude Code MCP config from stdio to
-    streamable-http would re-introduce the "No active project" / 15-min-hang
-    failure mode previously observed.
-    """
-    port = serena_http_server["port"]
-    repo_path: Path = serena_http_server["repo_path"]
-    log_file: Path = serena_http_server["log_file"]
-    url = f"http://127.0.0.1:{port}/mcp"
-
-    ok_results, errors = _run_concurrent_workload(url)
-
+def _assert_clients_survived(ok_results: list[str], errors: list[BaseException], log_file: Path) -> None:
+    """Assert that the 7 survivors completed, the dropper disconnected, and nothing raised."""
     # Survivors (7 clients) all finished cleanly
     survivor_oks = sorted(r for r in ok_results if r.endswith(":ok"))
     expected_survivors = sorted(f"c{i}:ok" for i in range(N_CLIENTS - 1))
@@ -323,6 +291,9 @@ def test_concurrent_sse_clients_share_one_swift_lsp(
         f"server log: {log_file}"
     )
 
+
+def _assert_one_sourcekit_lsp(repo_path: Path, log_file: Path) -> None:
+    """Assert that exactly one sourcekit-lsp runs for the project."""
     # IRONCLAD: only ONE sourcekit-lsp child for this project
     procs = _project_sourcekit_processes(repo_path)
     pids = [p.pid for p in procs]
@@ -336,6 +307,27 @@ def test_concurrent_sse_clients_share_one_swift_lsp(
         "deduplicate across concurrent HTTP sessions — shared-Serena rollout is "
         "blocked until this is fixed."
     )
+
+
+def test_concurrent_sse_clients_share_one_swift_lsp(
+    serena_http_server: dict[str, Any],
+) -> None:
+    """8 HTTP clients share one sourcekit-lsp; mid-flight disconnect does not break others.
+
+    This is the verification gate for the shared-Serena rollout: until this
+    test is green, swapping the Claude Code MCP config from stdio to
+    streamable-http would re-introduce the "No active project" / 15-min-hang
+    failure mode previously observed.
+    """
+    port = serena_http_server["port"]
+    repo_path: Path = serena_http_server["repo_path"]
+    log_file: Path = serena_http_server["log_file"]
+    url = f"http://127.0.0.1:{port}/mcp"
+
+    ok_results, errors = _run_concurrent_workload(url)
+
+    _assert_clients_survived(ok_results, errors, log_file)
+    _assert_one_sourcekit_lsp(repo_path, log_file)
 
 
 if __name__ == "__main__":
