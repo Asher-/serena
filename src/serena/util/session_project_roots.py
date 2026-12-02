@@ -29,9 +29,7 @@ raised.
 
 import hashlib
 import json
-import os
 import re
-import secrets
 import time
 from pathlib import Path
 from typing import Any, Final
@@ -66,8 +64,8 @@ class ExplicitProjectRootStore:
     write replaces one record and reads no other, so no write can lose another's record and writes need no ordering; a
     read reads the record's file each time, so it sees every write that ended before it, in this process or another
     sharing ``SERENA_HOME``. A discard, which the end of the record's session makes, removes the record's file. A record older than the store's
-    maximum age reads as absent, and the read that finds it removes its file (:meth:`_retire`); a record whose root
-    directory no longer exists is read as it is. No operation lists or scans the store.
+    maximum age reads as absent and its file is left in place, to be replaced by the next set of its key or removed by
+    the discard of its session; a record whose root directory no longer exists is read as it is. No operation lists or scans the store.
     """
 
     def __init__(self, directory: str | Path, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
@@ -95,9 +93,7 @@ class ExplicitProjectRootStore:
         for key in (self._record_key(session_key), session_key):
             path = self._file_path(key)
             entry = self._read(path)
-            if entry is not None and self._ended(entry):
-                self._retire(path)
-            elif entry is not None and entry["key"] == key:
+            if entry is not None and not self._ended(entry) and entry["key"] == key:
                 return entry["root"]
         return None
 
@@ -249,25 +245,3 @@ class ExplicitProjectRootStore:
             log.warning(f"Ignoring the explicit-activation store of the old format at {str(legacy_path)!r}, which cannot be read: {raw!r}")
             return None
         return raw
-
-    def _retire(self, path: Path) -> None:
-        """
-        Removes the file of a record a read found ended. The record is first taken aside by a rename, which is atomic,
-        and judged again as taken: one that a write replaced after the read is put back, unless a later write has made a
-        record of its name meanwhile, which then stands.
-
-        :param path: the path of the record's file
-        """
-        taken = path.with_name(f".{path.name}.{secrets.token_hex(8)}.ended")
-        try:
-            os.rename(path, taken)
-        except OSError:
-            return
-        try:
-            entry = self._read(taken)
-            if entry is not None and not self._ended(entry):
-                os.link(taken, path)
-        except OSError:
-            pass
-        finally:
-            taken.unlink(missing_ok=True)

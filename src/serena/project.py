@@ -208,6 +208,8 @@ class Project(ToStringMixin):
         self._language_server_manager_work = SerialExecutor(
             f"LanguageServerManagerWork[{self.project_config.project_name}]", starts_on_first_work=True
         )
+        self._shut_down = False
+        """whether the shutdown's close has run; set, and read, on the project's owner thread only"""
 
     def _ensure_data_folder_gitignore(self) -> None:
         """
@@ -805,9 +807,14 @@ class Project(ToStringMixin):
         and its servers started, on a thread of its own; the work submitted after this piece is held back until the new
         manager is in place and the one it replaces has stopped, so the project's owner thread waits on neither.
 
-        :param created: set to the manager, or to the failure to build it, once the creation has ended
+        :param created: set to the manager, or to the failure to build it, once the creation has ended; set to
+            :class:`SerialExecutor.Ended` without building one if the project has been shut down
         :param force_recreate: when True, replace any existing manager with a freshly built one
         """
+        # a creation queued behind the shutdown's close, which the retire of the owner still runs, builds nothing
+        if self._shut_down:
+            self._fail_language_server_manager_creation(created, SerialExecutor.Ended(f"Project {self.project_name} has been shut down"))
+            return
         # idempotent get-or-create: a non-None manager satisfies the same contract as
         # :meth:`get_language_server_manager_or_raise` (the read path), so return early
         if self.language_server_manager is not None and not force_recreate:
@@ -1207,9 +1214,10 @@ class Project(ToStringMixin):
         self.language_backend.shutdown_active_project(self, timeout=timeout)
 
         # the owner of the language server manager work ends, and the manager closes, as one piece of work on that owner:
-        # a creation submitted before it has put its manager in place, which this piece closes, and work submitted after it
-        # is refused
+        # a creation that ran before it has put its manager in place, which this piece closes; a creation queued behind it
+        # finds the project shut down and builds nothing; and work submitted after the retire is refused
         def close_and_retire() -> None:
+            self._shut_down = True
             self._language_server_manager_work.retire()
             if self.language_server_manager is not None:
                 self.language_server_manager.close(save_cache=True, timeout=timeout)

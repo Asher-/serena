@@ -9,14 +9,17 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
+from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
 
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
+from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 
 _BOUND = 1.0
 """the seconds within which every wait in these tests ends"""
@@ -32,10 +35,12 @@ def _shut_down_projects() -> Iterator[None]:
         _projects.pop().shutdown(timeout=0.1)
 
 
-def _project(root: Path, replaced_project: Project | None = None) -> Project:
+def _project(root: Path, replaced_project: Project | None = None, languages: list[LanguageServerId] | None = None) -> Project:
     root.mkdir(exist_ok=True)
     project_config = ProjectConfig(
-        project_name=root.name, language_servers=[LanguageServerId.PYTHON], language_backend=BuiltinLanguageBackend.LSP.get_instance()
+        project_name=root.name,
+        language_servers=[LanguageServerId.PYTHON] if languages is None else languages,
+        language_backend=BuiltinLanguageBackend.LSP.get_instance(),
     )
     serena_config = SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)
     project = Project(project_root=str(root), project_config=project_config, serena_config=serena_config, replaced_project=replaced_project)
@@ -82,3 +87,25 @@ def test_an_unheld_instance_whose_servers_stopped_keeps_its_work_owner(tmp_path:
 
     assert owner.is_alive()
     assert project.serialize_language_server_manager_work(lambda: "ran") == "ran"
+
+
+def test_a_creation_queued_behind_the_shutdowns_close_is_refused_and_installs_no_manager(tmp_path: Path) -> None:
+    # bug://serena/project/shutdown/creation/race: a creation queued after the shutdown's close was submitted, but before it
+    # ran, must not build a manager that nothing closes
+    project = _project(tmp_path / "p", languages=[])
+    owner = _owner_thread(project)
+    created: Future[LanguageServerManager] = Future()
+
+    def creation_queued_then_shutdown() -> None:
+        # run on the owner, the shutdown's close runs inline, with the creation queued behind it
+        project.post_language_server_manager_work(
+            lambda: project.begin_language_server_manager_creation(created), on_ended=created.set_exception
+        )
+        project.shutdown(timeout=0.1)
+
+    project.post_language_server_manager_work(creation_queued_then_shutdown)
+
+    owner.join(_BOUND)
+    assert not owner.is_alive()
+    assert isinstance(created.exception(timeout=_BOUND), SerialExecutor.Ended)
+    assert project.language_server_manager is None
