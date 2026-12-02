@@ -658,35 +658,68 @@ class LanguageServerFileChangeNotifier:
 
     class _KnownFiles:
         """
-        The project's source files, as the names of the files of each directory, by the directory's path: enumerated
-        once when the watch starts and kept up to date from the watch's events.
+        The project's source files, as a tree of directories: enumerated once when the watch starts and kept up to date
+        from the watch's events.
         """
 
+        class _Directory:
+            """
+            A directory of the tree: the names of its known files and its subdirectories by name.
+            """
+
+            def __init__(self) -> None:
+                self.names: set[str] = set()
+                self.subdirs: dict[str, "LanguageServerFileChangeNotifier._KnownFiles._Directory"] = {}
+
+            def files(self, rel_dir: str) -> Iterator[str]:
+                """
+                :return: the paths of the known files in this directory and below, given the directory's own path
+                """
+                yield from (os.path.join(rel_dir, name) for name in self.names)
+                for name, subdir in self.subdirs.items():
+                    yield from subdir.files(os.path.join(rel_dir, name))
+
         def __init__(self) -> None:
-            self._files: dict[str, set[str]] = {}
+            self._root = self._Directory()
+
+        def _directory(self, rel_dir: str, create: bool = False) -> "_Directory | None":
+            """
+            :return: the directory at the given path, created with its ancestors if requested; None if it is not known
+            """
+            directory = self._root
+            for part in Path(rel_dir).parts:
+                child = directory.subdirs.get(part)
+                if child is None:
+                    if not create:
+                        return None
+                    child = directory.subdirs[part] = self._Directory()
+                directory = child
+            return directory
 
         def __contains__(self, rel_path: str) -> bool:
-            directory, name = os.path.split(rel_path)
-            return name in self._files.get(directory, ())
-
-        def add(self, rel_path: str) -> None:
-            directory, name = os.path.split(rel_path)
-            self._files.setdefault(directory, set()).add(name)
+            directory = self._directory(os.path.dirname(rel_path))
+            return directory is not None and os.path.basename(rel_path) in directory.names
 
         def __iter__(self) -> Iterator[str]:
-            return (os.path.join(directory, name) for directory, names in self._files.items() for name in names)
+            return self._root.files("")
+
+        def add(self, rel_path: str) -> None:
+            directory = self._directory(os.path.dirname(rel_path), create=True)
+            assert directory is not None
+            directory.names.add(os.path.basename(rel_path))
 
         def discard(self, rel_path: str) -> None:
-            directory, name = os.path.split(rel_path)
-            self._files.get(directory, set()).discard(name)
+            directory = self._directory(os.path.dirname(rel_path))
+            if directory is not None:
+                directory.names.discard(os.path.basename(rel_path))
 
         def remove_tree(self, rel_dir: str) -> list[str]:
             """
             :return: the files under the given directory, which are no longer known afterwards
             """
-            subdir_prefix = rel_dir + os.sep
-            removed_dirs = [d for d in self._files if d == rel_dir or d.startswith(subdir_prefix)]
-            return [os.path.join(d, name) for d in removed_dirs for name in self._files.pop(d)]
+            parent = self._directory(os.path.dirname(rel_dir))
+            removed = parent.subdirs.pop(os.path.basename(rel_dir), None) if parent is not None else None
+            return list(removed.files(rel_dir)) if removed is not None else []
 
     class _EventForwarder(FileSystemEventHandler):
         """
