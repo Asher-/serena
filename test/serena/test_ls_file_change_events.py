@@ -678,7 +678,7 @@ def test_changes_whose_events_the_watch_lost_are_delivered_after_its_loss_report
 
     assert watched.sync(*expected) == [(watched.uri(rel_path), change) for rel_path, change in expected]
     lost = watched.manager.get_file_change_events_lost()
-    assert lost is not None and lost.count == 1
+    assert lost is not None and lost.to_json_dict()["count"] == 1
 
 
 def test_watch_that_lost_no_events_reports_no_loss(watched: _ProjectUnderWatch) -> None:
