@@ -3,6 +3,7 @@ Tests the delivery of file changes on disk to the language servers of a project,
 :meth:`LanguageServerManager.sync_file_system_changes`.
 """
 
+import contextvars
 import functools
 import logging
 import os
@@ -18,6 +19,7 @@ from pathspec import PathSpec
 from watchdog.events import EVENT_TYPE_CREATED, EventsLostEvent, FileModifiedEvent, FileMovedEvent, FileSystemEvent
 from watchdog.observers.api import BaseObserver
 
+from serena.agent import _SESSION_KEY_VAR, SerenaAgent
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import FileChangeRecordListener, LanguageServerFileChangeNotifier, LanguageServerManager
@@ -681,12 +683,28 @@ def test_changes_whose_events_the_watch_lost_are_delivered_after_its_loss_report
     assert lost is not None and lost.to_json_dict()["count"] == 1
 
 
-def test_change_after_servers_stopped_but_watch_kept_reaches_the_revived_servers(watched: _ProjectUnderWatch) -> None:
-    # the idle stop stops the servers and keeps the watch; the servers revive through the same manager
-    watched.manager.stop_all(save_cache=True, stop_file_change_watch=False)
-    (watched.root / "after_idle.py").write_text("a = 1\n", encoding="utf-8")
+def test_change_after_an_idle_stop_of_the_servers_is_delivered(watched: _ProjectUnderWatch) -> None:
+    agent = SerenaAgent(
+        serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR, language_server_idle_timeout=0.2)
+    )
+    try:
+        # the project held by a session on which no tool call runs, so that its servers are stopped for idleness
+        watched.project.language_server_manager = watched.manager
 
-    assert watched.sync(("after_idle.py", FileChangeType.Created)) == [(watched.uri("after_idle.py"), FileChangeType.Created)]
+        def activate() -> None:
+            _SESSION_KEY_VAR.set("session-1")
+            agent._activate_project(watched.project, update_active_modes=False, update_active_tools=False)
+
+        stopped = threading.Event()
+        watched.language_server.mock.stop.side_effect = lambda *args, **kwargs: stopped.set()
+        contextvars.copy_context().run(activate)
+        assert stopped.wait(_RECORD_TIMEOUT_SECONDS)
+
+        (watched.root / "after_idle.py").write_text("a = 1\n", encoding="utf-8")
+
+        assert watched.sync(("after_idle.py", FileChangeType.Created)) == [(watched.uri("after_idle.py"), FileChangeType.Created)]
+    finally:
+        agent.on_shutdown(timeout=0.1)
 
 
 def test_watch_that_lost_no_events_reports_no_loss(watched: _ProjectUnderWatch) -> None:
