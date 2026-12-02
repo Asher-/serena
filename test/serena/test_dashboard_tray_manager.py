@@ -1,5 +1,6 @@
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -9,25 +10,55 @@ import pytest
 
 from serena.dashboard.dashboard_tray_manager import TrayInstances, TrayManagedInstance, TrayManagerReadiness
 
+_REPORTING_MANAGER = (
+    "import os, sys; from serena.dashboard.dashboard_tray_manager import TrayManagerReadiness as R; "
+    "reporter = R.Reporter(int(sys.argv[1])); os.write(1, b'connected\\n'); os.read(0, 1); reporter.ready()"
+)
+"""a stand-in manager that connects, says so on stdout, and reports ready once its stdin closes"""
 
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the tests start their children with os.posix_spawn")
 class TestTrayManagerReadiness:
-    def test_a_ready_report_ends_the_wait_at_once(self) -> None:
-        with TrayManagerReadiness() as readiness:
-            reporter = TrayManagerReadiness.Reporter(readiness.port)
-            threading.Timer(0.05, reporter.ready).start()
+    @staticmethod
+    def _connected_manager(port: int) -> tuple[int, int]:
+        """:return: the pid of a stand-in manager connected to the port, and the descriptor whose closing makes it report."""
+        stdin_reader, stdin_writer = os.pipe()
+        stdout_reader, stdout_writer = os.pipe()
+        actions = [
+            (os.POSIX_SPAWN_DUP2, stdin_reader, 0),
+            (os.POSIX_SPAWN_DUP2, stdout_writer, 1),
+            (os.POSIX_SPAWN_CLOSE, stdin_writer),
+            (os.POSIX_SPAWN_CLOSE, stdout_reader),
+        ]
+        pid = os.posix_spawn(sys.executable, [sys.executable, "-c", _REPORTING_MANAGER, str(port)], os.environ, file_actions=actions)
+        os.close(stdin_reader)
+        os.close(stdout_writer)
+        assert os.read(stdout_reader, 64) == b"connected\n"
+        os.close(stdout_reader)
+        return pid, stdin_writer
 
-            started_at = time.monotonic()
+    def test_a_ready_report_from_a_manager_process_ends_the_wait_at_once(self) -> None:
+        with TrayManagerReadiness() as readiness:
+            pid, trigger = self._connected_manager(readiness.port)
+
+            reported_at = time.monotonic()
+            os.close(trigger)
+
             assert readiness.await_ready(3)
-            assert time.monotonic() - started_at < 0.5
+            assert time.monotonic() - reported_at < 0.5
+            os.waitpid(pid, 0)
 
-    def test_a_manager_gone_before_reporting_ends_the_wait_without_waiting_out_the_bound(self) -> None:
+    def test_a_manager_process_gone_before_reporting_ends_the_wait_without_waiting_out_the_bound(self) -> None:
         with TrayManagerReadiness() as readiness:
-            reporter = TrayManagerReadiness.Reporter(readiness.port)
-            threading.Timer(0.05, reporter.close).start()
+            pid, trigger = self._connected_manager(readiness.port)
 
-            started_at = time.monotonic()
+            killed_at = time.monotonic()
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
             assert not readiness.await_ready(3)
-            assert time.monotonic() - started_at < 0.5
+            assert time.monotonic() - killed_at < 0.5
+            os.close(trigger)
 
     def test_no_manager_ends_the_wait_at_the_bound(self) -> None:
         with TrayManagerReadiness() as readiness:

@@ -319,7 +319,7 @@ class SerenaDashboardTrayManager:
 
         On macOS, AppKit demands that mutations of the status item happen on the main thread, and
         recent macOS versions terminate the process with SIGTRAP when they do not. The tray manager
-        reaches such mutations from Flask request handlers and from the alive-check thread, so the
+        reaches such mutations from Flask request handlers and from the instance exit watchers, so the
         call has to be marshalled. On other platforms it is made directly.
 
         :param fn: the UI mutation to run
@@ -548,7 +548,7 @@ class SerenaDashboardTrayManager:
     def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> None:
         """Register a dashboard instance with the running tray manager.
 
-        :param port: the port of the dashboard API (used for alive checks)
+        :param port: the port of the dashboard API, which identifies the instance
         :param dashboard_url: the full URL to the dashboard frontend
         :param project: the currently active project name, or None
         :param started_at: ISO 8601 timestamp of when the agent was started
