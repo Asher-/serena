@@ -463,18 +463,18 @@ class LanguageServerManager:
         for ls in list(self._language_servers.values()):
             yield self._ensure_functional_ls(ls)
 
-    def stop_all(self, save_cache: bool = False, timeout: float = 2.0) -> None:
+    def stop_all(self, save_cache: bool = False, timeout: float = 2.0, stop_file_change_watch: bool = True) -> None:
         """
-        Stops every managed language server, running or not, and starts none: a server that is not running is
-        stopped as well, so whatever of it is left is released. A stop that raises does not keep the servers after it
-        from being stopped; the first such exception is raised once every server's stop has been attempted. A cache
-        save that raises does not keep its server from being stopped; when no stop raised, the first such exception
-        is raised instead. The watch for file changes is stopped first.
+        Stops every managed language server, running or not (releasing what is left of one that is not), and starts
+        none. A failed stop or cache save keeps no other server from being stopped; the first failed stop, else the
+        first failed save, is raised once every stop has been attempted. The watch for file changes, unless kept, is
+        stopped first.
 
         :param save_cache: whether to save the cache of each server, running or not, before stopping it
         :param timeout: timeout for shutdown of each language server
+        :param stop_file_change_watch: whether to stop the watch as well; False keeps it for servers started again
         """
-        if self._file_change_notifier is not None:
+        if stop_file_change_watch and self._file_change_notifier is not None:
             self._file_change_notifier.stop()
 
         # each server's save and stop are attempted whatever an earlier one raised

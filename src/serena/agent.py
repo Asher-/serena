@@ -281,7 +281,7 @@ class _LanguageServerIdleStop:
                         f"No tool call has used project '{project.project_name}' for {self._idle_timeout:g} s; stopping its language servers ..."
                     )
                     try:
-                        manager.stop_all(save_cache=True)
+                        manager.stop_all(save_cache=True, stop_file_change_watch=False)
                     except Exception as exception:
                         log.warning(
                             f"Error stopping the language servers of project '{project.project_name}': {exception}", exc_info=exception
