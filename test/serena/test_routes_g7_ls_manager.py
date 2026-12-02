@@ -1,4 +1,4 @@
-"""unit tests for the routes of the language server manager and file change notifier no other test exercises."""
+"""unit tests for the routes of the language server manager no other test exercises."""
 
 from __future__ import annotations
 
@@ -12,23 +12,17 @@ import pytest
 from serena.ls_manager import LanguageServerFactory, LanguageServerFileChangeNotifier, LanguageServerManager, SerialExecutor
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
-from test.serena.ends import end_with_test, manager_closed_with_test
-
-
-def _source_file(rel_path: str, mtime: float | None) -> SimpleNamespace:
-    """:return: a tracked source file whose stat reports ``mtime``, or raises OSError if it is None"""
-
-    def stat() -> SimpleNamespace:
-        if mtime is None:
-            raise OSError("gone")
-        return SimpleNamespace(st_mtime=mtime)
-
-    return SimpleNamespace(rel_path=rel_path, dir_entry=SimpleNamespace(stat=stat))
+from test.serena.ends import manager_closed_with_test
 
 
 def _project(tmp_path: Path, files: list[SimpleNamespace]) -> SimpleNamespace:
     """:return: a project double over ``tmp_path`` that tracks ``files``"""
-    return SimpleNamespace(project_root=str(tmp_path), gather_source_files=lambda: list(files))
+    return SimpleNamespace(
+        project_root=str(tmp_path),
+        gather_source_files=lambda: list(files),
+        path_to_serena_data_folder=lambda: str(tmp_path / ".serena"),
+        includes_source_file=lambda rel_path, is_link=False: True,
+    )
 
 
 def _server() -> MagicMock:
@@ -42,35 +36,6 @@ def _server() -> MagicMock:
 def _manager(factory: LanguageServerFactory | None = None) -> LanguageServerManager:
     """:return: a manager without servers or project, closed as the test ends"""
     return manager_closed_with_test(LanguageServerManager({}, factory))
-
-
-class TestFileChangeNotifier:
-    """verifies the notifier's stat and notification failure routes."""
-
-    def test_a_file_that_cannot_be_stated_is_left_out(self, tmp_path: Path) -> None:
-        project = _project(tmp_path, [_source_file("kept.py", 1.0), _source_file("gone.py", None)])
-        notifier = LanguageServerFileChangeNotifier(project, MagicMock(), initial_poll=False)  # type: ignore[arg-type]
-        end_with_test(notifier.close)
-
-        assert notifier._current_mtimes() == {"kept.py": 1.0}
-
-    def test_failed_notifications_are_logged_and_the_events_still_counted(self, tmp_path: Path) -> None:
-        files: list[SimpleNamespace] = []
-        server = _server()
-        server.is_ignored_path.return_value = False
-        server.server = MagicMock()
-        server.server.notify.did_change_watched_files.side_effect = RuntimeError("notify")
-        server.notify_files_created.side_effect = RuntimeError("created")
-        server.open_file.side_effect = RuntimeError("open")
-        manager = SimpleNamespace(iter_language_servers=lambda: iter([server]))
-        notifier = LanguageServerFileChangeNotifier(_project(tmp_path, files), manager, initial_poll=True)  # type: ignore[arg-type]
-        end_with_test(notifier.close)
-
-        files.append(_source_file("new.py", 1.0))
-
-        assert notifier.poll_and_notify() == 1
-        server.notify_files_created.assert_called_once_with(["new.py"])
-        server.open_file.assert_called_once_with("new.py")
 
 
 class TestManagerConstruction:

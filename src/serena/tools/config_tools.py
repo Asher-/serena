@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sensai.util.helper import mark_used
 
@@ -32,20 +32,26 @@ class GetLanguageServerStatusTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotReq
 
     def apply(self) -> str:
         """
-        Returns a JSON object with three keys:
+        Returns a JSON object with five keys:
           * ``configured``: sorted list of language servers (by key) the active project is configured to use.
-          * ``active``: sorted list of language servers (by key) whose servers
-            are currently running in the manager for the active project.
-          * ``unavailable``: mapping from language server key to a short textual description of the
-            exception that keeps that configured language's server from running: the failure of its
-            start or restart, or the failure to construct the language-server manager.
+          * ``active``: sorted list of language servers (by key) whose servers are currently running.
+          * ``unavailable``: mapping from language server key to a short description of the exception that keeps that
+            configured language's server from running (its failed start or restart, or the manager's failed construction).
+          * ``file_change_watch_failure``: a short description of the exception that kept the watch for file changes from
+            starting, or null; while there is one, the servers are not told of changes made on disk outside of Serena.
+          * ``file_change_events_lost``: the count and last time (ISO 8601) of the watch's reports that the kernel lost
+            events, each answered by a rescan of the project, or null.
 
         All collections are empty when there is no active project.
         """
         configured = sorted(ls_id.get_key() for ls_id in self.agent.get_configured_lsp_languages())
         active = sorted(ls_id.get_key() for ls_id in self.agent.get_active_language_server_ids())
         unavailable = {ls_id.get_key(): str(exc) for ls_id, exc in self.agent.get_unavailable_lsp_languages().items()}
-        return self._to_json({"configured": configured, "active": active, "unavailable": unavailable})
+        watch_failure, events_lost = self.agent.get_file_change_watch_failure(), self.agent.get_file_change_events_lost()
+        status: dict[str, Any] = {"configured": configured, "active": active, "unavailable": unavailable}
+        status["file_change_watch_failure"] = None if watch_failure is None else str(watch_failure)
+        status["file_change_events_lost"] = None if events_lost is None else events_lost.to_json_dict()
+        return self._to_json(status)
 
 
 class OpenDashboardTool(Tool, ToolMarkerOptional, ToolMarkerDoesNotRequireActiveProject, ConfigApiMixin):

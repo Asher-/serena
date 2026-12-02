@@ -8,6 +8,7 @@ from serena.config.context_mode import SerenaAgentContext
 from serena.config.serena_config import AgentInterface
 from serena.dashboard.dashboard_api import SerenaDashboardAPI
 from serena.language_backend import BuiltinLanguageBackend
+from serena.ls_manager import FileChangeEventsLost
 from solidlsp.ls_config import LanguageServerId
 
 
@@ -25,10 +26,14 @@ class _DummyAgent:
         project: SimpleNamespace | None,
         active_lsp_languages: list[LanguageServerId] | None = None,
         unavailable_lsp_languages: dict[LanguageServerId, Exception] | None = None,
+        file_change_watch_failure: Exception | None = None,
+        file_change_events_lost: FileChangeEventsLost | None = None,
     ) -> None:
         self._project = project
         self._active_lsp_languages = active_lsp_languages or []
         self._unavailable_lsp_languages = unavailable_lsp_languages or {}
+        self._file_change_watch_failure = file_change_watch_failure
+        self._file_change_events_lost = file_change_events_lost
 
     def register_config_changed_callback(self, callback: Callable[[], None]) -> None:
         pass
@@ -49,11 +54,19 @@ class _DummyAgent:
     def get_unavailable_lsp_languages(self) -> dict[LanguageServerId, Exception]:
         return dict(self._unavailable_lsp_languages)
 
+    def get_file_change_watch_failure(self) -> Exception | None:
+        return self._file_change_watch_failure
+
+    def get_file_change_events_lost(self) -> FileChangeEventsLost | None:
+        return self._file_change_events_lost
+
 
 def _make_dashboard(
     project_languages: list[LanguageServerId] | None,
     active_lsp_languages: list[LanguageServerId] | None = None,
     unavailable_lsp_languages: dict[LanguageServerId, Exception] | None = None,
+    file_change_watch_failure: Exception | None = None,
+    file_change_events_lost: FileChangeEventsLost | None = None,
 ) -> SerenaDashboardAPI:
     project = None
     if project_languages is not None:
@@ -62,6 +75,8 @@ def _make_dashboard(
         project,
         active_lsp_languages=active_lsp_languages,
         unavailable_lsp_languages=unavailable_lsp_languages,
+        file_change_watch_failure=file_change_watch_failure,
+        file_change_events_lost=file_change_events_lost,
     )
     return SerenaDashboardAPI(memory_log_handler=_DummyMemoryLogHandler(), tool_names=[], agent=agent, tool_usage_stats=None)
 
@@ -92,6 +107,28 @@ def test_language_server_status_empty_when_no_manager_state():
     response = dashboard._get_language_server_status()
     assert response.active == []
     assert response.unavailable == {}
+    assert response.file_change_watch_failure is None
+    assert response.file_change_events_lost is None
+
+
+def test_language_server_status_reports_the_events_the_file_change_watch_lost():
+    dashboard = _make_dashboard(
+        project_languages=[LanguageServerId.PYTHON],
+        active_lsp_languages=[LanguageServerId.PYTHON],
+        file_change_events_lost=FileChangeEventsLost(count=2, last_time=0.0),
+    )
+    response = dashboard._get_language_server_status()
+    assert response.file_change_events_lost == {"count": 2, "last_time": "1970-01-01T00:00:00+00:00"}
+
+
+def test_language_server_status_reports_a_failed_file_change_watch():
+    dashboard = _make_dashboard(
+        project_languages=[LanguageServerId.PYTHON],
+        active_lsp_languages=[LanguageServerId.PYTHON],
+        file_change_watch_failure=OSError("inotify watch limit reached"),
+    )
+    response = dashboard._get_language_server_status()
+    assert response.file_change_watch_failure == "inotify watch limit reached"
 
 
 def test_language_server_status_reports_active_and_unavailable():

@@ -51,7 +51,7 @@ from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from serena.jetbrains.launcher import PluginServerLaunchers
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
-from serena.ls_manager import LanguageServerManager
+from serena.ls_manager import FileChangeEventsLost, LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
 from serena.project import Project
 from serena.prompt_factory import SerenaPromptFactory
@@ -501,7 +501,7 @@ class _LanguageServerIdleStop:
         log.info(f"No tool call has used project '{project.project_name}' for {self._idle_timeout:g} s; stopping its language servers ...")
         project.hold_language_server_manager_work_while(
             f"StopIdleLanguageServers[{project.project_name}]",
-            lambda: manager.stop_all(save_cache=True),
+            lambda: manager.stop_all(save_cache=True, stop_file_change_watch=False),
             lambda result, error: self._end_stop(project, stop, error),
         )
 
@@ -4179,6 +4179,28 @@ class SerenaAgent:
         if project is None:
             return {}
         return project.get_unavailable_languages()
+
+    def get_file_change_watch_failure(self) -> Exception | None:
+        """
+        :return: the exception that kept the watch for file changes in the active project's tree from starting (see
+            :meth:`LanguageServerManager.get_file_change_watch_failure`); None if the watch started, no project is
+            active or its language server manager is not constructed
+        """
+        ls_manager = self.get_language_server_manager()
+        if ls_manager is None:
+            return None
+        return ls_manager.get_file_change_watch_failure()
+
+    def get_file_change_events_lost(self) -> FileChangeEventsLost | None:
+        """
+        :return: the reports of the watch for file changes in the active project's tree that the kernel lost events,
+            each answered by a rescan (see :meth:`LanguageServerManager.get_file_change_events_lost`); None if it
+            reported none, no project is active or its language server manager is not constructed
+        """
+        ls_manager = self.get_language_server_manager()
+        if ls_manager is None:
+            return None
+        return ls_manager.get_file_change_events_lost()
 
     def get_configured_lsp_languages(self) -> list[LanguageServerIdLike]:
         """

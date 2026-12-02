@@ -99,6 +99,8 @@ class ResponseLanguageServerStatus(BaseModel):
     configured: list[str]
     active: list[str]
     unavailable: dict[str, str]
+    file_change_watch_failure: str | None = None
+    file_change_events_lost: dict[str, Any] | None = None
 
 
 class RequestAddLanguage(BaseModel):
@@ -920,19 +922,23 @@ class SerenaDashboardAPI:
 
     def _get_language_server_status(self) -> ResponseLanguageServerStatus:
         """
-        :return: a snapshot of per-language language-server state for the active project.
-            ``configured`` lists the languages the project is configured to use;
-            ``active`` lists the languages whose servers are currently running;
-            ``unavailable`` maps each configured language whose server is not running to a short
-            description of the failure of its start or of the language-server manager's construction.
-            All are empty when there is no active project.
+        :return: a snapshot of the active project's language-server state, as GetLanguageServerStatusTool reports it:
+            the configured languages, those whose servers are running, the failure that keeps each other one from
+            running, the failure of the file-change watch to start, and its reports of lost events; empty without a project
         """
 
         def run() -> ResponseLanguageServerStatus:
             configured = sorted(ls_id.get_key() for ls_id in self._agent.get_configured_lsp_languages())
             active = sorted(ls_id.get_key() for ls_id in self._agent.get_active_language_server_ids())
             unavailable = {ls_id.get_key(): str(exc) for ls_id, exc in self._agent.get_unavailable_lsp_languages().items()}
-            return ResponseLanguageServerStatus(configured=configured, active=active, unavailable=unavailable)
+            watch_failure, events_lost = self._agent.get_file_change_watch_failure(), self._agent.get_file_change_events_lost()
+            return ResponseLanguageServerStatus(
+                configured=configured,
+                active=active,
+                unavailable=unavailable,
+                file_change_watch_failure=None if watch_failure is None else str(watch_failure),
+                file_change_events_lost=None if events_lost is None else events_lost.to_json_dict(),
+            )
 
         return self._agent.execute_task(run, logged=False)
 
