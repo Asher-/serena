@@ -166,7 +166,8 @@ class LanguageServerInterface(ABC):
         """the thread that writes to the server, in order, with the bookkeeping those writes depend on; started on its first
         work, so an interface whose language server's construction fails leaves nothing to end"""
         self._owner_ended = False
-        """whether the owner has ended with the server (see :meth:`_end_owner`); read and set on the owner alone"""
+        """whether the owner has ended with the server (see :meth:`_end_owner`); read and set on the owner alone, but for
+        :meth:`start`, which clears it as it puts a fresh owner in place of the ended one, before any work reaches that one"""
         self.on_request_handlers: dict[str, Callable[[Any], Any]] = {}
         self.on_notification_handlers: dict[str, Callable[[Any], None]] = {}
         """
@@ -240,9 +241,14 @@ class LanguageServerInterface(ABC):
 
     def start(self) -> None:
         """
-        Starts communication with the language server
+        Starts communication with the language server. An interface whose owner ended with the server it last ran gets a
+        fresh owner, started on its first work, so that it can be started again after a stop.
         """
         self._is_stopping = False
+        if self._owner_ended:
+            # the ended owner is retired and its readers have ended, so no work reaches it any more
+            self._owner = SerialExecutor(self._owner.name, starts_on_first_work=True)
+            self._owner_ended = False
         self._start()
 
     @abstractmethod
