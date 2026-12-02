@@ -5,6 +5,7 @@ Tests the delivery of file changes on disk to the language servers of a project,
 
 import contextvars
 import functools
+import json
 import logging
 import os
 import queue
@@ -24,6 +25,7 @@ from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import FileChangeRecordListener, LanguageServerFileChangeNotifier, LanguageServerManager
 from serena.project import Project
+from serena.tools.config_tools import GetLanguageServerStatusTool
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
@@ -711,6 +713,24 @@ def test_change_after_an_idle_stop_of_the_servers_is_delivered(watched: _Project
         (watched.root / "after_idle.py").write_text("a = 1\n", encoding="utf-8")
 
         assert watched.sync(("after_idle.py", FileChangeType.Created)) == [(watched.uri("after_idle.py"), FileChangeType.Created)]
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+
+def test_status_tool_reports_the_watchs_loss_reports(watched: _ProjectUnderWatch) -> None:
+    agent = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    try:
+        watched.project.language_server_manager = watched.manager
+        agent._activate_project(watched.project, update_active_modes=False, update_active_tools=False)
+        notifier = watched.manager._file_change_notifier
+        assert notifier is not None
+        notifier._inbox.put(EventsLostEvent(str(watched.root), is_directory=True))
+        # the notifier's owner answers the sync after it has handled the loss report queued before it
+        watched.manager.sync_file_system_changes()
+
+        payload = json.loads(GetLanguageServerStatusTool(agent=agent).apply())
+
+        assert payload["file_change_events_lost"] is not None and payload["file_change_events_lost"]["count"] == 1
     finally:
         agent.on_shutdown(timeout=0.1)
 
