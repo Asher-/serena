@@ -302,6 +302,21 @@ def _register(port: int, agent_pid: int) -> None:
     urllib.request.urlopen(request, timeout=2)
 
 
+def _partial_request(port: int, head: str) -> socket.socket:
+    """:return: a connection to the port that has sent the start of a request and holds back its end."""
+    connection = socket.create_connection(("127.0.0.1", port))
+    connection.sendall(head.encode())
+    return connection
+
+
+def _complete(connection: socket.socket, rest: str) -> bytes:
+    """:return: the answer to the request the connection sent once it sends the rest, read until the server closes it."""
+    with connection:
+        connection.sendall(rest.encode())
+        connection.shutdown(socket.SHUT_WR)
+        return b"".join(iter(lambda: connection.recv(4096), b""))
+
+
 @contextlib.contextmanager
 def _started_manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[int, psutil.Process, int]]:
     """
@@ -345,6 +360,25 @@ class TestRealTrayManager:
 
             # a manager started next can listen on the port at once
             socket.create_server(("127.0.0.1", port)).close()
+            supervise.await_exit(manager)
+
+    def test_requests_a_manager_accepted_before_its_end_and_completes_after_it_are_answered_as_ending(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with _started_manager(monkeypatch) as (port, manager, agent):
+            registration = json.dumps({"port": 25001, "pid": agent, "dashboard_url": "u", "project": None, "started_at": "t"})
+            health = _partial_request(port, f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n")
+            register = _partial_request(
+                port,
+                f"POST /register HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(registration)}\r\n",
+            )
+
+            # accepted after the two, so it ends the manager while their handlers wait for the rest
+            SerenaDashboardTrayManager.unregister_instance(25000)
+
+            assert _complete(health, "\r\n").startswith(b"HTTP/1.1 503")
+            assert _complete(register, "\r\n" + registration).startswith(b"HTTP/1.1 503")
             supervise.await_exit(manager)
 
 
