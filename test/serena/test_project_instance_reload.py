@@ -865,6 +865,10 @@ class TestReloadAndShutdownAcrossSessionOwners:
         """
         Sessions 1 and 2 hold R, and session 2's owner is gone while its holders remain; R's project.yml changes and session 1
         activates R: the reload moves nothing onto an owner of session 2, so session 2 gets no owner.
+
+        Pops and retires session 2's owner directly because no public call reaches the state: a session's end empties its
+        slot, releases its hold and forgets its owner in one piece of that owner's work, so no session holds a project
+        without an owner. The test guards the defensive path for that state.
         """
         root = _write_project(tmp_path / "R")
         sessions = _Sessions(agent)
@@ -888,6 +892,10 @@ class TestReloadAndShutdownAcrossSessionOwners:
         """
         Sessions 1 and 2 hold R, and session 2's owner has ended while the agent still maps it; R's project.yml changes and
         session 1 activates R: the activation fails with the owner's end rather than leaving session 2 where it was.
+
+        Retires session 2's mapped owner directly because no public call reaches the state: an owner ends only in its
+        session's end, which forgets it in the same piece of work, so no owner the agent still maps has ended. The test
+        guards the defensive path for that state.
         """
         root = _write_project(tmp_path / "R")
         sessions = _Sessions(agent)

@@ -2736,17 +2736,9 @@ class SerenaAgent:
 
     def _move_holders_onto_replacement(self, replaced_project: Project, replacement: Project) -> None:
         """
-        Moves every holder of ``replaced_project`` other than the calling context onto ``replacement``, the instance built
-        in its place from a changed project configuration, and stops the language servers of ``replaced_project`` if
-        nothing holds it any longer.
-
-        The calling context is left to :meth:`_activate_project`, which binds it to ``replacement`` and starts the latter's
-        language server manager. Each session moved gets the active modes and tools derived from ``replacement``, every
-        cursor manager built over ``replaced_project`` is dropped, and a tool call in flight keeps holding
-        ``replaced_project`` until it ends.
-
-        :param replaced_project: the instance the changed configuration replaced
-        :param replacement: the instance built from the changed configuration
+        Moves every holder of ``replaced_project`` but the calling context (left to :meth:`_activate_project`) onto
+        ``replacement``, built from a changed configuration, with modes and tools derived from it; drops every cursor
+        manager over ``replaced_project``, which a call in flight holds until it ends, and stops its servers once unheld.
         """
         calling_session_key = _SESSION_KEY_VAR.get(None)
         replaced_id = id(replaced_project)

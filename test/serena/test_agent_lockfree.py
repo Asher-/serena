@@ -691,6 +691,10 @@ class TestSessionOwners:
         assert not owner.is_alive()
 
     def test_a_shutdown_that_meets_an_ended_owner_its_session_still_maps_fails(self, agent: SerenaAgent) -> None:
+        """
+        Retires a mapped owner directly because no public call reaches the state: an owner ends only in its session's end,
+        which forgets it in the same piece of work. The test guards the defensive path for that state.
+        """
         owner = agent._session_owner("session-one")
         owner.run(lambda: None)
         owner.retire()

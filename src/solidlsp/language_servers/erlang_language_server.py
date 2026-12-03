@@ -5,7 +5,7 @@ import logging
 import os
 import subprocess
 import time
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from overrides import override
 
@@ -35,6 +35,13 @@ real function, type or macro name (unlike `@`, which is a legal atom character).
 # commit the resulting changes to src/solidlsp/resources/downloaded_dependency_hashes.json; a stale
 # hash database means unverified downloads locally and a CI failure.
 ELP_VERSION = "2026-08-10"
+_ELP_LOAD = "serena/elp-load"
+"""
+the token of ELP's work from its start until it runs: until then ELP answers every request with ContentModified, including
+while it reports no progress (crates/elp/src/server.rs:658-667 at ELP 2026-08-10)
+"""
+_ELP_LOADING_BAR_TITLES = frozenset({"Loading source files", "Reloading source files"})
+"""the titles of the progress bar ELP holds while it loads and drops as it starts running (server.rs:982-991, 1214)"""
 ELP_OTP_BUILD = "27.3"
 ELP_ALLOWED_HOSTS = (
     "github.com",
@@ -136,9 +143,8 @@ class ErlangLanguageServer(SolidLanguageServer):
         )
 
         self.set_request_timeout(120.0)
-        # ELP begins loading a project at the first didOpen, after the initialization settling sleep.
-        # Allow up to five seconds of retry delays for that first read; other servers keep their default.
-        self.server.set_content_modified_max_attempts(26)
+        # ELP answers ContentModified until it is running (see _ELP_LOAD), so a read resends once that work has ended (see
+        # LanguageServerInterface._await_server_work) and the default attempt bound suffices.
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
@@ -208,6 +214,9 @@ class ErlangLanguageServer(SolidLanguageServer):
                         ],
                     },
                 },
+                "window": {"workDoneProgress": True},
+                # ELP then reports each status change in an elp/status notification, Running once it serves requests
+                "experimental": {"serverStatusNotification": True},
                 "textDocument": {
                     "synchronization": {"didSave": True},
                     "completion": {"dynamicRegistration": True},
@@ -232,15 +241,33 @@ class ErlangLanguageServer(SolidLanguageServer):
         def do_nothing(params: dict) -> None:
             return
 
+        loading_bars: set[Any] = set()
+
+        def track_load(params: dict) -> None:
+            """An ELP without elp/status ends its load with its loading bar, dropped as it starts running."""
+            value = params.get("value", {})
+            if value.get("kind") == "begin" and value.get("title") in _ELP_LOADING_BAR_TITLES:
+                loading_bars.add(params.get("token"))
+            elif value.get("kind") == "end" and params.get("token") in loading_bars:
+                self.server.end_work(_ELP_LOAD)
+
+        def track_status(params: dict) -> None:
+            if params.get("status") == "Running":
+                self.server.end_work(_ELP_LOAD)
+
         self.server.on_request("client/registerCapability", register_capability_handler)
+        # a progress token ELP creates is accepted; the interface tracks the progress itself before these handlers run
+        self.server.on_request("window/workDoneProgress/create", register_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", do_nothing)
-        self.server.on_notification("window/workDoneProgress/create", do_nothing)
+        self.server.on_notification("$/progress", track_load)
+        self.server.on_notification("elp/status", track_status)
         self.server.on_notification("$/workDoneProgress", do_nothing)
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
         log.info("Starting ELP server process")
         self.server.start()
+        # begun before ELP can answer anything, so no request meets ELP loading outside this work
+        self.server.begin_work(_ELP_LOAD)
 
         log.info("Sending initialize request to ELP")
         init_response = self.server.send.initialize(self._create_initialize_params())

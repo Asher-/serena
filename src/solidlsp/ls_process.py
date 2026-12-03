@@ -58,7 +58,6 @@ Default request timeout, in seconds, when callers do not pass an explicit timeou
 # `SolidLanguageServer._create_initialize_params`), so this mechanism is a no-op for any server
 # that hasn't declared such methods.
 _CONTENT_MODIFIED_MAX_ATTEMPTS = 3
-_CONTENT_MODIFIED_RETRY_DELAY = 0.2
 
 
 class LanguageServerTerminatedException(Exception):
@@ -193,6 +192,15 @@ class LanguageServerInterface(ABC):
         `set_content_modified_retry_methods`.
         """
         self._content_modified_max_attempts = _CONTENT_MODIFIED_MAX_ATTEMPTS
+        self._work_in_progress: set[Any] = set()
+        """the tokens of the work the server has begun and not ended (see begin_work)"""
+        self._work_ended_early: set[Any] = set()
+        """the tokens whose end came before their begin, which is then not recorded"""
+        self._work_ended = threading.Event()
+        """set as the server ends a work-done progress, when the reader alone replaces it with a fresh one, or as the server
+        stops; a waiter takes the current one before it reads _work_in_progress, so that no end escapes it"""
+        self._work_wait_failure: Exception | None = None
+        """why the server stopped, which ends every wait for its work; set before _work_ended is set for it"""
 
     def set_request_timeout(self, timeout: float | None) -> None:
         """
@@ -245,6 +253,7 @@ class LanguageServerInterface(ABC):
         fresh owner, started on its first work, so that it can be started again after a stop.
         """
         self._is_stopping = False
+        self._work_in_progress, self._work_ended_early, self._work_ended, self._work_wait_failure = set(), set(), threading.Event(), None
         if self._owner_ended:
             # the ended owner is retired and its readers have ended, so no work reaches it any more
             self._owner = SerialExecutor(self._owner.name, starts_on_first_work=True)
@@ -397,6 +406,9 @@ class LanguageServerInterface(ABC):
         """
         Cancel all pending requests by setting their results to an error
         """
+        # a request waiting for the server's work in progress fails with the same cause
+        self._work_wait_failure = exception
+        self._work_ended.set()
         request_ids = list(self._pending_requests)
         log.info("Cancelling %d pending language server requests", len(request_ids))
         for request_id in request_ids:
@@ -452,11 +464,9 @@ class LanguageServerInterface(ABC):
         """
         Send request to the server, register the request id, and wait for the response.
 
-        If `method` is one of the methods registered via `set_content_modified_retry_methods`,
-        a response failing with the LSP `ContentModified` error (-32801) is retried a bounded
-        number of times with a short delay instead of being surfaced to the caller immediately;
-        see `_CONTENT_MODIFIED_MAX_ATTEMPTS` above. Methods that were not registered are never
-        retried, regardless of the error, so as to not retry requests behind the server's back.
+        A `ContentModified` (-32801) response to a method registered via `set_content_modified_retry_methods` is resent
+        a bounded number of times (see `_CONTENT_MODIFIED_MAX_ATTEMPTS`), once the server's work in progress, if any, has
+        ended (see `_await_server_work`). Methods not registered are never retried, so none is retried behind the server's back.
         """
         result = self._send_request_once(method, params)
         if not result.is_error():
@@ -469,13 +479,65 @@ class LanguageServerInterface(ABC):
                 if not is_content_modified:
                     break
                 log.info("Request %s got ContentModified (-32801); retrying (%d/%d)", method, attempt, self._content_modified_max_attempts)
-                time.sleep(_CONTENT_MODIFIED_RETRY_DELAY)
+                if (failure := self._await_server_work()) is not None:
+                    raise SolidLSPException(f"Error processing request {method} with params:\n{params}", cause=failure) from failure
                 result = self._send_request_once(method, params)
                 if not result.is_error():
                     log.debug("Returning result:\n%s", result.payload)
                     return result.payload
 
         raise SolidLSPException(f"Error processing request {method} with params:\n{params}", cause=result.error) from result.error
+
+    def _await_server_work(self) -> Exception | None:
+        """
+        Waits, on the server's events alone, until the work-done progress the server has in flight, if any, has ended: the
+        server answered ContentModified because that work changed the content, and the spec has the client resend after.
+        With no work in flight it returns at once. The wait also ends as the server stops.
+
+        :return: why the server stopped, if it has; None once its work has ended
+        """
+        ended = self._work_ended
+        if self._work_wait_failure is None and self._work_in_progress:
+            ended.wait()
+        return self._work_wait_failure
+
+    def _track_progress(self, params: Any) -> None:
+        """
+        Records the begin and end of a work-done progress the server reports; an end wakes the requests awaiting it. Runs
+        on the reader alone.
+
+        :param params: the params of a ``$/progress`` notification
+        """
+        value = params.get("value") if isinstance(params, dict) else None
+        kind = value.get("kind") if isinstance(value, dict) else None
+        if kind == "begin":
+            self.begin_work(params.get("token"))
+        elif kind == "end":
+            self.end_work(params.get("token"))
+
+    def begin_work(self, token: Any) -> None:
+        """
+        Records work the server has begun, during which a ContentModified answer is resent only once the work has ended;
+        work whose end came first is not begun.
+
+        :param token: the work's token, unique to it
+        """
+        if token not in self._work_ended_early:
+            self._work_in_progress.add(token)
+
+    def end_work(self, token: Any) -> None:
+        """
+        Records the end of work the server began, waking the requests awaiting it; the end of work not begun changes no
+        work in flight. Runs on the reader alone, which alone replaces _work_ended.
+
+        :param token: the work's token
+        """
+        if token not in self._work_in_progress:
+            self._work_ended_early.add(token)
+            return
+        self._work_in_progress.discard(token)
+        ended, self._work_ended = self._work_ended, threading.Event()
+        ended.set()
 
     @abstractmethod
     def _send_payload(self, payload: StringDict) -> None:
@@ -552,6 +614,8 @@ class LanguageServerInterface(ABC):
         """
         method = response.get("method", "")
         params = response.get("params")
+        if method == "$/progress":
+            self._track_progress(params)
 
         for observer in self._notification_observers:
             try:

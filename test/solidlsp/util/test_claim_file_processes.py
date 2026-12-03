@@ -142,3 +142,33 @@ def test_a_claimers_signal_is_open_before_its_claim_is_made(tmp_path: Path, monk
 
     claim.release()
     assert open_when_taking == [True]
+
+
+def test_a_takeover_from_a_signalled_holder_that_ended_removes_its_signal_and_keeps_the_takers_own(tmp_path: Path) -> None:
+    path = tmp_path / "resource.claim"
+    pid, took, end = _fork_holder(path, signalled=True, release=False)
+    assert took == b"1"
+    (held,) = tmp_path.glob(f"*.{pid}-*.held")
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    os.close(end)
+
+    claim = ClaimFile(path, signalled=True)
+    try:
+        assert claim.claim().took
+        assert not held.exists()
+        assert list(tmp_path.glob(f"*.{ClaimFile.own_tag()}.held")) != []
+    finally:
+        claim.release()
+
+
+def test_a_process_claiming_again_after_its_release_keeps_its_own_signal(tmp_path: Path) -> None:
+    claim = ClaimFile(tmp_path / "resource.claim", signalled=True)
+    assert claim.claim().took
+    claim.release()
+
+    try:
+        assert claim.claim().took
+        assert list(tmp_path.glob(f"*.{ClaimFile.own_tag()}.held")) != []
+    finally:
+        claim.release()
