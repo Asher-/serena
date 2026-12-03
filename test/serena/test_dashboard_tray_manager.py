@@ -399,3 +399,14 @@ class TestEnsureRunning:
 
         assert "started successfully" in caplog.text
         assert "did not start within the expected time" not in caplog.text
+
+    def test_a_manager_already_answering_is_not_started_again(
+        self, occupied_port: http.server.HTTPServer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO)
+        occupied_port.statuses = [200]  # type: ignore[attr-defined]
+
+        SerenaDashboardTrayManager.ensure_running()
+
+        assert "already running" in caplog.text
+        assert "Starting new dashboard tray manager process" not in caplog.text
