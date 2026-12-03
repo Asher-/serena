@@ -326,10 +326,10 @@ class SerenaDashboardTrayManager:
         self._app.add_url_rule("/update_project", view_func=self._serve_update_project, methods=["POST"])
         self._app.add_url_rule("/unregister", view_func=self._serve_unregister, methods=["POST"])
 
-    def _serve_health(self) -> tuple[dict[str, str], int]:
+    def _serve_health(self) -> tuple[dict[str, str | int], int]:
         if self._ended:
-            return {"status": "ending"}, 503
-        return {"status": "alive"}, 200
+            return {"status": "ending", "pid": os.getpid()}, 503
+        return {"status": "alive", "pid": os.getpid()}, 200
 
     def _serve_register(self) -> tuple[dict[str, str], int]:
         data = request.get_json()
@@ -462,7 +462,21 @@ class SerenaDashboardTrayManager:
             tray_icon.stop()
 
     def _set_up_tray_icon(self, tray_icon: Any) -> None:
-        tray_icon.visible = True
+        """
+        Shows the tray icon with its platform's image, which is read here, off the UI thread; an icon set up after the
+        manager ended is stopped instead.
+
+        :param tray_icon: the tray icon, whose run calls this on a thread of its own.
+        """
+        icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
+        image = Image.open(Path(SERENA_DASHBOARD_DIR) / icon_filename)
+        image.load()
+
+        def show() -> None:
+            tray_icon.icon = image
+            tray_icon.visible = True
+
+        self._run_in_ui_thread(show)
         if self._ended:
             tray_icon.stop()
 
@@ -477,11 +491,6 @@ class SerenaDashboardTrayManager:
         """
         threading.Thread(target=self._serve, args=(ready_port, spawner_pid), name="tray-manager-http", daemon=True).start()
 
-        if self.DEBUG:
-            logging.configure(level=logging.DEBUG, stream=sys.stderr)
-            logging.add_file_logger(SerenaPaths().get_next_log_file_path("tray-manager"))
-        log.info("Starting tray manager")
-
         # blocks until stop() is called
         self._tray_icon = self._make_tray_icon()
         self._tray_icon.run(setup=self._set_up_tray_icon)
@@ -495,6 +504,7 @@ class SerenaDashboardTrayManager:
         :param spawner_pid: the pid of the process that started the manager, or None.
         """
         reporter = self._connect_reporter(ready_port)
+        self._configure_logging()
         try:
             server = make_server(self.HOST, self.PORT, self._app, threaded=True)
         except OSError as e:
@@ -524,12 +534,8 @@ class SerenaDashboardTrayManager:
             return None
 
     def _make_tray_icon(self) -> Any:
-        """:return: the tray icon, with a menu whose items are built each time it opens."""
+        """:return: the tray icon, with a menu whose items are built each time it opens; its image is set as it is set up."""
         import pystray
-
-        # the icon image for the platform
-        icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
-        icon_img = Image.open(Path(SERENA_DASHBOARD_DIR) / icon_filename)
 
         kwargs: dict[str, Any] = {}
         if sys.platform == "darwin":
@@ -540,7 +546,14 @@ class SerenaDashboardTrayManager:
             nsapp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
             kwargs["darwin_nsapplication"] = nsapp
 
-        return pystray.Icon("serena_tray_manager", icon_img, "Serena", menu=pystray.Menu(self._build_menu_items), **kwargs)
+        return pystray.Icon("serena_tray_manager", None, "Serena", menu=pystray.Menu(self._build_menu_items), **kwargs)
+
+    def _configure_logging(self) -> None:
+        """Logs at debug level to stderr and a log file of its own when the manager runs in debug mode."""
+        if self.DEBUG:
+            logging.configure(level=logging.DEBUG, stream=sys.stderr)
+            logging.add_file_logger(SerenaPaths().get_next_log_file_path("tray-manager"))
+        log.info("Starting tray manager")
 
     # ------------------------------------------------------------------
     # Class-level helpers (used by agents to interact with the manager)

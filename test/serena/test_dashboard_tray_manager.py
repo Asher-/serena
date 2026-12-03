@@ -283,15 +283,9 @@ def _free_port() -> int:
 
 
 def _manager_process(port: int) -> psutil.Process:
-    """:return: the tray manager's interpreter process that serves on the port."""
-    for process in psutil.process_iter():
-        try:
-            command = process.cmdline()
-        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
-            continue
-        if len(command) > 2 and command[1] == "-c" and "SerenaDashboardTrayManager" in command[2] and command[-1] == str(port):
-            return process
-    raise AssertionError(f"no tray manager process serves on port {port}")
+    """:return: the tray manager process that serves on the port, as its health report names it."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+        return psutil.Process(json.loads(response.read())["pid"])
 
 
 def _register(port: int, agent_pid: int) -> None:

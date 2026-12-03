@@ -1480,16 +1480,9 @@ class TestAgentDashboard:
         ensure, register = SerenaDashboardTrayManager.ensure_running, SerenaDashboardTrayManager.register_instance
         ensured: list[None] = []
         refusals = [False]
-
-        def ensure_counted() -> None:
-            ensured.append(None)
-            ensure()
-
-        def refuse_once(**registration: Any) -> bool:
-            return refusals.pop() if refusals else register(**registration)
-
-        monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.ensure_running", staticmethod(ensure_counted))
-        monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.register_instance", staticmethod(refuse_once))
+        tray_manager = "serena.agent.SerenaDashboardTrayManager"
+        monkeypatch.setattr(f"{tray_manager}.ensure_running", staticmethod(lambda: (ensured.append(None), ensure())[1]))
+        monkeypatch.setattr(f"{tray_manager}.register_instance", staticmethod(lambda **kw: refusals.pop() if refusals else register(**kw)))
         port = SerenaDashboardAPI.BASE_PORT
         manager = _serving_manager(port, False, mode_str="tray_manager")
         try:
