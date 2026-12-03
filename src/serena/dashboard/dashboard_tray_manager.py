@@ -77,9 +77,12 @@ class TrayManagerReadiness:
             self._connection = socket.create_connection((TrayManagerReadiness._HOST, port))
 
         def ready(self) -> None:
-            """Reports the manager ready and closes the connection."""
+            """Reports the manager ready and closes the connection; a starter that no longer waits gets no report."""
             with self._connection:
-                self._connection.sendall(TrayManagerReadiness._READY)
+                try:
+                    self._connection.sendall(TrayManagerReadiness._READY)
+                except OSError as e:
+                    log.info("The tray manager's starter no longer waits for its readiness report: %s", e)
 
         def close(self) -> None:
             """Closes the connection without reporting."""

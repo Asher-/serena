@@ -68,6 +68,13 @@ class TestTrayManagerReadiness:
             assert time.monotonic() - killed_at < 0.5
             os.close(trigger)
 
+    def test_a_report_to_a_starter_that_no_longer_waits_is_dropped(self) -> None:
+        readiness = TrayManagerReadiness()
+        reporter = TrayManagerReadiness.Reporter(readiness.port)
+        readiness.close()
+
+        reporter.ready()
+
     def test_no_manager_ends_the_wait_at_the_bound(self) -> None:
         with TrayManagerReadiness() as readiness:
             started_at = time.monotonic()
