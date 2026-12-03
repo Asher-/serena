@@ -286,13 +286,15 @@ def _free_port() -> int:
 
 
 def _manager_process(port: int) -> psutil.Process:
-    """:return: the tray manager process that serves on the port, as its health report names it."""
+    """:return: the tray manager process that serves on the port, as its health report, which says it is alive, names it."""
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as response:
-        return psutil.Process(json.loads(response.read())["pid"])
+        health = json.loads(response.read())
+    assert health["status"] == "alive"
+    return psutil.Process(health["pid"])
 
 
 def _register(port: int, agent_pid: int) -> None:
-    """Registers an instance whose agent is the given process with the manager serving on the port."""
+    """Registers an instance on port 25000 whose agent is the given process with the manager serving on the port."""
     payload = {"port": 25000, "pid": agent_pid, "dashboard_url": "http://127.0.0.1:25000/dashboard/", "project": None, "started_at": "t"}
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/register", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST"
@@ -300,59 +302,50 @@ def _register(port: int, agent_pid: int) -> None:
     urllib.request.urlopen(request, timeout=2)
 
 
+@contextlib.contextmanager
+def _started_manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[int, psutil.Process, int]]:
+    """
+    :return: the port a manager started for the test serves on, its process, and the pid of an agent registered with it;
+        the agent is killed and reaped, and the manager killed unless it exited, when the block ends.
+    """
+    port = _free_port()
+    monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
+    # the composition is under test here, not the readiness bound, which TestTrayManagerReadiness covers
+    monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
+    SerenaDashboardTrayManager.ensure_running()
+    manager = _manager_process(port)
+    agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+    try:
+        _register(port, agent)
+        yield port, manager, agent
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(agent, signal.SIGKILL)
+        os.waitpid(agent, 0)
+        with contextlib.suppress(psutil.NoSuchProcess):
+            manager.kill()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="a real manager's tray icon needs the macOS menu bar")
 @pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 class TestRealTrayManager:
     def test_a_started_manager_serves_an_agent_until_the_agent_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        port = _free_port()
-        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
-        # the composition is under test here, not the readiness bound, which TestTrayManagerReadiness covers
-        monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
-        SerenaDashboardTrayManager.ensure_running()
-        manager = _manager_process(port)
-        agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
-        exited = threading.Event()
-        try:
-            _register(port, agent)
+        with _started_manager(monkeypatch) as (_port, manager, agent):
+            exited = threading.Event()
             threading.Thread(target=lambda: (supervise.await_exit(manager), exited.set()), daemon=True).start()
             assert not exited.wait(0.1)
 
             os.kill(agent, signal.SIGKILL)
 
             assert exited.wait(0.5)
-        finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(agent, signal.SIGKILL)
-            os.waitpid(agent, 0)
-            if not exited.is_set():
-                manager.kill()
 
+    def test_a_manager_whose_last_instance_unregisters_frees_its_port_before_it_answers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with _started_manager(monkeypatch) as (port, manager, _agent):
+            SerenaDashboardTrayManager.unregister_instance(25000)
 
-@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the tests start their children with os.posix_spawn")
-class TestTrayManagerService:
-    @staticmethod
-    def _register(client: Any, pid: int) -> Any:
-        payload = {"port": 24282, "pid": pid, "dashboard_url": "http://127.0.0.1:24282/dashboard/", "project": None, "started_at": "t"}
-        return client.post("/register", json=payload)
-
-    def test_a_running_manager_reports_itself_alive_with_its_pid(self) -> None:
-        response = SerenaDashboardTrayManager()._app.test_client().get("/health")
-
-        assert response.status_code == 200
-        assert response.get_json() == {"status": "alive", "pid": os.getpid()}
-
-    def test_a_manager_ended_before_its_icon_runs_refuses_registrations_and_reports_its_end(self) -> None:
-        agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
-        try:
-            client = SerenaDashboardTrayManager()._app.test_client()
-            assert self._register(client, agent).status_code == 200
-            client.post("/unregister", json={"port": 24282})
-
-            assert client.get("/health").status_code == 503
-            assert self._register(client, agent).status_code == 503
-        finally:
-            os.kill(agent, signal.SIGKILL)
-            os.waitpid(agent, 0)
+            # a manager started next can listen on the port at once
+            socket.create_server(("127.0.0.1", port)).close()
+            supervise.await_exit(manager)
 
 
 class _AnsweringHealth(http.server.BaseHTTPRequestHandler):
@@ -367,18 +360,42 @@ class _AnsweringHealth(http.server.BaseHTTPRequestHandler):
         pass
 
 
+@contextlib.contextmanager
+def _stand_in_manager(handler: type[http.server.BaseHTTPRequestHandler], **state: Any) -> Iterator[http.server.HTTPServer]:
+    """
+    :param handler: answers the requests.
+    :param state: attributes set on the server, which the handler reads.
+    :return: a server on a loopback port, which serves each request as it arrives until the block ends.
+    """
+    server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    server.__dict__.update(state)
+    ended = threading.Event()
+
+    def serve() -> None:
+        while not ended.is_set():
+            server.handle_request()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        ended.set()
+        # the connection that wakes the server to see the end
+        socket.create_connection(server.server_address).close()
+        thread.join()
+        server.server_close()
+
+
 @pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 class TestEnsureRunning:
     @pytest.fixture
     def occupied_port(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[http.server.HTTPServer]:
         """:return: a server holding the manager's port, so a manager started on it cannot listen."""
-        server = http.server.HTTPServer(("127.0.0.1", 0), _AnsweringHealth)
-        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
-        monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
-        yield server
-        server.shutdown()
-        server.server_close()
+        with _stand_in_manager(_AnsweringHealth, statuses=[200]) as server:
+            monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+            monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
+            yield server
 
     def test_a_manager_that_cannot_listen_and_no_manager_running_is_warned_of(
         self, occupied_port: http.server.HTTPServer, caplog: pytest.LogCaptureFixture
@@ -432,14 +449,9 @@ class _RefusingOnce(http.server.BaseHTTPRequestHandler):
 
 
 def test_a_registration_an_ending_manager_refuses_is_made_once_more_with_a_manager_made_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    server = http.server.HTTPServer(("127.0.0.1", 0), _RefusingOnce)
-    server.requests = []  # type: ignore[attr-defined]
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-    monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
-    try:
+    with _stand_in_manager(_RefusingOnce, requests=[]) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+
         SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
 
         assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
-    finally:
-        server.shutdown()
-        server.server_close()

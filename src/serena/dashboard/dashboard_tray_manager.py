@@ -3,6 +3,7 @@
 import itertools
 import json
 import os
+import selectors
 import socket
 import subprocess
 import sys
@@ -14,18 +15,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import psutil
 from flask import Flask, request
 from PIL import Image
 from sensai.util import logging
-from werkzeug.serving import make_server
+from werkzeug.serving import BaseWSGIServer, make_server
 
 from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from solidlsp.util import supervise
+
+if TYPE_CHECKING:
+    import pystray
 
 log = logging.getLogger(__name__)
 
@@ -304,30 +308,35 @@ class SerenaDashboardTrayManager:
 
     def __init__(self) -> None:
         """
+        Holds no resource: the HTTP thread builds the HTTP service, and the main thread only the tray icon.
+
         NOTE: This constructor is called in `ensure_running` (string execution)
         """
-        import pystray
-
         self._instances = TrayInstances(on_empty=self._end, on_change=self._update_menu)
         self._tray_icon: Optional["pystray.Icon"] = None
         self._ended = False
         """whether the manager was ended, which a tray icon set up after the end stops at once"""
         self._started = threading.Event()
         """set once the manager serves HTTP and holds itself for its starter, or has ended before that"""
-        self._app = Flask(self.__class__.__name__)
-        self._app.config["TRUSTED_HOSTS"] = self.TRUSTED_HOSTS
+        self._server: BaseWSGIServer | None = None
+        """the HTTP server, once it listens; the end closes it, freeing the port for a manager started after"""
+        self._wake: socket.socket | None = None
+        """the end of a connection whose writing wakes the HTTP thread to see the end, once it serves"""
         self._use_pywebview = False
         """
         whether to use pywebview-based viewer applications (separate child processes)
         for opening dashboards; if False, open them directly in the user's default web browser.
         """
-        self._setup_routes()
 
-    def _setup_routes(self) -> None:
-        self._app.add_url_rule("/health", view_func=self._serve_health, methods=["GET"])
-        self._app.add_url_rule("/register", view_func=self._serve_register, methods=["POST"])
-        self._app.add_url_rule("/update_project", view_func=self._serve_update_project, methods=["POST"])
-        self._app.add_url_rule("/unregister", view_func=self._serve_unregister, methods=["POST"])
+    def _make_app(self) -> Flask:
+        """:return: the HTTP service's application, which answers the agents' requests."""
+        app = Flask(self.__class__.__name__)
+        app.config["TRUSTED_HOSTS"] = self.TRUSTED_HOSTS
+        app.add_url_rule("/health", view_func=self._serve_health, methods=["GET"])
+        app.add_url_rule("/register", view_func=self._serve_register, methods=["POST"])
+        app.add_url_rule("/update_project", view_func=self._serve_update_project, methods=["POST"])
+        app.add_url_rule("/unregister", view_func=self._serve_unregister, methods=["POST"])
+        return app
 
     def _serve_health(self) -> tuple[dict[str, str | int], int]:
         if self._ended:
@@ -403,38 +412,32 @@ class SerenaDashboardTrayManager:
         """
         from pystray import MenuItem as Item
 
-        instances = self._instances.list()
-
+        instances = sorted(self._instances.list(), key=lambda i: i.started_at)
         if not instances:
             return (Item("No instances", None, enabled=False),)
 
-        # determine whether a single-instance shortcut applies
         is_single = len(instances) == 1
-
-        items: list[Any] = []
-
-        # for multi-instance: add a hidden default item that opens the menu on left-click
+        items = [Item(f"{inst.project or 'SerenaAgent'} ({inst.started_at})", self._opener(inst), default=is_single) for inst in instances]
         if not is_single:
-
-            def _force_show_menu(icon: Any, _item: Any) -> None:
-                if hasattr(icon, "_show_menu"):
-                    icon._show_menu()
-
-            items.append(Item("Instances", _force_show_menu, default=True, visible=False))
-
-        for inst in sorted(instances, key=lambda i: i.started_at):
-            label = f"{inst.project or 'SerenaAgent'} ({inst.started_at})"
-
-            # closure to capture the current instance
-            def _make_callback(instance: TrayManagedInstance) -> Callable:
-                def _callback(_icon: Any, _item: Any) -> None:
-                    self._open_dashboard(instance)
-
-                return _callback
-
-            items.append(Item(label, _make_callback(inst), default=is_single))
-
+            # a hidden default item that opens the menu on left-click
+            items.insert(0, Item("Instances", self._force_show_menu, default=True, visible=False))
         return tuple(items)
+
+    @staticmethod
+    def _force_show_menu(icon: Any, _item: Any) -> None:
+        if hasattr(icon, "_show_menu"):
+            icon._show_menu()
+
+    def _opener(self, instance: TrayManagedInstance) -> Callable[[Any, Any], None]:
+        """
+        :param instance: the instance whose menu item the callback serves.
+        :return: the menu item's callback, which opens the instance's dashboard on a thread of its own, off the UI thread.
+        """
+
+        def _callback(_icon: Any, _item: Any) -> None:
+            threading.Thread(target=self._open_dashboard, args=(instance,), name="tray-open-dashboard", daemon=True).start()
+
+        return _callback
 
     def _open_dashboard(self, instance: TrayManagedInstance) -> None:
         """Opens the dashboard of the given instance."""
@@ -458,19 +461,32 @@ class SerenaDashboardTrayManager:
         SerenaDashboardViewer(url, tray=False, start_minimized=False).run()
 
     def _end(self) -> None:
-        """Ends the manager: stops its tray icon, now if it runs and else as soon as it is set up."""
+        """
+        Ends the manager: closes its HTTP server, so a manager started after it can listen on the port, and stops its tray
+        icon, now if it runs and else as soon as it is set up.
+        """
         self._ended = True
+        server, wake = self._server, self._wake
+        if server is not None:
+            server.server_close()
+        if wake is not None:
+            wake.send(b"\0")
         tray_icon = self._tray_icon
         if tray_icon is not None:
             self._run_in_ui_thread(tray_icon.stop)
 
     def _set_up_tray_icon(self, tray_icon: Any) -> None:
         """
-        Shows the tray icon with its platform's image, which is read here, off the UI thread; an icon set up after the
-        manager ended is stopped instead.
+        Shows the tray icon with its platform's image, which is read here, off the UI thread, once the manager serves HTTP;
+        an icon set up for a manager that ended first is stopped instead.
 
         :param tray_icon: the tray icon, whose run calls this on a thread of its own.
         """
+        self._started.wait()
+        if self._ended:
+            self._run_in_ui_thread(tray_icon.stop)
+            return
+
         icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
         image = Image.open(Path(SERENA_DASHBOARD_DIR) / icon_filename)
         image.load()
@@ -479,9 +495,8 @@ class SerenaDashboardTrayManager:
             tray_icon.icon = image
             tray_icon.visible = True
 
+        # an end from here on stops the icon itself
         self._run_in_ui_thread(show)
-        if self._ended:
-            self._run_in_ui_thread(tray_icon.stop)
 
     def run(self, ready_port: int | None = None, spawner_pid: int | None = None) -> None:
         """
@@ -494,18 +509,13 @@ class SerenaDashboardTrayManager:
         """
         threading.Thread(target=self._serve, args=(ready_port, spawner_pid), name="tray-manager-http", daemon=True).start()
 
-        # no icon for a manager that ended while it started, as the tray cannot be stopped as it launches
-        self._started.wait()
-        if self._ended:
-            return
-
-        # blocks until stop() is called
+        # blocks until stop() is called; the icon's setup waits for the HTTP service, off this thread
         self._tray_icon = self._make_tray_icon()
         self._tray_icon.run(setup=self._set_up_tray_icon)
 
     def _serve(self, ready_port: int | None, spawner_pid: int | None) -> None:
         """
-        Serves HTTP until the process ends, reporting ready to the starter once the server listens; a server that cannot
+        Serves HTTP until the manager ends, reporting ready to the starter once the server listens; a server that cannot
         listen ends the manager.
 
         :param ready_port: the loopback port the starter waits for the readiness report on, or None.
@@ -520,17 +530,48 @@ class SerenaDashboardTrayManager:
             self._end()
             self._started.set()
             return
+        wake_reader, self._wake = socket.socketpair()
         if reporter is not None:
             reporter.ready()
         if spawner_pid is not None:
             self._instances.hold_for(spawner_pid)
         self._started.set()
-        server.serve_forever()
+        self._serve_until_ended(server, wake_reader)
 
-    def _listen(self) -> Any:
+    def _serve_until_ended(self, server: BaseWSGIServer, wake_reader: socket.socket) -> None:
+        """
+        Serves each request as it arrives, each on a thread of its own, until the end, which closes the server and wakes
+        this thread through the wake connection.
+
+        :param server: the HTTP server, listening.
+        :param wake_reader: the end of the wake connection this thread reads.
+        """
+        with wake_reader, selectors.DefaultSelector() as selector:
+            selector.register(server.socket, selectors.EVENT_READ)
+            selector.register(wake_reader, selectors.EVENT_READ)
+            while not self._ended:
+                if any(key.fileobj is server.socket for key, _ in selector.select()):
+                    self._accept(server)
+
+    @staticmethod
+    def _accept(server: BaseWSGIServer) -> None:
+        """
+        Hands a connection the server holds to a thread of its own.
+
+        :param server: the HTTP server, whose socket has a connection to accept, or which the end closed.
+        """
+        try:
+            request, client_address = server.get_request()
+        except OSError as e:
+            log.debug("No connection accepted: the end closed the server, or the client left first: %s", e)
+            return
+        server.process_request(request, client_address)
+
+    def _listen(self) -> BaseWSGIServer | None:
         """:return: the HTTP server, listening on the manager's port, or None when it cannot listen there."""
         try:
-            return make_server(self.HOST, self.PORT, self._app, threaded=True)
+            self._server = make_server(self.HOST, self.PORT, self._make_app(), threaded=True)
+            return self._server
         except (OSError, SystemExit) as e:
             # werkzeug's make_server exits, rather than raising, when the port is in use
             log.error("The tray manager cannot serve HTTP on port %d: %s", self.PORT, e)
