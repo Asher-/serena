@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from collections.abc import Iterator
 from unittest.mock import MagicMock
 
@@ -71,6 +72,21 @@ class TestSessionCloseEviction:
 
         assert session_key not in agent._active_projects_by_session
         assert session_key not in agent._session_close_registrations
+
+    def test_close_ends_the_sessions_owner(self, agent: SerenaAgent) -> None:
+        # decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises B: a transport-keyed session's owner
+        # ends at its transport's close, never at collection
+        connection = _FakeConnection()
+        session_key = id(connection)
+        agent._register_session_close(connection, session_key)
+        run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, _project_stub("p1")))
+        owner_thread = agent._session_owners[session_key].run(threading.current_thread)
+
+        connection.close()
+
+        owner_thread.join(1.0)
+        assert not owner_thread.is_alive()
+        assert session_key not in agent._session_owners
 
     def test_close_drops_cursor_manager_entry(self, agent: SerenaAgent) -> None:
         connection = _FakeConnection()
