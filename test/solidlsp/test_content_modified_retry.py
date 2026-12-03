@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -174,17 +174,26 @@ _ELP_RETRIED_READS = [
 ]
 """the reads the Erlang language server tells ELP it resends on ContentModified"""
 
+_ELP_LOAD_SIGNALS = {
+    "status": (
+        lambda server: _deliver(server, "elp/status", {"status": "Loading"}),
+        lambda server: _deliver(server, "elp/status", {"status": "Running"}),
+    ),
+    "loading bar": (lambda server: _progress(server, "begin", title="Reloading source files"), lambda server: _progress(server, "end")),
+}
+"""per way ELP reports a load: the signal that it loads and the signal that it runs again"""
+
 
 @pytest.mark.parametrize("method", _ELP_RETRIED_READS)
 def test_erlang_read_request_waits_while_elp_is_loading_until_elp_reports_it_is_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
     """
-    ELP answers ContentModified until it is running, with stretches in which it reports no work-done progress; the read is
-    resent once ELP's elp/status says Running (crates/elp/src/server.rs:658-667, 1606-1610 at ELP 2026-08-10).
+    ELP answers ContentModified until it is running, with stretches in which it reports no work-done progress; once ELP's
+    elp/status says Loading, the read is resent only when it says Running (crates/elp/src/server.rs:658-667, 1606-1610 at
+    ELP 2026-08-10).
     """
-    server, answered, read = _loading_elp(tmp_path, monkeypatch, method)
-    _deliver(server, "elp/status", {"status": "Loading"})
+    server, answered, read = _loading_elp(tmp_path, monkeypatch, method, _ELP_LOAD_SIGNALS["status"][0])
     read.join(timeout=0.2)
     assert read.is_alive(), "the read was resent while ELP was still loading"
 
@@ -197,8 +206,7 @@ def test_erlang_read_request_waits_while_elp_is_loading_until_elp_reports_it_is_
 
 def test_erlang_read_request_waits_for_the_end_of_an_older_elps_loading_bar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An ELP that sends no elp/status ends its load with the end of its "Loading source files" progress bar."""
-    server, answered, read = _loading_elp(tmp_path, monkeypatch, "textDocument/hover")
-    _progress(server, "begin", title="Loading source files")
+    server, answered, read = _loading_elp(tmp_path, monkeypatch, "textDocument/hover", _ELP_LOAD_SIGNALS["loading bar"][0])
     read.join(timeout=0.2)
     assert read.is_alive(), "the read was resent while ELP was still loading"
 
@@ -206,16 +214,6 @@ def test_erlang_read_request_waits_for_the_end_of_an_older_elps_loading_bar(tmp_
     read.join(timeout=1.0)
 
     assert read.outcome == [[]]
-
-
-_ELP_LOAD_SIGNALS = {
-    "status": (
-        lambda server: _deliver(server, "elp/status", {"status": "Loading"}),
-        lambda server: _deliver(server, "elp/status", {"status": "Running"}),
-    ),
-    "loading bar": (lambda server: _progress(server, "begin", title="Reloading source files"), lambda server: _progress(server, "end")),
-}
-"""per way ELP reports a reload: the signal that it loads again and the signal that it runs again"""
 
 
 @pytest.mark.parametrize("reload", sorted(_ELP_LOAD_SIGNALS))
@@ -257,8 +255,104 @@ def test_a_progress_that_is_no_loading_bar_neither_begins_nor_ends_elps_load(tmp
     assert language_server._elp_load is None
 
 
+def test_an_erlang_read_before_elp_begins_any_load_is_resent_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ELP loads only once a file is opened; a read sent before any load has begun waits for nothing and gets ELP's answer."""
+    server, answered = _scripted_elp(monkeypatch, [_content_modified(), Request.Result(payload=[])])
+    language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
+    assert language_server._elp_load is None, "the start began a load ELP has not begun"
+    read = _Read(language_server.server, "workspace/symbol")
+    read.start()
+    read.join(timeout=1.0)
+
+    assert not read.is_alive(), "a read waited on a load ELP never began"
+    assert read.outcome == [[]]
+
+
+def test_elps_shutting_down_ends_its_load_and_begins_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """elp/status ShuttingDown releases a read waiting on ELP's load, and leaves no load in flight for a later read."""
+    server, answered, read = _loading_elp(tmp_path, monkeypatch, "textDocument/hover", _ELP_LOAD_SIGNALS["status"][0])
+    read.join(timeout=0.2)
+    assert read.is_alive(), "the read did not wait for ELP's load"
+    language_server = _made[-1]
+    assert isinstance(language_server, ErlangLanguageServer)
+
+    _deliver(server, "elp/status", {"status": "ShuttingDown"})
+    read.join(timeout=1.0)
+    assert read.outcome == [[]], "ShuttingDown did not release the read waiting on ELP's load"
+    assert language_server._elp_load is None
+
+    _deliver(server, "elp/status", {"status": "ShuttingDown"})
+    assert language_server._elp_load is None, "ShuttingDown began a load"
+    _deliver(server, "elp/status", {"status": "Loading"})
+    assert language_server._elp_load is not None, "a load after ShuttingDown did not begin"
+
+
+def _first_open(language_server: ErlangLanguageServer) -> None:
+    """Sends ELP the client's first didOpen, as a file buffer does."""
+    language_server.server.notify.did_open_text_document(
+        {"textDocument": {"uri": "file:///hello.erl", "languageId": "erlang", "version": 0, "text": ""}}
+    )
+
+
+def test_a_read_between_the_end_of_elps_config_bar_and_its_loading_status_waits_until_elp_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    After the first didOpen ELP ends its "ELP loading project config" bar and only then, some 10 ms later, says Loading;
+    a read it answers with ContentModified in between waits for the load the first didOpen began, and is resent after Running.
+    """
+    server, answered = _scripted_elp(monkeypatch, [_content_modified(), Request.Result(payload=[])])
+    language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
+    _first_open(language_server)
+    server._notification_handler(
+        {"method": "$/progress", "params": {"token": "config", "value": {"kind": "begin", "title": "ELP loading project config"}}}
+    )
+    server._notification_handler({"method": "$/progress", "params": {"token": "config", "value": {"kind": "end"}}})
+    read = _Read(language_server.server, "textDocument/documentSymbol")
+    read.start()
+    assert answered.wait(timeout=1.0)
+    threading.Event().wait(0.01)
+    read.join(timeout=0.2)
+    assert read.is_alive(), "the read was resent before ELP said it was loading"
+
+    _deliver(server, "elp/status", {"status": "Loading"})
+    read.join(timeout=0.2)
+    assert read.is_alive(), "the read was resent while ELP was loading"
+    _deliver(server, "elp/status", {"status": "Running"})
+    read.join(timeout=1.0)
+
+    assert read.outcome == [[]]
+    assert server.sent_payload_count == 3
+    assert language_server._elp_load is None
+
+
+@pytest.mark.parametrize("status", ["ShuttingDown", "Invalid"])
+def test_a_first_open_answered_by_a_status_other_than_loading_ends_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """Every elp/status but Loading ends the load the first didOpen began, so no read waits on it for ever."""
+    server, answered = _scripted_elp(monkeypatch, [_content_modified(), Request.Result(payload=[])])
+    language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
+    _first_open(language_server)
+    read = _Read(language_server.server, "textDocument/hover")
+    read.start()
+    assert answered.wait(timeout=1.0)
+    read.join(timeout=0.2)
+    assert read.is_alive(), "the read did not wait for the load the first didOpen began"
+
+    _deliver(server, "elp/status", {"status": status})
+    read.join(timeout=1.0)
+
+    assert read.outcome == [[]], f"elp/status {status} did not end the first load"
+    assert language_server._elp_load is None
+    _first_open(language_server)
+    assert language_server._elp_load is None, "a later didOpen began a load after ELP had reported its status"
+
+
 def test_an_erlang_read_waiting_for_elps_load_fails_when_the_server_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    server, answered, read = _loading_elp(tmp_path, monkeypatch, "textDocument/hover", answers=[_content_modified()])
+    server, answered, read = _loading_elp(
+        tmp_path, monkeypatch, "textDocument/hover", _ELP_LOAD_SIGNALS["status"][0], answers=[_content_modified()]
+    )
     read.join(timeout=0.2)
     assert read.is_alive(), "the read did not wait for ELP's load"
 
@@ -286,9 +380,14 @@ class _Read(threading.Thread):
 
 
 def _loading_elp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, answers: list[Request.Result] | None = None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    loads: Callable[[LanguageServerInterface], None],
+    answers: list[Request.Result] | None = None,
 ) -> tuple[_InitializingScriptedServer, threading.Event, _Read]:
     """
+    :param loads: delivers the signal with which ELP begins to load, before the read is sent
     :return: a started ErlangLanguageServer's scripted ELP, which answers initialize and then the given answers (by
         default ContentModified, then an empty result); an event set once ELP has answered the read's first send; and that
         read, started
@@ -296,6 +395,7 @@ def _loading_elp(
     answers = [_content_modified(), Request.Result(payload=[])] if answers is None else answers
     server, answered = _scripted_elp(monkeypatch, answers)
     language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
+    loads(server)
     read = _Read(language_server.server, method)
     read.start()
     assert answered.wait(timeout=1.0)

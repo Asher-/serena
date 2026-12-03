@@ -6,6 +6,7 @@ import logging
 import os
 import subprocess
 import time
+from collections.abc import Iterator
 from typing import Any, ClassVar
 
 from overrides import override
@@ -40,8 +41,11 @@ _ELP_LOAD = "serena/elp-load"
 """
 the name of ELP's work from the start of a load until it runs: until then ELP answers every request with ContentModified,
 including while it reports no progress (crates/elp/src/server.rs:658-667 at ELP 2026-08-10). ELP loads again after it has
-run, so each load is begun under a token of its own, (_ELP_LOAD, number)
+run, so each load is begun under a token of its own, (_ELP_LOAD, number). ELP begins no load until a file is opened: its
+first load is begun as the client sends ELP its first didOpen, so a read before then waits for none
 """
+_ELP_LOADING_STATUS = "Loading"
+"""the elp/status value with which ELP loads; every other value (Running, ShuttingDown, or any other) ends a load"""
 _ELP_LOADING_BAR_TITLES = frozenset({"Loading source files", "Reloading source files"})
 """the titles of the progress bar ELP holds while it loads and drops as it starts running (server.rs:982-991, 1214)"""
 ELP_OTP_BUILD = "27.3"
@@ -148,6 +152,19 @@ class ErlangLanguageServer(SolidLanguageServer):
         self._elp_loads = itertools.count()
         self._elp_load: tuple[str, int] | None = None
         """the token of ELP's load in flight, None while ELP runs"""
+        self._first_elp_load: Iterator[tuple[str, int]] = iter([])
+        """
+        the token of the started ELP's first load, taken once: by the first didOpen, which begins it, or by the first elp/status
+        other than Loading, after which no didOpen begins a load; next() on it is atomic under the GIL, so exactly one takes it
+        """
+        did_open = self.server.notify.did_open_text_document
+
+        def did_open_beginning_first_load(params: Any) -> None:
+            # begun before ELP has the didOpen, and so before any elp/status that ends it; ELP sends none before its first open
+            self._begin_first_elp_load()
+            did_open(params)
+
+        self.server.notify.did_open_text_document = did_open_beginning_first_load  # type: ignore[method-assign]
         # ELP answers ContentModified until it is running (see _ELP_LOAD), so a read resends once that work has ended (see
         # LanguageServerInterface._await_server_work) and the default attempt bound suffices.
 
@@ -250,8 +267,6 @@ class ErlangLanguageServer(SolidLanguageServer):
 
         log.info("Starting ELP server process")
         self.server.start()
-        # begun before ELP can answer anything, so no request meets ELP loading outside this work
-        self._begin_elp_load()
 
         log.info("Sending initialize request to ELP")
         init_response = self.server.send.initialize(self._create_initialize_params())
@@ -269,10 +284,14 @@ class ErlangLanguageServer(SolidLanguageServer):
 
     def _track_elp_load(self) -> None:
         """
-        Registers the handlers that begin a load of ELP's (_ELP_LOAD) as ELP loads again, and end it as ELP runs: elp/status,
-        or, from an ELP without elp/status, its loading bar, dropped as it starts running.
+        Registers the handlers that begin a load of ELP's (_ELP_LOAD) as ELP loads, and end it as ELP runs or shuts down:
+        the client's first didOpen, which begins ELP's first load; elp/status, Loading or any other value; or, from an ELP
+        without elp/status, its loading bar, dropped as it starts running.
         """
         loading_bars: set[Any] = set()
+        # the process started next loads nothing until its first didOpen
+        self._elp_load = None
+        self._first_elp_load = iter([(_ELP_LOAD, next(self._elp_loads))])
 
         def track_load(params: dict) -> None:
             value = params.get("value", {})
@@ -283,17 +302,31 @@ class ErlangLanguageServer(SolidLanguageServer):
                 self._end_elp_load()
 
         def track_status(params: dict) -> None:
-            (self._end_elp_load if params.get("status") == "Running" else self._begin_elp_load)()
+            if params.get("status") == _ELP_LOADING_STATUS:
+                self._begin_elp_load()
+            else:
+                next(self._first_elp_load, None)  # ELP has loaded: no later didOpen begins its first load
+                self._end_elp_load()
 
         # a progress token ELP creates is accepted; the interface tracks the progress itself before these handlers run
         self.server.on_request("window/workDoneProgress/create", lambda params: None)
         self.server.on_notification("$/progress", track_load)
         self.server.on_notification("elp/status", track_status)
 
+    def _begin_first_elp_load(self) -> None:
+        """
+        Begins ELP's first load, unless it has been begun or ELP has reported a status other than Loading. Runs on the thread
+        sending the didOpen, before ELP has it.
+        """
+        first = next(self._first_elp_load, None)
+        if first is not None:
+            self._elp_load = first
+            self.server.begin_work(first)
+
     def _begin_elp_load(self) -> None:
         """
         Begins the server work of a load of ELP's under a token of its own, unless a load is already in flight. Runs on the
-        starting thread before ELP can send anything, and on the reader after.
+        reader.
         """
         if self._elp_load is None:
             self._elp_load = (_ELP_LOAD, next(self._elp_loads))
