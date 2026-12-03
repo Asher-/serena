@@ -453,3 +453,19 @@ def test_an_adoption_interrupted_while_it_takes_up_a_record_closes_every_record_
         process.wait()
 
     assert held == descriptors
+
+
+_RUNS = 6
+
+
+def test_runs_that_each_end_and_are_discarded_leave_the_index_of_live_records_as_it_was(root: Path) -> None:
+    owner = root / supervise.OWNER
+    before = supervise.LiveIndex(owner).ids()
+
+    for _ in range(_RUNS):
+        supervise.Popen(["/usr/bin/true"]).communicate(timeout=5)
+
+    # neither serena's index nor the legacy index brain-supervise enters each run's id into holds an id of a discarded run
+    legacy = owner / "live" / "process.json"
+    assert supervise.LiveIndex(owner).ids() == before
+    assert (json.loads(legacy.read_text()) if legacy.exists() else []) == before
