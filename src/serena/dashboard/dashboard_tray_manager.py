@@ -54,6 +54,22 @@ class TrayManagedInstance:
     """ISO 8601 timestamp of when the agent instance was started"""
 
 
+def _answer(server: BaseWSGIServer, request: socket.socket, client_address: Any) -> None:
+    """
+    Answers one request on the calling thread, as socketserver's threading servers do on the thread they make for it.
+
+    :param server: the HTTP server that accepted the request.
+    :param request: the request's connection, which is closed once the request is answered.
+    :param client_address: the address of the request's client.
+    """
+    try:
+        server.finish_request(request, client_address)
+    except Exception:
+        server.handle_error(request, client_address)
+    finally:
+        server.shutdown_request(request)
+
+
 class TrayManagerReadiness:
     """
     The report a starting tray manager gives the process that started it once its HTTP server listens: one line on a
@@ -318,10 +334,13 @@ class SerenaDashboardTrayManager:
         """whether the manager was ended, which a tray icon set up after the end stops at once"""
         self._started = threading.Event()
         """set once the manager serves HTTP and holds itself for its starter, or has ended before that"""
+        self._reporter: TrayManagerReadiness.Reporter | None = None
+        """the readiness report the tray icon's setup gives once the icon runs, or None when nothing waits for it"""
         self._server: BaseWSGIServer | None = None
         """the HTTP server, once it listens; the end closes it, freeing the port for a manager started after"""
-        self._wake: socket.socket | None = None
-        """the end of a connection whose writing wakes the HTTP thread to see the end, once it serves"""
+        self._wake: tuple[socket.socket, socket.socket] | None = None
+        """the reading and writing ends of the connection whose writing wakes the HTTP thread to see the end, held open
+        here for the life of the manager process, so the end's write never meets a closed end"""
         self._use_pywebview = False
         """
         whether to use pywebview-based viewer applications (separate child processes)
@@ -462,31 +481,43 @@ class SerenaDashboardTrayManager:
 
     def _end(self) -> None:
         """
-        Ends the manager: closes its HTTP server, so a manager started after it can listen on the port, and stops its tray
-        icon, now if it runs and else as soon as it is set up.
+        Ends the manager: closes its HTTP server, so a manager started after it can listen on the port, and wakes the
+        HTTP thread, which stops the tray icon once every request it accepted is answered; an end before the HTTP service
+        starts leaves the stop to the icon's setup.
         """
         self._ended = True
         server, wake = self._server, self._wake
         if server is not None:
             server.server_close()
         if wake is not None:
-            wake.send(b"\0")
-        tray_icon = self._tray_icon
-        if tray_icon is not None:
-            self._run_in_ui_thread(tray_icon.stop)
+            wake[1].send(b"\0")
 
     def _set_up_tray_icon(self, tray_icon: Any) -> None:
         """
-        Shows the tray icon with its platform's image, which is read here, off the UI thread, once the manager serves HTTP;
-        an icon set up for a manager that ended first is stopped instead.
+        Shows the tray icon once the manager serves HTTP, and then reports the manager ready, so a manager reported ready
+        ends at once; an icon set up for a manager that ended first is stopped instead, with no report.
 
         :param tray_icon: the tray icon, whose run calls this on a thread of its own.
         """
         self._started.wait()
+        reporter = self._reporter
         if self._ended:
+            if reporter is not None:
+                reporter.close()
             self._run_in_ui_thread(tray_icon.stop)
             return
 
+        # an end from here on has the HTTP thread stop the icon
+        self._show_tray_icon(tray_icon)
+        if reporter is not None:
+            reporter.ready()
+
+    def _show_tray_icon(self, tray_icon: Any) -> None:
+        """
+        Shows the tray icon with its platform's image, which is read on the calling thread, off the UI thread.
+
+        :param tray_icon: the tray icon.
+        """
         icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
         image = Image.open(Path(SERENA_DASHBOARD_DIR) / icon_filename)
         image.load()
@@ -495,7 +526,6 @@ class SerenaDashboardTrayManager:
             tray_icon.icon = image
             tray_icon.visible = True
 
-        # an end from here on stops the icon itself
         self._run_in_ui_thread(show)
 
     def run(self, ready_port: int | None = None, spawner_pid: int | None = None) -> None:
@@ -515,8 +545,8 @@ class SerenaDashboardTrayManager:
 
     def _serve(self, ready_port: int | None, spawner_pid: int | None) -> None:
         """
-        Serves HTTP until the manager ends, reporting ready to the starter once the server listens; a server that cannot
-        listen ends the manager.
+        Serves HTTP until the manager ends, leaving the readiness report to the tray icon's setup once the server listens;
+        a server that cannot listen ends the manager.
 
         :param ready_port: the loopback port the starter waits for the readiness report on, or None.
         :param spawner_pid: the pid of the process that started the manager, or None.
@@ -530,47 +560,58 @@ class SerenaDashboardTrayManager:
             self._end()
             self._started.set()
             return
-        wake_reader, self._wake = socket.socketpair()
-        if reporter is not None:
-            reporter.ready()
+        self._wake = socket.socketpair()
+        self._reporter = reporter
         if spawner_pid is not None:
             self._instances.hold_for(spawner_pid)
         self._started.set()
-        self._serve_until_ended(server, wake_reader)
+        self._serve_until_ended(server, self._wake[0])
 
     def _serve_until_ended(self, server: BaseWSGIServer, wake_reader: socket.socket) -> None:
         """
         Serves each request as it arrives, each on a thread of its own, until the end, which closes the server and wakes
-        this thread through the wake connection.
+        this thread through the wake connection; then stops the tray icon once every request accepted is answered, so the
+        manager process outlives no request and no request outlives it.
 
         :param server: the HTTP server, listening.
         :param wake_reader: the end of the wake connection this thread reads.
         """
-        with wake_reader, selectors.DefaultSelector() as selector:
+        handlers: list[threading.Thread] = []
+        with selectors.DefaultSelector() as selector:
             selector.register(server.socket, selectors.EVENT_READ)
             selector.register(wake_reader, selectors.EVENT_READ)
             while not self._ended:
                 if any(key.fileobj is server.socket for key, _ in selector.select()):
-                    self._accept(server)
+                    self._accept(server, handlers)
+        for handler in handlers:
+            handler.join()
+        tray_icon = self._tray_icon
+        if tray_icon is not None:
+            self._run_in_ui_thread(tray_icon.stop)
 
     @staticmethod
-    def _accept(server: BaseWSGIServer) -> None:
+    def _accept(server: BaseWSGIServer, handlers: list[threading.Thread]) -> None:
         """
         Hands a connection the server holds to a thread of its own.
 
         :param server: the HTTP server, whose socket has a connection to accept, or which the end closed.
+        :param handlers: the threads of the requests accepted and not yet known answered, which the new one joins.
         """
         try:
             request, client_address = server.get_request()
         except OSError as e:
             log.debug("No connection accepted: the end closed the server, or the client left first: %s", e)
             return
-        server.process_request(request, client_address)
+        handlers[:] = [handler for handler in handlers if handler.is_alive()]
+        handler = threading.Thread(target=_answer, args=(server, request, client_address), daemon=True)
+        handler.start()
+        handlers.append(handler)
 
     def _listen(self) -> BaseWSGIServer | None:
         """:return: the HTTP server, listening on the manager's port, or None when it cannot listen there."""
         try:
-            self._server = make_server(self.HOST, self.PORT, self._make_app(), threaded=True)
+            # unthreaded, as the HTTP thread gives each request a thread of its own
+            self._server = make_server(self.HOST, self.PORT, self._make_app())
             return self._server
         except (OSError, SystemExit) as e:
             # werkzeug's make_server exits, rather than raising, when the port is in use

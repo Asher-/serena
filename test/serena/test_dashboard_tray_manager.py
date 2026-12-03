@@ -302,6 +302,18 @@ def _register(port: int, agent_pid: int) -> None:
     urllib.request.urlopen(request, timeout=2)
 
 
+def _exits(process: psutil.Process, timeout: float) -> bool:
+    """:return: whether the process exits within the timeout, as supervise.await_exit observes on a thread of its own."""
+    exited = threading.Event()
+    threading.Thread(target=lambda: (supervise.await_exit(process), exited.set()), daemon=True).start()
+    return exited.wait(timeout)
+
+
+def _status(answer: bytes) -> int:
+    """:return: the status code of an HTTP answer."""
+    return int(answer.split(b"\r\n", 1)[0].split()[1])
+
+
 def _partial_request(port: int, head: str) -> socket.socket:
     """:return: a connection to the port that has sent the start of a request and holds back its end."""
     connection = socket.create_connection(("127.0.0.1", port))
@@ -352,7 +364,8 @@ class TestRealTrayManager:
 
             os.kill(agent, signal.SIGKILL)
 
-            assert exited.wait(0.5)
+            # a manager reported ready runs its tray icon, which stops at once
+            assert exited.wait(0.2)
 
     def test_a_manager_whose_last_instance_unregisters_frees_its_port_before_it_answers(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _started_manager(monkeypatch) as (port, manager, _agent):
@@ -360,7 +373,7 @@ class TestRealTrayManager:
 
             # a manager started next can listen on the port at once
             socket.create_server(("127.0.0.1", port)).close()
-            supervise.await_exit(manager)
+            assert _exits(manager, 0.5)
 
     def test_requests_a_manager_accepted_before_its_end_and_completes_after_it_are_answered_as_ending(
         self, monkeypatch: pytest.MonkeyPatch
@@ -377,9 +390,9 @@ class TestRealTrayManager:
             # accepted after the two, so it ends the manager while their handlers wait for the rest
             SerenaDashboardTrayManager.unregister_instance(25000)
 
-            assert _complete(health, "\r\n").startswith(b"HTTP/1.1 503")
-            assert _complete(register, "\r\n" + registration).startswith(b"HTTP/1.1 503")
-            supervise.await_exit(manager)
+            assert _status(_complete(health, "\r\n")) == 503
+            assert _status(_complete(register, "\r\n" + registration)) == 503
+            assert _exits(manager, 0.5)
 
 
 class _AnsweringHealth(http.server.BaseHTTPRequestHandler):
