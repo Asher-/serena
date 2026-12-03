@@ -992,12 +992,11 @@ class _StandInTray:
         self.registration_entered.set()
         assert self.registration_released.wait(timeout=TestAgentDashboard._TIMEOUT_SECONDS), "the registration was not released"
 
-    def _register_instance(self, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool) -> bool:
+    def _register_instance(self, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool) -> None:
         self.projects[port] = project
         if open_viewer:
             self.viewers_opened.append(port)
         self.registered.set()
-        return True
 
     def _update_project(self, port: int, project: str | None) -> None:
         if port in self.projects:
@@ -1473,27 +1472,6 @@ class TestAgentDashboard:
         finally:
             manager.shutdown()
 
-    def test_a_registration_an_ending_tray_refuses_is_made_again_with_a_tray_made_to_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        tray = _StandInTray()
-        tray.install(monkeypatch)
-        tray.registration_released.set()
-        ensure, register = SerenaDashboardTrayManager.ensure_running, SerenaDashboardTrayManager.register_instance
-        ensured: list[None] = []
-        refusals = [False]
-        tray_manager = "serena.agent.SerenaDashboardTrayManager"
-        monkeypatch.setattr(f"{tray_manager}.ensure_running", staticmethod(lambda: (ensured.append(None), ensure())[1]))
-        monkeypatch.setattr(f"{tray_manager}.register_instance", staticmethod(lambda **kw: refusals.pop() if refusals else register(**kw)))
-        port = SerenaDashboardAPI.BASE_PORT
-        manager = _serving_manager(port, False, mode_str="tray_manager")
-        try:
-            manager.start()
-            assert tray.registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration was not made again"
-
-            assert len(ensured) == 2
-            assert list(tray.projects) == [port]
-        finally:
-            manager.shutdown()
-
     def test_a_tray_manager_update_pushes_the_project_active_now(self, monkeypatch: pytest.MonkeyPatch) -> None:
         tray = _StandInTray()
         tray.install(monkeypatch)
@@ -1560,10 +1538,10 @@ class TestAgentDashboard:
         registering, registered = threading.Event(), threading.Event()
         register = SerenaDashboardTrayManager.register_instance
 
-        def register_held(**registration: Any) -> bool:
+        def register_held(**registration: Any) -> None:
             registering.set()
             assert registered.wait(timeout=self._TIMEOUT_SECONDS), "the registration was not released"
-            return register(**registration)
+            register(**registration)
 
         monkeypatch.setattr("serena.agent.SerenaDashboardTrayManager.register_instance", staticmethod(register_held))
         manager = _serving_manager(SerenaDashboardAPI.BASE_PORT, False, mode_str="tray_manager")

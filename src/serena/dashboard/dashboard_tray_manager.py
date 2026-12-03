@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Optional
 
@@ -645,26 +646,40 @@ class SerenaDashboardTrayManager:
         return {"start_new_session": True}
 
     @classmethod
-    def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> bool:
-        """Register a dashboard instance with the running tray manager.
+    def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> None:
+        """Register a dashboard instance with the running tray manager; a manager that refuses it as it ends is replaced by
+        one made sure to run, which is asked once more.
 
         :param port: the port of the dashboard API, which identifies the instance
         :param dashboard_url: the full URL to the dashboard frontend
         :param project: the currently active project name, or None
         :param started_at: ISO 8601 timestamp of when the agent was started
         :param open_viewer: whether the tray manager should immediately open a viewer for this instance
-        :return: whether the manager holds the instance; False when no manager accepted it, as one that ends refuses it
         """
-        url = f"http://{cls.HOST}:{cls.PORT}/register"
         instance = {"port": port, "pid": os.getpid(), "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
         data = json.dumps({**instance, "open_viewer": open_viewer}).encode()
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        if cls._post_registration(data) == HTTPStatus.SERVICE_UNAVAILABLE:
+            cls.ensure_running()
+            cls._post_registration(data)
+
+    @classmethod
+    def _post_registration(cls, data: bytes) -> int | None:
+        """
+        :param data: the registration, as JSON.
+        :return: the HTTP status the manager answered with, or None when no manager answered.
+        """
+        req = urllib.request.Request(
+            f"http://{cls.HOST}:{cls.PORT}/register", data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
         try:
-            urllib.request.urlopen(req, timeout=2)
+            with urllib.request.urlopen(req, timeout=2) as response:
+                return response.status
+        except urllib.error.HTTPError as e:
+            log.warning("The tray manager refused the registration: %s", e)
+            return e.code
         except Exception as e:
             log.warning("Failed to register with tray manager: %s", e)
-            return False
-        return True
+            return None
 
     @classmethod
     def update_project(cls, port: int, project: str | None) -> None:

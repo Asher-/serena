@@ -1172,39 +1172,29 @@ class DashboardManager:
     def _tray_manager_register(self, open_on_launch: bool) -> None:
         """
         Ensure the tray manager is running and register this dashboard instance with it, showing the project active at
-        registration; a registration the manager refuses, as one that ends does, is made once more with a manager made
-        sure to run anew. A shutdown sets the stop before it unregisters, and the stop is read again before and after
-        each registration, so a shutdown that lands while this registers leaves the dashboard unregistered, and one that
-        lands while the tray is made sure to run opens no viewer.
+        registration. A shutdown sets the stop before it unregisters, and the stop is read again before and after the
+        registration, so a shutdown that lands while this registers leaves the dashboard unregistered, and one that lands
+        while the tray is made sure to run opens no viewer.
 
         :param open_on_launch: whether the dashboard should be opened immediately
         """
         assert self._tray_manager_work is not None
         with LogTime("Dashboard tray manager initialisation"):
             with self._tray_manager_lock:
-                for _ in range(2):
-                    if self._stopped.is_set():
-                        return
-                    SerenaDashboardTrayManager.ensure_running()
-                    if self._stopped.is_set():
-                        return
-                    if self._register_with_tray_manager(open_on_launch):
-                        break
+                if self._stopped.is_set():
+                    return
+                SerenaDashboardTrayManager.ensure_running()
+                if self._stopped.is_set():
+                    return
+                SerenaDashboardTrayManager.register_instance(
+                    port=self.served_port,
+                    dashboard_url=self.served_url,
+                    project=self._active_project_name(),
+                    started_at=datetime.now().isoformat(timespec="seconds"),
+                    open_viewer=open_on_launch,
+                )
                 if self._stopped.is_set():
                     SerenaDashboardTrayManager.unregister_instance(port=self.served_port)
-
-    def _register_with_tray_manager(self, open_on_launch: bool) -> bool:
-        """
-        :param open_on_launch: whether the dashboard should be opened immediately
-        :return: whether the running tray manager holds this dashboard instance
-        """
-        return SerenaDashboardTrayManager.register_instance(
-            port=self.served_port,
-            dashboard_url=self.served_url,
-            project=self._active_project_name(),
-            started_at=datetime.now().isoformat(timespec="seconds"),
-            open_viewer=open_on_launch,
-        )
 
     def shutdown(self) -> None:
         """

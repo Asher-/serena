@@ -410,3 +410,36 @@ class TestEnsureRunning:
 
         assert "already running" in caplog.text
         assert "Starting new dashboard tray manager process" not in caplog.text
+
+
+class _RefusingOnce(http.server.BaseHTTPRequestHandler):
+    """A manager that refuses the first registration as one that ends does, holds the next, and answers /health."""
+
+    def _answer(self, status: int) -> None:
+        self.server.requests.append(f"{self.command} {self.path}")  # type: ignore[attr-defined]
+        self.send_response(status)
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        self._answer(200)
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._answer(503 if self.server.requests.count("POST /register") == 0 else 200)  # type: ignore[attr-defined]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_a_registration_an_ending_manager_refuses_is_made_once_more_with_a_manager_made_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = http.server.HTTPServer(("127.0.0.1", 0), _RefusingOnce)
+    server.requests = []  # type: ignore[attr-defined]
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+    try:
+        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+
+        assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
+    finally:
+        server.shutdown()
+        server.server_close()
