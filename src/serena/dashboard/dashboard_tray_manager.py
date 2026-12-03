@@ -310,6 +310,8 @@ class SerenaDashboardTrayManager:
         self._instances = TrayInstances(on_empty=self._end, on_change=self._update_menu)
         self._tray_icon: Optional["pystray.Icon"] = None
         self._ended = False
+        self._started = threading.Event()
+        """set once the manager serves HTTP and holds itself for its starter, or has ended before that"""
         """whether the manager was ended, which a tray icon set up after the end stops at once"""
         self._app = Flask(self.__class__.__name__)
         self._app.config["TRUSTED_HOSTS"] = self.TRUSTED_HOSTS
@@ -459,7 +461,7 @@ class SerenaDashboardTrayManager:
         self._ended = True
         tray_icon = self._tray_icon
         if tray_icon is not None:
-            tray_icon.stop()
+            self._run_in_ui_thread(tray_icon.stop)
 
     def _set_up_tray_icon(self, tray_icon: Any) -> None:
         """
@@ -478,7 +480,7 @@ class SerenaDashboardTrayManager:
 
         self._run_in_ui_thread(show)
         if self._ended:
-            tray_icon.stop()
+            self._run_in_ui_thread(tray_icon.stop)
 
     def run(self, ready_port: int | None = None, spawner_pid: int | None = None) -> None:
         """
@@ -490,6 +492,11 @@ class SerenaDashboardTrayManager:
             instance is held, or None.
         """
         threading.Thread(target=self._serve, args=(ready_port, spawner_pid), name="tray-manager-http", daemon=True).start()
+
+        # no icon for a manager that ended while it started, as the tray cannot be stopped as it launches
+        self._started.wait()
+        if self._ended:
+            return
 
         # blocks until stop() is called
         self._tray_icon = self._make_tray_icon()
@@ -505,19 +512,28 @@ class SerenaDashboardTrayManager:
         """
         reporter = self._connect_reporter(ready_port)
         self._configure_logging()
-        try:
-            server = make_server(self.HOST, self.PORT, self._app, threaded=True)
-        except OSError as e:
-            log.error("The tray manager cannot serve HTTP on port %d: %s", self.PORT, e)
+        server = self._listen()
+        if server is None:
             if reporter is not None:
                 reporter.close()
             self._end()
+            self._started.set()
             return
         if reporter is not None:
             reporter.ready()
         if spawner_pid is not None:
             self._instances.hold_for(spawner_pid)
+        self._started.set()
         server.serve_forever()
+
+    def _listen(self) -> Any:
+        """:return: the HTTP server, listening on the manager's port, or None when it cannot listen there."""
+        try:
+            return make_server(self.HOST, self.PORT, self._app, threaded=True)
+        except (OSError, SystemExit) as e:
+            # werkzeug's make_server exits, rather than raising, when the port is in use
+            log.error("The tray manager cannot serve HTTP on port %d: %s", self.PORT, e)
+            return None
 
     @staticmethod
     def _connect_reporter(ready_port: int | None) -> TrayManagerReadiness.Reporter | None:

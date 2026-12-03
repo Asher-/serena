@@ -1,5 +1,7 @@
 import contextlib
+import http.server
 import json
+import logging
 import os
 import signal
 import socket
@@ -8,6 +10,7 @@ import threading
 import time
 import urllib.request
 from collections.abc import Iterator
+from typing import Any
 
 import psutil
 import pytest
@@ -323,3 +326,76 @@ class TestRealTrayManager:
             os.waitpid(agent, 0)
             if not exited.is_set():
                 manager.kill()
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the tests start their children with os.posix_spawn")
+class TestTrayManagerService:
+    @staticmethod
+    def _register(client: Any, pid: int) -> Any:
+        payload = {"port": 24282, "pid": pid, "dashboard_url": "http://127.0.0.1:24282/dashboard/", "project": None, "started_at": "t"}
+        return client.post("/register", json=payload)
+
+    def test_a_running_manager_reports_itself_alive_with_its_pid(self) -> None:
+        response = SerenaDashboardTrayManager()._app.test_client().get("/health")
+
+        assert response.status_code == 200
+        assert response.get_json() == {"status": "alive", "pid": os.getpid()}
+
+    def test_a_manager_ended_before_its_icon_runs_refuses_registrations_and_reports_its_end(self) -> None:
+        agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+        try:
+            client = SerenaDashboardTrayManager()._app.test_client()
+            assert self._register(client, agent).status_code == 200
+            client.post("/unregister", json={"port": 24282})
+
+            assert client.get("/health").status_code == 503
+            assert self._register(client, agent).status_code == 503
+        finally:
+            os.kill(agent, signal.SIGKILL)
+            os.waitpid(agent, 0)
+
+
+class _AnsweringHealth(http.server.BaseHTTPRequestHandler):
+    """Answers requests with the statuses its server's ``statuses`` lists in turn, the last one from then on."""
+
+    def do_GET(self) -> None:
+        statuses: list[int] = self.server.statuses  # type: ignore[attr-defined]
+        self.send_response(statuses.pop(0) if len(statuses) > 1 else statuses[0])
+        self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+@pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
+class TestEnsureRunning:
+    @pytest.fixture
+    def occupied_port(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[http.server.HTTPServer]:
+        """:return: a server holding the manager's port, so a manager started on it cannot listen."""
+        server = http.server.HTTPServer(("127.0.0.1", 0), _AnsweringHealth)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+        monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
+        yield server
+        server.shutdown()
+        server.server_close()
+
+    def test_a_manager_that_cannot_listen_and_no_manager_running_is_warned_of(
+        self, occupied_port: http.server.HTTPServer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        occupied_port.statuses = [500]  # type: ignore[attr-defined]
+
+        SerenaDashboardTrayManager.ensure_running()
+
+        assert "did not start within the expected time" in caplog.text
+
+    def test_a_manager_that_cannot_listen_beside_one_found_running_counts_as_started(
+        self, occupied_port: http.server.HTTPServer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO)
+        occupied_port.statuses = [500, 200]  # type: ignore[attr-defined]
+
+        SerenaDashboardTrayManager.ensure_running()
+
+        assert "started successfully" in caplog.text
+        assert "did not start within the expected time" not in caplog.text
