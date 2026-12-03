@@ -557,13 +557,28 @@ class SerenaDashboardTrayManager:
             selector.register(server.socket, selectors.EVENT_READ)
             selector.register(wake_reader, selectors.EVENT_READ)
             while not self._ended:
-                if any(key.fileobj is server.socket for key, _ in selector.select()):
+                if self._holds_connection(selector, server):
                     self._accept(server, handlers, next(tokens))
         for handler in list(handlers.values()):
             handler.join()
         tray_icon = self._tray_icon
         if tray_icon is not None:
             self._run_in_ui_thread(tray_icon.stop)
+
+    def _holds_connection(self, selector: selectors.BaseSelector, server: ThreadedWSGIServer) -> bool:
+        """
+        :param selector: the selector the HTTP thread waits in, on the server socket and the wake connection.
+        :param server: the HTTP server.
+        :return: whether the server socket holds a connection to accept; False when the wake connection woke the thread,
+            or when the end closed the server socket as the thread began to wait on it, which Windows' select refuses.
+        """
+        try:
+            events = selector.select()
+        except OSError:
+            if self._ended:
+                return False
+            raise
+        return any(key.fileobj is server.socket for key, _ in events)
 
     @staticmethod
     def _accept(server: ThreadedWSGIServer, handlers: dict[int, threading.Thread], token: int) -> None:
