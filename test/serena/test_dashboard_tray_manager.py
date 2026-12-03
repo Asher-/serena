@@ -309,7 +309,7 @@ class TestRealTrayManager:
     def test_a_started_manager_serves_an_agent_until_the_agent_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         port = _free_port()
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
-        # a manager starved of CPU by tests running beside this one reports late; its report ends the wait at once
+        # the composition is under test here, not the readiness bound, which TestTrayManagerReadiness covers
         monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
         SerenaDashboardTrayManager.ensure_running()
         manager = _manager_process(port)
