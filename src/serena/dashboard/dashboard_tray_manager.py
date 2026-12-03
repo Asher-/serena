@@ -494,8 +494,8 @@ class SerenaDashboardTrayManager:
 
     def _set_up_tray_icon(self, tray_icon: Any) -> None:
         """
-        Shows the tray icon once the manager serves HTTP, and then reports the manager ready, so a manager reported ready
-        ends at once; an icon set up for a manager that ended first is stopped instead, with no report.
+        Shows the tray icon once the manager serves HTTP, its image read here, off the UI thread, and then reports the
+        manager ready, so a manager reported ready ends at once; for a manager that ended first, stops the icon unreported.
 
         :param tray_icon: the tray icon, whose run calls this on a thread of its own.
         """
@@ -506,27 +506,16 @@ class SerenaDashboardTrayManager:
                 reporter.close()
             self._run_in_ui_thread(tray_icon.stop)
             return
-
-        # an end from here on has the HTTP thread stop the icon
-        self._show_tray_icon(tray_icon)
-        if reporter is not None:
-            reporter.ready()
-
-    def _show_tray_icon(self, tray_icon: Any) -> None:
-        """
-        Shows the tray icon with its platform's image, which is read on the calling thread, off the UI thread.
-
-        :param tray_icon: the tray icon.
-        """
-        icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
-        image = Image.open(Path(SERENA_DASHBOARD_DIR) / icon_filename)
+        image = Image.open(Path(SERENA_DASHBOARD_DIR) / ("serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"))
         image.load()
 
         def show() -> None:
             tray_icon.icon = image
             tray_icon.visible = True
 
-        self._run_in_ui_thread(show)
+        self._run_in_ui_thread(show)  # an end from here on has the HTTP thread stop the icon
+        if reporter is not None:
+            reporter.ready()
 
     def run(self, ready_port: int | None = None, spawner_pid: int | None = None) -> None:
         """
