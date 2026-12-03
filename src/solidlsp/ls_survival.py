@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import select
 import threading
 from collections.abc import Callable
@@ -460,7 +461,7 @@ def _won(release: Path, by: str) -> Path | None:
     """
     # each ender renames to a name of its own, so of the renames of the one source exactly one succeeds and the others find
     # it gone; a rename to a name another rename already gave the same file would succeed having done nothing
-    won = release.with_name(f"{release.name}.{by}.{os.getpid()}.{threading.get_ident()}")
+    won = release.with_name(f"{release.name}.{by}.{secrets.token_hex(8)}")
     try:
         release.rename(won)
     except FileNotFoundError:

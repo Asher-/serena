@@ -477,6 +477,20 @@ process can stop it there
 """
 
 
+def test_a_removed_project_keeps_its_registration_file_and_is_not_loaded(home: Path, work_dir: Path) -> None:
+    # decision://serena/lock_removal/r2_74f2e019_rulings (E): unregister does not unlink the registration file
+    root = _project(work_dir, "one")
+    config = _loaded()
+    config.add_project_from_path(root)
+    name = hashlib.sha256(str(root).encode()).hexdigest()
+
+    config.remove_project(next(iter(config.projects)).project_name)
+
+    assert (home / "projects" / name).exists()
+    assert (home / "projects" / f"{name}.removed").exists()
+    assert _registered() == set()
+
+
 def test_a_register_killed_between_its_two_steps_leaves_the_project_removed_and_a_later_one_registers_it(
     home: Path, work_dir: Path
 ) -> None:
