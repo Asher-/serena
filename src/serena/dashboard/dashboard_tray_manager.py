@@ -21,7 +21,7 @@ import psutil
 from flask import Flask, request
 from PIL import Image
 from sensai.util import logging
-from werkzeug.serving import BaseWSGIServer, make_server
+from werkzeug.serving import ThreadedWSGIServer
 
 from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
@@ -52,22 +52,6 @@ class TrayManagedInstance:
 
     started_at: str
     """ISO 8601 timestamp of when the agent instance was started"""
-
-
-def _answer(server: BaseWSGIServer, request: socket.socket, client_address: Any) -> None:
-    """
-    Answers one request on the calling thread, as socketserver's threading servers do on the thread they make for it.
-
-    :param server: the HTTP server that accepted the request.
-    :param request: the request's connection, which is closed once the request is answered.
-    :param client_address: the address of the request's client.
-    """
-    try:
-        server.finish_request(request, client_address)
-    except Exception:
-        server.handle_error(request, client_address)
-    finally:
-        server.shutdown_request(request)
 
 
 class TrayManagerReadiness:
@@ -336,7 +320,7 @@ class SerenaDashboardTrayManager:
         """set once the manager serves HTTP and holds itself for its starter, or has ended before that"""
         self._reporter: TrayManagerReadiness.Reporter | None = None
         """the readiness report the tray icon's setup gives once the icon runs, or None when nothing waits for it"""
-        self._server: BaseWSGIServer | None = None
+        self._server: ThreadedWSGIServer | None = None
         """the HTTP server, once it listens; the end closes it, freeing the port for a manager started after"""
         self._wake: tuple[socket.socket, socket.socket] | None = None
         """the reading and writing ends of the connection whose writing wakes the HTTP thread to see the end, held open
@@ -556,7 +540,7 @@ class SerenaDashboardTrayManager:
         self._started.set()
         self._serve_until_ended(server, self._wake[0])
 
-    def _serve_until_ended(self, server: BaseWSGIServer, wake_reader: socket.socket) -> None:
+    def _serve_until_ended(self, server: ThreadedWSGIServer, wake_reader: socket.socket) -> None:
         """
         Serves each request as it arrives, each on a thread of its own, until the end, which closes the server and wakes
         this thread through the wake connection; then stops the tray icon once every request accepted is answered, so the
@@ -579,7 +563,7 @@ class SerenaDashboardTrayManager:
             self._run_in_ui_thread(tray_icon.stop)
 
     @staticmethod
-    def _accept(server: BaseWSGIServer, handlers: list[threading.Thread]) -> None:
+    def _accept(server: ThreadedWSGIServer, handlers: list[threading.Thread]) -> None:
         """
         Hands a connection the server holds to a thread of its own.
 
@@ -592,18 +576,18 @@ class SerenaDashboardTrayManager:
             log.debug("No connection accepted: the end closed the server, or the client left first: %s", e)
             return
         handlers[:] = [handler for handler in handlers if handler.is_alive()]
-        handler = threading.Thread(target=_answer, args=(server, request, client_address), daemon=True)
+        handler = threading.Thread(target=server.process_request_thread, args=(request, client_address), daemon=True)
         handler.start()
         handlers.append(handler)
 
-    def _listen(self) -> BaseWSGIServer | None:
+    def _listen(self) -> ThreadedWSGIServer | None:
         """:return: the HTTP server, listening on the manager's port, or None when it cannot listen there."""
         try:
-            # unthreaded, as the HTTP thread gives each request a thread of its own
-            self._server = make_server(self.HOST, self.PORT, self._make_app())
+            # the server werkzeug's make_server(threaded=True) makes; the HTTP thread gives each request its thread
+            self._server = ThreadedWSGIServer(self.HOST, self.PORT, self._make_app())
             return self._server
         except (OSError, SystemExit) as e:
-            # werkzeug's make_server exits, rather than raising, when the port is in use
+            # werkzeug's server exits, rather than raising, when the port is in use
             log.error("The tray manager cannot serve HTTP on port %d: %s", self.PORT, e)
             return None
 
