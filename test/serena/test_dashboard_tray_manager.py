@@ -245,6 +245,33 @@ class TestTrayInstances:
         assert ended.wait(0.5)
         assert not ended_again.wait(0.2)
 
+    def test_of_two_instances_offered_at_once_on_one_port_one_is_held(self, children: list[int]) -> None:
+        # threads switch as often as the interpreter allows, so the two offers interleave
+        switch_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            pid = self._child(children)
+            held = [self._offered_at_once(TrayInstances(on_empty=lambda: None), pid) for _ in range(100)]
+        finally:
+            sys.setswitchinterval(switch_interval)
+
+        assert held == [[24282]] * 100
+
+    def _offered_at_once(self, instances: TrayInstances, pid: int) -> list[int]:
+        """:return: the ports the instances hold after two instances of one port are offered at the same moment."""
+        start = threading.Barrier(2)
+
+        def offer() -> None:
+            start.wait()
+            instances.add(self._instance(24282, pid))
+
+        threads = [threading.Thread(target=offer) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return [instance.port for instance in instances.list()]
+
     def test_an_instance_offered_as_the_last_is_removed_is_held_by_a_running_manager_or_refused(self, children: list[int]) -> None:
         pid = self._child(children)
         for _ in range(20):
@@ -477,28 +504,47 @@ class TestEnsureRunning:
 
 
 class _RefusingOnce(http.server.BaseHTTPRequestHandler):
-    """A manager that refuses the first registration as one that ends does, holds the next, and answers /health."""
+    """
+    A manager that refuses the first registration as one that ends does, naming the process that ends (the server's
+    ``ending`` pid), holds the next, and answers /health.
+    """
 
-    def _answer(self, status: int) -> None:
+    def _answer(self, status: int, body: bytes = b"") -> None:
         self.server.requests.append(f"{self.command} {self.path}")  # type: ignore[attr-defined]
         self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self) -> None:
         self._answer(200)
 
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers["Content-Length"]))
-        self._answer(503 if self.server.requests.count("POST /register") == 0 else 200)  # type: ignore[attr-defined]
+        if self.server.requests.count("POST /register") == 0:  # type: ignore[attr-defined]
+            self._answer(503, json.dumps({"status": "ending", "pid": self.server.ending}).encode())  # type: ignore[attr-defined]
+        else:
+            self._answer(200)
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
 
-def test_a_registration_an_ending_manager_refuses_is_made_once_more_with_a_manager_made_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    with _stand_in_manager(_RefusingOnce, requests=[]) as server:
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
+def test_a_registration_an_ending_manager_refuses_is_made_once_more_once_that_manager_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    ending = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+    with _stand_in_manager(_RefusingOnce, requests=[], ending=ending) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+        registered = threading.Event()
+        register = lambda: SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        threading.Thread(target=lambda: (register(), registered.set()), daemon=True).start()
+        try:
+            # the refusing manager still runs: no manager is made sure of yet
+            assert not registered.wait(0.2)
+            assert server.requests == ["POST /register"]  # type: ignore[attr-defined]
+        finally:
+            os.kill(ending, signal.SIGKILL)
+            os.waitpid(ending, 0)
 
-        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
-
+        assert registered.wait(0.5)
         assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]

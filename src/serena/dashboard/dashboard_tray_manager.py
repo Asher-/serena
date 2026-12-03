@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import contextlib
 import itertools
 import json
 import os
@@ -190,7 +191,7 @@ class TrayInstances:
             self._instances.pop(token, None)
             self._end_if_empty()
             return False
-        self._take(lambda held: held.port == instance.port, keep=token)
+        self._take(lambda held: held.port == instance.port, before=token)
         self._on_change()
         threading.Thread(target=self._drop_on_exit, args=(token, instance), name=f"tray-instance-{instance.port}", daemon=True).start()
         return True
@@ -231,15 +232,16 @@ class TrayInstances:
             return
         threading.Thread(target=self._end_on_spawner_exit, args=(spawner,), name="tray-spawner", daemon=True).start()
 
-    def _take(self, matches: Callable[[TrayManagedInstance], bool], keep: int | None = None) -> bool:
+    def _take(self, matches: Callable[[TrayManagedInstance], bool], before: int | None = None) -> bool:
         """
         :param matches: selects the instances to drop.
-        :param keep: the token of an instance kept although it matches, or None.
+        :param before: the token of an instance offered, which drops only instances offered before it, so of instances
+            offered on one port at once the last stays held; None drops every instance that matches.
         :return: whether an instance was dropped.
         """
         taken = False
         for token, held in list(self._instances.items()):
-            if token != keep and matches(held) and self._instances.pop(token, None) is not None:
+            if (before is None or token < before) and matches(held) and self._instances.pop(token, None) is not None:
                 taken = True
         return taken
 
@@ -346,7 +348,7 @@ class SerenaDashboardTrayManager:
             return {"status": "ending", "pid": os.getpid()}, 503
         return {"status": "alive", "pid": os.getpid()}, 200
 
-    def _serve_register(self) -> tuple[dict[str, str], int]:
+    def _serve_register(self) -> tuple[dict[str, str | int], int]:
         data = request.get_json()
         instance = TrayManagedInstance(
             port=data["port"],
@@ -358,7 +360,7 @@ class SerenaDashboardTrayManager:
         log.info("Registering instance on port %d (project=%s)", instance.port, instance.project)
         if not self._instances.add(instance):
             log.info("Refused the instance on port %d: the tray manager ends", instance.port)
-            return {"status": "ending"}, 503
+            return {"status": "ending", "pid": os.getpid()}, 503
 
         # open a viewer immediately if requested
         if data.get("open_viewer", False):
@@ -549,36 +551,43 @@ class SerenaDashboardTrayManager:
         :param server: the HTTP server, listening.
         :param wake_reader: the end of the wake connection this thread reads.
         """
-        handlers: list[threading.Thread] = []
+        handlers: dict[int, threading.Thread] = {}
+        tokens = itertools.count()
         with selectors.DefaultSelector() as selector:
             selector.register(server.socket, selectors.EVENT_READ)
             selector.register(wake_reader, selectors.EVENT_READ)
             while not self._ended:
                 if any(key.fileobj is server.socket for key, _ in selector.select()):
-                    self._accept(server, handlers)
-        for handler in handlers:
+                    self._accept(server, handlers, next(tokens))
+        for handler in list(handlers.values()):
             handler.join()
         tray_icon = self._tray_icon
         if tray_icon is not None:
             self._run_in_ui_thread(tray_icon.stop)
 
     @staticmethod
-    def _accept(server: ThreadedWSGIServer, handlers: list[threading.Thread]) -> None:
+    def _accept(server: ThreadedWSGIServer, handlers: dict[int, threading.Thread], token: int) -> None:
         """
-        Hands a connection the server holds to a thread of its own.
+        Hands a connection the server holds to a thread of its own, held in the handlers until it has answered.
 
         :param server: the HTTP server, whose socket has a connection to accept, or which the end closed.
-        :param handlers: the threads of the requests accepted and not yet known answered, which the new one joins.
+        :param handlers: the threads of the requests not yet answered, by token; each removes itself as it ends.
+        :param token: the token the request's thread is held under, which no other request has.
         """
         try:
             request, client_address = server.get_request()
         except OSError as e:
             log.debug("No connection accepted: the end closed the server, or the client left first: %s", e)
             return
-        handlers[:] = [handler for handler in handlers if handler.is_alive()]
-        handler = threading.Thread(target=server.process_request_thread, args=(request, client_address), daemon=True)
-        handler.start()
-        handlers.append(handler)
+
+        def answer() -> None:
+            try:
+                server.process_request_thread(request, client_address)
+            finally:
+                handlers.pop(token, None)
+
+        handlers[token] = threading.Thread(target=answer, name=f"tray-request-{token}", daemon=True)
+        handlers[token].start()
 
     def _listen(self) -> ThreadedWSGIServer | None:
         """:return: the HTTP server, listening on the manager's port, or None when it cannot listen there."""
@@ -702,8 +711,8 @@ class SerenaDashboardTrayManager:
 
     @classmethod
     def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> None:
-        """Register a dashboard instance with the running tray manager; a manager that refuses it as it ends is replaced by
-        one made sure to run, which is asked once more.
+        """Register a dashboard instance with the running tray manager. A manager that refuses it as it ends is waited for
+        until its process exits, freeing the port, and then replaced by one made sure to run, which is asked once more.
 
         :param port: the port of the dashboard API, which identifies the instance
         :param dashboard_url: the full URL to the dashboard frontend
@@ -713,7 +722,10 @@ class SerenaDashboardTrayManager:
         """
         instance = {"port": port, "pid": os.getpid(), "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
         data = json.dumps({**instance, "open_viewer": open_viewer}).encode()
-        if cls._post_registration(data) == HTTPStatus.SERVICE_UNAVAILABLE:
+        ending = cls._post_registration(data)
+        if ending is not None:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                supervise.await_exit(psutil.Process(ending))
             cls.ensure_running()
             cls._post_registration(data)
 
@@ -721,17 +733,18 @@ class SerenaDashboardTrayManager:
     def _post_registration(cls, data: bytes) -> int | None:
         """
         :param data: the registration, as JSON.
-        :return: the HTTP status the manager answered with, or None when no manager answered.
+        :return: the pid of the manager that refused the registration as it ends, or None when a manager held it or none
+            answered.
         """
         req = urllib.request.Request(
             f"http://{cls.HOST}:{cls.PORT}/register", data=data, headers={"Content-Type": "application/json"}, method="POST"
         )
         try:
-            with urllib.request.urlopen(req, timeout=2) as response:
-                return response.status
+            with urllib.request.urlopen(req, timeout=2):
+                return None
         except urllib.error.HTTPError as e:
             log.warning("The tray manager refused the registration: %s", e)
-            return e.code
+            return json.loads(e.read())["pid"] if e.code == HTTPStatus.SERVICE_UNAVAILABLE else None
         except Exception as e:
             log.warning("Failed to register with tray manager: %s", e)
             return None
