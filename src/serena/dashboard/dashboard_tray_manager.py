@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import itertools
 import json
 import os
 import socket
@@ -99,30 +100,44 @@ class TrayManagerReadiness:
             that connected closed its connection without reporting.
         """
         deadline = time.monotonic() + timeout
+        connection = self._accept(timeout)
+        if connection is None:
+            return False
+        with connection:
+            return self._receive(connection, deadline) == self._READY
 
-        # the manager's connection
+    def _accept(self, timeout: float) -> socket.socket | None:
+        """
+        :param timeout: the longest to wait, in seconds.
+        :return: the manager's connection, or None when none connected within the timeout.
+        """
         self._listener.settimeout(timeout)
         try:
             connection, _ = self._listener.accept()
         except TimeoutError:
-            return False
+            return None
+        return connection
 
-        # its report, or the end of its connection
+    def _receive(self, connection: socket.socket, deadline: float) -> bytes:
+        """
+        :param connection: the manager's connection.
+        :param deadline: the monotonic time after which nothing more is read.
+        :return: what the manager sent until its line ended, its connection ended or the deadline passed.
+        """
         received = b""
-        with connection:
-            while not received.endswith(b"\n"):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                connection.settimeout(remaining)
-                try:
-                    chunk = connection.recv(len(self._READY))
-                except TimeoutError:
-                    return False
-                if not chunk:
-                    return False
-                received += chunk
-        return received == self._READY
+        while not received.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return received
+            connection.settimeout(remaining)
+            try:
+                chunk = connection.recv(len(self._READY))
+            except TimeoutError:
+                return received
+            if not chunk:
+                return received
+            received += chunk
+        return received
 
     def close(self) -> None:
         """Stops listening."""
@@ -133,36 +148,53 @@ class TrayInstances:
     """
     The dashboard instances a tray manager serves, each held while its agent's process runs: the kernel's report of
     that process's exit drops it. The manager is ended once a drop or a removal leaves no instance, or once the process
-    that started the manager exits before any instance was added. The instances are read and changed by single
-    dictionary operations only.
+    that started the manager exits while none is held. An instance offered while the manager ends is refused, so no
+    instance the registry accepts is held by a manager that ends.
+
+    Each instance is held under a token of its own, so a drop takes that instance and no other. An end moves a gate from
+    open to closing, looks at the instances again, and moves the gate on to closed or back to open; an addition holds its
+    instance first and reads the gate after. Either the end's second look sees the addition, or the addition sees the
+    gate closing. Every step is one atomic operation on a dictionary or a counter.
     """
+
+    _CLOSING = "closing"
+
+    _CLOSED = "closed"
 
     def __init__(self, on_empty: Callable[[], None], on_change: Callable[[], None] = lambda: None) -> None:
         """
-        :param on_empty: ends the manager.
+        :param on_empty: ends the manager; called at most once.
         :param on_change: shows a change of the instances held.
         """
         self._on_empty = on_empty
         self._on_change = on_change
         self._instances: dict[int, TrayManagedInstance] = {}
-        self._added = False
+        self._tokens = itertools.count()
+        self._gate: dict[str, object] = {}
 
-    def add(self, instance: TrayManagedInstance) -> None:
+    def add(self, instance: TrayManagedInstance) -> bool:
         """
         Holds an instance, in place of any held on its port, until its process exits or it is removed.
 
         :param instance: the instance.
+        :return: whether the instance is held; False when the manager ends.
         """
-        self._added = True
-        self._instances[instance.port] = instance
+        token = next(self._tokens)
+        self._instances[token] = instance
+        if self._gate:
+            self._instances.pop(token, None)
+            self._end_if_empty()
+            return False
+        self._take(lambda held: held.port == instance.port, keep=token)
         self._on_change()
-        threading.Thread(target=self._drop_on_exit, args=(instance,), name=f"tray-instance-{instance.port}", daemon=True).start()
+        threading.Thread(target=self._drop_on_exit, args=(token, instance), name=f"tray-instance-{instance.port}", daemon=True).start()
+        return True
 
     def remove(self, port: int) -> None:
         """
         :param port: the port of the instance no longer held; a port that holds none is ignored.
         """
-        if self._instances.pop(port, None) is None:
+        if not self._take(lambda held: held.port == port):
             return
         self._on_change()
         self._end_if_empty()
@@ -172,9 +204,9 @@ class TrayInstances:
         :param port: the port of the instance whose project changed; an instance not held is ignored.
         :param project: the instance's active project, or None.
         """
-        instance = self._instances.get(port)
-        if instance is not None:
-            instance.project = project
+        for held in list(self._instances.values()):
+            if held.port == port:
+                held.project = project
         self._on_change()
 
     def list(self) -> list[TrayManagedInstance]:
@@ -183,28 +215,39 @@ class TrayInstances:
 
     def hold_for(self, spawner_pid: int) -> None:
         """
-        Ends the manager when the process that started it exits before any instance was added.
+        Ends the manager when the process that started it exits while no instance is held.
 
         :param spawner_pid: the pid of the process that started the manager.
         """
         try:
             spawner = psutil.Process(spawner_pid)
         except psutil.NoSuchProcess:
-            self._end_unless_added()
+            self._end_if_empty()
             return
         threading.Thread(target=self._end_on_spawner_exit, args=(spawner,), name="tray-spawner", daemon=True).start()
 
-    def _drop_on_exit(self, instance: TrayManagedInstance) -> None:
+    def _take(self, matches: Callable[[TrayManagedInstance], bool], keep: int | None = None) -> bool:
+        """
+        :param matches: selects the instances to drop.
+        :param keep: the token of an instance kept although it matches, or None.
+        :return: whether an instance was dropped.
+        """
+        taken = False
+        for token, held in list(self._instances.items()):
+            if token != keep and matches(held) and self._instances.pop(token, None) is not None:
+                taken = True
+        return taken
+
+    def _drop_on_exit(self, token: int, instance: TrayManagedInstance) -> None:
         try:
             supervise.await_exit(instance.parent_process)
         except Exception as e:
             log.error("Error waiting for the exit of the agent of the instance on port %d: %s", instance.port, e, exc_info=e)
             return
 
-        # the instance, unless its port holds another by now
-        if self._instances.get(instance.port) is not instance:
+        # the instance, unless it was removed or replaced by now
+        if self._instances.pop(token, None) is None:
             return
-        self._instances.pop(instance.port, None)
         log.info("Removed the instance on port %d, whose agent exited", instance.port)
         self._on_change()
         self._end_if_empty()
@@ -215,17 +258,23 @@ class TrayInstances:
         except Exception as e:
             log.error("Error waiting for the exit of the tray manager's starter: %s", e, exc_info=e)
             return
-        self._end_unless_added()
-
-    def _end_unless_added(self) -> None:
-        if not self._added and not self._instances:
-            log.info("The tray manager's starter exited before registering an instance; shutting down tray manager")
-            self._on_empty()
+        self._end_if_empty()
 
     def _end_if_empty(self) -> None:
-        if not self._instances:
-            log.info("No dashboard instances remaining; shutting down tray manager")
-            self._on_empty()
+        """Ends the manager if no instance is held, unless another end is under way or done."""
+        while not self._instances:
+            # the gate, closing for this end only
+            closing = object()
+            if self._gate.setdefault(self._CLOSING, closing) is not closing:
+                return
+
+            # the second look, which an addition made before it shows
+            if not self._instances:
+                self._gate[self._CLOSED] = closing
+                log.info("No dashboard instances remaining; shutting down tray manager")
+                self._on_empty()
+                return
+            del self._gate[self._CLOSING]
 
 
 class SerenaDashboardTrayManager:
@@ -272,45 +321,49 @@ class SerenaDashboardTrayManager:
         self._setup_routes()
 
     def _setup_routes(self) -> None:
-        @self._app.route("/health", methods=["GET"])
-        def health() -> dict[str, str]:
-            return {"status": "alive"}
+        self._app.add_url_rule("/health", view_func=self._serve_health, methods=["GET"])
+        self._app.add_url_rule("/register", view_func=self._serve_register, methods=["POST"])
+        self._app.add_url_rule("/update_project", view_func=self._serve_update_project, methods=["POST"])
+        self._app.add_url_rule("/unregister", view_func=self._serve_unregister, methods=["POST"])
 
-        @self._app.route("/register", methods=["POST"])
-        def register() -> dict[str, str]:
-            data = request.get_json()
-            instance = TrayManagedInstance(
-                port=data["port"],
-                parent_process=psutil.Process(data["pid"]),
-                dashboard_url=data["dashboard_url"],
-                project=data.get("project"),
-                started_at=data["started_at"],
-            )
-            log.info("Registering instance on port %d (project=%s)", instance.port, instance.project)
-            self._instances.add(instance)
+    def _serve_health(self) -> tuple[dict[str, str], int]:
+        if self._ended:
+            return {"status": "ending"}, 503
+        return {"status": "alive"}, 200
 
-            # open a viewer immediately if requested
-            if data.get("open_viewer", False):
-                self._open_dashboard(instance)
+    def _serve_register(self) -> tuple[dict[str, str], int]:
+        data = request.get_json()
+        instance = TrayManagedInstance(
+            port=data["port"],
+            parent_process=psutil.Process(data["pid"]),
+            dashboard_url=data["dashboard_url"],
+            project=data.get("project"),
+            started_at=data["started_at"],
+        )
+        log.info("Registering instance on port %d (project=%s)", instance.port, instance.project)
+        if not self._instances.add(instance):
+            log.info("Refused the instance on port %d: the tray manager ends", instance.port)
+            return {"status": "ending"}, 503
 
-            return {"status": "registered"}
+        # open a viewer immediately if requested
+        if data.get("open_viewer", False):
+            self._open_dashboard(instance)
+        return {"status": "registered"}, 200
 
-        @self._app.route("/update_project", methods=["POST"])
-        def update_project() -> dict[str, str]:
-            data = request.get_json()
-            port = data["port"]
-            project = data.get("project")
-            self._instances.set_project(port, project)
-            log.info("Updated project for instance on port %d to '%s'", port, project)
-            return {"status": "updated"}
+    def _serve_update_project(self) -> dict[str, str]:
+        data = request.get_json()
+        port = data["port"]
+        project = data.get("project")
+        self._instances.set_project(port, project)
+        log.info("Updated project for instance on port %d to '%s'", port, project)
+        return {"status": "updated"}
 
-        @self._app.route("/unregister", methods=["POST"])
-        def unregister() -> dict[str, str]:
-            data = request.get_json()
-            port = data["port"]
-            log.info("Unregistered instance on port %d", port)
-            self._instances.remove(port)
-            return {"status": "unregistered"}
+    def _serve_unregister(self) -> dict[str, str]:
+        data = request.get_json()
+        port = data["port"]
+        log.info("Unregistered instance on port %d", port)
+        self._instances.remove(port)
+        return {"status": "unregistered"}
 
     @staticmethod
     def _run_in_ui_thread(fn: Callable[[], None]) -> None:
@@ -415,45 +468,69 @@ class SerenaDashboardTrayManager:
 
     def run(self, ready_port: int | None = None, spawner_pid: int | None = None) -> None:
         """
-        Run the tray manager (blocking). Starts the HTTP server and the tray icon.
+        Run the tray manager (blocking). Serves HTTP on a background thread and runs the tray icon on this one.
 
         :param ready_port: the loopback port the process that started the manager waits for its readiness report on
             (see :class:`TrayManagerReadiness`), or None when nothing waits.
-        :param spawner_pid: the pid of the process that started the manager, which ends the manager by exiting before
-            any instance registered, or None.
+        :param spawner_pid: the pid of the process that started the manager, which ends the manager by exiting while no
+            instance is held, or None.
         """
-        import pystray
+        threading.Thread(target=self._serve, args=(ready_port, spawner_pid), name="tray-manager-http", daemon=True).start()
 
         if self.DEBUG:
             logging.configure(level=logging.DEBUG, stream=sys.stderr)
             logging.add_file_logger(SerenaPaths().get_next_log_file_path("tray-manager"))
-
         log.info("Starting tray manager")
 
-        # the starter's wait for the readiness report, which the manager's end before reporting ends
-        reporter: TrayManagerReadiness.Reporter | None = None
-        if ready_port is not None:
-            try:
-                reporter = TrayManagerReadiness.Reporter(ready_port)
-            except OSError as e:
-                log.warning("The tray manager's starter no longer waits for its readiness report: %s", e)
+        # blocks until stop() is called
+        self._tray_icon = self._make_tray_icon()
+        self._tray_icon.run(setup=self._set_up_tray_icon)
 
-        dashboard_path = Path(SERENA_DASHBOARD_DIR)
+    def _serve(self, ready_port: int | None, spawner_pid: int | None) -> None:
+        """
+        Serves HTTP until the process ends, reporting ready to the starter once the server listens; a server that cannot
+        listen ends the manager.
 
-        # select the appropriate icon for the platform
-        icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
-        icon_img = Image.open(dashboard_path / icon_filename)
-
-        # serve HTTP on a background thread, reporting ready once the server listens
-        server = make_server(self.HOST, self.PORT, self._app, threaded=True)
-        threading.Thread(target=server.serve_forever, name="tray-manager-http", daemon=True).start()
+        :param ready_port: the loopback port the starter waits for the readiness report on, or None.
+        :param spawner_pid: the pid of the process that started the manager, or None.
+        """
+        reporter = self._connect_reporter(ready_port)
+        try:
+            server = make_server(self.HOST, self.PORT, self._app, threaded=True)
+        except OSError as e:
+            log.error("The tray manager cannot serve HTTP on port %d: %s", self.PORT, e)
+            if reporter is not None:
+                reporter.close()
+            self._end()
+            return
         if reporter is not None:
             reporter.ready()
-
         if spawner_pid is not None:
             self._instances.hold_for(spawner_pid)
+        server.serve_forever()
 
-        # set up tray icon with a dynamic menu (callable returns items on each open)
+    @staticmethod
+    def _connect_reporter(ready_port: int | None) -> TrayManagerReadiness.Reporter | None:
+        """
+        :param ready_port: the loopback port the starter waits for the readiness report on, or None.
+        :return: the manager's side of the readiness report, or None when nothing waits for it.
+        """
+        if ready_port is None:
+            return None
+        try:
+            return TrayManagerReadiness.Reporter(ready_port)
+        except OSError as e:
+            log.warning("The tray manager's starter no longer waits for its readiness report: %s", e)
+            return None
+
+    def _make_tray_icon(self) -> Any:
+        """:return: the tray icon, with a menu whose items are built each time it opens."""
+        import pystray
+
+        # the icon image for the platform
+        icon_filename = "serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"
+        icon_img = Image.open(Path(SERENA_DASHBOARD_DIR) / icon_filename)
+
         kwargs: dict[str, Any] = {}
         if sys.platform == "darwin":
             from AppKit import NSApplication, NSApplicationActivationPolicyAccessory  # ty: ignore[unresolved-import]  (macOS only)
@@ -463,16 +540,7 @@ class SerenaDashboardTrayManager:
             nsapp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
             kwargs["darwin_nsapplication"] = nsapp
 
-        self._tray_icon = pystray.Icon(
-            "serena_tray_manager",
-            icon_img,
-            "Serena",
-            menu=pystray.Menu(self._build_menu_items),
-            **kwargs,
-        )
-
-        # blocks until stop() is called
-        self._tray_icon.run(setup=self._set_up_tray_icon)
+        return pystray.Icon("serena_tray_manager", icon_img, "Serena", menu=pystray.Menu(self._build_menu_items), **kwargs)
 
     # ------------------------------------------------------------------
     # Class-level helpers (used by agents to interact with the manager)
@@ -509,43 +577,46 @@ class SerenaDashboardTrayManager:
             log.info("Dashboard tray manager is already running")
             return
 
-        # spawn a detached process, which reports its readiness on a loopback port
+        # a manager of this process's own, or one another agent started first
         log.info("Starting new dashboard tray manager process")
-        readiness = TrayManagerReadiness()
-        cmd = [
-            sys.executable,
-            "-c",
-            "import sys; from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager; SerenaDashboardTrayManager().run(int(sys.argv[1]), int(sys.argv[2]))",
-            str(readiness.port),
-            str(os.getpid()),
-        ]
-        kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if sys.platform == "win32":
-            # CREATE_NO_WINDOW suppresses the console; CREATE_NEW_PROCESS_GROUP
-            # isolates the child from the parent's Ctrl+C group.
-            # Note: DETACHED_PROCESS must NOT be combined with CREATE_NO_WINDOW.
-            CREATE_NEW_PROCESS_GROUP = 0x00000200
-            CREATE_NO_WINDOW = 0x08000000
-            kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        else:
-            kwargs["start_new_session"] = True
-
-        # wait for the manager's readiness report; a manager another agent started first is running too
-        with readiness:
-            # no call waits on it
-            supervise.Popen(cmd, call_id="", **kwargs)
-
+        with TrayManagerReadiness() as readiness:
+            cls._spawn(readiness.port)
             if readiness.await_ready(cls.READY_SECONDS) or cls.is_running():
                 log.info("Dashboard tray manager started successfully")
                 return
         log.warning("Dashboard tray manager did not start within the expected time")
 
     @classmethod
-    def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> None:
+    def _spawn(cls, ready_port: int) -> None:
+        """
+        Starts a detached manager process, which serves on this class's port.
+
+        :param ready_port: the loopback port the manager reports its readiness on.
+        """
+        program = (
+            "import sys; from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager as M; "
+            "M.PORT = int(sys.argv[3]); M().run(int(sys.argv[1]), int(sys.argv[2]))"
+        )
+        cmd = [sys.executable, "-c", program, str(ready_port), str(os.getpid()), str(cls.PORT)]
+        # no call waits on it
+        supervise.Popen(
+            cmd, call_id="", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **cls._detachment()
+        )
+
+    @staticmethod
+    def _detachment() -> dict[str, Any]:
+        """:return: the process options that detach a manager from its starter's console and signals."""
+        if sys.platform == "win32":
+            # CREATE_NO_WINDOW suppresses the console; CREATE_NEW_PROCESS_GROUP
+            # isolates the child from the parent's Ctrl+C group.
+            # Note: DETACHED_PROCESS must NOT be combined with CREATE_NO_WINDOW.
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            CREATE_NO_WINDOW = 0x08000000
+            return {"creationflags": CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW}
+        return {"start_new_session": True}
+
+    @classmethod
+    def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> bool:
         """Register a dashboard instance with the running tray manager.
 
         :param port: the port of the dashboard API, which identifies the instance
@@ -553,23 +624,18 @@ class SerenaDashboardTrayManager:
         :param project: the currently active project name, or None
         :param started_at: ISO 8601 timestamp of when the agent was started
         :param open_viewer: whether the tray manager should immediately open a viewer for this instance
+        :return: whether the manager holds the instance; False when no manager accepted it, as one that ends refuses it
         """
         url = f"http://{cls.HOST}:{cls.PORT}/register"
-        data = json.dumps(
-            {
-                "port": port,
-                "pid": os.getpid(),
-                "dashboard_url": dashboard_url,
-                "project": project,
-                "started_at": started_at,
-                "open_viewer": open_viewer,
-            }
-        ).encode()
+        instance = {"port": port, "pid": os.getpid(), "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
+        data = json.dumps({**instance, "open_viewer": open_viewer}).encode()
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
         try:
             urllib.request.urlopen(req, timeout=2)
         except Exception as e:
             log.warning("Failed to register with tray manager: %s", e)
+            return False
+        return True
 
     @classmethod
     def update_project(cls, port: int, project: str | None) -> None:

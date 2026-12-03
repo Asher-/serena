@@ -1,20 +1,25 @@
+import contextlib
+import json
 import os
 import signal
+import socket
 import sys
 import threading
 import time
+import urllib.request
 from collections.abc import Iterator
 
 import psutil
 import pytest
 
-from serena.dashboard.dashboard_tray_manager import TrayInstances, TrayManagedInstance, TrayManagerReadiness
+from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager, TrayInstances, TrayManagedInstance, TrayManagerReadiness
+from solidlsp.util import supervise
 
 _REPORTING_MANAGER = (
-    "import os, sys; from serena.dashboard.dashboard_tray_manager import TrayManagerReadiness as R; "
-    "reporter = R.Reporter(int(sys.argv[1])); os.write(1, b'connected\\n'); os.read(0, 1); reporter.ready()"
+    "import os, socket, sys; connection = socket.create_connection(('127.0.0.1', int(sys.argv[1]))); "
+    "os.write(1, b'connected\\n'); os.read(0, 1); connection.sendall(b'ready\\n'); connection.close()"
 )
-"""a stand-in manager that connects, says so on stdout, and reports ready once its stdin closes"""
+"""a stand-in manager that connects, says so on stdout, and sends the ready line once its stdin closes"""
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the tests start their children with os.posix_spawn")
@@ -65,6 +70,18 @@ class TestTrayManagerReadiness:
             started_at = time.monotonic()
             assert not readiness.await_ready(0.2)
             assert 0.2 <= time.monotonic() - started_at < 0.5
+
+    def test_a_manager_that_connects_and_does_not_report_ends_the_wait_at_the_bound(self) -> None:
+        with TrayManagerReadiness() as readiness:
+            pid, trigger = self._connected_manager(readiness.port)
+
+            started_at = time.monotonic()
+            assert not readiness.await_ready(0.2)
+            assert 0.2 <= time.monotonic() - started_at < 0.5
+
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(trigger)
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the tests start their children with os.posix_spawn")
@@ -141,6 +158,48 @@ class TestTrayInstances:
 
         assert not empty.is_set()
 
+    def test_an_instance_offered_after_the_end_is_refused(self, children: list[int]) -> None:
+        empty = threading.Event()
+        instances = TrayInstances(on_empty=empty.set)
+        instances.add(self._instance(24282, self._child(children)))
+        instances.remove(24282)
+        assert empty.is_set()
+
+        assert not instances.add(self._instance(24283, self._child(children)))
+        assert instances.list() == []
+
+    def test_an_instance_offered_on_a_held_port_replaces_the_one_held_there(self, children: list[int]) -> None:
+        empty = threading.Event()
+        instances = TrayInstances(on_empty=empty.set)
+        first, second = self._child(children), self._child(children)
+        instances.add(self._instance(24282, first))
+        replacement = self._instance(24282, second)
+        assert instances.add(replacement)
+
+        os.kill(first, signal.SIGKILL)
+
+        assert not empty.wait(0.3)
+        assert instances.list() == [replacement]
+
+    def test_a_starter_gone_before_the_hold_ends_the_manager(self) -> None:
+        empty = threading.Event()
+        instances = TrayInstances(on_empty=empty.set)
+        spawner = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+        os.kill(spawner, signal.SIGKILL)
+        os.waitpid(spawner, 0)
+
+        instances.hold_for(spawner)
+
+        assert empty.is_set()
+
+    def test_a_project_change_shows_in_the_instance_held(self, children: list[int]) -> None:
+        instances = TrayInstances(on_empty=lambda: None)
+        instances.add(self._instance(24282, self._child(children)))
+
+        instances.set_project(24282, "p")
+
+        assert [instance.project for instance in instances.list()] == ["p"]
+
     def test_the_end_of_the_spawner_before_any_registration_ends_the_manager(self, children: list[int]) -> None:
         empty = threading.Event()
         instances = TrayInstances(on_empty=empty.set)
@@ -163,3 +222,110 @@ class TestTrayInstances:
 
         assert not empty.wait(0.3)
         assert [instance.port for instance in instances.list()] == [24282]
+
+    def test_simultaneous_ends_of_the_last_instances_end_the_manager_once(self, children: list[int]) -> None:
+        ends: list[None] = []
+        ended, ended_again = threading.Event(), threading.Event()
+
+        def on_empty() -> None:
+            ends.append(None)
+            (ended_again if len(ends) > 1 else ended).set()
+
+        instances = TrayInstances(on_empty=on_empty)
+        pids = [self._child(children) for _ in range(6)]
+        for offset, pid in enumerate(pids):
+            instances.add(self._instance(24282 + offset, pid))
+
+        for pid in pids:
+            os.kill(pid, signal.SIGKILL)
+
+        assert ended.wait(0.5)
+        assert not ended_again.wait(0.2)
+
+    def test_an_instance_offered_as_the_last_is_removed_is_held_by_a_running_manager_or_refused(self, children: list[int]) -> None:
+        pid = self._child(children)
+        for _ in range(20):
+            ends: list[None] = []
+            instances = TrayInstances(on_empty=lambda ends=ends: ends.append(None))
+            instances.add(self._instance(24282, pid))
+
+            accepted = self._offer_while_removing(instances, pid, removed=24282, offered=[24283, 24284, 24285])
+
+            assert sorted(instance.port for instance in instances.list()) == sorted(accepted)
+            assert len(ends) == (0 if accepted else 1)
+
+    def _offer_while_removing(self, instances: TrayInstances, pid: int, removed: int, offered: list[int]) -> list[int]:
+        """:return: the offered ports the instances accept, each offered at the same moment as the removed port's removal."""
+        start = threading.Barrier(len(offered) + 1)
+        accepted: list[int] = []
+
+        def offer(port: int) -> None:
+            start.wait()
+            if instances.add(self._instance(port, pid)):
+                accepted.append(port)
+
+        def remove() -> None:
+            start.wait()
+            instances.remove(removed)
+
+        threads = [threading.Thread(target=offer, args=(port,)) for port in offered] + [threading.Thread(target=remove)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return accepted
+
+
+def _free_port() -> int:
+    """:return: a loopback port no socket listens on."""
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        return probe.getsockname()[1]
+
+
+def _manager_process(port: int) -> psutil.Process:
+    """:return: the tray manager's interpreter process that serves on the port."""
+    for process in psutil.process_iter():
+        try:
+            command = process.cmdline()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        if len(command) > 2 and command[1] == "-c" and "SerenaDashboardTrayManager" in command[2] and command[-1] == str(port):
+            return process
+    raise AssertionError(f"no tray manager process serves on port {port}")
+
+
+def _register(port: int, agent_pid: int) -> None:
+    """Registers an instance whose agent is the given process with the manager serving on the port."""
+    payload = {"port": 25000, "pid": agent_pid, "dashboard_url": "http://127.0.0.1:25000/dashboard/", "project": None, "started_at": "t"}
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/register", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST"
+    )
+    urllib.request.urlopen(request, timeout=2)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="a real manager's tray icon needs the macOS menu bar")
+@pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
+class TestRealTrayManager:
+    def test_a_started_manager_serves_an_agent_until_the_agent_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        port = _free_port()
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
+        # a manager starved of CPU by tests running beside this one reports late; its report ends the wait at once
+        monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
+        SerenaDashboardTrayManager.ensure_running()
+        manager = _manager_process(port)
+        agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+        exited = threading.Event()
+        try:
+            _register(port, agent)
+            threading.Thread(target=lambda: (supervise.await_exit(manager), exited.set()), daemon=True).start()
+            assert not exited.wait(0.1)
+
+            os.kill(agent, signal.SIGKILL)
+
+            assert exited.wait(0.5)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(agent, signal.SIGKILL)
+            os.waitpid(agent, 0)
+            if not exited.is_set():
+                manager.kill()
