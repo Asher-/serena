@@ -311,9 +311,9 @@ class SerenaDashboardTrayManager:
         self._instances = TrayInstances(on_empty=self._end, on_change=self._update_menu)
         self._tray_icon: Optional["pystray.Icon"] = None
         self._ended = False
+        """whether the manager was ended, which a tray icon set up after the end stops at once"""
         self._started = threading.Event()
         """set once the manager serves HTTP and holds itself for its starter, or has ended before that"""
-        """whether the manager was ended, which a tray icon set up after the end stops at once"""
         self._app = Flask(self.__class__.__name__)
         self._app.config["TRUSTED_HOSTS"] = self.TRUSTED_HOSTS
         self._use_pywebview = False
