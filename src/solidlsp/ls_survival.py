@@ -11,6 +11,7 @@ consumed.
 
 import contextlib
 import errno
+import glob
 import hashlib
 import json
 import logging
@@ -457,22 +458,13 @@ def _won(release: Path, by: str) -> Path | None:
     :return: the FIFO's new name when this caller's rename is the one that ended the hold, or None when another's came
         first: the name is then gone, and nothing is waited for.
     """
-    won = release.with_name(f"{release.name}.{by}")
-    # the enders contend for one marker by exclusive create, so one renames at a time: a rename alone elects no one, since
-    # one whose source another rename already moved to the same name returns success having done nothing
-    ending = release.with_name(f"{release.name}.ending")
-    try:
-        with DescriptorExhaustion.watched(f"ending the hold of {release}"):
-            os.close(os.open(ending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
-    except FileExistsError:
-        # another ender is ending the hold
-        return None
+    # each ender renames to a name of its own, so of the renames of the one source exactly one succeeds and the others find
+    # it gone; a rename to a name another rename already gave the same file would succeed having done nothing
+    won = release.with_name(f"{release.name}.{by}.{os.getpid()}.{threading.get_ident()}")
     try:
         release.rename(won)
     except FileNotFoundError:
         return None
-    finally:
-        ending.unlink(missing_ok=True)
     return won
 
 
@@ -483,8 +475,10 @@ def _unlink_hold_names(state_file: Path) -> None:
     :param state_file: the path of the state file.
     """
     release = release_path(state_file)
-    for name in (release, *(release.with_name(f"{release.name}.{by}") for by in _ENDERS)):
-        name.unlink(missing_ok=True)
+    release.unlink(missing_ok=True)
+    for by in _ENDERS:
+        for name in release.parent.glob(f"{glob.escape(release.name)}.{by}.*"):
+            name.unlink(missing_ok=True)
 
 
 def _readable(descriptor: int) -> bool:

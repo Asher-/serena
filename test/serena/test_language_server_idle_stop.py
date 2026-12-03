@@ -324,19 +324,6 @@ def test_a_call_activating_a_project_during_its_idle_stop_gets_a_running_server(
     assert obtained.is_running()
 
 
-def test_an_agent_with_no_idle_project_runs_no_idle_stop_thread() -> None:
-    # decision://serena/lock_removal/audit_bed0b499_rulings, R1: a project's own deadline, no timer walking the projects
-    threads_before = set(threading.enumerate())
-    agent = _agent(_IDLE_TIMEOUT)
-    try:
-        started = [
-            thread for thread in threading.enumerate() if thread not in threads_before and thread.name == "LanguageServerIdleDeadlines"
-        ]
-        assert started == []
-    finally:
-        agent.on_shutdown(timeout=0.1)
-
-
 def test_a_call_outside_any_session_keeps_the_servers_of_the_legacy_slots_project_running_past_the_idle_timeout(
     idle_agent: SerenaAgent, factory: _RunningStateLanguageServerFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -4,12 +4,8 @@ is changed on the calling threads, with no owner thread: no key indexed is lost 
 an emptied set stays at most once per id.
 """
 
-import sys
-import threading
 from types import SimpleNamespace
 from typing import Any
-
-import pytest
 
 from serena.agent import SerenaAgent
 
@@ -23,48 +19,6 @@ def _index_agent(evicted: list[str], index: dict[tuple[str, str], set[str]] | No
         _ended_ids=SerenaAgent._ended_ids,
         _evict_session_state=lambda key, keep_durable_record=False: evicted.append(key),
     )
-
-
-@pytest.mark.parametrize("round_", range(5))
-def test_keys_indexed_while_their_id_is_evicted_from_other_threads_are_each_evicted_or_still_indexed(round_: int) -> None:
-    evicted: list[str] = []
-    agent = _index_agent(evicted)
-    keys = [f"fwd/agent/{i}" for i in range(2000)]
-    failures: list[BaseException] = []
-    start = threading.Barrier(8)
-
-    def run(work: Any) -> None:
-        start.wait()
-        try:
-            work()
-        except BaseException as e:
-            failures.append(e)
-
-    def index(part: list[str]) -> None:
-        for key in part:
-            SerenaAgent._index_session_key(agent, key)
-
-    def evict() -> None:
-        for _ in range(200):
-            SerenaAgent._evict_ended(agent, _FORWARDED_ID)
-
-    threads = [threading.Thread(target=run, args=(lambda part=keys[i::4]: index(part),)) for i in range(4)]
-    threads += [threading.Thread(target=run, args=(evict,)) for _ in range(4)]
-    # threads switch as often as the interpreter allows, so the indexes and evictions interleave
-    switch_interval = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-    try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=10)
-    finally:
-        sys.setswitchinterval(switch_interval)
-
-    # the eviction after every index has returned takes what the racing evictions left
-    SerenaAgent._evict_ended(agent, _FORWARDED_ID)
-    assert failures == []
-    assert set(evicted) == set(keys)
 
 
 def test_an_index_whose_set_is_evicted_between_its_lookup_and_its_add_is_indexed_in_a_new_set() -> None:

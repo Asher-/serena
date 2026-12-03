@@ -466,8 +466,9 @@ def test_every_name_of_a_hold_beside_a_state_file_is_removed_and_a_name_already_
     release = release_path(state_file)
     state_file.write_text("{}")
     os.mkfifo(release)
-    release.with_name(f"{release.name}.take").write_text("")
-    release.with_name(f"{release.name}.watch").write_text("")
+    # the names that enders of two processes gave the FIFO, each its own
+    release.with_name(f"{release.name}.take.101.1").write_text("")
+    release.with_name(f"{release.name}.watch.102.1").write_text("")
 
     _unlink_hold_names(state_file)
     # a second removal finds every name gone and raises nothing
@@ -476,21 +477,16 @@ def test_every_name_of_a_hold_beside_a_state_file_is_removed_and_a_name_already_
     assert sorted(path.name for path in tmp_path.iterdir()) == [state_file.name]
 
 
-def test_a_first_use_while_another_ender_elects_itself_takes_nothing_and_the_hold_stands(tmp_path: Path) -> None:
+def test_a_marker_left_by_an_ender_that_ended_mid_election_keeps_no_first_use_from_taking_the_hold(tmp_path: Path) -> None:
+    # finding://serena/session.vfe-merge-vfe-lock_removal-0902b4fdd269/auditor/294/b4d10ea9c833: an ender killed between
+    # electing itself and ending the hold leaves what it made beside the release FIFO; the hold must still be taken
     states, state, process = _held(tmp_path)
     holdings = Holdings()
     holdings.hold(states, state)
-    # another ender, a first use or the watcher, has made the hold's one election marker and is ending the hold
-    ending = release_path(states.path_of(state)).with_name(f"{release_path(states.path_of(state)).name}.ending")
-    ending.write_text("")
+    release = release_path(states.path_of(state))
+    release.with_name(f"{release.name}.ending").write_text("")
 
-    taken_while_elected = holdings.take(states)
-    ending.unlink()
-    taken_after = holdings.take(states)
-
-    # the first use that found the marker took nothing and left the hold to that ender; once it is gone the state is taken
-    assert taken_while_elected is None
-    assert taken_after == state
+    assert holdings.take(states) == state
     process.kill()
     process.wait()
 
