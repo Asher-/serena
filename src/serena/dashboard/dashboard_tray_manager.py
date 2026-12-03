@@ -15,13 +15,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import psutil
 from flask import Flask, request
 from PIL import Image
 from sensai.util import logging
-from werkzeug.serving import ThreadedWSGIServer
+from werkzeug.serving import ThreadedWSGIServer, make_server
 
 from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
@@ -583,11 +583,11 @@ class SerenaDashboardTrayManager:
     def _listen(self) -> ThreadedWSGIServer | None:
         """:return: the HTTP server, listening on the manager's port, or None when it cannot listen there."""
         try:
-            # the server werkzeug's make_server(threaded=True) makes; the HTTP thread gives each request its thread
-            self._server = ThreadedWSGIServer(self.HOST, self.PORT, self._make_app())
+            # threaded=True makes a ThreadedWSGIServer, whose process_request_thread answers a request on the calling thread
+            self._server = cast(ThreadedWSGIServer, make_server(self.HOST, self.PORT, self._make_app(), threaded=True))
             return self._server
         except (OSError, SystemExit) as e:
-            # werkzeug's server exits, rather than raising, when the port is in use
+            # werkzeug's make_server exits, rather than raising, when the port is in use
             log.error("The tray manager cannot serve HTTP on port %d: %s", self.PORT, e)
             return None
 
