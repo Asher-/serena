@@ -194,7 +194,7 @@ class TrayInstances:
             self._instances.pop(token, None)
             self._end_if_empty()
             return False
-        self._take(lambda held: held.port == instance.port, before=token)
+        self._take(lambda held: held.port == instance.port, keep_newest=True)
         self._on_change()
         threading.Thread(target=self._drop_on_exit, args=(token, instance), name=f"tray-instance-{instance.port}", daemon=True).start()
         return True
@@ -235,16 +235,18 @@ class TrayInstances:
             return
         threading.Thread(target=self._end_on_spawner_exit, args=(spawner,), name="tray-spawner", daemon=True).start()
 
-    def _take(self, matches: Callable[[TrayManagedInstance], bool], before: int | None = None) -> bool:
+    def _take(self, matches: Callable[[TrayManagedInstance], bool], keep_newest: bool = False) -> bool:
         """
         :param matches: selects the instances to drop.
-        :param before: the token of an instance offered, which drops only instances offered before it, so of instances
-            offered on one port at once the last stays held; None drops every instance that matches.
+        :param keep_newest: whether the matching instance of the highest token stays held, so of instances offered on
+            one port at once the one offered last stays: the last of them to look sees them all.
         :return: whether an instance was dropped.
         """
+        found = [(token, held) for token, held in list(self._instances.items()) if matches(held)]
+        newest = max((token for token, _ in found), default=None) if keep_newest else None
         taken = False
-        for token, held in list(self._instances.items()):
-            if (before is None or token < before) and matches(held) and self._instances.pop(token, None) is not None:
+        for token, _ in found:
+            if token != newest and self._instances.pop(token, None) is not None:
                 taken = True
         return taken
 
@@ -730,7 +732,8 @@ class SerenaDashboardTrayManager:
     @classmethod
     def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> None:
         """Register a dashboard instance with the running tray manager. A manager that refuses it as it ends is waited for
-        until its process exits, freeing the port, and then replaced by one made sure to run, which is asked once more.
+        until its process exits, freeing the port; then, as when no manager answers, a manager is made sure to run and is
+        asked once more.
 
         :param port: the port of the dashboard API, which identifies the instance
         :param dashboard_url: the full URL to the dashboard frontend
@@ -740,32 +743,36 @@ class SerenaDashboardTrayManager:
         """
         instance = {"port": port, "pid": os.getpid(), "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
         data = json.dumps({**instance, "open_viewer": open_viewer}).encode()
-        ending = cls._post_registration(data)
+        again, ending = cls._post_registration(data)
+        if not again:
+            return
         if ending is not None:
             with contextlib.suppress(psutil.NoSuchProcess):
                 supervise.await_exit(psutil.Process(ending))
-            cls.ensure_running()
-            cls._post_registration(data)
+        cls.ensure_running()
+        cls._post_registration(data)
 
     @classmethod
-    def _post_registration(cls, data: bytes) -> int | None:
+    def _post_registration(cls, data: bytes) -> tuple[bool, int | None]:
         """
         :param data: the registration, as JSON.
-        :return: the pid of the manager that refused the registration as it ends, or None when a manager held it or none
-            answered.
+        :return: whether to ask again, as when a manager refused the registration as it ends or none answered, and the
+            pid of the manager that refused it as it ends, or None.
         """
         req = urllib.request.Request(
             f"http://{cls.HOST}:{cls.PORT}/register", data=data, headers={"Content-Type": "application/json"}, method="POST"
         )
         try:
             with urllib.request.urlopen(req, timeout=2):
-                return None
+                return False, None
         except urllib.error.HTTPError as e:
             log.warning("The tray manager refused the registration: %s", e)
-            return json.loads(e.read())["pid"] if e.code == HTTPStatus.SERVICE_UNAVAILABLE else None
-        except Exception as e:
-            log.warning("Failed to register with tray manager: %s", e)
-            return None
+            if e.code == HTTPStatus.SERVICE_UNAVAILABLE:
+                return True, json.loads(e.read())["pid"]
+            return False, None
+        except urllib.error.URLError as e:
+            log.warning("No tray manager answered the registration: %s", e)
+            return True, None
 
     @classmethod
     def update_project(cls, port: int, project: str | None) -> None:

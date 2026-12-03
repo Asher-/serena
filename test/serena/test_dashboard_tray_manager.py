@@ -409,6 +409,22 @@ class TestRealTrayManager:
             socket.create_server(("127.0.0.1", port)).close()
             assert _exits(manager, 0.5)
 
+    def test_a_registration_no_manager_answers_is_made_once_more_with_a_manager_made_to_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        port = _free_port()
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
+        monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
+
+        SerenaDashboardTrayManager.register_instance(port=25000, dashboard_url="u", project=None, started_at="t")
+
+        manager = _manager_process(port)
+        try:
+            # the registration is held: its removal, as the last instance, ends the manager
+            SerenaDashboardTrayManager.unregister_instance(25000)
+            assert _exits(manager, 0.5)
+        finally:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                manager.kill()
+
     def test_requests_a_manager_accepted_before_its_end_and_completes_after_it_are_answered_as_ending(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
