@@ -1,6 +1,7 @@
 """Erlang Language Server implementation using the Erlang Language Platform (ELP)."""
 # SPDX-License-Identifier: MIT
 
+import itertools
 import logging
 import os
 import subprocess
@@ -37,8 +38,9 @@ real function, type or macro name (unlike `@`, which is a legal atom character).
 ELP_VERSION = "2026-08-10"
 _ELP_LOAD = "serena/elp-load"
 """
-the token of ELP's work from its start until it runs: until then ELP answers every request with ContentModified, including
-while it reports no progress (crates/elp/src/server.rs:658-667 at ELP 2026-08-10)
+the name of ELP's work from the start of a load until it runs: until then ELP answers every request with ContentModified,
+including while it reports no progress (crates/elp/src/server.rs:658-667 at ELP 2026-08-10). ELP loads again after it has
+run, so each load is begun under a token of its own, (_ELP_LOAD, number)
 """
 _ELP_LOADING_BAR_TITLES = frozenset({"Loading source files", "Reloading source files"})
 """the titles of the progress bar ELP holds while it loads and drops as it starts running (server.rs:982-991, 1214)"""
@@ -143,6 +145,9 @@ class ErlangLanguageServer(SolidLanguageServer):
         )
 
         self.set_request_timeout(120.0)
+        self._elp_loads = itertools.count()
+        self._elp_load: tuple[str, int] | None = None
+        """the token of ELP's load in flight, None while ELP runs"""
         # ELP answers ContentModified until it is running (see _ELP_LOAD), so a read resends once that work has ended (see
         # LanguageServerInterface._await_server_work) and the default attempt bound suffices.
 
@@ -246,7 +251,7 @@ class ErlangLanguageServer(SolidLanguageServer):
         log.info("Starting ELP server process")
         self.server.start()
         # begun before ELP can answer anything, so no request meets ELP loading outside this work
-        self.server.begin_work(_ELP_LOAD)
+        self._begin_elp_load()
 
         log.info("Sending initialize request to ELP")
         init_response = self.server.send.initialize(self._create_initialize_params())
@@ -264,8 +269,8 @@ class ErlangLanguageServer(SolidLanguageServer):
 
     def _track_elp_load(self) -> None:
         """
-        Registers the handlers that end the server work of ELP's load (_ELP_LOAD): ELP's elp/status of Running, or, from an
-        ELP without elp/status, the end of its loading bar, dropped as it starts running.
+        Registers the handlers that begin a load of ELP's (_ELP_LOAD) as ELP loads again, and end it as ELP runs: elp/status,
+        or, from an ELP without elp/status, its loading bar, dropped as it starts running.
         """
         loading_bars: set[Any] = set()
 
@@ -273,17 +278,34 @@ class ErlangLanguageServer(SolidLanguageServer):
             value = params.get("value", {})
             if value.get("kind") == "begin" and value.get("title") in _ELP_LOADING_BAR_TITLES:
                 loading_bars.add(params.get("token"))
+                self._begin_elp_load()
             elif value.get("kind") == "end" and params.get("token") in loading_bars:
-                self.server.end_work(_ELP_LOAD)
+                self._end_elp_load()
 
         def track_status(params: dict) -> None:
-            if params.get("status") == "Running":
-                self.server.end_work(_ELP_LOAD)
+            (self._end_elp_load if params.get("status") == "Running" else self._begin_elp_load)()
 
         # a progress token ELP creates is accepted; the interface tracks the progress itself before these handlers run
         self.server.on_request("window/workDoneProgress/create", lambda params: None)
         self.server.on_notification("$/progress", track_load)
         self.server.on_notification("elp/status", track_status)
+
+    def _begin_elp_load(self) -> None:
+        """
+        Begins the server work of a load of ELP's under a token of its own, unless a load is already in flight. Runs on the
+        starting thread before ELP can send anything, and on the reader after.
+        """
+        if self._elp_load is None:
+            self._elp_load = (_ELP_LOAD, next(self._elp_loads))
+            self.server.begin_work(self._elp_load)
+
+    def _end_elp_load(self) -> None:
+        """
+        Ends the server work of ELP's load in flight, if any, waking the reads awaiting it; runs on the reader alone.
+        """
+        if self._elp_load is not None:
+            self.server.end_work(self._elp_load)
+            self._elp_load = None
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:

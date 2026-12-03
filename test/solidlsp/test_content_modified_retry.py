@@ -208,6 +208,39 @@ def test_erlang_read_request_waits_for_the_end_of_an_older_elps_loading_bar(tmp_
     assert read.outcome == [[]]
 
 
+_ELP_LOAD_SIGNALS = {
+    "status": (
+        lambda server: _deliver(server, "elp/status", {"status": "Loading"}),
+        lambda server: _deliver(server, "elp/status", {"status": "Running"}),
+    ),
+    "loading bar": (lambda server: _progress(server, "begin", title="Reloading source files"), lambda server: _progress(server, "end")),
+}
+"""per way ELP reports a reload: the signal that it loads again and the signal that it runs again"""
+
+
+@pytest.mark.parametrize("reload", sorted(_ELP_LOAD_SIGNALS))
+def test_an_erlang_read_during_a_reload_after_elp_ran_waits_until_elp_runs_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reload: str
+) -> None:
+    """ELP loads again after it has run (a "Reloading source files" bar or elp/status Loading); a read then waits too."""
+    loads_again, runs_again = _ELP_LOAD_SIGNALS[reload]
+    server, answered = _scripted_elp(monkeypatch, [_content_modified(), Request.Result(payload=[])])
+    language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
+    # ELP ran, said so twice, then began loading again
+    _deliver(server, "elp/status", {"status": "Running"})
+    _deliver(server, "elp/status", {"status": "Running"})
+    loads_again(server)
+    read = _Read(language_server.server, "textDocument/hover")
+    read.start()
+    assert answered.wait(timeout=1.0)
+    read.join(timeout=0.2)
+    assert read.is_alive(), "the read was resent while ELP was reloading"
+
+    runs_again(server)
+    read.join(timeout=1.0)
+    assert read.outcome == [[]]
+
+
 def test_an_erlang_read_waiting_for_elps_load_fails_when_the_server_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server, answered, read = _loading_elp(tmp_path, monkeypatch, "textDocument/hover", answers=[_content_modified()])
     read.join(timeout=0.2)
