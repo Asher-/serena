@@ -199,7 +199,7 @@ class ClaimFile:
     def _take_holding_signal(self, signal: Path, descriptor: int) -> "ClaimFile.Outcome":
         """
         Takes the claim while holding the calling process's signal open, keeping it open if the claim was taken and
-        removing the signal of a holder this takeover displaced; closing and removing it otherwise.
+        removing the signals of the claimers this takeover displaced; closing and removing it otherwise.
 
         :param signal: the signal's path
         :param descriptor: the descriptor holding it open
@@ -210,14 +210,26 @@ class ClaimFile:
         outcome = takeover.take()
         if outcome.took:
             self._signals[self._path] = descriptor
-            # the signal of a holder that ended without releasing the claim, which this takeover displaced
-            if previous is not None and previous.tag != self._Owner.current().tag:
-                self._signal(previous.tag).unlink(missing_ok=True)
+            self._remove_displaced_signals(previous, outcome.ended)
         else:
             signal.unlink(missing_ok=True)
             os.close(descriptor)
             del self._signals[self._path]
         return self.Outcome.of(outcome)
+
+    def _remove_displaced_signals(self, previous: "ClaimFile._Owner | None", ended: tuple["ClaimFile._Owner", ...]) -> None:
+        """
+        Removes the signals of the claimers a takeover by the calling process displaced, which ended without releasing the
+        claim.
+
+        :param previous: the holder the claim file named before the takeover, if any
+        :param ended: the claimers the takeover found ended, among them one that created the claim file after ``previous``
+            was read
+        """
+        own_tag = self._Owner.current().tag
+        for owner in ([previous] if previous is not None else []) + list(ended):
+            if owner.tag != own_tag:
+                self._signal(owner.tag).unlink(missing_ok=True)
 
     def await_holder(self, outcome: "ClaimFile.Outcome") -> None:
         """

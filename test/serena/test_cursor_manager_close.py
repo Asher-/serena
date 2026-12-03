@@ -171,6 +171,13 @@ def test_a_call_may_not_take_a_manager_that_was_dropped(agent: SerenaAgent, proj
 def test_a_call_whose_manager_is_dropped_as_it_takes_it_up_gets_a_new_one(
     agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch, fake_cursor_managers: None
 ) -> None:
+    """
+    Wraps the private _hold_cursor_manager_for_call because no public call reaches the state: a manager the session's
+    map holds is never dropped, since _set_session_cursor_manager removes it from the map and drops it in one piece of
+    the owner's work. The drop can only fall between get_cursor_manager's read of the map and its hold, and no public call
+    runs there. A session end racing the call would also end the session, so the store would raise
+    SerialExecutor.Ended instead of returning a new manager.
+    """
     dropped = _FakeCursorManager(project)
     _on_owner(agent, "s", lambda: agent._set_session_slot("s", project))
     _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", dropped))  # type: ignore[arg-type]
