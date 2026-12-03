@@ -705,6 +705,20 @@ class TestSessionOwners:
         finally:
             agent._session_owners.pop("session-one", None)
 
+    def test_a_shutdown_forgets_the_modes_and_tools_a_session_set(self, agent: SerenaAgent) -> None:
+        """decision://serena/lock_removal/uncovered_paths_tests (shutdown_keeps_session_state)"""
+
+        def modes_and_tools() -> tuple[list[str], list[str]]:
+            return list(agent.get_active_modes().get_mode_names()), agent.get_active_tool_names()
+
+        configured = _in_session("session-other", modes_and_tools)
+        _in_session("session-one", lambda: agent.set_modes(["no-memories"]))
+        assert _in_session("session-one", modes_and_tools) != configured, "setting the modes changed neither modes nor tools"
+
+        agent.on_shutdown(timeout=0.1)
+
+        assert _in_session("session-one", modes_and_tools) == configured
+
     def test_a_legacy_hold_refused_to_a_project_of_no_registration_leaves_the_legacy_slot_as_it_was(
         self, agent: SerenaAgent, tmp_path: Path
     ) -> None:

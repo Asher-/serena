@@ -105,6 +105,10 @@ def test_execute_task_timeout_returns_while_task_is_held_on_gate() -> None:
 
 
 # bug://serena/language_server/file/buffer/reference/release
+class _BodyFailure(Exception):
+    pass
+
+
 def test_open_file_whose_body_raises_leaves_no_buffer(tmp_path) -> None:
     class BareServer(SolidLanguageServer):
         def _create_language_server_interface(self, logging_fn: object) -> LanguageServerInterface:
@@ -122,12 +126,9 @@ def test_open_file_whose_body_raises_leaves_no_buffer(tmp_path) -> None:
     end_with_test(server._open_files.retire)
     _write(tmp_path, "a.py", "x = 1\n")
 
-    class BodyFailure(Exception):
-        pass
-
-    with pytest.raises(BodyFailure):
+    with pytest.raises(_BodyFailure):
         with server.open_file("a.py", open_in_ls=False):
-            raise BodyFailure
+            raise _BodyFailure
 
     assert server.open_file_buffers == {}
 

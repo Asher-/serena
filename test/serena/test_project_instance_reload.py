@@ -856,6 +856,13 @@ class TestTheAgentsShutdownStopsWhatItsActivationsStart:
         assert not running, "a manager of R whose start was decided during R's shutdown was left running"
 
 
+def _end_on_a_live_owner(agent: SerenaAgent, session: str) -> None:
+    """Ends the session on a live owner of its own, so that its holders drop and the registrations they hold can end."""
+    agent._session_owners.pop(session, None)
+    agent._session_owner(session)
+    agent.evict_pipe_session(session)
+
+
 class TestReloadAndShutdownAcrossSessionOwners:
     """pg://serena/session/project/instance/shutdown"""
 
@@ -881,10 +888,7 @@ class TestReloadAndShutdownAcrossSessionOwners:
 
             assert _SESSION_2 not in agent._session_owners, "the reload started an owner for a session that had none"
         finally:
-            # session 2's holders drop on a live owner of its own, so R's registration can end
-            agent._session_owners.pop(_SESSION_2, None)
-            agent._session_owner(_SESSION_2)
-            agent.evict_pipe_session(_SESSION_2)
+            _end_on_a_live_owner(agent, _SESSION_2)
 
     def test_a_reload_that_meets_an_ended_owner_a_holding_session_still_maps_fails(
         self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
@@ -908,10 +912,7 @@ class TestReloadAndShutdownAcrossSessionOwners:
             with pytest.raises(SerialExecutor.Ended):
                 sessions.activate(_SESSION_1, root)
         finally:
-            # session 2's holders drop on a live owner of its own, so R's registration can end
-            agent._session_owners.pop(_SESSION_2, None)
-            agent._session_owner(_SESSION_2)
-            agent.evict_pipe_session(_SESSION_2)
+            _end_on_a_live_owner(agent, _SESSION_2)
 
     def test_a_claude_session_ending_after_the_agents_shutdown_evicts_nothing(
         self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
@@ -923,3 +924,28 @@ class TestReloadAndShutdownAcrossSessionOwners:
         agent.on_shutdown(timeout=0.1)
 
         assert agent.evict_claude_session("claude-id") == []
+
+
+class TestTheAgentFixtureShutsDownOverStandInManagers:
+    """decision://serena/lock_removal/reload_agent_fixture_depends_on_managers"""
+
+    def test_a_project_the_agent_activates_as_its_fixture_shuts_it_down_gets_a_stand_in_manager(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    ) -> None:
+        """
+        The agent fixture's shutdown first has session 1 activate R: R's manager is a stand-in, so the stand-ins are still
+        in force when the fixture shuts the agent down. The check runs in the fixture's teardown and fails it there.
+        """
+        root = _write_project(tmp_path / "R")
+        shut_down = agent.on_shutdown
+
+        def activate_then_shut_down(timeout: float = 2.0, ending_process: bool = False) -> None:
+            try:
+                _Sessions(agent).activate(_SESSION_1, root)
+                managers.await_managers(root, 1)
+            finally:
+                shut_down(timeout=timeout, ending_process=ending_process)
+
+        agent.on_shutdown = activate_then_shut_down  # type: ignore[method-assign]
+
+        assert managers.built_for(root) == [], "R's manager was built before the agent's shutdown"

@@ -60,7 +60,6 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
     wait = go.wait
     journal = _journal_of("answered", "failing", "removed")
     request.addfinalizer(journal.close)  # the journal's owners end with the test
-    continuations = _echo_continuations()
     answered = _left(root, "answered", "echo", f"{wait}; exit 4")
     failing = _left(root, "failing", "failing", wait)
     removed = _left(root, "removed", "echo", wait)
@@ -69,7 +68,7 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
     malformed.write_text(json.dumps({"owner": supervise.OWNER, "id": "malformed", "pid": "not a pid", "start": "1.000000"}))
     _enter_live(root, "malformed")
 
-    watchers = supervise.Adoption(journal, (), (), continuations).adopt()
+    watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
     (root / supervise.OWNER / "entry" / "removed.json").unlink()
     go.fire(4)
     for watcher in watchers:

@@ -563,14 +563,11 @@ class TestActiveProjectSelfHeal:
     def test_two_distinct_sessions_restore_without_cross_binding(
         self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Two concurrent CC sessions multiplexed onto one transport session,
-        each with its own DURABLE activation record, restore into their OWN
-        per-session slots -- never cross-binding one session's project onto the
-        other.
+        """Two concurrent CC sessions multiplexed onto one transport session, each with its own DURABLE activation record,
+        restore into their OWN per-session slots -- never cross-binding one session's project onto the other.
 
-        Re-based off the deleted forwarded-root path on 2026-08-06; the property
-        under test (no cross-binding across a shared transport session) is
-        unchanged, only the route into the restore branch is.
+        Re-based off the deleted forwarded-root path on 2026-08-06; the property under test (no cross-binding across a
+        shared transport session) is unchanged, only the route into the restore branch is.
         """
         token = _reset_pipe_var()
         try:
@@ -1071,6 +1068,24 @@ class _WaitsForSessionBTool(Tool, ToolMarkerDoesNotRequireActiveProject):
         return "OK"
 
 
+def _hold_owner_starts(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, list[bool]]:
+    """
+    Holds the construction of every owner until the returned event is set.
+
+    :return: the event, and for each owner constructed, whether its wait ended with the event set
+    """
+    owner_may_start = threading.Event()
+    waits_ended: list[bool] = []
+    owner_init = SerialExecutor.__init__
+
+    def slow_init(owner: SerialExecutor, name: str, *args: Any, **kwargs: Any) -> None:
+        waits_ended.append(owner_may_start.wait(timeout=2.0))
+        owner_init(owner, name, *args, **kwargs)
+
+    monkeypatch.setattr(SerialExecutor, "__init__", slow_init)
+    return owner_may_start, waits_ended
+
+
 class TestEventLoopOnlyAwaits:
     """
     decision://serena/lock_removal/event_loop_only_awaits: a call awaited on the server's event loop constructs no owner and
@@ -1085,15 +1100,7 @@ class TestEventLoopOnlyAwaits:
         """A call of a new session whose owner is slow to start leaves the loop free: other work on the loop runs, and is
         what lets the owner start.
         """
-        owner_may_start = threading.Event()
-        waits_ended_by_the_loop: list[bool] = []
-        owner_init = SerialExecutor.__init__
-
-        def slow_init(owner: SerialExecutor, name: str, *args: Any, **kwargs: Any) -> None:
-            waits_ended_by_the_loop.append(owner_may_start.wait(timeout=2.0))
-            owner_init(owner, name, *args, **kwargs)
-
-        monkeypatch.setattr(SerialExecutor, "__init__", slow_init)
+        owner_may_start, waits_ended_by_the_loop = _hold_owner_starts(monkeypatch)
         ctx = _legacy_mcp_ctx() if forwarded_header is None else _make_mcp_ctx(forwarded_header=forwarded_header)
 
         async def call_beside_other_work() -> str:

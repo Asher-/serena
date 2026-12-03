@@ -157,10 +157,8 @@ class LanguageServerInterface(ABC):
         self._request_ids = itertools.count(1)
         """the ids of the requests to send, in order"""
         self._pending_requests: dict[Any, Request] = {}
-        """
-        maps request ids to Request objects that store the results or errors of the requests; a request is registered
-        before it is sent, and taken out, with a single pop, by whichever of its response or a cancellation comes first
-        """
+        """maps request ids to Request objects that store the results or errors of the requests; a request is registered
+        before it is sent, and taken out, with a single pop, by whichever of its response or a cancellation comes first"""
         self._owner = SerialExecutor(f"LSP-owner:{ls_id.get_key()}", starts_on_first_work=True)
         """the thread that writes to the server, in order, with the bookkeeping those writes depend on; started on its first
         work, so an interface whose language server's construction fails leaves nothing to end"""
@@ -192,6 +190,10 @@ class LanguageServerInterface(ABC):
         `set_content_modified_retry_methods`.
         """
         self._content_modified_max_attempts = _CONTENT_MODIFIED_MAX_ATTEMPTS
+        self._reset_server_work()
+
+    def _reset_server_work(self) -> None:
+        """Clears the record of the server's work in progress, for a server not yet started or started anew."""
         self._work_in_progress: set[Any] = set()
         """the tokens of the work the server has begun and not ended (see begin_work)"""
         self._work_ended_early: set[Any] = set()
@@ -253,7 +255,7 @@ class LanguageServerInterface(ABC):
         fresh owner, started on its first work, so that it can be started again after a stop.
         """
         self._is_stopping = False
-        self._work_in_progress, self._work_ended_early, self._work_ended, self._work_wait_failure = set(), set(), threading.Event(), None
+        self._reset_server_work()
         if self._owner_ended:
             # the ended owner is retired and its readers have ended, so no work reaches it any more
             self._owner = SerialExecutor(self._owner.name, starts_on_first_work=True)
@@ -609,9 +611,7 @@ class LanguageServerInterface(ABC):
             self.send_error_response(request_id, LSPError(ErrorCodes.InternalError, str(ex)))
 
     def _notification_handler(self, response: StringDict) -> None:
-        """
-        Handle the notification received from the server: call the appropriate callback function
-        """
+        """Handle the notification received from the server: call the appropriate callback function"""
         method = response.get("method", "")
         params = response.get("params")
         if method == "$/progress":
@@ -759,26 +759,35 @@ class StdioLanguageServer(LanguageServerInterface):
             process = self._process
             self._process = None
             try:
-                # the release stops a server that still runs, which an interrupted stop leaves; a close of an output waits
-                # on the thread reading it, whose read ends only as the server does, so the streams are closed after it
                 if process is not None:
-                    process.release()
+                    self._release_process(process)
             finally:
-                if process is not None:
-                    self._safely_close_pipe(process.stdin)
-                    # a reader waits inside a read until the server writes or ends, and a close of its stream waits on
-                    # that read: the streams are closed once the readers have read the server's end
-                    for reader in self._readers:
-                        if reader is not threading.current_thread():
-                            reader.join()
-                    self._safely_close_pipe(process.stdout)
-                    self._safely_close_pipe(process.stderr)
                 self._readers = ()
                 if self._states is not None and self._state is not None:
                     self._states.remove(self._state)
                 self._state = None
                 # the owner ends with the server, once the readers that post to it have read the server's end
                 self._end_owner()
+
+    def _release_process(self, process: supervise.Popen) -> None:
+        """
+        Releases the server's process and closes its streams, once the threads reading them have read the server's end.
+
+        :param process: the server's process
+        """
+        try:
+            # the release stops a server that still runs, which an interrupted stop leaves; a close of an output waits
+            # on the thread reading it, whose read ends only as the server does, so the streams are closed after it
+            process.release()
+        finally:
+            self._safely_close_pipe(process.stdin)
+            # a reader waits inside a read until the server writes or ends, and a close of its stream waits on
+            # that read: the streams are closed once the readers have read the server's end
+            for reader in self._readers:
+                if reader is not threading.current_thread():
+                    reader.join()
+            self._safely_close_pipe(process.stdout)
+            self._safely_close_pipe(process.stderr)
 
     def _stop(self, timeout: float) -> None:
         if self._process is None:
@@ -871,7 +880,6 @@ class StdioLanguageServer(LanguageServerInterface):
             if exception is None:
                 exception = LanguageServerTerminatedException("Language server stdout read process terminated unexpectedly", self.ls_id)
             log.error(str(exception))
-
             # after every response read before the end, which the owner thread delivers
             self._owner.post(lambda: self._cancel_pending_requests(exception))
 

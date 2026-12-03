@@ -39,16 +39,16 @@ class _Builder(ArtifactBuilder):
         path.write_text(f"build {os.getpid()}\n")
 
 
-@pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "unreaped"])
-def test_a_builder_killed_between_a_takers_holder_read_and_its_take_leaves_no_signal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaped: bool
-) -> None:
-    published = tmp_path / "product"
+def _fork_gated_builder(published: Path) -> tuple[multiprocessing.process.BaseProcess, int, int]:
+    """
+    Forks a builder process that, once its go pipe is written, builds ``published``, reports its pid as its build starts
+    and blocks in the build until killed.
+
+    :return: the process, the write end of its go pipe, and the read end its build reports its start on
+    """
     started_read, started_write = os.pipe()
     release_read, _release_write = os.pipe()
     go_read, go_write = os.pipe()
-    killed: list[int] = []
-    original_holder = FileTakeover.holder
 
     def builder_process() -> None:
         os.read(go_read, 1)
@@ -57,6 +57,38 @@ def test_a_builder_killed_between_a_takers_holder_read_and_its_take_leaves_no_si
     # forked before this process's use begins, so that it shares none of that use's state
     process = multiprocessing.get_context("fork").Process(target=builder_process)
     process.start()
+    return process, go_write, started_read
+
+
+def _kill_started_builder(process: multiprocessing.process.BaseProcess, started_read: int, reaped: bool) -> int:
+    """
+    Kills the builder process once its build has started, and reaps it if ``reaped``.
+
+    :return: the killed builder's pid
+    """
+    assert select.select([started_read], [], [], _BOUND)[0], "no build started"
+    pid = int(os.read(started_read, 64).decode().split()[0])
+    assert pid == process.pid
+    os.kill(pid, signal.SIGKILL)
+    # the sentinel becomes readable as the process ends, before and without its reaping
+    assert select.select([process.sentinel], [], [], _BOUND)[0], "the killed builder did not end"
+    if reaped:
+        process.join(timeout=_BOUND)
+        assert process.exitcode == -signal.SIGKILL
+    return pid
+
+
+def _kill_builder_at_first_holder_read(
+    monkeypatch: pytest.MonkeyPatch, process: multiprocessing.process.BaseProcess, go_write: int, started_read: int, reaped: bool
+) -> list[int]:
+    """
+    Makes this process's first read of the claim file's holder, which finds no claim, let the builder process claim and
+    start its build and then kill it, before the read returns.
+
+    :return: the pid of the killed builder, once it has been killed
+    """
+    killed: list[int] = []
+    original_holder = FileTakeover.holder
 
     def holder_then_killed_builder(self: FileTakeover) -> object:
         previous = original_holder(self)
@@ -64,19 +96,20 @@ def test_a_builder_killed_between_a_takers_holder_read_and_its_take_leaves_no_si
             return previous
         assert previous is None, "the claim file existed before the builder started"
         os.write(go_write, b"g")
-        assert select.select([started_read], [], [], _BOUND)[0], "no build started"
-        pid = int(os.read(started_read, 64).decode().split()[0])
-        assert pid == process.pid
-        os.kill(pid, signal.SIGKILL)
-        # the sentinel becomes readable as the process ends, before and without its reaping
-        assert select.select([process.sentinel], [], [], _BOUND)[0], "the killed builder did not end"
-        if reaped:
-            process.join(timeout=_BOUND)
-            assert process.exitcode == -signal.SIGKILL
-        killed.append(pid)
+        killed.append(_kill_started_builder(process, started_read, reaped))
         return previous
 
     monkeypatch.setattr(FileTakeover, "holder", holder_then_killed_builder)
+    return killed
+
+
+@pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "unreaped"])
+def test_a_builder_killed_between_a_takers_holder_read_and_its_take_leaves_no_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaped: bool
+) -> None:
+    published = tmp_path / "product"
+    process, go_write, started_read = _fork_gated_builder(published)
+    killed = _kill_builder_at_first_holder_read(monkeypatch, process, go_write, started_read, reaped)
     try:
         product = PublishedArtifact(published, _Builder()).ensure()
     finally:
@@ -87,4 +120,6 @@ def test_a_builder_killed_between_a_takers_holder_read_and_its_take_leaves_no_si
     left = sorted(p.name for p in tmp_path.iterdir())
     assert list(tmp_path.glob(f"*{killed[0]}-*.held")) == [], left
     # nothing of the killed build is left beside the product but the claim and the marker
-    assert [name for name in left if name.startswith(".product.") and not name.startswith(".product.build") and name != ".product.ready"] == [], left
+    assert [
+        name for name in left if name.startswith(".product.") and not name.startswith(".product.build") and name != ".product.ready"
+    ] == [], left

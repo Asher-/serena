@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _MAX_CONTENT_WIDTH = 200
+_LOG_LEVEL_CHOICE = click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
 _MODES_EXPLANATION = """\b\nBuilt-in mode names or paths to custom mode YAMLs with which to 
 override the default_modes defined in the global Serena configuration or 
 the active project.
@@ -1045,12 +1046,7 @@ class ProjectCommands(AutoRegisteringGroup):
         help="Language server(s). Without it, a linked git worktree takes the language servers of its registered main checkout, and any other project gets none. Can be passed multiple times.",
     )
     @click.option("--index", is_flag=True, help="Index the project after creation.")
-    @click.option(
-        "--log-level",
-        type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]),
-        default="WARNING",
-        help="Log level for indexing (only used if --index is set).",
-    )
+    @click.option("--log-level", type=_LOG_LEVEL_CHOICE, default="WARNING", help="Log level for indexing (only used if --index is set).")
     @click.option("--timeout", type=float, default=10, help="Timeout for indexing a single file (only used if --index is set).")
     def create(project_path: str, name: str | None, language: tuple[str, ...], index: bool, log_level: str, timeout: float) -> None:
         with _command_serena_config() as serena_config:

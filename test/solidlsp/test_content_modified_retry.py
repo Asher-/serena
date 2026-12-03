@@ -165,16 +165,17 @@ class _InitializingScriptedServer(_ScriptedServer):
             super()._send_payload(payload)
 
 
-@pytest.mark.parametrize(
-    "method",
-    [
-        "textDocument/documentSymbol",
-        "textDocument/definition",
-        "textDocument/references",
-        "textDocument/hover",
-        "workspace/symbol",
-    ],
-)
+_ELP_RETRIED_READS = [
+    "textDocument/documentSymbol",
+    "textDocument/definition",
+    "textDocument/references",
+    "textDocument/hover",
+    "workspace/symbol",
+]
+"""the reads the Erlang language server tells ELP it resends on ContentModified"""
+
+
+@pytest.mark.parametrize("method", _ELP_RETRIED_READS)
 def test_erlang_read_request_waits_while_elp_is_loading_until_elp_reports_it_is_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -244,6 +245,19 @@ def _loading_elp(
         read, started
     """
     answers = [_content_modified(), Request.Result(payload=[])] if answers is None else answers
+    server, answered = _scripted_elp(monkeypatch, answers)
+    language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
+    read = _Read(language_server.server, method)
+    read.start()
+    assert answered.wait(timeout=1.0)
+    return server, answered, read
+
+
+def _scripted_elp(monkeypatch: pytest.MonkeyPatch, answers: list[Request.Result]) -> tuple[_InitializingScriptedServer, threading.Event]:
+    """
+    :return: a scripted ELP, which answers initialize and then ``answers``, and an event set once it has answered the
+        first request after initialize
+    """
     server = _InitializingScriptedServer([Request.Result(payload={"capabilities": {}}), *answers], retry_methods=())
     answered = threading.Event()
     send_payload = server._send_payload
@@ -254,6 +268,13 @@ def _loading_elp(
             answered.set()
 
     monkeypatch.setattr(server, "_send_payload", answer)
+    return server, answered
+
+
+def _start_erlang_language_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: _InitializingScriptedServer
+) -> ErlangLanguageServer:
+    """:return: an ErlangLanguageServer over the scripted ELP ``server``, started, and stopped with the test"""
     monkeypatch.setattr(ErlangLanguageServer, "_check_erlang_installation", staticmethod(lambda: True))
     monkeypatch.setattr(ErlangLanguageServer, "_create_language_server_interface", lambda _self, _logging_fn: server)
     language_server = ErlangLanguageServer(
@@ -263,10 +284,7 @@ def _loading_elp(
     )
     language_server.start()
     _made.append(language_server)
-    read = _Read(language_server.server, method)
-    read.start()
-    assert answered.wait(timeout=1.0)
-    return server, answered, read
+    return language_server
 
 
 def _deliver(server: LanguageServerInterface, method: str, params: dict) -> None:

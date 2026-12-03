@@ -202,8 +202,7 @@ class Project(ToStringMixin):
         # the owner and holds of the registration this instance's holders took, kept once its registration was registered
         # anew while it was held (see keep_ownership); None while the instance follows its registration's pair
         self._kept_ownership: RegistrationOwnership | None = None
-        # set once this instance's language servers have been stopped for want of any holder (see
-        # mark_language_servers_stopped), cleared when it creates a language server manager
+        # set once its language servers stopped for want of a holder (see mark_language_servers_stopped); cleared on creating a manager
         self._language_servers_stopped = threading.Event()
         self._language_server_manager_work = SerialExecutor(
             f"LanguageServerManagerWork[{self.project_config.project_name}]", starts_on_first_work=True
@@ -803,9 +802,8 @@ class Project(ToStringMixin):
     def begin_language_server_manager_creation(self, created: "Future[LanguageServerManager]", force_recreate: bool = False) -> None:
         """
         Begins the get-or-create of :meth:`create_language_server_manager` without waiting for it; must run as work on
-        the project's language server manager (see :meth:`post_language_server_manager_work`). The new manager is built,
-        and its servers started, on a thread of its own; the work submitted after this piece is held back until the new
-        manager is in place and the one it replaces has stopped, so the project's owner thread waits on neither.
+        the project's language server manager (see :meth:`post_language_server_manager_work`). A new manager is built as
+        :meth:`_begin_language_server_manager_build` builds it, so the project's owner thread waits on neither.
 
         :param created: set to the manager, or to the failure to build it, once the creation has ended; set to
             :class:`SerialExecutor.Ended` without building one if the project has been shut down
@@ -820,6 +818,15 @@ class Project(ToStringMixin):
         if self.language_server_manager is not None and not force_recreate:
             created.set_result(self.language_server_manager)
             return
+        self._begin_language_server_manager_build(created)
+
+    def _begin_language_server_manager_build(self, created: "Future[LanguageServerManager]") -> None:
+        """
+        Begins building a new manager, and starting its servers, on a thread of its own; the work submitted after this
+        piece is held back until the new manager is in place and the one it replaces has stopped.
+
+        :param created: set to the manager, or to the failure to build it, once the creation has ended
+        """
         self._lsm_readiness.begin()
         self._language_server_manager_init_error = None
         self._language_server_manager_work.hold_while(

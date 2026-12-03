@@ -193,8 +193,7 @@ class TestAChangeOvertakenOnItsCall:
 
     @staticmethod
     def _claim_after_the_lookup(monkeypatch: pytest.MonkeyPatch, journal: CallJournal) -> tuple[list[CallResult | None], threading.Event]:
-        """
-        Makes a claim of the call land after a resume found it unclaimed and before it journals the restart.
+        """Makes a claim of the call land after a resume found it unclaimed and before it journals the restart.
         :return: what the resume's loss of the call returned, and the event set once it returned
         """
         entry, lose = journal._entry, journal._lose

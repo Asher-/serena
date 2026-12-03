@@ -508,10 +508,7 @@ class Tool(Component):
                                     self.agent.activate_project_from_path_or_name(explicit_root, record_explicit=False)
                                     healed = self.agent.get_active_project() is not None
                                 except Exception as e:
-                                    log.error(
-                                        f"Self-heal restore of explicitly-activated project root "
-                                        f"{explicit_root!r} failed: {e}."
-                                    )
+                                    log.error(f"Self-heal restore of explicitly-activated project root {explicit_root!r} failed: {e}.")
                                 if not healed:
                                     # fail loud: never fall through to the forwarded origin here.
                                     raise ToolCallError(
@@ -655,10 +652,8 @@ class Tool(Component):
 
     async def apply_ex_async(self, log_call: bool = True, catch_exceptions: bool = True, mcp_ctx: Context | None = None, **kwargs) -> str:  # type: ignore
         """
-        Applies the tool like :meth:`apply_ex`, awaiting the call's task without blocking the event loop, so that the
-        calls of other sessions are served while it runs. The event loop only awaits: the session key is derived and the
-        call's task issued on the loop's default executor, whose thread is free again once the task is issued
-        (decision://serena/lock_removal/event_loop_only_awaits).
+        Applies the tool like :meth:`apply_ex`; the event loop only awaits, so other sessions' calls are served while it runs:
+        the session key is derived and the task issued on its default executor (decision://serena/lock_removal/event_loop_only_awaits).
         """
         try:
             deadline = self.agent.serena_config.tool_timeout

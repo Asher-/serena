@@ -7,6 +7,8 @@ import re
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,7 @@ from serena.config.serena_config import (
     UnelectedRegistrationError,
 )
 from serena.constants import SERENA_MANAGED_DIR_NAME
+from serena.project import Project
 from solidlsp.util.serial_executor import SerialExecutor
 
 _GATE_TIMEOUT = 5.0
@@ -193,9 +196,7 @@ def test_of_reloads_made_at_the_same_time_one_replaces_the_configuration(reloade
     assert reloaded.registered.project_name == "second"
 
 
-def test_nothing_is_built_from_a_replaced_configuration(
-    reloaded: _ReloadedProject, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_nothing_is_built_from_a_replaced_configuration(reloaded: _ReloadedProject, monkeypatch: pytest.MonkeyPatch) -> None:
     reloaded.registry.register(reloaded.registered)
     reloaded.rename("second")
     replaced_slot = reloaded.registered._slot
@@ -223,6 +224,139 @@ def test_replacing_the_configuration_of_a_project_no_registry_elected_is_refused
         reloaded.registered.reload_if_changed(reloaded.config)
 
     assert reloaded.registered.project_name == "first"
+
+
+class _HeldElection(dict):
+    """
+    The registrations of a registry by root, where the publication of one registration, elected and not yet published, goes
+    on only once released. The window is gated at this dictionary because no public operation ends between the election and
+    the publication.
+    """
+
+    def __init__(self, held: RegisteredProject) -> None:
+        super().__init__()
+        self._held = held
+        self.elected = threading.Event()
+        self.released = threading.Event()
+
+    def setdefault(self, key, default=None):  # type: ignore[no-untyped-def]
+        if default is self._held:
+            self.elected.set()
+            assert self.released.wait(_GATE_TIMEOUT)
+        return super().setdefault(key, default)
+
+
+def _outcome_thread(work: Callable[[], RegisteredProject]) -> tuple[threading.Thread, Future[RegisteredProject]]:
+    """:return: an unstarted thread that runs the work, and the work's outcome, set as the thread ends"""
+    outcome: Future[RegisteredProject] = Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(work())
+        except BaseException as e:
+            outcome.set_exception(e)
+
+    return threading.Thread(target=run), outcome
+
+
+@contextmanager
+def _held_at_its_election(reloaded: _ReloadedProject) -> Iterator[Future[RegisteredProject]]:
+    """
+    Registers the reloaded project on a thread of its own, held between its election and its publication until the block
+    ends. The window is held by replacing the registry's root index, a private hook, since no public operation ends between
+    a registration's election and its publication.
+
+    :return: the registration's outcome, set once the block has ended
+    """
+    election = _HeldElection(reloaded.registered)
+    reloaded.config.projects._by_root = election
+    registering, registered = _outcome_thread(lambda: reloaded.config.add_registered_project(reloaded.registered))
+    registering.start()
+    try:
+        assert election.elected.wait(_GATE_TIMEOUT)
+        yield registered
+    finally:
+        election.released.set()
+        registering.join(_GATE_TIMEOUT)
+    assert not registering.is_alive()
+
+
+def _activation(reloaded: _ReloadedProject, instances: list[Project]) -> Future[RegisteredProject]:
+    """
+    Activates the reloaded project's root on a thread of its own, building its instance, which joins the instances.
+
+    :return: the activation's outcome, set as the activation has ended
+    """
+
+    def activate() -> RegisteredProject:
+        activated = reloaded.config.get_or_register_project_from_path(reloaded.registered.project_root)
+        instances.append(activated.get_project_instance(reloaded.config))
+        return activated
+
+    activating, activation = _outcome_thread(activate)
+    activating.start()
+    activating.join(_GATE_TIMEOUT)
+    assert not activating.is_alive()
+    return activation
+
+
+@dataclass(frozen=True)
+class _ElectionWindow:
+    """What an activation of the reloaded project's root, run between its registration's election and publication, left."""
+
+    elected_owner: SerialExecutor
+    """the owner elected for the held registration"""
+    registered: RegisteredProject
+    """what the held registration returned"""
+    activated: RegisteredProject
+    """what the activation returned"""
+    unretired: frozenset[threading.Thread]
+    """the owners unretired before the registration"""
+
+
+@pytest.fixture
+def instances() -> Iterator[list[Project]]:
+    """The project instances the test built, shut down after it"""
+    built: list[Project] = []
+    yield built
+    for instance in built:
+        instance.shutdown(timeout=0.1)
+
+
+@pytest.fixture
+def election_window(reloaded: _ReloadedProject, instances: list[Project]) -> _ElectionWindow:
+    """An activation of the reloaded project's root run while its registration is elected and not yet published"""
+    unretired = SerialExecutor.unretired()
+    with _held_at_its_election(reloaded) as registered:
+        elected_owner = reloaded.registered.owner
+        assert elected_owner is not None
+        assert reloaded.config.projects.find_by_root(reloaded.registered.project_root) is None
+        activation = _activation(reloaded, instances)
+    activated = activation.result(timeout=0)
+    return _ElectionWindow(elected_owner, registered.result(timeout=0), activated, unretired)
+
+
+def test_an_activation_between_a_registrations_election_and_its_publication_wins_and_the_unelected_slot_is_never_replaced(
+    reloaded: _ReloadedProject, election_window: _ElectionWindow
+) -> None:
+    """decision://serena/lock_removal/session_end_premises_second, ruling (1)."""
+    gated, activated = reloaded.registered, election_window.activated
+    assert activated is not gated
+    assert election_window.registered is activated
+    assert reloaded.config.projects.find_by_root(gated.project_root) is activated
+    activated_owner = activated.owner
+    assert activated_owner is not None
+
+    # the losing registration has no owner, and the one it was elected never started
+    assert gated.owner is None
+    with pytest.raises(SerialExecutor.Ended):
+        election_window.elected_owner.run(lambda: None)
+    assert SerialExecutor.unretired() - election_window.unretired == {activated_owner.run(threading.current_thread)}
+
+    reloaded.rename("second")
+    with pytest.raises(UnelectedRegistrationError):
+        gated.reload_if_changed(reloaded.config)
+    assert gated.project_name == "first"
 
 
 def test_replacing_the_configuration_of_a_removed_project_says_that_it_is_gone(reloaded: _ReloadedProject) -> None:

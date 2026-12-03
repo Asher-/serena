@@ -304,6 +304,31 @@ def test_a_query_made_while_another_is_held_and_the_held_one_each_run_in_their_o
         assert second.result(timeout=1) == "second"
 
 
+@pytest.mark.parametrize("readonly", [True, False])
+def test_a_query_leaves_no_project_active_once_it_ends_whether_it_answers_or_raises(
+    project_server: ProjectServer, real_agent: SerenaAgent, projects: dict[str, Project], monkeypatch: pytest.MonkeyPatch, readonly: bool
+) -> None:
+    # the real HTTP route of a server of the real agent; the request runs on this thread, so its project would stay
+    # active here if the request's hold outlived it. A tool that is not read-only is refused within the project context.
+    tool = _activated(_ActiveProjectProbeTool(real_agent, _Gate()), monkeypatch)
+    monkeypatch.setattr(tool, "is_readonly", lambda: readonly)
+    monkeypatch.setattr(real_agent, "get_tool_by_name", lambda _: tool)
+    project_server._agent = real_agent
+    project_server._app = Flask(__name__)
+    project_server._setup_routes()
+    payload = QueryProjectRequest(project_name="first", tool_name="probe", tool_params_json="{}").model_dump()
+
+    assert real_agent.get_active_project() is None
+    with project_server._app.test_client() as client:
+        response = client.post("/query_project", json=payload, headers={"Authorization": f"Bearer {project_server.get_auth_secret()}"})
+
+    if readonly:
+        assert (response.status_code, response.get_data(as_text=True)) == (200, "first")
+    else:
+        assert response.status_code == 500
+    assert real_agent.get_active_project() is None
+
+
 def test_many_concurrent_lookups_of_one_project_load_it_once_and_share_it(project_server: ProjectServer) -> None:
     lookup_count = 16
     registration = MagicMock(project_root=Path("/project"))

@@ -69,16 +69,21 @@ def _live_record(directory: Path, index: int, start: str) -> Path:
     return path
 
 
-def test_each_kept_process_held_while_first_uses_take_them_is_taken_exactly_once(tmp_path: Path) -> None:
-    states = LanguageServerStates(["concurrent"], str(tmp_path / "states"))
+def _held_states(tmp_path: Path, states: LanguageServerStates) -> list[LanguageServerState]:
+    """:return: a state of a live process for each thread, each held by this instance and saved, as a hold's caller leaves it"""
     records = tmp_path / "records"
     records.mkdir()
     start = supervise.start_time(os.getpid())
     held = [LanguageServerState(record=str(_live_record(records, index, start)), instance_pid=0) for index in range(_THREADS)]
-    # each state names this instance and is saved, as a hold's caller leaves it
     for state in held:
         state.hold()
         states.save(state)
+    return held
+
+
+def test_each_kept_process_held_while_first_uses_take_them_is_taken_exactly_once(tmp_path: Path) -> None:
+    states = LanguageServerStates(["concurrent"], str(tmp_path / "states"))
+    held = _held_states(tmp_path, states)
     holdings = Holdings()
     taken: list[LanguageServerState] = []
 

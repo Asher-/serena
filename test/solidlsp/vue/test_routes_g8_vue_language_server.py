@@ -2,7 +2,8 @@
 """The Vue language server's construction, start, TypeScript indexing wait and stop, exercised without processes."""
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
@@ -50,6 +51,25 @@ def test_a_constructed_server_holds_its_dependencies_and_no_warm_up(tmp_path: Pa
         server.stop()
 
 
+@contextmanager
+def _processes_replaced(
+    server: VueLanguageServer, warm_up: Mock, start_typescript_server: Callable[[], None] | None = None
+) -> Iterator[Mock]:
+    """
+    Replaces the server's processes, so that its initialize is answered and the start of its TypeScript server runs
+    ``start_typescript_server``, and runs ``warm_up`` in place of the real warm-up.
+
+    :return: the replaced start of the TypeScript server
+    """
+    cast(Mock, server.server).send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
+    with (
+        patch.object(VueLanguageServer, "_start_typescript_server", side_effect=start_typescript_server) as start_ts,
+        patch.object(VueLanguageServer, "_create_initialize_params", return_value={}),
+        patch.object(VueLanguageServer, "_run_ls_operational_warm_up", warm_up),
+    ):
+        yield start_ts
+
+
 def _start(server: VueLanguageServer, ready_signalled: bool, warm_up: Mock) -> Mock:
     """
     Starts the server with its processes replaced, the given warm-up run in place of the real one, and makes a request.
@@ -61,15 +81,10 @@ def _start(server: VueLanguageServer, ready_signalled: bool, warm_up: Mock) -> M
     def start_typescript_server() -> None:
         server._ts_server = ts_server
 
-    server.server.send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
     server_ready = Mock()
     server_ready.wait.return_value = ready_signalled
     server.server_ready = server_ready
-    with (
-        patch.object(VueLanguageServer, "_start_typescript_server", side_effect=start_typescript_server) as start_ts,
-        patch.object(VueLanguageServer, "_create_initialize_params", return_value={}),
-        patch.object(VueLanguageServer, "_run_ls_operational_warm_up", warm_up),
-    ):
+    with _processes_replaced(server, warm_up, start_typescript_server) as start_ts:
         server._start_server()
         server.server_started = True
         # a request is answered by the companion server once the warm-up the start began has ended
@@ -113,13 +128,8 @@ def test_a_stop_lets_the_running_warm_up_end_first(server: VueLanguageServer) ->
         release.wait()
         ended.set()
 
-    cast(Mock, server.server).send.initialize.return_value = {"capabilities": {"textDocumentSync": 2}}
     server.server_ready.set()
-    with (
-        patch.object(VueLanguageServer, "_start_typescript_server"),
-        patch.object(VueLanguageServer, "_create_initialize_params", return_value={}),
-        patch.object(VueLanguageServer, "_run_ls_operational_warm_up", side_effect=held_warm_up),
-    ):
+    with _processes_replaced(server, Mock(side_effect=held_warm_up)):
         server._start_server()
         server.server_started = True
         timer = threading.Timer(0.05, release.set)

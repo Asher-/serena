@@ -168,6 +168,18 @@ def test_a_call_may_not_take_a_manager_that_was_dropped(agent: SerenaAgent, proj
     agent._unpin_project_for_call(call)
 
 
+def _drop_as_taken_up(agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, dropped: Any) -> None:
+    """Makes session "s" drop ``dropped`` once a call has found it in place and before the call takes it up."""
+    take_up = agent._hold_cursor_manager_for_call
+
+    def dropped_as_taken_up(holding_call: Any, manager: Any) -> bool:
+        if manager is dropped:
+            _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", None))
+        return take_up(holding_call, manager)
+
+    monkeypatch.setattr(agent, "_hold_cursor_manager_for_call", dropped_as_taken_up)
+
+
 def test_a_call_whose_manager_is_dropped_as_it_takes_it_up_gets_a_new_one(
     agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch, fake_cursor_managers: None
 ) -> None:
@@ -182,15 +194,7 @@ def test_a_call_whose_manager_is_dropped_as_it_takes_it_up_gets_a_new_one(
     _on_owner(agent, "s", lambda: agent._set_session_slot("s", project))
     _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", dropped))  # type: ignore[arg-type]
     call = agent._pin_session_project_for_call("s")
-    take_up = agent._hold_cursor_manager_for_call
-
-    def dropped_as_taken_up(holding_call: Any, manager: Any) -> bool:
-        # the session drops the manager the call found in place before the call takes it up
-        if manager is dropped:
-            _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", None))
-        return take_up(holding_call, manager)
-
-    monkeypatch.setattr(agent, "_hold_cursor_manager_for_call", dropped_as_taken_up)
+    _drop_as_taken_up(agent, monkeypatch, dropped)
     try:
         taken = _in_call(call, agent.get_cursor_manager)
 

@@ -78,6 +78,22 @@ class _GatedIndex(dict):
         return keys
 
 
+def _run_in_order(order: str, indexing: threading.Thread, evicting: threading.Thread, index: _GatedIndex) -> None:
+    """Runs the indexing and the eviction in the interleaving ``order`` names, forced by the index's gates."""
+    first, second = (indexing, evicting) if order != "evict before index" else (evicting, indexing)
+    first.start()
+    if order == "evict between lookup and add":
+        assert index.looked_up.wait(timeout=1.0)
+        second.start()
+        second.join(timeout=1.0)
+        index.may_add.set()
+        first.join(timeout=1.0)
+    else:
+        first.join(timeout=1.0)
+        second.start()
+        second.join(timeout=1.0)
+
+
 @pytest.mark.parametrize(
     ("order", "evicted_keys", "still_indexed"),
     [
@@ -96,18 +112,7 @@ def test_a_key_indexed_on_one_thread_while_its_id_is_evicted_on_another_is_evict
     indexing = threading.Thread(target=SerenaAgent._index_session_key, args=(agent, "fwd/agent/late"))
     evicting = threading.Thread(target=SerenaAgent._evict_ended, args=(agent, _FORWARDED_ID))
 
-    first, second = (indexing, evicting) if order != "evict before index" else (evicting, indexing)
-    first.start()
-    if order == "evict between lookup and add":
-        assert index.looked_up.wait(timeout=1.0)
-        second.start()
-        second.join(timeout=1.0)
-        index.may_add.set()
-        first.join(timeout=1.0)
-    else:
-        first.join(timeout=1.0)
-        second.start()
-        second.join(timeout=1.0)
+    _run_in_order(order, indexing, evicting, index)
 
     assert not indexing.is_alive() and not evicting.is_alive()
     assert sorted(evicted) == evicted_keys

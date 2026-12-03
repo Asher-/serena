@@ -195,11 +195,7 @@ class ErlangLanguageServer(SolidLanguageServer):
             return False
 
     def _create_base_initialize_params(self) -> dict:
-        """
-        Returns the base initialize params for ELP.
-
-        processId, rootPath, rootUri, clientInfo and workspaceFolders are added by the builder.
-        """
+        """Returns ELP's base initialize params; the builder adds processId, rootPath, rootUri, clientInfo and workspaceFolders."""
         return {
             "capabilities": {
                 "general": {
@@ -241,26 +237,9 @@ class ErlangLanguageServer(SolidLanguageServer):
         def do_nothing(params: dict) -> None:
             return
 
-        loading_bars: set[Any] = set()
-
-        def track_load(params: dict) -> None:
-            """An ELP without elp/status ends its load with its loading bar, dropped as it starts running."""
-            value = params.get("value", {})
-            if value.get("kind") == "begin" and value.get("title") in _ELP_LOADING_BAR_TITLES:
-                loading_bars.add(params.get("token"))
-            elif value.get("kind") == "end" and params.get("token") in loading_bars:
-                self.server.end_work(_ELP_LOAD)
-
-        def track_status(params: dict) -> None:
-            if params.get("status") == "Running":
-                self.server.end_work(_ELP_LOAD)
-
         self.server.on_request("client/registerCapability", register_capability_handler)
-        # a progress token ELP creates is accepted; the interface tracks the progress itself before these handlers run
-        self.server.on_request("window/workDoneProgress/create", register_capability_handler)
         self.server.on_notification("window/logMessage", window_log_message)
-        self.server.on_notification("$/progress", track_load)
-        self.server.on_notification("elp/status", track_status)
+        self._track_elp_load()
         self.server.on_notification("$/workDoneProgress", do_nothing)
         self.server.on_notification("textDocument/publishDiagnostics", do_nothing)
 
@@ -276,13 +255,35 @@ class ErlangLanguageServer(SolidLanguageServer):
 
         self.server.notify.initialized({})
 
-        # The initialize response means the LSP is ready to receive requests. ELP continues its
-        # project indexing asynchronously, so retain a short settling period without the old
-        # Erlang-LS-specific readiness timeout.
+        # The initialize response means the LSP is ready to receive requests. ELP continues its project indexing
+        # asynchronously, so retain a short settling period without the old Erlang-LS-specific readiness timeout.
         is_ci = is_running_in_ci()
         settling_time = 15.0 if is_ci else 5.0
         log.info("ELP initialized; allowing %.1f seconds for indexing to settle", settling_time)
         time.sleep(settling_time)
+
+    def _track_elp_load(self) -> None:
+        """
+        Registers the handlers that end the server work of ELP's load (_ELP_LOAD): ELP's elp/status of Running, or, from an
+        ELP without elp/status, the end of its loading bar, dropped as it starts running.
+        """
+        loading_bars: set[Any] = set()
+
+        def track_load(params: dict) -> None:
+            value = params.get("value", {})
+            if value.get("kind") == "begin" and value.get("title") in _ELP_LOADING_BAR_TITLES:
+                loading_bars.add(params.get("token"))
+            elif value.get("kind") == "end" and params.get("token") in loading_bars:
+                self.server.end_work(_ELP_LOAD)
+
+        def track_status(params: dict) -> None:
+            if params.get("status") == "Running":
+                self.server.end_work(_ELP_LOAD)
+
+        # a progress token ELP creates is accepted; the interface tracks the progress itself before these handlers run
+        self.server.on_request("window/workDoneProgress/create", lambda params: None)
+        self.server.on_notification("$/progress", track_load)
+        self.server.on_notification("elp/status", track_status)
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
