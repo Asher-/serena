@@ -42,8 +42,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_MAX_AGE_SECONDS: Final[float] = 30 * 24 * 60 * 60
 """
-age after which a record reads as absent; the read that finds it removes its file
-(decision://serena/lock_removal/audit_e8b83ad6_a_g_h_rulings (A))
+age after which a record reads as absent; its file is left in place
+(decision://serena/lock_removal/expired_explicit_activation_record_left_in_place_user_ruled)
 """
 
 _SESSION_IDENTIFIER_KEY: Final[re.Pattern[str]] = re.compile(r"[^/]+/(session/.+)", re.DOTALL)

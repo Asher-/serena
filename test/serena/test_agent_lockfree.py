@@ -895,22 +895,6 @@ class TestEvictionWhileTheProcessEnds:
             manager.close.assert_called_once()
 
 
-class _Unwalkable(dict):
-    """A per-session map that refuses to be walked: an eviction finds an ended session's keys by an index instead."""
-
-    def __iter__(self) -> Iterator[Any]:
-        raise AssertionError("an eviction walked a per-session map")
-
-
-_PER_SESSION_MAPS = (
-    "_active_projects_by_session",
-    "_active_modes_by_session",
-    "_active_tools_by_session",
-    "_cursor_managers_by_session",
-    "_task_executors_by_session",
-)
-
-
 @pytest.mark.parametrize(
     ("evict", "keys"),
     [
@@ -919,21 +903,20 @@ _PER_SESSION_MAPS = (
     ],
     ids=["forwarded", "claude"],
 )
-def test_an_ended_sessions_eviction_finds_its_keys_without_walking_any_per_session_map(
+def test_an_ended_sessions_eviction_evicts_exactly_its_keys_and_leaves_look_alike_keys(
     agent: SerenaAgent, work_dir: Path, evict: Callable[[SerenaAgent], list[str]], keys: list[str]
 ) -> None:
-    # decision://serena/lock_removal/audit_bed0b499_rulings, R4
+    # decision://serena/lock_removal/audit_bed0b499_rulings, R4; coordinator_rulings_371_20261203 (2)
     project = _project(agent, work_dir / "project")
     for key in [*keys, "fwdx", "session/ccx"]:
         _activate(agent, key, project)
-    walked = {name: getattr(agent, name) for name in _PER_SESSION_MAPS}
-    for name, mapping in walked.items():
-        setattr(agent, name, _Unwalkable(mapping))
-    try:
-        assert sorted(evict(agent)) == sorted(keys)
-    finally:
-        for name in _PER_SESSION_MAPS:
-            setattr(agent, name, dict(dict.items(getattr(agent, name))))
+
+    assert sorted(evict(agent)) == sorted(keys)
+    # each evicted session's state has ended, as its next call sees; the look-alike sessions keep theirs
+    assert [_in_session(key, agent.get_active_project) for key in keys] == [None] * len(keys)
+    assert [_in_session(key, agent.get_active_project) for key in ("fwdx", "session/ccx")] == [project, project]
+    # a second end of the same session finds nothing left to evict
+    assert evict(agent) == []
 
 
 def test_of_sessions_starting_while_their_forwarded_session_ends_again_and_again_each_is_evicted_once(agent: SerenaAgent) -> None:

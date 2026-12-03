@@ -363,3 +363,18 @@ def test_a_progress_report_or_a_malformed_progress_leaves_no_work_in_flight() ->
 
     assert server.send_request("textDocument/hover") == {"contents": "ok"}
     assert server.sent_payload_count == 2
+
+
+def test_a_server_started_again_after_its_stop_serves_requests_on_a_fresh_owner_and_forgets_its_old_work() -> None:
+    server = _ScriptedServer([Request.Result(payload={"contents": "first"}), Request.Result(payload={"contents": "again"})])
+    server.start()
+    first_owner = server._owner
+    assert server.send_request("textDocument/hover") == {"contents": "first"}
+    server.begin_work("left over")
+    server.stop()
+
+    server.start()
+
+    assert server._owner is not first_owner
+    assert server.send_request("textDocument/hover") == {"contents": "again"}
+    assert not server._work_in_progress

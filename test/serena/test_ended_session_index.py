@@ -4,8 +4,11 @@ is changed on the calling threads, with no owner thread: no key indexed is lost 
 an emptied set stays at most once per id.
 """
 
+import threading
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from serena.agent import SerenaAgent
 
@@ -55,3 +58,57 @@ def test_pipe_sessions_leave_at_most_one_emptied_set_per_root() -> None:
     ids = {ended_id for root in roots for ended_id in SerenaAgent._ended_ids(root)}
     assert agent._session_keys_by_ended_id == {ended_id: set() for ended_id in ids}
     assert len(agent._session_keys_by_ended_id) <= len(roots)
+
+
+class _GatedIndex(dict):
+    """An index whose first lookup by the indexing thread can be held between its lookup and its add."""
+
+    def __init__(self, contents: dict, hold_the_lookup: bool) -> None:
+        super().__init__(contents)
+        self.looked_up = threading.Event()
+        self.may_add = threading.Event()
+        self._hold = hold_the_lookup
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        keys = super().setdefault(key, default)
+        if self._hold:
+            self._hold = False
+            self.looked_up.set()
+            assert self.may_add.wait(timeout=1.0)
+        return keys
+
+
+@pytest.mark.parametrize(
+    ("order", "evicted_keys", "still_indexed"),
+    [
+        ("index before evict", ["fwd/agent/earlier", "fwd/agent/late"], {}),
+        ("evict between lookup and add", ["fwd/agent/earlier"], {_FORWARDED_ID: {"fwd/agent/late"}}),
+        ("evict before index", ["fwd/agent/earlier"], {_FORWARDED_ID: {"fwd/agent/late"}}),
+    ],
+)
+def test_a_key_indexed_on_one_thread_while_its_id_is_evicted_on_another_is_evicted_or_still_indexed(
+    order: str, evicted_keys: list[str], still_indexed: dict
+) -> None:
+    """Replaces the load-sized race test deleted for finding 293/a7f474df5f1e: each interleaving is forced by gates."""
+    evicted: list[str] = []
+    index = _GatedIndex({_FORWARDED_ID: {"fwd/agent/earlier"}}, hold_the_lookup=order == "evict between lookup and add")
+    agent = _index_agent(evicted, index)
+    indexing = threading.Thread(target=SerenaAgent._index_session_key, args=(agent, "fwd/agent/late"))
+    evicting = threading.Thread(target=SerenaAgent._evict_ended, args=(agent, _FORWARDED_ID))
+
+    first, second = (indexing, evicting) if order != "evict before index" else (evicting, indexing)
+    first.start()
+    if order == "evict between lookup and add":
+        assert index.looked_up.wait(timeout=1.0)
+        second.start()
+        second.join(timeout=1.0)
+        index.may_add.set()
+        first.join(timeout=1.0)
+    else:
+        first.join(timeout=1.0)
+        second.start()
+        second.join(timeout=1.0)
+
+    assert not indexing.is_alive() and not evicting.is_alive()
+    assert sorted(evicted) == evicted_keys
+    assert dict(index) == still_indexed
