@@ -118,7 +118,9 @@ def test_notifications_sent_alongside_concurrent_requests_reach_the_server_intac
 def test_stop_ends_the_owner_and_a_request_after_it_fails_at_once(peer: _ReversingPeer) -> None:
     # owner_end_events_and_registry_rulings: the owner ends at the server's stop; a request the ended owner does not
     # send fails at once instead of awaiting a response, here with no request timeout to end the wait
-    client = TCPLanguageServer(TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO)
+    client = TCPLanguageServer(
+        TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO
+    )
     client.start()
     owner = client._owner.run(threading.current_thread)  # the owner, whose end is under test
 
@@ -155,7 +157,9 @@ class _NumberingClient(TCPLanguageServer):
 def test_a_request_pending_at_the_stop_is_cancelled_before_the_owner_ends(peer: _ReversingPeer) -> None:
     # owner_end_events 6/7: the pending requests are cancelled on the owner before it retires, so no cancel is lost to
     # SerialExecutor.Ended; the peer answers only once it holds many requests, so this one is never answered
-    client = _NumberingClient(TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO)
+    client = _NumberingClient(
+        TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO
+    )
     client.start()
     failures: list[BaseException] = []
 
@@ -174,3 +178,69 @@ def test_a_request_pending_at_the_stop_is_cancelled_before_the_owner_ends(peer: 
     requester.join(1.0)
     assert not requester.is_alive(), "a request pending at the stop awaited a response"
     assert len(failures) == 1 and isinstance(failures[0].__cause__, LanguageServerTerminatedException)
+
+
+class _WorkingPeer:
+    """
+    A TCP language server that answers a request's first send with ContentModified while its work-done progress is in
+    flight, and its resend with the request's parameters; it ends that work when told to, and records the order.
+    """
+
+    def __init__(self) -> None:
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port: int = self._listener.getsockname()[1]
+        self.events: list[str] = []
+        self.answered_content_modified = threading.Event()
+        self.resent = threading.Event()
+        self._connection: socket.socket | None = None
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        self._connection, _ = self._listener.accept()
+        reader = self._connection.makefile("rb")
+        while (message := _ReversingPeer._read(reader)) is not None:
+            if "id" not in message:
+                continue
+            self.events.append("send")
+            if len(self.events) == 1:
+                self._write({"method": "$/progress", "params": {"token": "w", "value": {"kind": "begin", "title": "work"}}})
+                self._write({"id": message["id"], "error": {"code": -32801, "message": "content modified"}})
+                self.answered_content_modified.set()
+            else:
+                self.resent.set()
+                self._write({"id": message["id"], "result": message["params"]})
+
+    def end_work(self) -> None:
+        self.events.append("end")
+        self._write({"method": "$/progress", "params": {"token": "w", "value": {"kind": "end"}}})
+
+    def _write(self, message: dict) -> None:
+        body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+        assert self._connection is not None
+        self._connection.sendall(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+    def close(self) -> None:
+        if self._connection is not None:
+            self._connection.close()
+        self._listener.close()
+
+
+def test_a_request_answered_content_modified_during_the_servers_work_is_resent_only_once_that_work_ends() -> None:
+    peer = _WorkingPeer()
+    client = TCPLanguageServer(
+        TCPConnectionInfo(port=peer.port, connection_timeout=1.0), LanguageServerId.PYTHON, lambda _line: logging.INFO, request_timeout=5.0
+    )
+    client.set_content_modified_retry_methods(["test/echo"])
+    client.start()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(client.send_request, "test/echo", {"n": 1})
+            assert peer.answered_content_modified.wait(timeout=5.0)
+            assert not peer.resent.wait(timeout=0.2), "the request was resent while the server's work was in flight"
+            peer.end_work()
+            assert result.result(timeout=5.0) == {"n": 1}
+    finally:
+        client.stop()
+        peer.close()
+
+    assert peer.events == ["send", "end", "send"]

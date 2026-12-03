@@ -241,6 +241,22 @@ def test_an_erlang_read_during_a_reload_after_elp_ran_waits_until_elp_runs_again
     assert read.outcome == [[]]
 
 
+def test_a_progress_that_is_no_loading_bar_neither_begins_nor_ends_elps_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only ELP's loading bar begins or ends its load: other work-done progress leaves the load as it was."""
+    server, answered = _scripted_elp(monkeypatch, [_content_modified(), Request.Result(payload=[])])
+    language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
+    _deliver(server, "elp/status", {"status": "Running"})
+    server._notification_handler({"method": "$/progress", "params": {"token": "i", "value": {"kind": "begin", "title": "Indexing"}}})
+    server._notification_handler({"method": "$/progress", "params": {"token": "i", "value": {"kind": "end"}}})
+    _progress(server, "end")  # the end of a bar that was never a loading bar
+    read = _Read(language_server.server, "textDocument/hover")
+    read.start()
+    read.join(timeout=1.0)
+
+    assert read.outcome == [[]], "a read waited on a load that progress other than the loading bar began"
+    assert language_server._elp_load is None
+
+
 def test_an_erlang_read_waiting_for_elps_load_fails_when_the_server_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server, answered, read = _loading_elp(tmp_path, monkeypatch, "textDocument/hover", answers=[_content_modified()])
     read.join(timeout=0.2)
