@@ -490,7 +490,10 @@ class LiveIndex:
     """
     The index of an owner's live records: the ids of its records whose outcome is unconsumed. Each id is an entry file of
     its own, made empty by an exclusive create and removed by unlink, so concurrent writers never contend for one file.
-    The ids brain-supervise keeps in its legacy whole-file index, ``live/process.json``, are held too.
+    brain-supervise also appends every id it starts to its legacy whole-file index, ``live/process.json``, and never
+    removes it: each read takes the legacy ids whose record exists into entries of their own and removes the legacy file,
+    so it holds only the ids appended since the last read. An id appended after a read is held by the entry serena made
+    before starting its process, so the removal loses none.
     """
 
     def __init__(self, owner: Path) -> None:
@@ -499,6 +502,7 @@ class LiveIndex:
         """
         self._entries = owner / "live" / "process"
         self._legacy = owner / "live" / "process.json"
+        self._records = owner / "process"
 
     def enter(self, identifier: str) -> None:
         """
@@ -519,17 +523,28 @@ class LiveIndex:
 
     def ids(self) -> list[str]:
         """
+        Takes the ids of the legacy index whose record exists into entries of their own, removes the legacy index, and
+        reads the entries.
+
         :return: every id held, in order.
         """
+        for identifier in self._legacy_ids():
+            if (self._records / f"{identifier}.json").exists():
+                self.enter(identifier)
+        self._legacy.unlink(missing_ok=True)
         try:
-            entered = set(os.listdir(self._entries))
+            return sorted(os.listdir(self._entries))
         except FileNotFoundError:
-            entered = set()
+            return []
+
+    def _legacy_ids(self) -> list[str]:
+        """
+        :return: the ids brain-supervise's legacy index holds; none when it has none.
+        """
         try:
-            legacy = set(json.loads(self._legacy.read_text()))
+            return list(json.loads(self._legacy.read_text()))
         except FileNotFoundError:
-            legacy = set()
-        return sorted(entered | legacy)
+            return []
 
 
 def _discard(directory: Path, identifier: str) -> None:
