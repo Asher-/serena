@@ -93,89 +93,114 @@ class _Reload:
         self.reader = threading.Thread(target=read)
 
 
+class _ReloadRun:
+    """A real ELP over a written project, what the client heard from it and sent it, and the reloads triggered on it."""
+
+    def __init__(self, root: Path, language_server: ErlangLanguageServer) -> None:
+        self.root = root
+        self.language_server = language_server
+        self.server = language_server.server
+        self.hover_uri = (root / "src" / "hello.erl").as_uri()
+        self.events: list[tuple[Any, ...]] = []
+        """what the client heard from ELP and sent it, in the order seen; appended to by the reader and the reads"""
+        self.reloads: list[_Reload] = []
+        """the reloads triggered after ELP's first load, the last of them in progress"""
+        self.server.on_any_notification(self._observe)
+        self._send_once = self.server._send_request_once
+        self.server._send_request_once = self._send_and_record  # type: ignore[method-assign]
+
+    def _observe(self, method: str, params: Any) -> None:
+        # an observer runs on the reader before the handlers that begin and end ELP's load
+        if method == "$/progress" and params.get("value", {}).get("kind") == "begin":
+            self.events.append(("progress", params["value"].get("title")))
+        if method == "elp/status":
+            self.events.append(("status", params.get("status"), self.language_server._elp_load))
+            self._follow_reload(params.get("status"))
+
+    def _follow_reload(self, status: str | None) -> None:
+        reload = self.reloads[-1] if self.reloads else None
+        if reload is None:
+            return
+        if status == "Loading" and not reload.began.is_set():
+            reload.began.set()
+            self.events.append(("reload", len(self.reloads)))
+            reload.reader.start()  # sent as ELP says it loads again
+        elif status == "Running" and reload.began.is_set():
+            reload.ran_again.set()
+
+    def _send_and_record(self, method: str, params: dict | None = None) -> Request.Result:
+        if method != "textDocument/hover":
+            return self._send_once(method, params)
+        self.events.append(("sent",))
+        result = self._send_once(method, params)
+        content_modified = isinstance(result.error, LSPError) and result.error.code == LSPErrorCodes.ContentModified
+        self.events.append(("answered", "ContentModified" if content_modified else ("error" if result.is_error() else "result")))
+        return result
+
+    def await_first_load(self) -> None:
+        """Awaits the end of the load the first didOpen began, ending as ELP runs."""
+        first_load_ended = lambda: any(e[:2] == ("status", "Running") for e in self.events) and self.language_server._elp_load is None
+        assert _wait_until(first_load_ended, timeout=120), "the first load of ELP's never ended"
+        assert ("status", "Loading", ("serena/elp-load", 0)) in self.events, "the first didOpen did not begin the first load"
+
+    def reload_until_a_read_meets_it(self) -> None:
+        """
+        Triggers reloads until a read sent as ELP says it loads again is answered ContentModified. A change of the project's
+        config makes ELP reload as it handles a message after it has read the change, so the change is followed by messages that
+        change nothing until ELP reloads; ELP may run again before the read reaches it, and the reload is then tried again.
+        """
+        while len(self.reloads) < _RELOADS:
+            assert _wait_until(lambda: not self.server._work_in_progress, timeout=120), "ELP's work after its load never ended"
+            reload = self._trigger_reload()
+            assert _wait_until(lambda began=reload.began: _nudge(self.server) or began.wait(0.5), timeout=60), (
+                f"ELP did not reload: {self.events}"
+            )
+            assert reload.ran_again.wait(timeout=120), "ELP did not run again after its reload"
+            reload.reader.join(timeout=60)
+            assert not reload.reader.is_alive(), "the read during the reload was never answered"
+            if ("answered", "ContentModified") in self.reload_events():
+                return
+
+    def _trigger_reload(self) -> "_Reload":
+        reload = _Reload(self.server, self.hover_uri)
+        self.reloads.append(reload)
+        (self.root / "build_info.json").write_text(json.dumps(_build_info(macros={"RELOAD": str(len(self.reloads))})))
+        config = self.root / ".elp.toml"
+        config.write_text(_ELP_TOML + f"# changed {len(self.reloads)}\n")
+        self.server.notify.did_change_watched_files({"changes": [{"uri": config.as_uri(), "type": 2}]})
+        return reload
+
+    def reload_events(self) -> list[tuple[Any, ...]]:
+        """:return: the events from the start of the last reload on"""
+        return self.events[self.events.index(("reload", len(self.reloads))) :]
+
+    def assert_read_resent_only_after_running(self) -> None:
+        """Asserts the last reload's read was answered ContentModified, then resent only after ELP ran again, and answered."""
+        reload, reload_events = self.reloads[-1], self.reload_events()
+        answered = [e for e in reload_events if e[0] == "answered"]
+        assert answered[0] == ("answered", "ContentModified"), f"ELP ran again before any of {_RELOADS} reads reached it: {self.events}"
+        assert len(reload.outcome) == 1 and not isinstance(reload.outcome[0], Exception), f"the read failed: {reload.outcome}"
+        assert answered[-1] == ("answered", "result"), reload_events
+        # the first load was ("serena/elp-load", 0); the reload began a load of its own, in flight until ELP ran again
+        sent = [i for i, e in enumerate(reload_events) if e[0] == "sent"]
+        running = next(i for i, e in enumerate(reload_events) if e[:2] == ("status", "Running"))
+        assert reload_events[running][2] == ("serena/elp-load", len(self.reloads)), reload_events
+        assert sent[1:] and all(i > running for i in sent[1:]), f"the read was resent before ELP ran again: {reload_events}"
+
+
 def test_a_read_during_elps_reload_is_resent_only_once_elp_runs_again(tmp_path: Path) -> None:
     _write_project(tmp_path)
-    events: list[tuple[Any, ...]] = []
-    """what the client heard from ELP and sent it, in the order seen; appended to by the reader and the reads"""
-    reloads: list[_Reload] = []
-    """the reloads triggered after ELP's first load, the last of them in progress"""
-    hover_uri = (tmp_path / "src" / "hello.erl").as_uri()
-
     with start_ls_context(LanguageServerId.ERLANG, repo_path=str(tmp_path)) as language_server:
         assert isinstance(language_server, ErlangLanguageServer)
-        server = language_server.server
-
-        def observe(method: str, params: Any) -> None:
-            # an observer runs on the reader before the handlers that begin and end ELP's load
-            if method == "$/progress" and params.get("value", {}).get("kind") == "begin":
-                events.append(("progress", params["value"].get("title")))
-            if method != "elp/status":
-                return
-            status = params.get("status")
-            events.append(("status", status, language_server._elp_load))
-            reload = reloads[-1] if reloads else None
-            if reload is None:
-                return
-            if status == "Loading" and not reload.began.is_set():
-                reload.began.set()
-                events.append(("reload", len(reloads)))
-                reload.reader.start()  # sent as ELP says it loads again
-            elif status == "Running" and reload.began.is_set():
-                reload.ran_again.set()
-
-        server.on_any_notification(observe)
-        send_once = server._send_request_once
-
-        def send_and_record(method: str, params: dict | None = None) -> Request.Result:
-            if method != "textDocument/hover":
-                return send_once(method, params)
-            events.append(("sent",))
-            result = send_once(method, params)
-            content_modified = isinstance(result.error, LSPError) and result.error.code == LSPErrorCodes.ContentModified
-            events.append(("answered", "ContentModified" if content_modified else ("error" if result.is_error() else "result")))
-            return result
-
-        server._send_request_once = send_and_record  # type: ignore[method-assign]
-
+        run = _ReloadRun(tmp_path, language_server)
         # ELP loads the project as a file is first opened: the first didOpen begins the first load, which ends as ELP runs
         assert language_server._elp_load is None, "the start began a load ELP has not begun"
         with language_server.open_file("src/hello.erl"):
-            first_load_ended = lambda: any(e[:2] == ("status", "Running") for e in events) and language_server._elp_load is None
-            assert _wait_until(first_load_ended, timeout=120), "the first load of ELP's never ended"
-            assert ("status", "Loading", ("serena/elp-load", 0)) in events, "the first didOpen did not begin the first load"
-
-            # a change of the project's config makes ELP reload. ELP reloads as it handles a message after it has read the changed
-            # config, so the change is followed by messages that change nothing until ELP reloads. ELP may run again before
-            # the read reaches it, which ELP then answers at once: the reload is then tried again
-            config = tmp_path / ".elp.toml"
-            while len(reloads) < _RELOADS:
-                assert _wait_until(lambda: not server._work_in_progress, timeout=120), "ELP's work after its load never ended"
-                reload = _Reload(server, hover_uri)
-                reloads.append(reload)
-                (tmp_path / "build_info.json").write_text(json.dumps(_build_info(macros={"RELOAD": str(len(reloads))})))
-                config.write_text(_ELP_TOML + f"# changed {len(reloads)}\n")
-                server.notify.did_change_watched_files({"changes": [{"uri": config.as_uri(), "type": 2}]})
-                assert _wait_until(lambda began=reload.began: _nudge(server) or began.wait(0.5), timeout=60), (
-                    f"ELP did not reload: {events}"
-                )
-                assert reload.ran_again.wait(timeout=120), "ELP did not run again after its reload"
-                reload.reader.join(timeout=60)
-                assert not reload.reader.is_alive(), "the read during the reload was never answered"
-                if ("answered", "ContentModified") in events[events.index(("reload", len(reloads))) :]:
-                    break
+            run.await_first_load()
+            run.reload_until_a_read_meets_it()
             load_after_reload = language_server._elp_load
 
-    reload = reloads[-1]
-    reload_events = events[events.index(("reload", len(reloads))) :]
-    answered = [e for e in reload_events if e[0] == "answered"]
-    assert answered[0] == ("answered", "ContentModified"), f"ELP ran again before any of {_RELOADS} reads reached it: {events}"
-    assert len(reload.outcome) == 1 and not isinstance(reload.outcome[0], Exception), f"the read failed: {reload.outcome}"
-    assert answered[-1] == ("answered", "result"), reload_events
-    # the first load was ("serena/elp-load", 0); the reload began a load of its own, in flight until ELP ran again; the read was resent only after that
-    sent = [i for i, e in enumerate(reload_events) if e[0] == "sent"]
-    running = next(i for i, e in enumerate(reload_events) if e[:2] == ("status", "Running"))
-    assert reload_events[running][2] == ("serena/elp-load", len(reloads)), reload_events
-    assert sent[1:] and all(i > running for i in sent[1:]), f"the read was resent before ELP ran again: {reload_events}"
+    run.assert_read_resent_only_after_running()
     assert load_after_reload is None, "the reload's load did not end as ELP ran again"
 
 

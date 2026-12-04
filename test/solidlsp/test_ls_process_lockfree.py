@@ -3,17 +3,19 @@ Concurrent requests to one language server each get the response the server gave
 in which the server answers them, while notifications sent at the same time reach the server intact.
 """
 
+import io
 import json
 import logging
 import socket
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
 from solidlsp.ls_config import LanguageServerId
-from solidlsp.ls_process import LanguageServerTerminatedException, TCPConnectionInfo, TCPLanguageServer
+from solidlsp.ls_process import LanguageServerTerminatedException, StdioLanguageServer, TCPConnectionInfo, TCPLanguageServer
 
 
 class _ReversingPeer:
@@ -245,3 +247,43 @@ def test_a_request_answered_content_modified_during_the_servers_work_is_resent_o
         peer.close()
 
     assert peer.events == ["send", "end", "send"]
+
+
+class _ReleasedProcess:
+    """A stand-in for a server's process: its three streams, and a release that raises the given failure, if any."""
+
+    def __init__(self, failure: BaseException | None = None) -> None:
+        self.stdin, self.stdout, self.stderr = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        self._failure = failure
+
+    def release(self) -> None:
+        if self._failure is not None:
+            raise self._failure
+
+    def all_closed(self) -> bool:
+        return self.stdin.closed and self.stdout.closed and self.stderr.closed
+
+
+def _releaser(readers: tuple[threading.Thread, ...]) -> SimpleNamespace:
+    """:return: a stand-in for the server _release_process runs on, with the given reader threads"""
+    return SimpleNamespace(_readers=readers, _safely_close_pipe=StdioLanguageServer._safely_close_pipe)
+
+
+def test_a_release_run_on_one_of_the_servers_readers_waits_for_the_other_readers_only() -> None:
+    other = threading.Thread(target=lambda: None)
+    other.start()
+    process = _ReleasedProcess()
+
+    StdioLanguageServer._release_process(_releaser((threading.current_thread(), other)), process)  # type: ignore[arg-type]
+
+    assert not other.is_alive()
+    assert process.all_closed()
+
+
+def test_a_release_that_fails_still_closes_the_processs_streams() -> None:
+    process = _ReleasedProcess(KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        StdioLanguageServer._release_process(_releaser(()), process)  # type: ignore[arg-type]
+
+    assert process.all_closed()

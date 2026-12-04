@@ -10,8 +10,12 @@ warning on a positional project argument, and the serving of the server beside a
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import os
 import signal
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,10 +25,14 @@ import pytest
 from click.testing import CliRunner, Result
 from mcp.server.mcpserver import MCPServer as FastMCP
 
+from serena.agent import SerenaAgent
 from serena.cli import TopLevelCommands
-from serena.config.serena_config import SerenaPaths
+from serena.config.serena_config import SerenaConfig, SerenaPaths
 from serena.mcp import SessionEndRoute
+from serena.mcp import build_pipe_listener as _build_pipe_listener
 from serena.mcp import serve_over_http as _serve_over_http
+from serena.pipe_protocol import PipeEnvelope, PipeHandshake
+from test.serena.ends import config_closed_with_test, end_with_test
 
 _OPERATOR_LOG_CEILING = 100 * 1024 * 1024
 """the size in bytes above which start-mcp-server sets a pre-existing operator log aside as legacy"""
@@ -264,6 +272,22 @@ class TestDaemonServer:
         assert "Positional project arg is deprecated" in caplog.text
 
 
+@pytest.fixture
+def pipe_socket_path() -> Iterator[str]:
+    """A Unix-socket path short enough to bind (work_dir's is not), removed after the test."""
+    path = f"/tmp/serena-start-test-{uuid.uuid4().hex[:8]}.sock"
+    yield path
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def _agent_ended_with_test() -> SerenaAgent:
+    """:return: a real agent with no dashboard or log window, shut down at the test's end"""
+    agent = SerenaAgent(serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False)))
+    end_with_test(lambda: agent.on_shutdown(timeout=0.5))
+    return agent
+
+
 class TestPipeListener:
     """verifies that, given a pipe socket path, start-mcp-server serves its transport beside a pipe listener."""
 
@@ -287,6 +311,31 @@ class TestPipeListener:
             )
         daemon.pipe_listener.stop.assert_awaited_once_with()
         daemon.server.run.assert_not_called()
+
+    def test_a_client_is_served_on_the_real_pipe_listener_while_the_transport_runs_and_the_socket_closes_after(
+        self, daemon: _Daemon, work_dir: Path, pipe_socket_path: str
+    ) -> None:
+        socket_path = pipe_socket_path
+        daemon.factory_cls.return_value.agent = _agent_ended_with_test()
+        daemon.build_pipe_listener.side_effect = _build_pipe_listener  # the production listener over a real agent
+        handshakes: list[str] = []
+
+        async def serve_a_client() -> None:
+            # the transport runs while the listener is bound: a pipe client completes its handshake on the socket
+            reader, writer = await asyncio.open_unix_connection(socket_path)
+            writer.write(PipeHandshake.request(str(work_dir)).to_bytes())
+            await writer.drain()
+            handshakes.append(PipeHandshake.session_id_from_response(PipeEnvelope.from_bytes(await reader.readuntil(b"\n"))))
+            writer.close()
+
+        daemon.server.run_stdio_async = AsyncMock(side_effect=serve_a_client)
+
+        result = daemon.invoke("--transport", "stdio", "--pipe-socket-path", socket_path)
+
+        assert result.exit_code == 0, repr(result.exception)
+        assert handshakes == [str(work_dir)]
+        with pytest.raises(OSError):  # the listener stopped with the transport
+            asyncio.run(asyncio.open_unix_connection(socket_path))
 
     def test_a_transport_the_pipe_listener_cannot_serve_beside_is_refused_and_the_listener_stopped(
         self, daemon: _Daemon, work_dir: Path

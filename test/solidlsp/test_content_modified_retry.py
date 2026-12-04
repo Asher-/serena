@@ -553,3 +553,14 @@ def test_a_server_started_again_after_its_stop_serves_requests_on_a_fresh_owner_
     assert server._owner is not first_owner
     assert server.send_request("textDocument/hover") == {"contents": "again"}
     assert not server._work_in_progress
+
+
+def test_an_erlang_language_server_is_refused_where_erlang_is_not_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ErlangLanguageServer, "_check_erlang_installation", staticmethod(lambda: False))
+
+    with pytest.raises(RuntimeError, match="Erlang/OTP not found"):
+        ErlangLanguageServer(
+            LanguageServerConfig(LanguageServerId.ERLANG),
+            str(tmp_path),
+            SolidLSPSettings(solidlsp_dir=str(tmp_path / "solidlsp"), project_data_path=str(tmp_path / "project-data")),
+        )
