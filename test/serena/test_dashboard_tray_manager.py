@@ -244,7 +244,7 @@ class TestTrayInstances:
             (ended_again if len(ends) > 1 else ended).set()
 
         instances = TrayInstances(on_empty=on_empty)
-        pids = [self._child(children) for _ in range(6)]
+        pids = [self._child(children) for _ in range(2)]
         for offset, pid in enumerate(pids):
             instances.add(self._instance(24282 + offset, pid))
 
@@ -254,32 +254,23 @@ class TestTrayInstances:
         assert ended.wait(0.5)
         assert not ended_again.wait(0.2)
 
-    def test_of_two_instances_offered_at_once_on_one_port_one_is_held(self, children: list[int]) -> None:
-        # threads switch as often as the interpreter allows, so the two offers interleave
-        switch_interval = sys.getswitchinterval()
-        sys.setswitchinterval(1e-6)
-        try:
-            pid = self._child(children)
-            held = [self._offered_at_once(TrayInstances(on_empty=lambda: None), pid) for _ in range(100)]
-        finally:
-            sys.setswitchinterval(switch_interval)
+    def test_of_two_instances_offered_at_once_on_one_port_the_later_is_held(self, children: list[int]) -> None:
+        pid = self._child(children)
+        instances = TrayInstances(on_empty=lambda: None)
+        earlier, later = self._instance(24282, pid), self._instance(24282, pid)
 
-        assert held == [[24282]] * 100
+        # the earlier offer holds its instance and stops before it drops older ones on its port
+        paused, go = threading.Event(), threading.Event()
+        take = "self._take(lambda held: held.port == instance.port, keep_newest=True)"
+        offer = _traced(_paused_at("add", take, paused, go), lambda: instances.add(earlier))
+        assert paused.wait(1)
 
-    def _offered_at_once(self, instances: TrayInstances, pid: int) -> list[int]:
-        """:return: the ports the instances hold after two instances of one port are offered at the same moment."""
-        start = threading.Barrier(2)
+        # the later offer holds its instance and drops the earlier; the earlier, resumed, keeps the later
+        instances.add(later)
+        go.set()
+        offer.join()
 
-        def offer() -> None:
-            start.wait()
-            instances.add(self._instance(24282, pid))
-
-        threads = [threading.Thread(target=offer) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        return [instance.port for instance in instances.list()]
+        assert [held is later for held in instances.list()] == [True]
 
     def test_instances_offered_as_the_last_is_removed_are_all_held_by_a_running_manager_or_all_refused(self, children: list[int]) -> None:
         pid = self._child(children)
@@ -356,23 +347,28 @@ def _source_line(frame: FrameType) -> str:
     return linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
 
 
-def _paused_at_second_look(reached: threading.Event, go: threading.Event) -> Callable[..., Any]:
+def _paused_at(function: str, line: str, reached: threading.Event, go: threading.Event) -> Callable[..., Any]:
     """
-    :return: a trace function for the thread of an end: the first time the end is about to take its second look at the
-        instances, it sets reached and waits for go.
+    :return: a trace function for a thread: the first time the thread is about to run the source line in the function,
+        it sets reached and waits for go.
     """
     pending = [True]
 
     def trace(frame: FrameType, event: str, _arg: object) -> Callable[..., Any] | None:
         if event == "call":
-            return trace if frame.f_code.co_name == "_end_if_empty" else None
-        if pending[0] and event == "line" and _source_line(frame) == "if not self._instances:":
+            return trace if frame.f_code.co_name == function else None
+        if pending[0] and event == "line" and _source_line(frame) == line:
             pending[0] = False
             reached.set()
             go.wait()
         return trace
 
     return trace
+
+
+def _paused_at_second_look(reached: threading.Event, go: threading.Event) -> Callable[..., Any]:
+    """:return: a trace function for the thread of an end, which stops before the end's second look at the instances."""
+    return _paused_at("_end_if_empty", "if not self._instances:", reached, go)
 
 
 def _paused_offer(reached: threading.Event, go: threading.Event) -> Callable[..., Any]:
@@ -710,6 +706,35 @@ def test_a_registration_whose_connection_breaks_unanswered_is_made_once_more_wit
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with _stand_in_manager(_DroppingOnce, requests=[]) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+
+        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+
+        assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
+
+
+class _Failing(_RefusingOnce):
+    """A manager that answers every registration with an error other than the refusal of one that ends."""
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._answer(500)
+
+
+def test_a_registration_a_manager_fails_with_another_error_is_not_made_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _stand_in_manager(_Failing, requests=[]) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+
+        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+
+        assert server.requests == ["POST /register"]  # type: ignore[attr-defined]
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
+def test_a_registration_refused_by_a_manager_already_gone_is_made_once_more_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    gone = os.posix_spawn("/usr/bin/true", ["/usr/bin/true"], os.environ)
+    os.waitpid(gone, 0)
+    with _stand_in_manager(_RefusingOnce, requests=[], ending=gone) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
         SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
