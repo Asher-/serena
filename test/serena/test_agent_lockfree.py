@@ -933,28 +933,59 @@ def test_an_ended_sessions_eviction_evicts_exactly_its_keys_and_leaves_look_alik
     assert evict(agent) == []
 
 
-def test_of_sessions_starting_while_their_forwarded_session_ends_again_and_again_each_is_evicted_once(agent: SerenaAgent) -> None:
-    keys = [f"fwd/session/{index}" for index in range(_SESSION_COUNT * 20)]
-    evicted: list[str] = []
-    started = threading.Event()
+class _EvictingIndex(dict[tuple[str, str], set[str]]):
+    """
+    The index of session keys by ended id, which runs an eviction once at the step of the indexing it is set to.
+    """
 
-    def evict_until_started() -> None:
-        while not started.is_set():
-            evicted.extend(agent.evict_forwarded_session("fwd"))
+    def __init__(self, agent: SerenaAgent, step: str) -> None:
+        super().__init__(agent._session_keys_by_ended_id)
+        self.agent = agent
+        self.step = step
+        self.evicted: list[str] | None = None
 
-    # the sessions start at once while the forwarded session they lie under is evicted over and over
-    evictions = threading.Thread(target=evict_until_started)
-    evictions.start()
-    try:
-        _run_concurrently([lambda key=key: agent._session_owner(key) for key in keys])
-    finally:
-        started.set()
-        evictions.join(_GATE_TIMEOUT)
-    assert not evictions.is_alive()
+    def _evict_once(self, step: str) -> None:
+        if step == self.step and self.evicted is None:
+            self.evicted = self.agent.evict_forwarded_session("fwd")
 
-    # a last eviction takes what the others left
-    evicted.extend(agent.evict_forwarded_session("fwd"))
-    assert sorted(evicted) == sorted(keys)
+    def setdefault(self, key: tuple[str, str], default: set[str]) -> set[str]:  # type: ignore[override]
+        keys = super().setdefault(key, default)
+        # the eviction runs after the key's set is found and before the key is added to it
+        self._evict_once("before_add")
+        return keys
+
+    def get(self, key: tuple[str, str], default: set[str] | None = None) -> set[str] | None:  # type: ignore[override]
+        # the eviction runs after the key is added and before the set it was added to is checked
+        self._evict_once("after_add")
+        return super().get(key, default)
+
+
+def test_a_session_starting_while_its_forwarded_session_is_evicted_between_finding_its_set_and_joining_it_is_evicted_once_after(
+    agent: SerenaAgent,
+) -> None:
+    index = _EvictingIndex(agent, "before_add")
+    agent._session_keys_by_ended_id = index
+
+    agent._session_owner("fwd/session/0")
+
+    # the eviction that took the set before the key joined it evicted nothing; the key is in the set that replaced it
+    assert index.evicted == []
+    assert agent.evict_forwarded_session("fwd") == ["fwd/session/0"]
+    assert agent.evict_forwarded_session("fwd") == []
+
+
+def test_a_session_starting_while_its_forwarded_session_is_evicted_right_after_it_joined_its_set_is_found_by_the_next_eviction(
+    agent: SerenaAgent,
+) -> None:
+    index = _EvictingIndex(agent, "after_add")
+    agent._session_keys_by_ended_id = index
+
+    agent._session_owner("fwd/session/0")
+
+    # the eviction that raced the key took it; the key is indexed again, so no later eviction of its id misses it
+    assert index.evicted == ["fwd/session/0"]
+    assert agent.evict_forwarded_session("fwd") == ["fwd/session/0"]
+    assert agent.evict_forwarded_session("fwd") == []
 
 
 def test_a_cursor_manager_whose_close_can_start_no_thread_is_closed_by_its_caller(
