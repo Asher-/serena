@@ -288,10 +288,10 @@ def test_elps_shutting_down_ends_its_load_and_begins_none(tmp_path: Path, monkey
 
 
 def _first_open(language_server: ErlangLanguageServer) -> None:
-    """Sends ELP the client's first didOpen, as a file buffer does."""
-    language_server.server.notify.did_open_text_document(
-        {"textDocument": {"uri": "file:///hello.erl", "languageId": "erlang", "version": 0, "text": ""}}
-    )
+    """Opens a file through the language server, which sends ELP the client's first didOpen."""
+    Path(language_server.repository_root_path, "hello.erl").write_text("-module(hello).\n")
+    with language_server.open_file("hello.erl"):
+        pass
 
 
 def _show_and_end_config_bar(server: LanguageServerInterface) -> None:

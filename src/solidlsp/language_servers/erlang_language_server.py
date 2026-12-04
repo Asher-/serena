@@ -20,6 +20,7 @@ from solidlsp.dependency_provider import (
 from solidlsp.ls import RawDocumentSymbol, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_utils import PlatformId, PlatformUtils, is_running_in_ci
+from solidlsp.lsp_protocol_handler.lsp_types import DidOpenTextDocumentParams
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util import supervise
 
@@ -155,9 +156,8 @@ class ErlangLanguageServer(SolidLanguageServer):
 
     def _init_elp_load_tracking(self) -> None:
         """
-        Sets up the tracking of ELP's loads (see _ELP_LOAD) and puts _did_open_beginning_first_load in place of the server's
-        didOpen sender. ELP answers ContentModified until it is running, so a read resends once that work has ended (see
-        LanguageServerInterface._await_server_work) and the default attempt bound suffices.
+        Sets up the tracking of ELP's loads (see _ELP_LOAD). ELP answers ContentModified until it is running, so a read resends
+        once that work has ended (see LanguageServerInterface._await_server_work) and the default attempt bound suffices.
         """
         self._elp_loads = itertools.count()
         self._elp_load: tuple[str, int] | None = None
@@ -169,16 +169,15 @@ class ErlangLanguageServer(SolidLanguageServer):
         """
         self._elp_loading_bars: set[Any] = set()
         """the tokens of the started ELP's loading bars (for an ELP without elp/status)"""
-        self._send_did_open = self.server.notify.did_open_text_document
-        self.server.notify.did_open_text_document = self._did_open_beginning_first_load  # type: ignore[method-assign]
 
-    def _did_open_beginning_first_load(self, params: Any) -> None:
+    @override
+    def _notify_did_open(self, params: DidOpenTextDocumentParams) -> None:
         """
         Sends ELP a didOpen, beginning ELP's first load before ELP has it, and so before any elp/status that ends it; ELP sends
         none before its first open.
         """
         self._begin_first_elp_load()
-        self._send_did_open(params)
+        super()._notify_did_open(params)
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:

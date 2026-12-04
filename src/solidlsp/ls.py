@@ -173,7 +173,7 @@ class LSPFileBuffer:
         self._is_open_in_ls = True
         current_contents = self.contents
         self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
-        self.language_server.server.notify.did_open_text_document(
+        self.language_server._notify_did_open(
             {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                 LSPConstants.TEXT_DOCUMENT: {
                     LSPConstants.URI: self.uri,
@@ -1547,6 +1547,15 @@ class SolidLanguageServer(ABC):
         if the LS is not fully initialized yet.
         """
         return 2
+
+    def _notify_did_open(self, params: lsp_types.DidOpenTextDocumentParams) -> None:
+        """
+        Sends the language server a didOpen notification for a file buffer. Subclasses whose server begins work on a didOpen
+        override it to track that work.
+
+        :param params: the notification's parameters
+        """
+        self.server.notify.did_open_text_document(params)
 
     def notify_files_created(self, relative_file_paths: Sequence[str]) -> None:
         """
