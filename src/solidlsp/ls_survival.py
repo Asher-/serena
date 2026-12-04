@@ -11,7 +11,6 @@ consumed.
 
 import contextlib
 import errno
-import glob
 import hashlib
 import json
 import logging
@@ -471,15 +470,12 @@ def _won(release: Path, by: str) -> Path | None:
 
 def _unlink_hold_names(state_file: Path) -> None:
     """
-    Removes the release FIFO's name beside a state file that is gone or renamed, and the names an end of its hold gave it.
+    Removes the release FIFO's name beside a state file that is gone or renamed. A name an end of its hold gave the FIFO
+    is the ender's own, which removes it (see _won).
 
     :param state_file: the path of the state file.
     """
-    release = release_path(state_file)
-    release.unlink(missing_ok=True)
-    for by in _ENDERS:
-        for name in release.parent.glob(f"{glob.escape(release.name)}.{by}.*"):
-            name.unlink(missing_ok=True)
+    release_path(state_file).unlink(missing_ok=True)
 
 
 def _readable(descriptor: int) -> bool:

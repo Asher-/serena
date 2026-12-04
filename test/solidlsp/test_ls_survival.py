@@ -317,3 +317,22 @@ def test_a_second_stop_finds_nothing_held_and_leaves_no_state(tmp_path: Path) ->
 
     assert process.process is None
     assert list(LanguageServerStates.kind_directory().rglob("*.json")) == []
+
+
+def test_ending_a_hold_leaves_a_name_another_ender_won_to_that_ender(tmp_path: Path) -> None:
+    """
+    A won release name is removed by the ender that won it, never by pattern: a name an ender left (it died between its
+    rename and its unlink) is not removed by another owner's removal of the hold's names.
+    """
+    from solidlsp.ls_survival import _unlink_hold_names, release_path
+
+    state_file = tmp_path / "state.json"
+    release = release_path(state_file)
+    release.touch()
+    left = release.with_name(f"{release.name}.take.0123456789abcdef")
+    left.touch()
+
+    _unlink_hold_names(state_file)
+
+    assert not release.exists()
+    assert left.exists(), "a name another ender won was removed by pattern"

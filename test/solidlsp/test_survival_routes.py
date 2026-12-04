@@ -461,20 +461,21 @@ def test_a_release_fifo_an_ended_watcher_left_is_removed_with_its_state_and_repl
     process.wait()
 
 
-def test_every_name_of_a_hold_beside_a_state_file_is_removed_and_a_name_already_gone_is_passed_over(tmp_path: Path) -> None:
+def test_the_release_name_beside_a_state_file_is_removed_and_a_name_already_gone_is_passed_over(tmp_path: Path) -> None:
     state_file = tmp_path / "held@1@1.000000.json"
     release = release_path(state_file)
     state_file.write_text("{}")
     os.mkfifo(release)
-    # the names that enders of two processes gave the FIFO, each its own
-    release.with_name(f"{release.name}.take.101.1").write_text("")
-    release.with_name(f"{release.name}.watch.102.1").write_text("")
+    # the names that enders of two processes gave the FIFO are each ender's own, removed by that ender, not here
+    won = [release.with_name(f"{release.name}.take.101.1"), release.with_name(f"{release.name}.watch.102.1")]
+    for name in won:
+        name.write_text("")
 
     _unlink_hold_names(state_file)
-    # a second removal finds every name gone and raises nothing
+    # a second removal finds the name gone and raises nothing
     _unlink_hold_names(state_file)
 
-    assert sorted(path.name for path in tmp_path.iterdir()) == [state_file.name]
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted([state_file.name, *(name.name for name in won)])
 
 
 def test_a_marker_left_by_an_ender_that_ended_mid_election_keeps_no_first_use_from_taking_the_hold(tmp_path: Path) -> None:
