@@ -1,6 +1,7 @@
 import contextlib
 import http.server
 import json
+import linecache
 import logging
 import os
 import signal
@@ -9,7 +10,8 @@ import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from types import FrameType
 from typing import Any
 
 import psutil
@@ -279,17 +281,47 @@ class TestTrayInstances:
             thread.join()
         return [instance.port for instance in instances.list()]
 
-    def test_an_instance_offered_as_the_last_is_removed_is_held_by_a_running_manager_or_refused(self, children: list[int]) -> None:
+    def test_instances_offered_as_the_last_is_removed_are_all_held_by_a_running_manager_or_all_refused(self, children: list[int]) -> None:
         pid = self._child(children)
+        offered = [24283, 24284, 24285]
         for _ in range(20):
             ends: list[None] = []
             instances = TrayInstances(on_empty=lambda ends=ends: ends.append(None))
             instances.add(self._instance(24282, pid))
 
-            accepted = self._offer_while_removing(instances, pid, removed=24282, offered=[24283, 24284, 24285])
+            accepted = self._offer_while_removing(instances, pid, removed=24282, offered=offered)
 
+            # a refusal comes only from a manager that ends, and a manager that ends holds no instance
+            assert (sorted(accepted), len(ends)) in [(offered, 0), ([], 1)]
             assert sorted(instance.port for instance in instances.list()) == sorted(accepted)
-            assert len(ends) == (0 if accepted else 1)
+
+    def test_an_instance_offered_as_an_end_finds_another_instance_and_reopens_is_held(self, children: list[int]) -> None:
+        pid = self._child(children)
+        ends: list[None] = []
+        instances = TrayInstances(on_empty=lambda: ends.append(None))
+        instances.add(self._instance(24282, pid))
+        held: dict[int, bool] = {}
+
+        # the removal of the last instance closes the gate and stops before its second look
+        end_paused, end_go = threading.Event(), threading.Event()
+        end = _traced(_paused_at_second_look(end_paused, end_go), lambda: instances.remove(24282))
+        assert end_paused.wait(1)
+
+        # an offer reads the closing gate, then stops before dropping its registration, or waits on the end's outcome
+        offer_paused, offer_go = threading.Event(), threading.Event()
+        offer = _traced(_paused_offer(offer_paused, offer_go), lambda: held.__setitem__(24283, instances.add(self._instance(24283, pid))))
+        assert offer_paused.wait(1)
+
+        # the end's second look sees the offer and reopens the gate, which another offer finds open
+        end_go.set()
+        end.join()
+        held[24284] = instances.add(self._instance(24284, pid))
+        offer_go.set()
+        offer.join()
+
+        assert held == {24283: True, 24284: True}
+        assert sorted(instance.port for instance in instances.list()) == [24283, 24284]
+        assert ends == []
 
     def _offer_while_removing(self, instances: TrayInstances, pid: int, removed: int, offered: list[int]) -> list[int]:
         """:return: the offered ports the instances accept, each offered at the same moment as the removed port's removal."""
@@ -311,6 +343,68 @@ class TestTrayInstances:
         for thread in threads:
             thread.join()
         return accepted
+
+
+def _source_line(frame: FrameType) -> str:
+    """:return: the source line the frame is about to run, stripped."""
+    return linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+
+
+def _paused_at_second_look(reached: threading.Event, go: threading.Event) -> Callable[..., Any]:
+    """
+    :return: a trace function for the thread of an end: the first time the end is about to take its second look at the
+        instances, it sets reached and waits for go.
+    """
+    pending = [True]
+
+    def trace(frame: FrameType, event: str, _arg: object) -> Callable[..., Any] | None:
+        if event == "call":
+            return trace if frame.f_code.co_name == "_end_if_empty" else None
+        if pending[0] and event == "line" and _source_line(frame) == "if not self._instances:":
+            pending[0] = False
+            reached.set()
+            go.wait()
+        return trace
+
+    return trace
+
+
+def _paused_offer(reached: threading.Event, go: threading.Event) -> Callable[..., Any]:
+    """
+    :return: a trace function for the thread of an offer: the first time the offer is about to drop its own registration,
+        it sets reached and waits for go; if it first waits on an end's outcome instead, it sets reached and goes on waiting.
+    """
+    pending = [True]
+
+    def trace(frame: FrameType, event: str, _arg: object) -> Callable[..., Any] | None:
+        if event == "call":
+            if pending[0] and frame.f_code.co_name == "wait" and frame.f_back is not None and frame.f_back.f_code.co_name == "add":
+                pending[0] = False
+                reached.set()
+                return None
+            return trace if frame.f_code.co_name == "add" else None
+        if pending[0] and event == "line" and _source_line(frame) == "self._instances.pop(token, None)":
+            pending[0] = False
+            reached.set()
+            go.wait()
+        return trace
+
+    return trace
+
+
+def _traced(trace: Callable[..., Any], target: Callable[[], None]) -> threading.Thread:
+    """:return: a thread, started, that runs the target under the trace function."""
+
+    def run() -> None:
+        sys.settrace(trace)
+        try:
+            target()
+        finally:
+            sys.settrace(None)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
 
 
 def _free_port() -> int:
@@ -443,6 +537,16 @@ class TestRealTrayManager:
             assert _status(_complete(health, "\r\n")) == 503
             assert _status(_complete(register, "\r\n" + registration)) == 503
             assert _exits(manager, 0.5)
+
+    def test_a_request_left_unfinished_holds_an_ended_manager_no_longer_than_its_clients_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with _started_manager(monkeypatch) as (port, manager, _agent):
+            with _partial_request(port, f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"):
+                SerenaDashboardTrayManager.unregister_instance(25000)
+
+                # its handler gives the request up after the 2 s every client of the manager waits for an answer
+                assert _exits(manager, 2.5)
 
 
 class _AnsweringHealth(http.server.BaseHTTPRequestHandler):

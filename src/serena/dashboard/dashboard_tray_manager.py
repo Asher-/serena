@@ -22,7 +22,7 @@ import psutil
 from flask import Flask, request
 from PIL import Image
 from sensai.util import logging
-from werkzeug.serving import ThreadedWSGIServer, make_server
+from werkzeug.serving import ThreadedWSGIServer, WSGIRequestHandler, make_server
 
 from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
@@ -157,13 +157,15 @@ class TrayInstances:
     """
     The dashboard instances a tray manager serves, each held while its agent's process runs: the kernel's report of
     that process's exit drops it. The manager is ended once a drop or a removal leaves no instance, or once the process
-    that started the manager exits while none is held. An instance offered while the manager ends is refused, so no
-    instance the registry accepts is held by a manager that ends.
+    that started the manager exits while none is held. An instance is refused only by a manager that ends, so no
+    instance the registry accepts is held by a manager that ends, and no instance is refused by one that runs on.
 
     Each instance is held under a token of its own, so a drop takes that instance and no other. An end moves a gate from
-    open to closing, looks at the instances again, and moves the gate on to closed or back to open; an addition holds its
-    instance first and reads the gate after. Either the end's second look sees the addition, or the addition sees the
-    gate closing. Every step is one atomic operation on a dictionary or a counter.
+    open to closing, looks at the instances again, and moves the gate on to closed or back to open, setting its closing
+    event either way; an addition holds its instance first and reads the gate after, and on a closing gate waits on that
+    event and reads the gate again. Either the end's second look sees the addition, which reopens the gate, or the
+    addition came after that look, and the end closes the gate. Every step is one atomic operation on a dictionary or a
+    counter.
     """
 
     _CLOSING = "closing"
@@ -179,7 +181,7 @@ class TrayInstances:
         self._on_change = on_change
         self._instances: dict[int, TrayManagedInstance] = {}
         self._tokens = itertools.count()
-        self._gate: dict[str, object] = {}
+        self._gate: dict[str, threading.Event] = {}
 
     def add(self, instance: TrayManagedInstance) -> bool:
         """
@@ -190,10 +192,12 @@ class TrayInstances:
         """
         token = next(self._tokens)
         self._instances[token] = instance
-        if self._gate:
-            self._instances.pop(token, None)
-            self._end_if_empty()
-            return False
+        # an end under way sees this instance in its second look, or has looked already; its outcome decides
+        while (closing := self._gate.get(self._CLOSING)) is not None:
+            if self._CLOSED in self._gate:
+                self._instances.pop(token, None)
+                return False
+            closing.wait()
         self._take(lambda held: held.port == instance.port, keep_newest=True)
         self._on_change()
         threading.Thread(target=self._drop_on_exit, args=(token, instance), name=f"tray-instance-{instance.port}", daemon=True).start()
@@ -275,18 +279,29 @@ class TrayInstances:
     def _end_if_empty(self) -> None:
         """Ends the manager if no instance is held, unless another end is under way or done."""
         while not self._instances:
-            # the gate, closing for this end only
-            closing = object()
+            # the gate, closing for this end only; an addition that reads it waits for the end's outcome
+            closing = threading.Event()
             if self._gate.setdefault(self._CLOSING, closing) is not closing:
                 return
 
             # the second look, which an addition made before it shows
             if not self._instances:
                 self._gate[self._CLOSED] = closing
+                closing.set()
                 log.info("No dashboard instances remaining; shutting down tray manager")
                 self._on_empty()
                 return
             del self._gate[self._CLOSING]
+            closing.set()
+
+
+class _TrayRequestHandler(WSGIRequestHandler):
+    """
+    Answers a request to the tray manager, giving it up once its client sends nothing for 2 s, the time every client of
+    the manager waits for an answer, so an ended manager outlives no request longer than its client waits on it.
+    """
+
+    timeout = 2
 
 
 class SerenaDashboardTrayManager:
@@ -550,8 +565,8 @@ class SerenaDashboardTrayManager:
     def _serve_until_ended(self, server: ThreadedWSGIServer, wake_reader: socket.socket) -> None:
         """
         Serves each request as it arrives, each on a thread of its own, until the end, which closes the server and wakes
-        this thread through the wake connection; then stops the tray icon once every request accepted is answered, so the
-        manager process outlives no request and no request outlives it.
+        this thread through the wake connection; then stops the tray icon once every request accepted is answered or given
+        up by its handler's timeout, so the manager process outlives no request and no request outlives it.
 
         :param server: the HTTP server, listening.
         :param wake_reader: the end of the wake connection this thread reads.
@@ -613,7 +628,9 @@ class SerenaDashboardTrayManager:
         """:return: the HTTP server, listening on the manager's port, or None when it cannot listen there."""
         try:
             # threaded=True makes a ThreadedWSGIServer, whose process_request_thread answers a request on the calling thread
-            self._server = cast(ThreadedWSGIServer, make_server(self.HOST, self.PORT, self._make_app(), threaded=True))
+            self._server = cast(
+                ThreadedWSGIServer, make_server(self.HOST, self.PORT, self._make_app(), threaded=True, request_handler=_TrayRequestHandler)
+            )
             return self._server
         except (OSError, SystemExit) as e:
             # werkzeug's make_server exits, rather than raising, when the port is in use
