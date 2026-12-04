@@ -300,11 +300,20 @@ class TestTrayInstances:
         ends: list[None] = []
         instances = TrayInstances(on_empty=lambda: ends.append(None))
         instances.add(self._instance(24282, pid))
+
+        held = self._offered_as_an_end_reopens(instances, pid, removed=24282)
+
+        assert held == {24283: True, 24284: True}
+        assert sorted(instance.port for instance in instances.list()) == [24283, 24284]
+        assert ends == []
+
+    def _offered_as_an_end_reopens(self, instances: TrayInstances, pid: int, removed: int) -> dict[int, bool]:
+        """:return: whether the instances hold each of two offers, one made as the removal's end closes the gate, one after."""
         held: dict[int, bool] = {}
 
         # the removal of the last instance closes the gate and stops before its second look
         end_paused, end_go = threading.Event(), threading.Event()
-        end = _traced(_paused_at_second_look(end_paused, end_go), lambda: instances.remove(24282))
+        end = _traced(_paused_at_second_look(end_paused, end_go), lambda: instances.remove(removed))
         assert end_paused.wait(1)
 
         # an offer reads the closing gate, then stops before dropping its registration, or waits on the end's outcome
@@ -318,10 +327,7 @@ class TestTrayInstances:
         held[24284] = instances.add(self._instance(24284, pid))
         offer_go.set()
         offer.join()
-
-        assert held == {24283: True, 24284: True}
-        assert sorted(instance.port for instance in instances.list()) == [24283, 24284]
-        assert ends == []
+        return held
 
     def _offer_while_removing(self, instances: TrayInstances, pid: int, removed: int, offered: list[int]) -> list[int]:
         """:return: the offered ports the instances accept, each offered at the same moment as the removed port's removal."""
@@ -538,6 +544,14 @@ class TestRealTrayManager:
             assert _status(_complete(register, "\r\n" + registration)) == 503
             assert _exits(manager, 0.5)
 
+    def test_an_idle_connection_holds_an_ended_manager_no_longer_than_its_clients_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with _started_manager(monkeypatch) as (port, manager, _agent):
+            with socket.create_connection(("127.0.0.1", port)):
+                SerenaDashboardTrayManager.unregister_instance(25000)
+
+                # its handler gives the connection up after the 2 s every client of the manager waits for an answer
+                assert _exits(manager, 2.5)
+
     def test_a_request_left_unfinished_holds_an_ended_manager_no_longer_than_its_clients_wait(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -674,4 +688,30 @@ def test_a_registration_an_ending_manager_refuses_is_made_once_more_once_that_ma
             os.waitpid(ending, 0)
 
         assert registered.wait(0.5)
+        assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
+
+
+class _DroppingOnce(_RefusingOnce):
+    """
+    A manager that closes the connection of the first registration unanswered, as an end that closes the server resets a
+    connection it had not yet accepted, then holds the next registration and answers /health.
+    """
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if self.server.requests.count("POST /register") == 0:  # type: ignore[attr-defined]
+            self.server.requests.append(f"{self.command} {self.path}")  # type: ignore[attr-defined]
+            self.close_connection = True
+        else:
+            self._answer(200)
+
+
+def test_a_registration_whose_connection_breaks_unanswered_is_made_once_more_with_a_manager_made_to_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _stand_in_manager(_DroppingOnce, requests=[]) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+
+        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+
         assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]

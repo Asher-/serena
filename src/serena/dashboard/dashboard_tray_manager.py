@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import contextlib
+import http.client
 import itertools
 import json
 import os
@@ -297,9 +298,13 @@ class TrayInstances:
 
 class _TrayRequestHandler(WSGIRequestHandler):
     """
-    Answers a request to the tray manager, giving it up once its client sends nothing for 2 s, the time every client of
-    the manager waits for an answer, so an ended manager outlives no request longer than its client waits on it.
+    Answers one request per connection to the tray manager, giving it up once its client sends nothing for 2 s, the time
+    every client of the manager waits for an answer, so an ended manager outlives no request longer than its client waits
+    on it.
     """
+
+    # werkzeug serves HTTP/1.1 from a threaded server unless the handler names its own version
+    protocol_version = "HTTP/1.0"
 
     timeout = 2
 
@@ -332,7 +337,7 @@ class SerenaDashboardTrayManager:
         """
         Holds no resource: the HTTP thread builds the HTTP service, and the main thread only the tray icon.
 
-        NOTE: This constructor is called in `ensure_running` (string execution)
+        NOTE: This constructor is called in the program `_spawn` runs (string execution)
         """
         self._instances = TrayInstances(on_empty=self._end, on_change=self._update_menu)
         self._tray_icon: Optional["pystray.Icon"] = None
@@ -787,7 +792,9 @@ class SerenaDashboardTrayManager:
             if e.code == HTTPStatus.SERVICE_UNAVAILABLE:
                 return True, json.loads(e.read())["pid"]
             return False, None
-        except urllib.error.URLError as e:
+        except (OSError, http.client.HTTPException) as e:
+            # urllib wraps only the sending in URLError: a connection reset or timed out while awaiting the answer, as
+            # an end that closes the server resets a connection it had not yet accepted, is raised unwrapped
             log.warning("No tray manager answered the registration: %s", e)
             return True, None
 
