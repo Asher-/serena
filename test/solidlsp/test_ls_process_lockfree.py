@@ -115,6 +115,14 @@ def test_notifications_sent_alongside_concurrent_requests_reach_the_server_intac
     assert sorted(note["params"]["n"] for note in peer.notifications) == list(range(_REQUEST_COUNT))
 
 
+def _send_recording_failure(client: TCPLanguageServer, failures: list[BaseException]) -> None:
+    """Sends one echo request, recording what it raises."""
+    try:
+        client.send_request("test/echo", {"n": 0})
+    except BaseException as e:
+        failures.append(e)
+
+
 def test_stop_ends_the_owner_and_a_request_after_it_fails_at_once(peer: _ReversingPeer) -> None:
     # owner_end_events_and_registry_rulings: the owner ends at the server's stop; a request the ended owner does not
     # send fails at once instead of awaiting a response, here with no request timeout to end the wait
@@ -129,14 +137,7 @@ def test_stop_ends_the_owner_and_a_request_after_it_fails_at_once(peer: _Reversi
     owner.join(1.0)
     assert not owner.is_alive()
     failures: list[BaseException] = []
-
-    def request() -> None:
-        try:
-            client.send_request("test/echo", {"n": 0})
-        except BaseException as e:
-            failures.append(e)
-
-    requester = threading.Thread(target=request, daemon=True)
+    requester = threading.Thread(target=_send_recording_failure, args=(client, failures), daemon=True)
     requester.start()
     requester.join(1.0)
     assert not requester.is_alive(), "a request after the stop awaited a response"

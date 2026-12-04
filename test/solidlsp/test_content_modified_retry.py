@@ -294,6 +294,20 @@ def _first_open(language_server: ErlangLanguageServer) -> None:
     )
 
 
+def _show_and_end_config_bar(server: LanguageServerInterface) -> None:
+    """Delivers ELP's "ELP loading project config" progress bar, begun and then ended."""
+    server._notification_handler(
+        {"method": "$/progress", "params": {"token": "config", "value": {"kind": "begin", "title": "ELP loading project config"}}}
+    )
+    server._notification_handler({"method": "$/progress", "params": {"token": "config", "value": {"kind": "end"}}})
+
+
+def _assert_still_waiting(read: "_Read", why: str) -> None:
+    """Asserts that the read is still unanswered after a short join."""
+    read.join(timeout=0.2)
+    assert read.is_alive(), why
+
+
 def test_a_read_between_the_end_of_elps_config_bar_and_its_loading_status_waits_until_elp_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -304,20 +318,14 @@ def test_a_read_between_the_end_of_elps_config_bar_and_its_loading_status_waits_
     server, answered = _scripted_elp(monkeypatch, [_content_modified(), Request.Result(payload=[])])
     language_server = _start_erlang_language_server(tmp_path, monkeypatch, server)
     _first_open(language_server)
-    server._notification_handler(
-        {"method": "$/progress", "params": {"token": "config", "value": {"kind": "begin", "title": "ELP loading project config"}}}
-    )
-    server._notification_handler({"method": "$/progress", "params": {"token": "config", "value": {"kind": "end"}}})
+    _show_and_end_config_bar(server)
     read = _Read(language_server.server, "textDocument/documentSymbol")
     read.start()
     assert answered.wait(timeout=1.0)
     threading.Event().wait(0.01)
-    read.join(timeout=0.2)
-    assert read.is_alive(), "the read was resent before ELP said it was loading"
-
+    _assert_still_waiting(read, "the read was resent before ELP said it was loading")
     _deliver(server, "elp/status", {"status": "Loading"})
-    read.join(timeout=0.2)
-    assert read.is_alive(), "the read was resent while ELP was loading"
+    _assert_still_waiting(read, "the read was resent while ELP was loading")
     _deliver(server, "elp/status", {"status": "Running"})
     read.join(timeout=1.0)
 

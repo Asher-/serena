@@ -41,13 +41,19 @@ read()
 """
 
 
-def test_a_request_waiting_for_the_servers_work_fails_at_once_when_the_server_process_exits(tmp_path: Path) -> None:
+def _scripted_server(tmp_path: Path) -> StdioLanguageServer:
+    """:return: a stdio server running _SERVER, which retries a hover answered ContentModified"""
     script = tmp_path / "server.py"
     script.write_text(_SERVER)
     server = StdioLanguageServer(
         ProcessLaunchInfo(cmd=[sys.executable, str(script)], cwd=str(tmp_path)), LanguageServerId.PYTHON, lambda _line: logging.INFO
     )
     server.set_content_modified_retry_methods(["textDocument/hover"])
+    return server
+
+
+def test_a_request_waiting_for_the_servers_work_fails_at_once_when_the_server_process_exits(tmp_path: Path) -> None:
+    server = _scripted_server(tmp_path)
     waiting, await_server_work = threading.Event(), server._await_server_work
 
     def await_work() -> Exception | None:

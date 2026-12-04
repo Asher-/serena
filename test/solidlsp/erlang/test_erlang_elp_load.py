@@ -4,6 +4,7 @@ begins a load of its own, a read ELP answers with ContentModified during the rel
 read sent before ELP has begun any load waits for none.
 """
 
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -28,9 +29,20 @@ _MODULE_COUNT = 3000
 """the modules of the project, enough that ELP's reload of its source files outlasts a read's round trip"""
 
 
+def _build_info(macros: dict[str, str]) -> dict[str, Any]:
+    """:return: ELP's static project description; ELP loads a project with a build_info.json at its root without rebar3"""
+    app = {"name": "elp_load", "dir": "", "src_dirs": ["src"], "extra_src_dirs": [], "include_dirs": ["src"], "macros": macros}
+    return {"apps": [app], "deps": []}
+
+
+_ELP_TOML = '[build_info]\nfile = "build_info.json"\n'
+"""ELP's project config, naming the static project description; a change of it makes ELP reload the project"""
+
+
 def _write_project(root: Path) -> None:
-    """Writes a rebar3 project without dependencies, so that ELP loads it without the network."""
-    (root / "rebar.config").write_text("{erl_opts, [debug_info]}.\n")
+    """Writes a static ELP project, described by build_info.json, so that ELP loads it without rebar3 or the network."""
+    (root / "build_info.json").write_text(json.dumps(_build_info(macros={})))
+    (root / ".elp.toml").write_text(_ELP_TOML)
     src = root / "src"
     src.mkdir()
     (src / "elp_load.app.src").write_text('{application, elp_load, [{vsn, "1"}, {applications, [kernel, stdlib]}]}.\n')
@@ -135,12 +147,13 @@ def test_a_read_during_elps_reload_is_resent_only_once_elp_runs_again(tmp_path: 
             # a change of the project's config makes ELP reload. ELP reloads as it handles a message after it has read the changed
             # config, so the change is followed by messages that change nothing until ELP reloads. ELP may run again before
             # the read reaches it, which ELP then answers at once: the reload is then tried again
-            config = tmp_path / "rebar.config"
+            config = tmp_path / ".elp.toml"
             while len(reloads) < _RELOADS:
                 assert _wait_until(lambda: not server._work_in_progress, timeout=120), "ELP's work after its load never ended"
                 reload = _Reload(server, hover_uri)
                 reloads.append(reload)
-                config.write_text(config.read_text() + f"%% changed {len(reloads)}\n")
+                (tmp_path / "build_info.json").write_text(json.dumps(_build_info(macros={"RELOAD": str(len(reloads))})))
+                config.write_text(_ELP_TOML + f"# changed {len(reloads)}\n")
                 server.notify.did_change_watched_files({"changes": [{"uri": config.as_uri(), "type": 2}]})
                 assert _wait_until(lambda began=reload.began: _nudge(server) or began.wait(0.5), timeout=60), (
                     f"ELP did not reload: {events}"
