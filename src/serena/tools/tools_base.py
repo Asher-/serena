@@ -660,6 +660,13 @@ class Tool(Component):
             task_exec = await asyncio.to_thread(self._issue_call, log_call, catch_exceptions, mcp_ctx, **kwargs)
         except Exception as e:
             return self._error_result(e)
+        return await self._await_call(task_exec, deadline, catch_exceptions)
+
+    async def _await_call(self, task_exec: "TaskExecutor.Task[str]", deadline: float, catch_exceptions: bool) -> str:
+        """
+        Awaits the result of the call apply_ex_async issued, answering a timeout, a cancellation of the call's task or the
+        task's exception as apply_ex answers it.
+        """
         try:
             return await asyncio.wait_for(asyncio.wrap_future(task_exec.future), timeout=deadline)
         except ToolCallError as e:
