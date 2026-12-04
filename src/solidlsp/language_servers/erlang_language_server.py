@@ -44,6 +44,11 @@ including while it reports no progress (crates/elp/src/server.rs:658-667 at ELP 
 run, so each load is begun under a token of its own, (_ELP_LOAD, number). ELP begins no load until a file is opened: its
 first load is begun as the client sends ELP its first didOpen, so a read before then waits for none
 """
+_CACHE_VERSION_RAW_DOCUMENT_SYMBOLS = 2
+"""
+bumped from the implicit 1 used while Erlang was served by the archived erlang_ls: ELP reports a different raw document-symbol
+shape, so cache entries written by the old server must not be reused for unchanged files
+"""
 _ELP_LOADING_STATUS = "Loading"
 """the elp/status value with which ELP loads; every other value (Running, ShuttingDown, or any other) ends a load"""
 _ELP_LOADING_BAR_TITLES = frozenset({"Loading source files", "Reloading source files"})
@@ -142,10 +147,7 @@ class ErlangLanguageServer(SolidLanguageServer):
             None,
             "erlang",
             solidlsp_settings,
-            # bumped from the implicit 1 used while Erlang was served by the archived erlang_ls:
-            # ELP reports a different raw document-symbol shape, so cache entries written by the
-            # old server must not be reused for unchanged files.
-            cache_version_raw_document_symbols=2,
+            cache_version_raw_document_symbols=_CACHE_VERSION_RAW_DOCUMENT_SYMBOLS,
         )
 
         self.set_request_timeout(120.0)
