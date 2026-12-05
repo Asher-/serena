@@ -76,6 +76,24 @@ def test_the_custom_mode_names_follow_the_mode_files_added_and_removed(tmp_path,
     assert "second" in SerenaAgentMode.list_registered_mode_names()
 
 
+def test_a_mode_file_added_within_the_directorys_timestamp_granularity_is_listed(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(tmp_path))
+    (tmp_path / "first.yml").write_text("name: first\n")
+    listed_at = os.stat(tmp_path).st_mtime_ns
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+
+    # as on a volume whose timestamps have a granularity of a second: the addition leaves the directory's mtime as it was
+    (tmp_path / "second.yml").write_text("name: second\n")
+    os.utime(tmp_path, ns=(listed_at, listed_at))
+
+    assert sorted(SerenaAgentMode.list_custom_mode_names()) == ["first", "second"]
+
+
 def test_the_registered_mode_names_leave_out_the_custom_modes_when_asked_to(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     from serena.config.context_mode import SerenaAgentMode
     from serena.config.serena_paths import SerenaPaths

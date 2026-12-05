@@ -47,7 +47,7 @@ from serena.project import Project
 from serena.prompt_factory import SerenaPromptFactory
 from serena.tools import ActivateProjectTool
 from serena.util.cli_util import AutoRegisteringGroup
-from serena.util.logging import AppendingLogHandler, MemoryLogHandler
+from serena.util.logging import OPERATOR_LOG_ROTATION, AppendingLogHandler, MemoryLogHandler
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
 from solidlsp.ls_types import SymbolKind
 from solidlsp.util.subprocess_util import subprocess_kwargs
@@ -532,12 +532,15 @@ class TopLevelCommands(AutoRegisteringGroup):
         operator_log_dir.mkdir(parents=True, exist_ok=True)
         operator_log_path = operator_log_dir / "serena.log"
         log_path = str(operator_log_path)
-        _OPERATOR_LOG_MAX_BYTES = 100 * 1024 * 1024
         # one-time idempotent legacy rename so the rotating handler does not inherit a
         # pre-rotation file that already exceeds the ceiling. Subsequent starts skip the
         # rename because the .legacy sentinel is present.
         legacy_log_path = operator_log_dir / "serena.log.legacy"
-        if operator_log_path.exists() and not legacy_log_path.exists() and operator_log_path.stat().st_size > _OPERATOR_LOG_MAX_BYTES:
+        if (
+            operator_log_path.exists()
+            and not legacy_log_path.exists()
+            and operator_log_path.stat().st_size > OPERATOR_LOG_ROTATION.max_bytes
+        ):
             operator_log_path.rename(legacy_log_path)
         _deliver_root_logging(formatter, memory_log_handler, operator_log_path)
         # preserve the contract that ``SerenaPaths().last_returned_log_file_path`` points

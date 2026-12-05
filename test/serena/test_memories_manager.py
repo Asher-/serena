@@ -911,11 +911,23 @@ def test_a_change_made_through_serena_changes_the_memory_version(fs_manager: Mem
     assert fs_manager.version() != before
 
 
+def _signal_each_advance(manager: MemoryManager, advanced: threading.Event) -> None:
+    """Sets ``advanced`` after each advance of the version of the manager's project memories."""
+    version = manager._project_version
+    advance = version.advance
+
+    def advance_and_signal() -> None:
+        advance()
+        advanced.set()
+
+    version.advance = advance_and_signal  # type: ignore[method-assign]
+
+
 def test_an_edit_made_outside_serena_changes_the_memory_version_through_the_watch(fs_manager: MemoryManager, tmp_path) -> None:
     fs_manager.save_memory("present", "content", is_tool_context=False)
     before = fs_manager.version()
     changed = threading.Event()
-    fs_manager.on_version_change(changed.set)
+    _signal_each_advance(fs_manager, changed)
 
     (tmp_path / "memories" / "present.md").write_text("edited outside serena")
 
@@ -1008,7 +1020,7 @@ def test_a_memory_manager_follows_edits_made_outside_serena_after_another_of_its
     closing.save_memory("present", "content", is_tool_context=False)
     closing.version(), staying.version()
     changed = threading.Event()
-    staying.on_version_change(changed.set)
+    _signal_each_advance(staying, changed)
 
     closing.close()
     (tmp_path / "memories" / "present.md").write_text("edited outside serena")

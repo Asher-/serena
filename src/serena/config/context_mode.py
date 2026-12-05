@@ -4,6 +4,7 @@ Context and Mode configuration loader
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -34,8 +35,12 @@ def looks_like_yaml_path(s: str) -> bool:
 class _YamlFileStems:
     """
     The stems of the ``*.yml`` files of a directory, read anew only once the directory's modification time has changed, which
-    the addition, removal or renaming of a file in it changes.
+    the addition, removal or renaming of a file in it changes, or while a reading may have missed such a change.
     """
+
+    _TIMESTAMP_GRANULARITY_NS = 2_000_000_000
+    """the coarsest granularity of a file system's modification times (FAT's two seconds): a change made within it of a
+    reading may leave the directory's modification time as the reading found it"""
 
     @dataclass(frozen=True)
     class _Reading:
@@ -47,6 +52,9 @@ class _YamlFileStems:
         """the directory's modification time when it was read"""
         stems: tuple[str, ...]
         """the stems of its ``*.yml`` files"""
+        settled: bool
+        """whether it was read later than the timestamp granularity after that modification time, so that any later change
+        of the directory changes its modification time"""
 
     _of_directory: "dict[str, _YamlFileStems]" = {}
 
@@ -74,8 +82,9 @@ class _YamlFileStems:
         except FileNotFoundError:
             return ()
         reading = self._reading
-        if reading is None or reading.mtime_ns != mtime_ns:
-            reading = self._Reading(mtime_ns, tuple(f.stem for f in Path(self._directory).glob("*.yml")))
+        if reading is None or reading.mtime_ns != mtime_ns or not reading.settled:
+            settled = time.time_ns() - mtime_ns > self._TIMESTAMP_GRANULARITY_NS
+            reading = self._Reading(mtime_ns, tuple(f.stem for f in Path(self._directory).glob("*.yml")), settled)
             self._reading = reading
         return reading.stems
 

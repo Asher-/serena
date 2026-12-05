@@ -53,15 +53,9 @@ class _MemoryVersion(FileSystemEventHandler):
         """the watch scheduled, once its claimant has it"""
         self._unwatched = ElectedSlot[object]()
         """elects the one party, the claimant or the end, that takes this version's handler off the watch"""
-        self._callbacks: list[Callable[[], None]] = []
 
     def advance(self) -> None:
         self.value = next(self._numbers)
-        for callback in self._callbacks:
-            callback()
-
-    def on_change(self, callback: Callable[[], None]) -> None:
-        self._callbacks.append(callback)
 
     def on_any_event(self, event: FileSystemEvent) -> None:
         self.advance()
@@ -329,12 +323,6 @@ class MemoryManager:
         if not (project_watched and global_watched):
             return None
         return self._project_version.value, _GLOBAL_MEMORY_VERSION.value
-
-    def on_version_change(self, callback: Callable[[], None]) -> None:
-        """
-        :param callback: called after each change of the version of the project's memories
-        """
-        self._project_version.on_change(callback)
 
     def close(self) -> None:
         """
