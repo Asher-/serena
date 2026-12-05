@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import itertools
 import json
+import operator
 import os
 import selectors
 import socket
@@ -34,6 +35,19 @@ if TYPE_CHECKING:
     import pystray
 
 log = logging.getLogger(__name__)
+
+
+def _process(pid: int, start: str) -> psutil.Process:
+    """
+    :param pid: the pid of a process, learned from another process.
+    :param start: that process's start time, learned with the pid, as :func:`supervise.start_time` gives it.
+    :return: the process; the start time tells it from a process the kernel gave the pid to after it exited.
+    :raises psutil.NoSuchProcess: when it has exited.
+    """
+    process = psutil.Process(pid)
+    if not supervise.alive(pid, start):
+        raise psutil.NoSuchProcess(pid)
+    return process
 
 
 @dataclass
@@ -227,14 +241,15 @@ class TrayInstances:
         """:return: the instances held."""
         return list(self._instances.values())
 
-    def hold_for(self, spawner_pid: int) -> None:
+    def hold_for(self, spawner_pid: int, spawner_start: str) -> None:
         """
         Ends the manager when the process that started it exits while no instance is held.
 
         :param spawner_pid: the pid of the process that started the manager.
+        :param spawner_start: the start time of that process.
         """
         try:
-            spawner = psutil.Process(spawner_pid)
+            spawner = _process(spawner_pid, spawner_start)
         except psutil.NoSuchProcess:
             self._end_if_empty()
             return
@@ -370,14 +385,14 @@ class SerenaDashboardTrayManager:
 
     def _serve_health(self) -> tuple[dict[str, str | int], int]:
         if self._ended:
-            return {"status": "ending", "pid": os.getpid()}, 503
-        return {"status": "alive", "pid": os.getpid()}, 200
+            return {"status": "ending", "pid": os.getpid(), "start": supervise.own_start_time()}, 503
+        return {"status": "alive", "pid": os.getpid(), "start": supervise.own_start_time()}, 200
 
     def _serve_register(self) -> tuple[dict[str, str | int], int]:
         data = request.get_json()
         instance = TrayManagedInstance(
             port=data["port"],
-            parent_process=psutil.Process(data["pid"]),
+            parent_process=_process(data["pid"], data["start"]),
             dashboard_url=data["dashboard_url"],
             project=data.get("project"),
             started_at=data["started_at"],
@@ -385,7 +400,7 @@ class SerenaDashboardTrayManager:
         log.info("Registering instance on port %d (project=%s)", instance.port, instance.project)
         if not self._instances.add(instance):
             log.info("Refused the instance on port %d: the tray manager ends", instance.port)
-            return {"status": "ending", "pid": os.getpid()}, 503
+            return {"status": "ending", "pid": os.getpid(), "start": supervise.own_start_time()}, 503
 
         # open a viewer immediately if requested
         if data.get("open_viewer", False):
@@ -528,28 +543,28 @@ class SerenaDashboardTrayManager:
         if reporter is not None:
             reporter.ready()
 
-    def run(self, ready_port: int | None = None, spawner_pid: int | None = None) -> None:
+    def run(self, ready_port: int | None = None, spawner: tuple[int, str] | None = None) -> None:
         """
         Run the tray manager (blocking). Serves HTTP on a background thread and runs the tray icon on this one.
 
         :param ready_port: the loopback port the process that started the manager waits for its readiness report on
             (see :class:`TrayManagerReadiness`), or None when nothing waits.
-        :param spawner_pid: the pid of the process that started the manager, which ends the manager by exiting while no
-            instance is held, or None.
+        :param spawner: the pid and start time of the process that started the manager, which ends the manager by exiting
+            while no instance is held, or None.
         """
-        threading.Thread(target=self._serve, args=(ready_port, spawner_pid), name="tray-manager-http", daemon=True).start()
+        threading.Thread(target=self._serve, args=(ready_port, spawner), name="tray-manager-http", daemon=True).start()
 
         # blocks until stop() is called; the icon's setup waits for the HTTP service, off this thread
         self._tray_icon = self._make_tray_icon()
         self._tray_icon.run(setup=self._set_up_tray_icon)
 
-    def _serve(self, ready_port: int | None, spawner_pid: int | None) -> None:
+    def _serve(self, ready_port: int | None, spawner: tuple[int, str] | None) -> None:
         """
         Serves HTTP until the manager ends, leaving the readiness report to the tray icon's setup once the server listens;
         a server that cannot listen ends the manager.
 
         :param ready_port: the loopback port the starter waits for the readiness report on, or None.
-        :param spawner_pid: the pid of the process that started the manager, or None.
+        :param spawner: the pid and start time of the process that started the manager, or None.
         """
         reporter = self._connect_reporter(ready_port)
         self._configure_logging()
@@ -562,8 +577,8 @@ class SerenaDashboardTrayManager:
             return
         self._wake = socket.socketpair()
         self._reporter = reporter
-        if spawner_pid is not None:
-            self._instances.hold_for(spawner_pid)
+        if spawner is not None:
+            self._instances.hold_for(*spawner)
         self._started.set()
         self._serve_until_ended(server, self._wake[0])
 
@@ -731,9 +746,9 @@ class SerenaDashboardTrayManager:
         """
         program = (
             "import sys; from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager as M; "
-            "M.PORT = int(sys.argv[3]); M().run(int(sys.argv[1]), int(sys.argv[2]))"
+            "M.PORT = int(sys.argv[3]); M().run(int(sys.argv[1]), (int(sys.argv[2]), sys.argv[4]))"
         )
-        cmd = [sys.executable, "-c", program, str(ready_port), str(os.getpid()), str(cls.PORT)]
+        cmd = [sys.executable, "-c", program, str(ready_port), str(os.getpid()), str(cls.PORT), supervise.own_start_time()]
         # no call waits on it
         supervise.Popen(
             cmd, call_id="", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **cls._detachment()
@@ -763,24 +778,25 @@ class SerenaDashboardTrayManager:
         :param started_at: ISO 8601 timestamp of when the agent was started
         :param open_viewer: whether the tray manager should immediately open a viewer for this instance
         """
-        instance = {"port": port, "pid": os.getpid(), "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
-        data = json.dumps({**instance, "open_viewer": open_viewer}).encode()
+        agent = {"pid": os.getpid(), "start": supervise.own_start_time()}
+        instance = {"port": port, "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
+        data = json.dumps({**agent, **instance, "open_viewer": open_viewer}).encode()
         again, ending = cls._post_registration(data)
         if not again:
             return
         if ending is not None:
             # OSError: no kernel exit event on this system (await_exit's ENOSYS), so the end is not awaited
             with contextlib.suppress(psutil.NoSuchProcess, OSError):
-                supervise.await_exit(psutil.Process(ending))
+                supervise.await_exit(_process(*ending))
         cls.ensure_running()
         cls._post_registration(data)
 
     @classmethod
-    def _post_registration(cls, data: bytes) -> tuple[bool, int | None]:
+    def _post_registration(cls, data: bytes) -> tuple[bool, tuple[int, str] | None]:
         """
         :param data: the registration, as JSON.
         :return: whether to ask again, as when a manager refused the registration as it ends or none answered, and the
-            pid of the manager that refused it as it ends, or None.
+            pid and start time of the manager that refused it as it ends, or None.
         """
         req = urllib.request.Request(
             f"http://{cls.HOST}:{cls.PORT}/register", data=data, headers={"Content-Type": "application/json"}, method="POST"
@@ -793,7 +809,7 @@ class SerenaDashboardTrayManager:
             if e.code != HTTPStatus.SERVICE_UNAVAILABLE:
                 return False, None
             try:
-                return True, json.loads(e.read())["pid"]
+                return True, operator.itemgetter("pid", "start")(json.loads(e.read()))
             except (ValueError, KeyError, TypeError):
                 return True, None  # a refusal that names no ending manager: nothing to wait for
         except (OSError, http.client.HTTPException) as e:

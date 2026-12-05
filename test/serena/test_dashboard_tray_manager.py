@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from types import FrameType
@@ -197,10 +198,20 @@ class TestTrayInstances:
         empty = threading.Event()
         instances = TrayInstances(on_empty=empty.set)
         spawner = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+        start = supervise.start_time(spawner)
         os.kill(spawner, signal.SIGKILL)
         os.waitpid(spawner, 0)
 
-        instances.hold_for(spawner)
+        instances.hold_for(spawner, start)
+
+        assert empty.is_set()
+
+    def test_a_starter_pid_the_kernel_gave_another_process_ends_the_manager(self, children: list[int]) -> None:
+        empty = threading.Event()
+        instances = TrayInstances(on_empty=empty.set)
+
+        # a running process holds the pid, but its start time is not the starter's
+        instances.hold_for(self._child(children), "1.000000")
 
         assert empty.is_set()
 
@@ -216,7 +227,7 @@ class TestTrayInstances:
         empty = threading.Event()
         instances = TrayInstances(on_empty=empty.set)
         spawner = self._child(children)
-        instances.hold_for(spawner)
+        instances.hold_for(spawner, supervise.start_time(spawner))
         assert not empty.wait(0.1)
 
         os.kill(spawner, signal.SIGKILL)
@@ -227,7 +238,7 @@ class TestTrayInstances:
         empty = threading.Event()
         instances = TrayInstances(on_empty=empty.set)
         spawner = self._child(children)
-        instances.hold_for(spawner)
+        instances.hold_for(spawner, supervise.start_time(spawner))
         instances.add(self._instance(24282, self._child(children)))
 
         os.kill(spawner, signal.SIGKILL)
@@ -423,13 +434,24 @@ def _manager_process(port: int) -> psutil.Process:
     return psutil.Process(health["pid"])
 
 
-def _register(port: int, agent_pid: int) -> None:
-    """Registers an instance on port 25000 whose agent is the given process with the manager serving on the port."""
-    payload = {"port": 25000, "pid": agent_pid, "dashboard_url": "http://127.0.0.1:25000/dashboard/", "project": None, "started_at": "t"}
+def _register(port: int, agent_pid: int, start: str | None = None, instance_port: int = 25000) -> int:
+    """
+    Registers an instance on the instance port whose agent is the given process with the manager serving on the port.
+
+    :param start: the agent's start time the registration names; None names the agent's own.
+    :return: the status the manager answers.
+    """
+    start = supervise.start_time(agent_pid) if start is None else start
+    dashboard_url = f"http://127.0.0.1:{instance_port}/dashboard/"
+    payload = {"port": instance_port, "pid": agent_pid, "start": start, "dashboard_url": dashboard_url, "project": None, "started_at": "t"}
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/register", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST"
     )
-    urllib.request.urlopen(request, timeout=2)
+    try:
+        with urllib.request.urlopen(request, timeout=2) as response:
+            return response.status
+    except urllib.error.HTTPError as e:
+        return e.code
 
 
 def _exits(process: psutil.Process, timeout: float) -> bool:
@@ -497,6 +519,20 @@ class TestRealTrayManager:
             # a manager reported ready runs its tray icon, which stops at once
             assert exited.wait(0.2)
 
+    def test_a_registration_whose_pid_the_kernel_gave_another_process_is_not_held(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with _started_manager(monkeypatch) as (port, manager, agent):
+            other = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+            try:
+                # a running process holds the pid, but its start time is not the agent's
+                assert _register(port, other, start="1.000000", instance_port=25001) == 500
+                os.kill(agent, signal.SIGKILL)
+
+                # the manager holds only the agent's instance, so the agent's exit ends it
+                assert _exits(manager, 0.5)
+            finally:
+                os.kill(other, signal.SIGKILL)
+                os.waitpid(other, 0)
+
     def test_a_manager_whose_last_instance_unregisters_frees_its_port_before_it_answers(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _started_manager(monkeypatch) as (port, manager, _agent):
             SerenaDashboardTrayManager.unregister_instance(25000)
@@ -525,7 +561,10 @@ class TestRealTrayManager:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         with _started_manager(monkeypatch) as (port, manager, agent):
-            registration = json.dumps({"port": 25001, "pid": agent, "dashboard_url": "u", "project": None, "started_at": "t"})
+            start = supervise.start_time(agent)
+            registration = json.dumps(
+                {"port": 25001, "pid": agent, "start": start, "dashboard_url": "u", "project": None, "started_at": "t"}
+            )
             health = _partial_request(port, f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n")
             register = _partial_request(
                 port,
@@ -643,7 +682,7 @@ class TestEnsureRunning:
 class _RefusingOnce(http.server.BaseHTTPRequestHandler):
     """
     A manager that refuses the first registration as one that ends does, naming the process that ends (the server's
-    ``ending`` pid), holds the next, and answers /health.
+    ``ending`` pid and ``start`` time), holds the next, and answers /health.
     """
 
     def _answer(self, status: int, body: bytes = b"") -> None:
@@ -659,7 +698,7 @@ class _RefusingOnce(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers["Content-Length"]))
         if self.server.requests.count("POST /register") == 0:  # type: ignore[attr-defined]
-            self._answer(503, json.dumps({"status": "ending", "pid": self.server.ending}).encode())  # type: ignore[attr-defined]
+            self._answer(503, json.dumps({"status": "ending", "pid": self.server.ending, "start": self.server.start}).encode())  # type: ignore[attr-defined]
         else:
             self._answer(200)
 
@@ -670,7 +709,7 @@ class _RefusingOnce(http.server.BaseHTTPRequestHandler):
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
 def test_a_registration_an_ending_manager_refuses_is_made_once_more_once_that_manager_exits(monkeypatch: pytest.MonkeyPatch) -> None:
     ending = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
-    with _stand_in_manager(_RefusingOnce, requests=[], ending=ending) as server:
+    with _stand_in_manager(_RefusingOnce, requests=[], ending=ending, start=supervise.start_time(ending)) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
         registered = threading.Event()
         register = lambda: SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
@@ -751,9 +790,28 @@ def test_a_registration_a_manager_fails_with_another_error_is_not_made_again(mon
 def test_a_registration_refused_by_a_manager_already_gone_is_made_once_more_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     gone = os.posix_spawn("/usr/bin/true", ["/usr/bin/true"], os.environ)
     os.waitpid(gone, 0)
-    with _stand_in_manager(_RefusingOnce, requests=[], ending=gone) as server:
+    with _stand_in_manager(_RefusingOnce, requests=[], ending=gone, start="1.000000") as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
         SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
 
         assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
+def test_a_registration_refused_by_a_manager_whose_pid_the_kernel_gave_another_process_is_made_once_more_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+    # a running process holds the refusing manager's pid, but its start time is not the manager's
+    with _stand_in_manager(_RefusingOnce, requests=[], ending=other, start="1.000000") as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+        registered = threading.Event()
+        register = lambda: SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        threading.Thread(target=lambda: (register(), registered.set()), daemon=True).start()
+        try:
+            assert registered.wait(0.5)
+            assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
+        finally:
+            os.kill(other, signal.SIGKILL)
+            os.waitpid(other, 0)
