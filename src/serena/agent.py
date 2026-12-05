@@ -3380,7 +3380,8 @@ class SerenaAgent:
     def _render_prompt(self, prompt_template: str, tag: str | None = None, tag_name_attr: str | None = None) -> str:
         """
         Renders the given prompt template, providing the necessary variables and functions. A rendering is kept with the
-        prompt parameters it was rendered with, and rendered anew only once a memory it embeds has changed.
+        prompt parameters it was rendered with, and rendered anew once any memory of its project or the global memories has
+        changed.
 
         :param prompt_template: the template text (jinja2) to render
         :param tag: if not None, wraps the rendered prompt text in a tag

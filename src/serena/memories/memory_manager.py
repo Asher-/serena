@@ -36,8 +36,8 @@ log = logging.getLogger(__name__)
 class _MemoryVersion(FileSystemEventHandler):
     """
     The version of a memory directory's content: a number that a change to the directory advances, whether serena makes
-    it or the kernel's file-system events report it. Each advance is one ``next`` of a counter, so concurrent changes
-    never take the version back, and no change is lost to another.
+    it or the kernel's file-system events report it. Each advance stores a number no earlier advance stored, so a version
+    read before a change differs from every version read after it.
     """
 
     def __init__(self) -> None:
@@ -71,14 +71,15 @@ class _MemoryVersion(FileSystemEventHandler):
             candidate = object()
             if self.watched.claim(candidate) is candidate:
                 try:
-                    directory.mkdir(parents=True, exist_ok=True)
                     observer = _memory_observer()
                     watch = observer.schedule(self, str(directory), recursive=True)
                     if owner is not None:
                         weakref.finalize(owner, observer.unschedule, watch)
                     self.is_watched = True
                 except OSError as e:
-                    log.warning("Could not watch the memory directory %s, so its memories are read anew each time: %s", directory, e)
+                    # an absent directory is watched once it exists: the next claimant tries again
+                    log.debug("Could not watch the memory directory %s, so its memories are read anew: %s", directory, e)
+                    self.watched.vacate()
         return self.is_watched
 
 

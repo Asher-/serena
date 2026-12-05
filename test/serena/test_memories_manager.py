@@ -897,8 +897,9 @@ def test_a_memory_path_resolving_outside_the_memories_directory_is_refused(fs_ma
         lambda m: m.save_memory("present", "changed", is_tool_context=False),
         lambda m: m.delete_memory("present", is_tool_context=False),
         lambda m: m.move_memory("present", "moved", is_tool_context=False),
+        lambda m: m.edit_memory("present", "content", "edited", "literal", False, is_tool_context=False),
     ],
-    ids=["save", "delete", "move"],
+    ids=["save", "delete", "move", "edit"],
 )
 def test_a_change_made_through_serena_changes_the_memory_version(fs_manager: MemoryManager, change) -> None:
     fs_manager.save_memory("present", "content", is_tool_context=False)
@@ -970,3 +971,13 @@ def test_the_observer_of_the_memory_directories_is_created_and_started_once(monk
 
     assert memory_manager._memory_observer() is first
     first.start.assert_called_once_with()
+
+
+def test_watching_an_absent_memory_directory_creates_no_directory(tmp_path) -> None:
+    from serena.memories.memory_manager import _MemoryVersion
+
+    absent = tmp_path / "absent"
+
+    _MemoryVersion().watch(absent, None)
+
+    assert not absent.exists()
