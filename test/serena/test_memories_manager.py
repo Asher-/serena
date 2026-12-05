@@ -953,7 +953,7 @@ def test_a_memory_directory_whose_watch_another_claimant_schedules_is_not_yet_wa
     version = _MemoryVersion()
     version.watched.claim(object())
 
-    assert not version.watch(tmp_path, None)
+    assert not version.watch(tmp_path)
 
 
 def test_the_observer_of_the_memory_directories_is_created_and_started_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -978,7 +978,7 @@ def test_watching_an_absent_memory_directory_creates_no_directory(tmp_path) -> N
 
     absent = tmp_path / "absent"
 
-    _MemoryVersion().watch(absent, None)
+    _MemoryVersion().watch(absent)
 
     assert not absent.exists()
 
@@ -993,3 +993,24 @@ def test_a_change_to_a_global_memory_advances_the_global_memories_version(tmp_pa
     manager.save_memory("global/shared", "content", is_tool_context=False)
 
     assert memory_manager._GLOBAL_MEMORY_VERSION.value != before
+
+
+def test_a_closed_memory_manager_has_no_version(fs_manager: MemoryManager) -> None:
+    fs_manager.version()
+
+    fs_manager.close()
+
+    assert fs_manager.version() is None
+
+
+def test_a_memory_manager_follows_edits_made_outside_serena_after_another_of_its_directory_closes(tmp_path) -> None:
+    closing, staying = MemoryManager(str(tmp_path)), MemoryManager(str(tmp_path))
+    closing.save_memory("present", "content", is_tool_context=False)
+    closing.version(), staying.version()
+    changed = threading.Event()
+    staying.on_version_change(changed.set)
+
+    closing.close()
+    (tmp_path / "memories" / "present.md").write_text("edited outside serena")
+
+    assert changed.wait(timeout=5), "the watch reported no change"

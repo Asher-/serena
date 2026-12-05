@@ -1021,7 +1021,7 @@ class Project(ToStringMixin):
             while replaced_project is not None:
                 replaced_project._language_servers_stopped.wait()
                 replaced_project._language_server_manager_work.retire()
-                replaced_project._services_work.retire()
+                replaced_project._end_services()
                 replaced_project = replaced_project._replaced_project
 
             self._replaced_project = None
@@ -1223,6 +1223,13 @@ class Project(ToStringMixin):
             return self.language_server_manager.sync_file_system_changes()
         return 0
 
+    def _end_services(self) -> None:
+        """
+        Ends the project's services: the owner of their initialisation work, and the watch of the project's memories.
+        """
+        self._services_work.retire()
+        self.memory_manager.close()
+
     def shutdown(self, timeout: float = 2.0) -> None:
         """
         Shuts down the project, calling the language backend-specific shutdown of the active project.
@@ -1231,7 +1238,7 @@ class Project(ToStringMixin):
         """
         # trigger additional backend-specific shutdown
         self.language_backend.shutdown_active_project(self, timeout=timeout)
-        self._services_work.retire()
+        self._end_services()
 
         # the owner of the language server manager work ends, and the manager closes, as one piece of work on that owner:
         # a creation that ran before it has put its manager in place, which this piece closes; a creation queued behind it

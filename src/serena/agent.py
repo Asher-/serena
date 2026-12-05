@@ -261,8 +261,8 @@ class _CursorManagerUse:
         self.closing = False
         """set on the owner, after :attr:`dropped`, before it reads :attr:`taken_up` to close the manager, and kept once it
         closed it; a call that reads either set after marking itself backs out"""
-        self.closed = False
-        """whether the owner closed the manager"""
+        self.close: Future[None] = Future()
+        """the manager's close, running once the owner began it, and done once it ended"""
         self.uncounted = False
         """whether the project's registration refused the use's hold, so that its release counts nothing"""
 
@@ -2605,17 +2605,19 @@ class SerenaAgent:
         as the last call holding it ends.
 
         :param cursor_manager: the manager
-        :raises SerialExecutor.Ended: if the owner of the manager's counts has ended, which a manager in use prevents
         """
         use = self._cursor_manager_uses.get(id(cursor_manager))
         if use is None:
             raise RuntimeError(f"The cursor manager {cursor_manager!r} was dropped though its use is over")
+        # recorded at once, so that a shutdown or an eviction finds the close to wait for
+        self._cursor_manager_closes[use.close] = use.session_key
 
         def drop() -> None:
             use.dropped = True
             self._end_cursor_manager_use_if_over(use)
 
-        use.owner.run(drop)
+        # posted without waiting: the owner is shared with other sessions (task://lock_removal.15)
+        use.owner.post(drop)
 
     def _release_cursor_manager(self, use: _CursorManagerUse) -> None:
         """
@@ -2634,14 +2636,14 @@ class SerenaAgent:
 
         :param use: the manager's use
         """
-        if use.closed or not use.is_over():
+        if use.close.running() or use.close.done() or not use.is_over():
             return
         use.closing = True
         if use.taken_up:
             use.closing = False
             return
-        use.closed = True
-        self._close_cursor_manager(use.session_key, use.cursor_manager)
+        use.close.set_running_or_notify_cancel()
+        self._close_cursor_manager(use.session_key, use.cursor_manager, use.close)
         self._release_project_of_cursor_manager(use)
 
     def _release_project_of_cursor_manager(self, use: _CursorManagerUse) -> None:
@@ -2664,9 +2666,10 @@ class SerenaAgent:
         :param cursor_manager: a manager the agent does not keep and no tool call holds
         """
         use = self._cursor_manager_uses[id(cursor_manager)]
-        use.owner.run(lambda: self._release_project_of_cursor_manager(use))
+        # posted without waiting: the owner is shared with other sessions (task://lock_removal.15)
+        use.owner.post(lambda: self._release_project_of_cursor_manager(use))
 
-    def _close_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager") -> "Future[None]":
+    def _close_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager", closed: "Future[None]") -> None:
         """
         Closes a cursor manager the agent no longer keeps and no tool call holds, on a thread of its own, since the close
         stops bridge processes; the caller waits on nothing, and the close is recorded until it completes (see
@@ -2674,10 +2677,9 @@ class SerenaAgent:
 
         :param session_key: the key of the session the manager served, or None outside any session
         :param cursor_manager: the manager
-        :return: the close, completed once the manager has closed and its bridges' owners have ended, or with what the
-            close raised
+        :param closed: the close, running, which is completed once the manager has closed and its bridges' owners have
+            ended, or with what the close raised
         """
-        closed: Future[None] = Future()
         self._cursor_manager_closes[closed] = session_key
         closing = threading.Thread(
             target=self._complete_close, args=(session_key, cursor_manager, closed), name=f"CloseCursorManager[{session_key}]", daemon=True
@@ -2688,7 +2690,6 @@ class SerenaAgent:
             # with no thread to be had, the caller closes the manager itself, so that the close recorded completes
             log.error(f"The close of a cursor manager of session {session_key!r} runs on its caller: {e}")
             self._complete_close(session_key, cursor_manager, closed)
-        return closed
 
     def _complete_close(self, session_key: str | int | None, cursor_manager: "CursorManager", closed: "Future[None]") -> None:
         """
@@ -4355,13 +4356,19 @@ class SerenaAgent:
         call holding it ends; then waits until every close under way has ended, each having reported its own failure
         (decision://serena/lock_removal/close_failure_reported_when_it_fails).
         """
-        for cursor_manager in list(self._cursor_managers_by_session.values()):
+        kept = [*self._cursor_managers_by_session.values(), *filter(None, [self._legacy_cursor_manager])]
+        owners = {id(use.owner): use.owner for use in (self._cursor_manager_uses[id(manager)] for manager in kept)}
+        for cursor_manager in kept:
             self._drop_cursor_manager(cursor_manager)
-        if self._legacy_cursor_manager is not None:
-            self._drop_cursor_manager(self._legacy_cursor_manager)
+
+        # the drops taken on their owners, outside any tool call, so that each close they began is under way
+        for owner in owners.values():
+            with suppress(SerialExecutor.Ended):
+                owner.run(lambda: None)
         for close in list(self._cursor_manager_closes):
-            with suppress(Exception):
-                close.result()
+            if close.running() or close.done():
+                with suppress(Exception):
+                    close.result()
         self._cursor_managers_by_session.clear()
         self._legacy_cursor_manager = None
 

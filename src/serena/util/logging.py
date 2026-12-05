@@ -122,20 +122,43 @@ OPERATOR_LOG_ROTATION = LogRotation(max_bytes=100 * 1024 * 1024, backup_count=5)
 
 class _OpenLog:
     """
-    One rotation generation of a log: the descriptor records are written to, and the election of the writer that rotates
-    the log away from it. An owned descriptor is closed once no writer refers to the generation any more, so a writer
-    still holding a superseded generation writes into the rotated file rather than into a closed or reused descriptor.
+    One rotation generation of a log: the descriptor records are written to, the writers using it, and the elections of
+    the writer that rotates the log away from it and of the one that closes it. An owned descriptor is closed once the
+    generation is retired and no writer uses it, so a writer still using a superseded generation writes into the rotated
+    file rather than into a closed or reused descriptor.
     """
 
-    __slots__ = ("_owned", "descriptor", "rotator")
+    __slots__ = ("_closer", "_owned", "_retired", "descriptor", "rotator", "writers")
 
     def __init__(self, descriptor: int, owned: bool) -> None:
         self.descriptor = descriptor
         self._owned = owned
         self.rotator: ElectedSlot[object] = ElectedSlot()
+        self.writers: dict[object, None] = {}
+        """the writers using the descriptor, each by a token of its own, marked and unmarked from any thread with a single
+        dict operation each (decision://serena/lock_removal/gil_reliant_single_dict_operations_accepted_for_now_user_ruled)"""
+        self._retired = False
+        self._closer: ElectedSlot[object] = ElectedSlot()
 
-    def __del__(self) -> None:
-        if self._owned:
+    def retire(self) -> None:
+        """
+        Marks the generation superseded, so that its descriptor closes once no writer uses it.
+        """
+        self._retired = True
+        self._close_if_unused()
+
+    def leave(self, writer: object) -> None:
+        """
+        Ends a writer's use of the generation, closing the descriptor if the generation is retired and was its last use.
+
+        :param writer: the token the writer was marked with
+        """
+        del self.writers[writer]
+        self._close_if_unused()
+
+    def _close_if_unused(self) -> None:
+        claimant = object()
+        if self._owned and self._retired and not self.writers and self._closer.claim(claimant) is claimant:
             os.close(self.descriptor)
 
 
@@ -232,17 +255,34 @@ class AppendingLogHandler(logging.Handler):
         return accepted
 
     def emit(self, record: logging.LogRecord) -> None:
-        log = self._log
+        writer = object()
+        log = self._enter(writer)
         try:
             os.write(log.descriptor, (self.format(record) + "\n").encode("utf-8", "backslashreplace"))
             if self._rotation is not None and os.fstat(log.descriptor).st_size >= self._rotation.max_bytes:
                 self._rotate(log)
         except Exception:
             self.handleError(record)
+        finally:
+            log.leave(writer)
+
+    def _enter(self, writer: object) -> _OpenLog:
+        """
+        :param writer: the token of a writer, marked as using the generation returned until it leaves it
+        :return: the generation in effect, which no rotation had superseded once the writer was marked
+        """
+        log = self._log
+        log.writers[writer] = None
+        # a generation superseded before the mark may already be closed: the writer moves on to the one in effect
+        while self._log is not log:
+            log.leave(writer)
+            log = self._log
+            log.writers[writer] = None
+        return log
 
     def _rotate(self, log: _OpenLog) -> None:
         """
-        Rotates the log file away from generation ``log`` if this writer is elected its rotator.
+        Rotates the log file away from generation ``log`` if this writer is elected its rotator, and retires ``log``.
         """
         assert self._path is not None and self._rotation is not None
         candidate = object()
@@ -250,9 +290,11 @@ class AppendingLogHandler(logging.Handler):
             return
         self._rotation.rotate_aside(self._path)
         self._log = self._open(self._path)
+        log.retire()
 
     def close(self) -> None:
-        self._log = _CLOSED_LOG
+        log, self._log = self._log, _CLOSED_LOG
+        log.retire()
         super().close()
 
 

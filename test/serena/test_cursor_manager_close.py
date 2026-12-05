@@ -154,6 +154,7 @@ def test_a_manager_whose_last_call_ends_before_its_session_closes_as_the_session
     agent.evict_pipe_session("s")
 
     assert manager.closed.wait(_BOUND)
+    project.holders_owner.run(lambda: None)
     assert not project.holds.holds(project)
 
 
@@ -162,6 +163,8 @@ def test_a_call_may_not_take_a_manager_that_was_dropped(agent: SerenaAgent, proj
     _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", manager))  # type: ignore[arg-type]
     call = agent._pin_session_project_for_call("s")
     _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", None))
+    # the drop, posted to the manager's owner, has been taken there
+    project.holders_owner.run(lambda: None)
 
     assert not agent._hold_cursor_manager_for_call(call, manager)  # type: ignore[arg-type]
 
@@ -175,6 +178,8 @@ def _drop_as_taken_up(agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, dropp
     def dropped_as_taken_up(holding_call: Any, manager: Any) -> bool:
         if manager is dropped:
             _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", None))
+            # the drop, posted to the manager's owner, has been taken there
+            dropped.project.holders_owner.run(lambda: None)
         return take_up(holding_call, manager)
 
     monkeypatch.setattr(agent, "_hold_cursor_manager_for_call", dropped_as_taken_up)
@@ -283,6 +288,8 @@ def test_a_late_store_gets_ended_closes_its_manager_and_starts_no_owner(
 
     assert constructed[0].closed.wait(_BOUND)
     assert "s" not in agent._session_owners
+    # the release, posted to the project's holders owner, has been taken there
+    project.holders_owner.run(lambda: None)
     assert not project.holds.holds(project)
     agent._unpin_project_for_call(call)
 
@@ -308,6 +315,8 @@ def test_a_manager_built_outside_any_session_for_another_project_than_the_slots_
     agent: SerenaAgent, project: Any, fake_cursor_managers: None
 ) -> None:
     taken = contextvars.copy_context().run(_take_cursor_manager, agent, project)
+    # the release, posted to the project's holders owner, has been taken there
+    project.holders_owner.run(lambda: None)
 
     assert agent._legacy_cursor_manager is None
     assert not taken.closed.is_set()
@@ -776,3 +785,22 @@ def test_a_call_marked_in_flight_as_the_owner_starts_closing_keeps_the_manager_o
 
     assert not cursor_manager.closed.is_set()
     assert not use.closing
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_cursor_manager_is_dropped_while_its_projects_holders_owner_is_occupied(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = agent._construct_cursor_manager("s", project)
+
+    _returns_while_occupied(project.holders_owner, lambda: agent._drop_cursor_manager(cursor_manager))
+
+    assert cursor_manager.closed.wait(_BOUND)
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_cursor_manager_is_forgone_while_its_projects_holders_owner_is_occupied(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = agent._construct_cursor_manager("s", project)
+
+    _returns_while_occupied(project.holders_owner, lambda: agent._forgo_cursor_manager(cursor_manager))
+
+    assert project.holders_owner.run(lambda: project.holds._counts.get(id(project))) is None
+    assert id(cursor_manager) not in agent._cursor_manager_uses

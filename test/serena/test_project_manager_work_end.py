@@ -109,3 +109,31 @@ def test_a_creation_queued_behind_the_shutdowns_close_is_refused_and_installs_no
     assert not owner.is_alive()
     assert isinstance(created.exception(timeout=_BOUND), SerialExecutor.Ended)
     assert project.language_server_manager is None
+
+
+def test_the_watch_of_a_projects_memories_ends_at_its_shutdown(tmp_path: Path) -> None:
+    project = _project(tmp_path / "p")
+    project.memory_manager.version()
+
+    project.shutdown(timeout=0.1)
+
+    assert project.memory_manager.version() is None
+
+
+def test_a_replaced_instances_memory_watch_ends_when_its_replacement_drops_it_and_the_replacement_follows_outside_edits(
+    tmp_path: Path,
+) -> None:
+    replaced = _project(tmp_path / "p")
+    replaced.memory_manager.save_memory("present", "content", is_tool_context=False)
+    replaced.memory_manager.version()
+    replacement = _project(tmp_path / "p", replaced_project=replaced)
+    replacement.memory_manager.version()
+    changed = threading.Event()
+    replacement.memory_manager.on_version_change(changed.set)
+    replaced.mark_language_servers_stopped()
+
+    replacement.wait_for_replaced_project()
+    (tmp_path / "p" / ".serena" / "memories" / "present.md").write_text("edited outside serena")
+
+    assert replaced.memory_manager.version() is None
+    assert changed.wait(5), "the watch reported no change"

@@ -1240,7 +1240,8 @@ def test_a_cursor_manager_whose_close_can_start_no_thread_is_closed_by_its_calle
 
     monkeypatch.setattr(threading.Thread, "start", failing)
 
-    closed = agent._close_cursor_manager("session/closing", manager)
+    closed: Future[None] = Future()
+    agent._close_cursor_manager("session/closing", manager, closed)
 
     assert closed.done() and closed.result() is None
     manager.close.assert_called_once()
@@ -1262,7 +1263,8 @@ def test_a_call_holds_no_cursor_manager_whose_owner_has_ended(agent: SerenaAgent
     owner.retire()
     # an owner ends only once the use, which holds the manager's project, is over and the manager closed
     use = _CursorManagerUse(manager, "session/ended", owner)
-    use.dropped = use.closing = use.closed = True
+    use.dropped = use.closing = True
+    use.close.set_running_or_notify_cancel()
     agent._cursor_manager_uses[id(manager)] = use
     call_hold = _CallHold(None, "session/ended")
 

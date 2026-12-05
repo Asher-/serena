@@ -400,3 +400,33 @@ def test_no_more_rotated_files_are_kept_than_the_rotation_keeps(tmp_path: Path) 
 
     assert sorted(path.name for path in tmp_path.iterdir()) == ["serena.log", *[f"serena.log.{i}" for i in range(1, 6)]]
     assert (tmp_path / "serena.log.1").read_text().startswith("19-")
+
+
+def _is_open(descriptor: int) -> bool:
+    try:
+        os.fstat(descriptor)
+    except OSError:
+        return False
+    return True
+
+
+def test_closing_a_file_handler_closes_its_log_files_descriptor(tmp_path: Path) -> None:
+    handler = AppendingLogHandler.to_file(tmp_path / "serena.log")
+    descriptor = handler._log.descriptor
+
+    handler.close()
+
+    assert not _is_open(descriptor)
+
+
+def test_the_descriptor_a_rotation_supersedes_is_closed_once_its_last_record_is_written(tmp_path: Path) -> None:
+    handler = AppendingLogHandler.to_file(tmp_path / "serena.log", rotation=LogRotation(max_bytes=100, backup_count=5))
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    superseded = handler._log.descriptor
+    try:
+        _appending_logger("test.appending.superseded", handler).info("z" * 100)
+
+        assert handler._log.descriptor != superseded
+        assert not _is_open(superseded)
+    finally:
+        handler.close()

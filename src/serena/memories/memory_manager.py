@@ -6,14 +6,13 @@ import os
 import re
 import shutil
 import sys
-import weakref
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Literal
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
-from watchdog.observers.api import BaseObserver
+from watchdog.observers.api import BaseObserver, ObservedWatch
 
 from serena.config.serena_config import (
     SerenaPaths,
@@ -40,12 +39,20 @@ class _MemoryVersion(FileSystemEventHandler):
     read before a change differs from every version read after it.
     """
 
+    _ENDED = object()
+    """the claim of :attr:`watched` that ends the watching, after which no claimant schedules a watch"""
+
     def __init__(self) -> None:
         self._numbers = itertools.count(1)
         self.value = 0
         self.watched = ElectedSlot[object]()
-        """elects the one claimant that schedules the directory's watch; held once it is claimed"""
+        """elects the one claimant that schedules the directory's watch, or the end of the watching; held once claimed"""
         self.is_watched = False
+        self._ended = False
+        self._watch: ObservedWatch | None = None
+        """the watch scheduled, once its claimant has it"""
+        self._unwatched = ElectedSlot[object]()
+        """elects the one party, the claimant or the end, that takes this version's handler off the watch"""
         self._callbacks: list[Callable[[], None]] = []
 
     def advance(self) -> None:
@@ -59,28 +66,46 @@ class _MemoryVersion(FileSystemEventHandler):
     def on_any_event(self, event: FileSystemEvent) -> None:
         self.advance()
 
-    def watch(self, directory: Path, owner: object | None) -> bool:
+    def watch(self, directory: Path) -> bool:
         """
-        Watches the directory once: the claimant elected schedules the watch, unscheduled once ``owner`` is collected.
+        Watches the directory once, unless the watching has ended (see :meth:`end`): the claimant elected schedules the
+        watch.
 
         :param directory: the memory directory
-        :param owner: the object whose life bounds the watch, or None for a watch kept for the process's life
         :return: whether the directory is watched, so that a version read now reflects every later change
         """
-        if not self.is_watched:
+        if not self.is_watched and not self._ended:
             candidate = object()
             if self.watched.claim(candidate) is candidate:
                 try:
-                    observer = _memory_observer()
-                    watch = observer.schedule(self, str(directory), recursive=True)
-                    if owner is not None:
-                        weakref.finalize(owner, observer.unschedule, watch)
+                    self._watch = _memory_observer().schedule(self, str(directory), recursive=True)
                     self.is_watched = True
                 except OSError as e:
                     # an absent directory is watched once it exists: the next claimant tries again
                     log.debug("Could not watch the memory directory %s, so its memories are read anew: %s", directory, e)
                     self.watched.vacate()
-        return self.is_watched
+                # an end that came before the watch was in place leaves taking the handler off to this claimant
+                if self._ended:
+                    self._unwatch()
+        return self.is_watched and not self._ended
+
+    def end(self) -> None:
+        """
+        Ends the watching of the directory: no change reported by the kernel advances the version any more, no watch is
+        scheduled anew, and the version reads as not watched from now on.
+        """
+        self._ended = True
+        if self.watched.claim(self._ENDED) is not self._ENDED:
+            self._unwatch()
+
+    def _unwatch(self) -> None:
+        """
+        Takes this version's handler off its watch, once, if the watch was scheduled. The watch itself stays: another
+        version of the same directory shares it.
+        """
+        watch, claimant = self._watch, object()
+        if watch is not None and self._unwatched.claim(claimant) is claimant:
+            _memory_observer().remove_handler_for_watch(self, watch)
 
 
 _OBSERVER = ElectedSlot[BaseObserver]()
@@ -299,8 +324,8 @@ class MemoryManager:
         :return: the version of the memories, which every later change to them, made by serena or outside it, changes;
             None while a memory directory is not watched, so that a reader then reads the memories anew
         """
-        project_watched = self._project_memory_dir is None or self._project_version.watch(self._project_memory_dir, self)
-        global_watched = _GLOBAL_MEMORY_VERSION.watch(self._global_memory_dir, None)
+        project_watched = self._project_memory_dir is None or self._project_version.watch(self._project_memory_dir)
+        global_watched = _GLOBAL_MEMORY_VERSION.watch(self._global_memory_dir)
         if not (project_watched and global_watched):
             return None
         return self._project_version.value, _GLOBAL_MEMORY_VERSION.value
@@ -310,6 +335,13 @@ class MemoryManager:
         :param callback: called after each change of the version of the project's memories
         """
         self._project_version.on_change(callback)
+
+    def close(self) -> None:
+        """
+        Ends the watch of the project's memory directory, so that the memories' version is no longer followed: from now on
+        :meth:`version` returns None.
+        """
+        self._project_version.end()
 
     def _change(self, names: Sequence[str], operation: Callable[..., object], *args: object, **kwargs: object) -> None:
         """
