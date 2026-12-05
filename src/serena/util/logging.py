@@ -13,6 +13,7 @@ from typing import Optional, TextIO
 from sensai.util import logging
 
 from serena.constants import LOG_MESSAGES_BUFFER_SIZE, SERENA_LOG_FORMAT
+from solidlsp.util.elected_slot import ElectedSlot
 
 lg = logging
 
@@ -88,6 +89,53 @@ class MemoryLogHandler(logging.Handler):
         self._log_buffer.clear()
 
 
+@dataclass(frozen=True)
+class LogRotation:
+    """
+    The rotation of a log file: once a record takes the file to ``max_bytes``, it is renamed aside as ``<file>.1``, each
+    earlier rotated file moving up by one and ``<file>.<backup_count>`` being dropped, and a fresh file is opened.
+    """
+
+    max_bytes: int
+    backup_count: int
+
+    def rotate_aside(self, path: Path) -> None:
+        """
+        Renames the log file at ``path`` and its rotated files up by one, dropping the oldest.
+        """
+        for index in range(self.backup_count - 1, 0, -1):
+            rotated = path.with_name(f"{path.name}.{index}")
+            if rotated.exists():
+                os.replace(rotated, path.with_name(f"{path.name}.{index + 1}"))
+        os.replace(path, path.with_name(f"{path.name}.1"))
+
+
+OPERATOR_LOG_ROTATION = LogRotation(max_bytes=100 * 1024 * 1024, backup_count=5)
+"""the rotation of the operator log: 6 files of 100 MB"""
+
+
+class _OpenLog:
+    """
+    One rotation generation of a log: the descriptor records are written to, and the election of the writer that rotates
+    the log away from it. An owned descriptor is closed once no writer refers to the generation any more, so a writer
+    still holding a superseded generation writes into the rotated file rather than into a closed or reused descriptor.
+    """
+
+    __slots__ = ("_owned", "descriptor", "rotator")
+
+    def __init__(self, descriptor: int, owned: bool) -> None:
+        self.descriptor = descriptor
+        self._owned = owned
+        self.rotator: ElectedSlot[object] = ElectedSlot()
+
+    def __del__(self) -> None:
+        if self._owned:
+            os.close(self.descriptor)
+
+
+_CLOSED_LOG = _OpenLog(-1, owned=False)
+
+
 class AppendingLogHandler(logging.Handler):
     """
     A handler writing each record, formatted, to a file descriptor with a single ``os.write``.
@@ -95,26 +143,36 @@ class AppendingLogHandler(logging.Handler):
     A log file's descriptor is opened with ``O_APPEND``, so each record lands whole at the file's end, whatever other
     writers append meanwhile. A log call takes no handler lock and queues nothing: the record is written once the call
     returns, so a crash loses no record logged before it.
+
+    A rotated log file is rotated by the writer elected among those whose record took it to the ceiling, one election per
+    generation; it renames the files aside and publishes a freshly opened descriptor. No record is lost across a rotation.
     """
 
-    def __init__(self, descriptor: int, owns_descriptor: bool) -> None:
+    def __init__(self, log: _OpenLog, path: Path | None = None, rotation: LogRotation | None = None) -> None:
         """
-        :param descriptor: the file descriptor each record is written to
-        :param owns_descriptor: whether :meth:`close` closes the descriptor
+        :param log: the generation each record is written to
+        :param path: the log file, when the handler writes one
+        :param rotation: the rotation of the log file at ``path``; None for a file that is not rotated
         """
         super().__init__()
-        self._descriptor = descriptor
-        self._owns_descriptor = owns_descriptor
+        self._log = log
+        self._path = path
+        self._rotation = rotation
+
+    @staticmethod
+    def _open(path: Path, truncate: bool = False) -> _OpenLog:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | (os.O_TRUNC if truncate else 0)
+        return _OpenLog(os.open(path, flags, 0o644), owned=True)
 
     @classmethod
-    def to_file(cls, path: Path, truncate: bool = False) -> "AppendingLogHandler":
+    def to_file(cls, path: Path, truncate: bool = False, rotation: LogRotation | None = None) -> "AppendingLogHandler":
         """
         :param path: the log file, created if absent
         :param truncate: whether the file is emptied as it is opened
+        :param rotation: the rotation of the file; None for a file that is not rotated
         :return: a handler appending to the file
         """
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | (os.O_TRUNC if truncate else 0)
-        return cls(os.open(path, flags, 0o644), owns_descriptor=True)
+        return cls(cls._open(path, truncate), path, rotation)
 
     @classmethod
     def to_stderr(cls, stderr: TextIO, log_path: Path | None = None) -> list["AppendingLogHandler"]:
@@ -131,15 +189,15 @@ class AppendingLogHandler(logging.Handler):
             return []
         if log_path is not None and cls._writes_to(stderr, log_path):
             return []
-        return [cls(descriptor, owns_descriptor=False)]
+        return [cls(_OpenLog(descriptor, owned=False))]
 
     @classmethod
     def to_operator_log(cls, formatter: logging.Formatter, stderr: TextIO, log_path: Path) -> list["AppendingLogHandler"]:
         """
-        :return: the handlers of a server's operator log, each with ``formatter``: the log file at ``log_path``, and the
-            stderr stream (see :meth:`to_stderr`)
+        :return: the handlers of a server's operator log, each with ``formatter``: the log file at ``log_path``, rotated
+            by :data:`OPERATOR_LOG_ROTATION`, and the stderr stream (see :meth:`to_stderr`)
         """
-        handlers = [cls.to_file(log_path), *cls.to_stderr(stderr, log_path)]
+        handlers = [cls.to_file(log_path, rotation=OPERATOR_LOG_ROTATION), *cls.to_stderr(stderr, log_path)]
         for handler in handlers:
             handler.setFormatter(formatter)
         return handlers
@@ -168,16 +226,27 @@ class AppendingLogHandler(logging.Handler):
         return accepted
 
     def emit(self, record: logging.LogRecord) -> None:
+        log = self._log
         try:
-            os.write(self._descriptor, (self.format(record) + "\n").encode("utf-8", "backslashreplace"))
+            os.write(log.descriptor, (self.format(record) + "\n").encode("utf-8", "backslashreplace"))
+            if self._rotation is not None and os.fstat(log.descriptor).st_size >= self._rotation.max_bytes:
+                self._rotate(log)
         except Exception:
             self.handleError(record)
 
+    def _rotate(self, log: _OpenLog) -> None:
+        """
+        Rotates the log file away from generation ``log`` if this writer is elected its rotator.
+        """
+        assert self._path is not None and self._rotation is not None
+        candidate = object()
+        if log.rotator.claim(candidate) is not candidate:
+            return
+        self._rotation.rotate_aside(self._path)
+        self._log = self._open(self._path)
+
     def close(self) -> None:
-        if self._owns_descriptor:
-            descriptor, self._descriptor = self._descriptor, -1
-            if descriptor >= 0:
-                os.close(descriptor)
+        self._log = _CLOSED_LOG
         super().close()
 
 

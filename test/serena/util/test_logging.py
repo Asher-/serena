@@ -6,13 +6,14 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from serena.util.logging import AppendingLogHandler, MemoryLogHandler
+from serena.util.logging import AppendingLogHandler, LogRotation, MemoryLogHandler
 
 
 def test_memory_log_handler_close_drains_queue_and_releases_worker() -> None:
@@ -297,3 +298,81 @@ def test_closing_a_stderr_handler_leaves_the_stream_writable(tmp_path: Path) -> 
         stderr.write("still writable\n")
 
     assert (tmp_path / "stderr.log").read_text() == "still writable\n"
+
+
+def _log_files_oldest_first(log_path: Path) -> list[Path]:
+    rotated = sorted(log_path.parent.glob(log_path.name + ".*"), key=lambda path: int(path.suffix[1:]), reverse=True)
+    return [*rotated, log_path]
+
+
+def test_no_record_is_lost_across_rotations(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    handler = AppendingLogHandler.to_file(log_path, rotation=LogRotation(max_bytes=2000, backup_count=1000))
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = _appending_logger("test.appending.rotated", handler)
+    per_thread = {f"t{i}": [f"t{i}-{n}-" + "x" * 200 for n in range(_PER_THREAD)] for i in range(_THREADS)}
+    threads = [threading.Thread(target=lambda messages=messages: [logger.info(m) for m in messages]) for messages in per_thread.values()]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+    finally:
+        handler.close()
+
+    log_files = _log_files_oldest_first(log_path)
+    lines = [line for log_file in log_files for line in log_file.read_text().splitlines()]
+    assert len(log_files) > 2
+    assert sorted(lines) == sorted(m for messages in per_thread.values() for m in messages)
+    for prefix, messages in per_thread.items():
+        assert [line for line in lines if line.startswith(prefix + "-")] == messages
+
+
+def test_one_crossing_of_the_ceiling_makes_one_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log_path = tmp_path / "serena.log"
+    log_path.write_text("p" * 9999 + "\n")
+    replace = os.replace
+
+    def slow_replace(source: Path, target: Path) -> None:
+        # holds the rotator inside its rotation while the other crossing writers check the file's size
+        time.sleep(0.05)
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", slow_replace)
+    handler = AppendingLogHandler.to_file(log_path, rotation=LogRotation(max_bytes=10000, backup_count=5))
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = _appending_logger("test.appending.crossing", handler)
+    messages = [f"crossing-{i}" for i in range(8)]
+    barrier = threading.Barrier(len(messages))
+
+    def log_at_once(message: str) -> None:
+        barrier.wait()
+        logger.info(message)
+
+    threads = [threading.Thread(target=log_at_once, args=(message,)) for message in messages]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+    finally:
+        handler.close()
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["serena.log", "serena.log.1"]
+    lines = [line for log_file in _log_files_oldest_first(log_path) for line in log_file.read_text().splitlines()]
+    assert sorted(line for line in lines if line.startswith("crossing-")) == messages
+
+
+def test_no_more_rotated_files_are_kept_than_the_rotation_keeps(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    handler = AppendingLogHandler.to_file(log_path, rotation=LogRotation(max_bytes=100, backup_count=5))
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = _appending_logger("test.appending.kept", handler)
+    try:
+        for n in range(20):
+            logger.info(f"{n:02d}-{'y' * 100}")
+    finally:
+        handler.close()
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["serena.log", *[f"serena.log.{i}" for i in range(1, 6)]]
+    assert (tmp_path / "serena.log.1").read_text().startswith("19-")

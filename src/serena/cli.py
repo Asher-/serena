@@ -513,7 +513,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         from serena.mcp import SerenaMCPFactory, SessionEndRoute, serve_over_http
 
         # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config);
-        # the root logger's records are delivered off the logging thread to
+        # the root logger's records are delivered, without a lock or a wait, to
         #   * the memory log handler (for use by GUI/Dashboard)
         #   * stderr (for direct console output, which will also be captured by clients like Claude Desktop)
         #   * the operator log file
@@ -521,15 +521,13 @@ class TopLevelCommands(AutoRegisteringGroup):
         Logger.root.setLevel(logging.INFO)
         formatter = logging.Formatter(SERENA_LOG_FORMAT)
         memory_log_handler = MemoryLogHandler()
-        # operator-facing rotating log at ~/Library/Logs/serena/serena.log replaces the
-        # legacy per-start FileHandler so the daemon's long-running log file has a bounded
-        # ceiling. The single file is ALSO launchd's StandardOutPath / StandardErrorPath
-        # capture target; with no rotation it has grown to hundreds of MB. The rotating
-        # handler caps it at 6 x 100 MB. Known wart: after a Python rotation, launchd's
-        # held fd still points at the renamed inode, so any process-crash output captured
-        # by launchd lands in the rotated file rather than the fresh serena.log -- the
-        # leak is bounded per-daemon-lifetime because launchd reopens serena.log when the
-        # daemon process restarts.
+        # operator-facing log at ~/Library/Logs/serena/serena.log, also launchd's stdout/stderr
+        # capture target. It rotates in-process at 6 x 100 MB (OPERATOR_LOG_ROTATION): the one
+        # writer elected among those whose record takes the file to 100 MB renames the files
+        # aside and opens a fresh serena.log; a record written meanwhile through the superseded
+        # descriptor lands in serena.log.1, so none is lost. Known wart: launchd's held fd still
+        # points at the renamed inode, so crash output captured by launchd lands in the rotated
+        # file until launchd reopens serena.log at the daemon's restart.
         operator_log_dir = Path.home() / "Library" / "Logs" / "serena"
         operator_log_dir.mkdir(parents=True, exist_ok=True)
         operator_log_path = operator_log_dir / "serena.log"
