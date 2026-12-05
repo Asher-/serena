@@ -169,23 +169,24 @@ class ToolUsageStats:
 
     def get_stats(self, tool_name: str) -> ToolUsageStats.Entry:
         """
-        Get the current usage statistics for a specific tool, which reflect every recording that has returned.
+        Get the current usage statistics for a specific tool, which reflect every recording applied so far.
         """
         return self._tool_stats.get(tool_name, ToolUsageStats.Entry())
 
     def record_tool_usage(self, tool_name: str, input_str: str, output_str: str) -> None:
         """
-        Records a call of a tool, returning once the statistics reflect it.
+        Records a call of a tool without waiting: the statistics reflect it once the tool's owner has applied it, and at the
+        latest once :meth:`close` returns.
         """
-        input_tokens = self._estimate_token_count(input_str)
-        output_tokens = self._estimate_token_count(output_str)
 
         def record() -> None:
             # the statistics of a closed agent take no further call
             if not self._closed:
+                input_tokens = self._estimate_token_count(input_str)
+                output_tokens = self._estimate_token_count(output_str)
                 self._tool_stats[tool_name] = self._tool_stats.get(tool_name, ToolUsageStats.Entry()).after_call(input_tokens, output_tokens)
 
-        self._owner(tool_name).run(record)
+        self._owner(tool_name).post(record)
 
     def _owner(self, tool_name: str) -> IdleEndingExecutor:
         """
@@ -200,9 +201,11 @@ class ToolUsageStats:
 
     def close(self) -> None:
         """
-        Closes the statistics, which then reflect every recording that has returned; a later recording or clearing does
+        Closes the statistics once they reflect every recording made before this call; a later recording or clearing does
         nothing. Called at the agent's shutdown.
         """
+        for owner in list(self._owners.values()):
+            owner.run(lambda: None)
         self._closed = True
 
     def get_tool_stats_dict(self) -> dict[str, dict[str, int]]:

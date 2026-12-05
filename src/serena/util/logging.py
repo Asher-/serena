@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import itertools
+import os
 import queue
 import threading
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
+from pathlib import Path
+from typing import TextIO, Optional
 
 from sensai.util import logging
 
@@ -84,6 +87,95 @@ class MemoryLogHandler(logging.Handler):
         The call never waits, neither on the worker thread nor on :meth:`close`.
         """
         self._log_buffer.clear()
+
+
+class QueuedLogDelivery:
+    """
+    The delivery of log records to a set of sinks by a single writer thread.
+
+    The emitting thread only formats the record's message and enqueues it on :attr:`handler`; it never waits on a sink,
+    nor on a lock shared with other emitting threads. The writer thread hands each record to every sink in the order
+    the records were enqueued.
+    """
+
+    class _EntryHandler(QueueHandler):
+        """
+        The handler through which records enter the queue; it takes no handler lock, since the queue it puts to is safe
+        for concurrent use on its own.
+        """
+
+        def handle(self, record: logging.LogRecord) -> bool:
+            accepted = bool(self.filter(record))
+            if accepted:
+                self.emit(record)
+            return accepted
+
+    def __init__(self, sinks: list[logging.Handler]) -> None:
+        """
+        :param sinks: the handlers each record is delivered to, each consulted for its own level
+        """
+        records: queue.SimpleQueue[logging.LogRecord | None] = queue.SimpleQueue()
+        self.handler: logging.Handler = self._EntryHandler(records)
+        """the handler to attach to a logger whose records are to be delivered"""
+        self._listener = QueueListener(records, *sinks, respect_handler_level=True)
+        self._listener.start()
+
+    @classmethod
+    def to_operator_log(
+        cls,
+        formatter: logging.Formatter,
+        memory_log_handler: logging.Handler | None,
+        stderr: TextIO,
+        log_path: Path,
+        max_bytes: int,
+        backup_count: int,
+    ) -> "QueuedLogDelivery":
+        """
+        Creates the delivery to the sinks of a server: the memory log, the stderr stream and the rotating operator log file.
+        The stderr stream is left out when it writes to the operator log file itself (as when a service manager captures
+        stderr into that file), so that no record is written to the file twice.
+
+        :param formatter: the formatter of the stream and file sinks
+        :param memory_log_handler: the memory log sink, if any
+        :param stderr: the stderr stream
+        :param log_path: the path of the operator log file
+        :param max_bytes: the size at which the operator log file is rotated
+        :param backup_count: the number of rotated operator log files kept
+        :return: the delivery
+        """
+        sinks: list[logging.Handler] = [] if memory_log_handler is None else [memory_log_handler]
+
+        # stderr stream, unless it is the operator log file
+        if not cls._writes_to(stderr, log_path):
+            stderr_handler = logging.StreamHandler(stream=stderr)
+            stderr_handler.setFormatter(formatter)
+            sinks.append(stderr_handler)
+
+        # operator log file
+        file_handler = RotatingFileHandler(str(log_path), maxBytes=max_bytes, backupCount=backup_count)
+        file_handler.setFormatter(formatter)
+        sinks.append(file_handler)
+        return cls(sinks)
+
+    @staticmethod
+    def _writes_to(stream: TextIO, path: Path) -> bool:
+        """
+        :param stream: a stream
+        :param path: a file path
+        :return: whether the stream writes to the file at the path
+        """
+        try:
+            stream_stat = os.fstat(stream.fileno())
+            path_stat = os.stat(path)
+        except (OSError, ValueError, AttributeError):
+            return False
+        return (stream_stat.st_dev, stream_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
+
+    def stop(self) -> None:
+        """
+        Delivers the records enqueued so far and ends the writer thread.
+        """
+        self._listener.stop()
 
 
 class LogBuffer:

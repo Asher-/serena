@@ -14,7 +14,6 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from logging import Logger
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -48,7 +47,7 @@ from serena.project import Project
 from serena.prompt_factory import SerenaPromptFactory
 from serena.tools import ActivateProjectTool
 from serena.util.cli_util import AutoRegisteringGroup
-from serena.util.logging import MemoryLogHandler
+from serena.util.logging import MemoryLogHandler, QueuedLogDelivery
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
 from solidlsp.ls_types import SymbolKind
 from solidlsp.util.subprocess_util import subprocess_kwargs
@@ -503,18 +502,15 @@ class TopLevelCommands(AutoRegisteringGroup):
     ) -> None:
         from serena.mcp import SerenaMCPFactory, SessionEndRoute, serve_over_http
 
-        # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config)
-        #   * memory log handler (for use by GUI/Dashboard)
-        #   * stream handler for stderr (for direct console output, which will also be captured by clients like Claude Desktop)
-        #   * file handler
+        # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config);
+        # the root logger's records are delivered off the logging thread to
+        #   * the memory log handler (for use by GUI/Dashboard)
+        #   * stderr (for direct console output, which will also be captured by clients like Claude Desktop)
+        #   * the operator log file
         # (Note that stdout must never be used for logging, as it is used by the MCP server to communicate with the client.)
         Logger.root.setLevel(logging.INFO)
         formatter = logging.Formatter(SERENA_LOG_FORMAT)
         memory_log_handler = MemoryLogHandler()
-        Logger.root.addHandler(memory_log_handler)
-        stderr_handler = logging.StreamHandler(stream=sys.stderr)
-        stderr_handler.formatter = formatter
-        Logger.root.addHandler(stderr_handler)
         # operator-facing rotating log at ~/Library/Logs/serena/serena.log replaces the
         # legacy per-start FileHandler so the daemon's long-running log file has a bounded
         # ceiling. The single file is ALSO launchd's StandardOutPath / StandardErrorPath
@@ -535,9 +531,25 @@ class TopLevelCommands(AutoRegisteringGroup):
         legacy_log_path = operator_log_dir / "serena.log.legacy"
         if operator_log_path.exists() and not legacy_log_path.exists() and operator_log_path.stat().st_size > _OPERATOR_LOG_MAX_BYTES:
             operator_log_path.rename(legacy_log_path)
-        file_handler = RotatingFileHandler(log_path, maxBytes=_OPERATOR_LOG_MAX_BYTES, backupCount=5)
-        file_handler.formatter = formatter
-        Logger.root.addHandler(file_handler)
+        log_delivery = QueuedLogDelivery.to_operator_log(
+            formatter=formatter,
+            memory_log_handler=memory_log_handler,
+            stderr=sys.stderr,
+            log_path=operator_log_path,
+            max_bytes=_OPERATOR_LOG_MAX_BYTES,
+            backup_count=5,
+        )
+        Logger.root.addHandler(log_delivery.handler)
+
+        def end_log_delivery() -> None:
+            Logger.root.removeHandler(log_delivery.handler)
+            log_delivery.stop()
+
+        # the records emitted until the command ends are written before its streams close; called outside a click
+        # command, the caller owns the streams and the delivery outlives the call
+        command_context = click.get_current_context(silent=True)
+        if command_context is not None:
+            command_context.call_on_close(end_log_delivery)
         # preserve the contract that ``SerenaPaths().last_returned_log_file_path`` points
         # to the active log file so ``SerenaAgent.get_log_inspection_instructions`` can
         # report a real path; without this the dashboard-off branch returns a generic

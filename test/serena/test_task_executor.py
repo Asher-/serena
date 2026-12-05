@@ -243,18 +243,16 @@ def test_task_executor_base_exception_completes_future_and_next_task_runs(execut
     A task whose function raises a BaseException that is not an Exception completes its future with
     that exception, and the task queued behind it then runs to completion.
     Ordering is fixed by gates, never by the clock: the dying task holds on ``release`` until the second
-    task is queued behind it, and its thread is joined before its future is read, so a future the dead
-    thread never completed is observed as not done rather than waited on.
+    task is queued behind it, and the second task's result is awaited with a bound before the first future is
+    read: the queue starts the second task only once the first one's future is done.
     """
     died = _TaskThreadDied("task thread died")
     assert not isinstance(died, Exception)
     started = threading.Event()
     release = threading.Event()
     second_ran = threading.Event()
-    dying_threads: list[threading.Thread] = []
 
     def dying_task() -> None:
-        dying_threads.append(threading.current_thread())
         started.set()
         release.wait()
         raise died
@@ -269,13 +267,12 @@ def test_task_executor_base_exception_completes_future_and_next_task_runs(execut
     # the executor is occupied by the in-flight dying task, so the second task is queued, not run
     assert not second_ran.is_set()
     release.set()
-    dying_threads[0].join()
 
-    assert first.is_done(), "the dying task's thread has exited without completing its future"
+    assert second.result(timeout=1) == "second"
+    assert first.is_done(), "the dying task's body has ended without completing its future"
     assert first.future.exception() is died
     with pytest.raises(_TaskThreadDied):
         first.result()
-    assert second.result() == "second"
     assert second_ran.is_set()
 
 
@@ -286,34 +283,36 @@ def test_task_executor_cancelled_running_task_stays_cancelled_and_next_task_runs
     BaseException that is not an Exception: the result or exception is discarded, nothing escapes the task's
     thread unhandled, and the task queued behind it runs to completion.
     Ordering is fixed by gates, never by the clock: the task is cancelled while its function holds on
-    ``release``, and its thread is joined before anything is read.
+    ``release``, and its function's end and the second task's result are awaited, with a bound, before anything is read.
     """
     escaped: list[BaseException | None] = []
     monkeypatch.setattr(threading, "excepthook", lambda args: escaped.append(args.exc_value))
     started = threading.Event()
     release = threading.Event()
-    running_threads: list[threading.Thread] = []
+    ended = threading.Event()
 
     def cancelled_task() -> str:
-        running_threads.append(threading.current_thread())
-        started.set()
-        release.wait()
-        if outcome == "raises":
-            raise _TaskThreadDied("raised after the task was cancelled")
-        return "discarded"
+        try:
+            started.set()
+            release.wait()
+            if outcome == "raises":
+                raise _TaskThreadDied("raised after the task was cancelled")
+            return "discarded"
+        finally:
+            ended.set()
 
     first = executor.issue_task(cancelled_task, name="cancelled-while-running")
     started.wait()
     second = executor.issue_task(lambda: "second", name="second")
     first.cancel()
     release.set()
-    running_threads[0].join()
+    assert ended.wait(timeout=1)
 
+    assert second.result(timeout=1) == "second"
     assert first.future.cancelled()
     assert escaped == [], "the task's function raised out of its thread unhandled"
     with pytest.raises(concurrent.futures.CancelledError):
         first.result()
-    assert second.result() == "second"
 
 
 def test_queue_worker_goes_on_after_a_future_completed_with_a_base_exception(executor, monkeypatch) -> None:
@@ -334,15 +333,15 @@ def test_queue_worker_goes_on_after_a_future_completed_with_a_base_exception(exe
         outcome.set()
 
     monkeypatch.setattr(threading, "excepthook", record_escape)
-    real_start = TaskExecutor.Task.start
+    real_run = TaskExecutor.Task.run
 
-    def start(task: TaskExecutor.Task) -> None:
+    def run(task: TaskExecutor.Task) -> None:
         if task.name.endswith(":dying"):
             task.future.set_exception(died)
         else:
-            real_start(task)
+            real_run(task)
 
-    monkeypatch.setattr(TaskExecutor.Task, "start", start)
+    monkeypatch.setattr(TaskExecutor.Task, "run", run)
 
     def second_task() -> str:
         outcome.set()
@@ -587,3 +586,11 @@ def test_the_last_executed_task_is_none_until_a_logged_task_has_run_and_then_nam
     recorded = ex.issue_task(ex.get_last_executed_task, name="reader", logged=False).result()
     assert recorded is not None and recorded.name.endswith(":recorded")
     ex.shutdown()
+
+
+def test_consecutive_tasks_run_on_one_thread_with_no_thread_started_per_task(executor) -> None:
+    tasks = [executor.issue_task(threading.current_thread, name=f"thread-{i}") for i in range(20)]
+
+    threads = [task.result(timeout=1) for task in tasks]
+
+    assert all(thread is threads[0] for thread in threads)

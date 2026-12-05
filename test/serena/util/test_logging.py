@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import gc
+import io
 import logging
 import threading
+import time
 import weakref
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
-from serena.util.logging import MemoryLogHandler
+from serena.util.logging import MemoryLogHandler, QueuedLogDelivery
 
 
 def test_memory_log_handler_close_drains_queue_and_releases_worker() -> None:
@@ -142,3 +145,92 @@ def test_memory_log_handler_runs_every_callback_after_one_that_raises() -> None:
         assert [message.rsplit(" - ", 1)[-1] for message in handler.get_log_messages().messages] == ["first", "second"]
     finally:
         handler.close()
+
+
+class _RecordingSink(logging.Handler):
+    """
+    A sink recording the messages it is handed, whose writes wait while it is held.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+        self.released = threading.Event()
+        self.released.set()
+        self.received = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.released.wait(timeout=2)
+        self.messages.append(record.getMessage())
+        self.received.set()
+
+
+def _delivery_logger(name: str, delivery: "QueuedLogDelivery") -> logging.Logger:
+    logger = logging.getLogger(name)
+    logger.propagate = False
+    logger.handlers = [delivery.handler]
+    logger.setLevel(logging.INFO)
+    return logger
+
+
+def test_queued_log_delivery_log_call_returns_while_sink_write_is_blocked() -> None:
+    sink = _RecordingSink()
+    sink.released.clear()
+    delivery = QueuedLogDelivery([sink])
+    logger = _delivery_logger("test.queued.blocked", delivery)
+    try:
+        start = time.perf_counter()
+        logger.info("first")
+        logger.info("second")
+        elapsed = time.perf_counter() - start
+
+        assert elapsed < 0.2
+        assert sink.messages == []
+    finally:
+        sink.released.set()
+        delivery.stop()
+    assert sink.messages == ["first", "second"]
+
+
+def test_queued_log_delivery_delivers_every_record_to_every_sink_in_emission_order() -> None:
+    sinks = [_RecordingSink(), _RecordingSink()]
+    delivery = QueuedLogDelivery(sinks)
+    logger = _delivery_logger("test.queued.order", delivery)
+    per_thread = {f"t{i}": [f"t{i}-{n}" for n in range(_PER_THREAD)] for i in range(_THREADS)}
+
+    def log_all(messages: list[str]) -> None:
+        for message in messages:
+            logger.info(message)
+
+    threads = [threading.Thread(target=log_all, args=(messages,)) for messages in per_thread.values()]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=2)
+    delivery.stop()
+
+    assert sinks[0].messages == sinks[1].messages
+    assert len(sinks[0].messages) == _THREADS * _PER_THREAD
+    for prefix, messages in per_thread.items():
+        assert [m for m in sinks[0].messages if m.startswith(prefix + "-")] == messages
+
+
+@pytest.mark.parametrize("stderr_is_log_file", [True, False])
+def test_queued_log_delivery_writes_a_record_to_the_operator_log_once(tmp_path: Path, stderr_is_log_file: bool) -> None:
+    log_path = tmp_path / "serena.log"
+    log_path.touch()
+    stderr = open(log_path, "a") if stderr_is_log_file else io.StringIO()
+    delivery = QueuedLogDelivery.to_operator_log(
+        formatter=logging.Formatter("%(message)s"), memory_log_handler=None, stderr=stderr, log_path=log_path, max_bytes=1 << 20, backup_count=1
+    )
+    logger = _delivery_logger("test.queued.operator", delivery)
+    try:
+        logger.info("operator message")
+    finally:
+        delivery.stop()
+        stderr.flush()
+
+    file_text = log_path.read_text()
+    stderr_text = "" if stderr_is_log_file else stderr.getvalue()
+    assert (file_text + stderr_text).count("operator message") == (1 if stderr_is_log_file else 2)
+    stderr.close()

@@ -33,16 +33,18 @@ class TestToolUsageStatsUnderConcurrentRecording:
 
         with ThreadPoolExecutor(max_workers=num_threads) as executor:
             list(executor.map(record, range(num_threads)))
+        stats.close()
 
         entry = stats.get_stats("find_symbol")
         assert entry.num_times_called == num_threads * calls_per_thread
         assert entry.input_tokens == num_threads * calls_per_thread * stats._estimate_token_count("abcd")
         assert entry.output_tokens == num_threads * calls_per_thread * stats._estimate_token_count("ef")
 
-    def test_a_recorded_call_is_visible_to_the_recording_thread_at_once(self) -> None:
+    def test_a_recorded_call_is_reflected_once_the_stats_close(self) -> None:
         stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
 
         stats.record_tool_usage("read_file", "x", "y")
+        stats.close()
 
         assert stats.get_tool_stats_dict()["read_file"]["num_times_called"] == 1
 
@@ -51,6 +53,7 @@ class TestToolUsageStatsUnderConcurrentRecording:
         stats.record_tool_usage("read_file", "x", "y")
 
         stats.clear()
+        stats.close()
 
         assert stats.get_tool_stats_dict() == {}
 

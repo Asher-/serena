@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
+from queue import SimpleQueue
 from threading import Thread
 from typing import Generic, TypeVar
 
@@ -100,6 +101,8 @@ class TaskExecutor:
             # ultimately resolves the active project (the language-server-manager init task
             # scheduled from ``_activate_project`` is the case that surfaces this).
             self._context: contextvars.Context = contextvars.copy_context()
+            # set once the task's body has ended, which may be after its future was cancelled
+            self._body_ended = threading.Event()
 
         def _tostring_includes(self) -> list[str]:
             return ["name"]
@@ -116,7 +119,13 @@ class TaskExecutor:
 
         def start(self) -> None:
             """
-            Executes the task in a separate thread, setting the result or exception on the future.
+            Executes the task in a thread of its own, setting the result or exception on the future.
+            """
+            Thread(target=self.run, name=self.name).start()
+
+        def run(self) -> None:
+            """
+            Executes the task on the calling thread, in the issuer's context, setting the result or exception on the future.
             """
 
             def run_task() -> None:
@@ -127,9 +136,11 @@ class TaskExecutor:
                         return
                     with LogTime(self.name, logger=log, enabled=self.logged):
                         result = self._function()
-                        if not self.future.done():
-                            self.future.set_result(result)
+                    self._body_ended.set()
+                    if not self.future.done():
+                        self.future.set_result(result)
                 except BaseException as e:
+                    self._body_ended.set()
                     # BaseException, not Exception: a task thread that dies on anything (e.g. pyo3's
                     # PanicException) without completing its future would hold the queue worker, which
                     # waits on that future before it starts the next task
@@ -139,8 +150,16 @@ class TaskExecutor:
 
             # run the task body inside the issuing context so per-session ContextVars and
             # any other context bindings established by the caller are visible to the task
-            thread = Thread(target=lambda: self._context.run(run_task), name=self.name)
-            thread.start()
+            try:
+                self._context.run(run_task)
+            finally:
+                self._body_ended.set()
+
+        def has_body_ended(self) -> bool:
+            """
+            :return: whether the task's body has ended (or was skipped); a cancelled task's body may still be running
+            """
+            return self._body_ended.is_set()
 
         def is_done(self) -> bool:
             """
@@ -192,26 +211,80 @@ class TaskExecutor:
                 pass
             return True
 
+    class _TaskRunner:
+        """
+        A thread running the tasks handed to it, one after another, so that consecutive tasks start no thread of their own.
+        A runner left with a task whose body still runs (past its timeout, or after its cancellation) is retired: it ends
+        once that body ends.
+        """
+
+        def __init__(self, name: str) -> None:
+            """
+            :param name: the name of the runner's thread while it runs no task
+            """
+            self._name = name
+            self._tasks: SimpleQueue[TaskExecutor.Task | None] = SimpleQueue()
+            self._thread = Thread(target=self._serve, name=name, daemon=True)
+            self._thread.start()
+
+        def run(self, task: "TaskExecutor.Task") -> None:
+            """
+            Hands a task to the runner, returning at once.
+
+            :param task: the task
+            """
+            self._tasks.put(task)
+
+        def retire(self) -> None:
+            """
+            Ends the runner once the tasks handed to it so far have run.
+            """
+            self._tasks.put(None)
+
+        def _serve(self) -> None:
+            thread = threading.current_thread()
+            while (task := self._tasks.get()) is not None:
+                # the task's name, as the thread's, identifies the task in the log records it emits
+                thread.name = task.name
+                task.run()
+                thread.name = self._name
+
     def _process_task_queue(self) -> None:
-        while True:
-            # obtain task from the queue
-            task = self._take_task()
-            if task is None:
-                return
-            if self._shutdown_requested.is_set():
-                self._queued_tasks_by_id.pop(id(task), None)
-                task.cancel()
-                continue
+        runner: TaskExecutor._TaskRunner | None = None
+        try:
+            while True:
+                # obtain task from the queue
+                task = self._take_task()
+                if task is None:
+                    return
+                if self._shutdown_requested.is_set():
+                    self._queued_tasks_by_id.pop(id(task), None)
+                    task.cancel()
+                    continue
 
-            self._run_task(task)
+                if runner is None:
+                    runner = self._TaskRunner(f"{self._name}:runner")
+                if not self._run_task(task, runner):
+                    runner.retire()
+                    runner = None
+        finally:
+            if runner is not None:
+                runner.retire()
 
-    def _run_task(self, task: "TaskExecutor.Task") -> None:
-        """Runs a taken task, current before it leaves the queued tasks, to its end or timeout; records it; calls back."""
+    def _run_task(self, task: "TaskExecutor.Task", runner: "TaskExecutor._TaskRunner") -> bool:
+        """
+        Runs a taken task, current before it leaves the queued tasks, on the runner to its end or timeout; records it;
+        calls back.
+
+        :param task: the task
+        :param runner: the runner to run it on
+        :return: whether the task's body has ended, leaving the runner free for the next task
+        """
         self._task_executor_current_task = task
         self._queued_tasks_by_id.pop(id(task), None)
         if task.logged:
             log.info("Starting execution of %s", task.name)
-        task.start()
+        runner.run(task)
 
         # wait for task completion
         is_done = task.wait_until_done()
@@ -229,6 +302,7 @@ class TaskExecutor:
                 self._task_completion_callback()
             except Exception as e:
                 log.error(f"Error in task completion callback after executing {task.name}: {e}", exc_info=e)
+        return task.has_body_ended()
 
     def _take_task(self) -> "TaskExecutor.Task | None":
         """

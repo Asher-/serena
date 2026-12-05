@@ -47,11 +47,12 @@ class _RecordingHeldBehindTheOwner:
     def __init__(self) -> None:
         self.stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
         self.stats.record_tool_usage("find_symbol", "hello world", "result")
-        self.first = self.stats.get_stats("find_symbol")
         self.release = threading.Event()
         self._entered = threading.Event()
         threading.Thread(target=lambda: self.stats._owner("find_symbol").run(self._hold_owner), daemon=True).start()
         assert self._entered.wait(1)
+        # the hold follows the first recording on the owner, so that recording has applied
+        self.first = self.stats.get_stats("find_symbol")
         self.recorded: Future[None] = Future()
         """settled once the queued recording has applied"""
         threading.Thread(target=self._record, daemon=True).start()
@@ -93,30 +94,21 @@ class TestToolUsageStatsWithItsOwnerThread:
 
         held_recording.release.set()
         held_recording.recorded.result(timeout=1)
+        held_recording.stats.close()
         second = held_recording.stats.get_stats("find_symbol")
         assert second.num_times_called == 2
         assert second.output_tokens == 2 * first.output_tokens
         assert second.input_tokens > first.input_tokens
 
-    def test_a_recording_of_one_tool_waits_on_no_recording_of_another(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
-        release, entered = threading.Event(), threading.Event()
-        after_call = ToolUsageStats.Entry.after_call
+    def test_a_recording_returns_while_its_owner_is_busy_and_applies_once_the_owner_is_free(
+        self, held_recording: _RecordingHeldBehindTheOwner
+    ) -> None:
+        stats = held_recording.stats
 
-        def held_for_the_first_tool(entry: ToolUsageStats.Entry, input_tokens: int, output_tokens: int) -> ToolUsageStats.Entry:
-            if not entered.is_set():
-                entered.set()
-                assert release.wait(5)
-            return after_call(entry, input_tokens, output_tokens)
-
-        monkeypatch.setattr(ToolUsageStats.Entry, "after_call", held_for_the_first_tool)
-        held = threading.Thread(target=lambda: stats.record_tool_usage("find_symbol", "x", "y"), daemon=True)
-        held.start()
-        try:
-            assert entered.wait(5)
-            stats.record_tool_usage("read_file", "x", "y")
-            assert stats.get_stats("read_file").num_times_called == 1
-        finally:
-            release.set()
-            held.join(5)
+        held_recording.recorded.result(timeout=1)
+        stats.record_tool_usage("find_symbol", "x", "y")
         assert stats.get_stats("find_symbol").num_times_called == 1
+
+        held_recording.release.set()
+        stats.close()
+        assert stats.get_stats("find_symbol").num_times_called == 3
