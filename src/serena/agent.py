@@ -2300,8 +2300,8 @@ class SerenaAgent:
 
     def _unhold(self, project: Project | None) -> bool:
         """
-        Counts one holder fewer of a project instance in its registration's holds, on the registration's owner, waiting
-        for it.
+        Counts one holder fewer of a project instance in its registration's holds, on the registration's owner: at once when
+        called there, otherwise waiting for it.
 
         :param project: the project a holder left, or None
         :return: whether this was the last holder of an ending registration, whose release was decided here
