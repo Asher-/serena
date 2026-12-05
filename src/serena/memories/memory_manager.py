@@ -211,6 +211,20 @@ class MemoryManager:
         with open(memory_file_path, encoding=self._encoding) as f:
             return f.read()
 
+    MemoryStamp = tuple[int, int, int]
+    """the state of a memory's file, which writing it changes: its modification time, size and inode"""
+
+    def memory_stamp(self, name: str) -> MemoryStamp | None:
+        """
+        :param name: the name of a memory
+        :return: the state of the memory's file, without reading it; None if the memory has no file or no valid name
+        """
+        try:
+            stat = os.stat(self.get_memory_file_path(self._sanitize_name(name)))
+        except (OSError, ValueError, AssertionError):
+            return None
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
     def save_memory(self, name: str, content: str, is_tool_context: bool) -> str:
         name = self._sanitize_name(name)
         self._check_not_ignored(name)

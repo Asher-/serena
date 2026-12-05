@@ -1262,6 +1262,27 @@ class _AgentDashboardServingListener(DashboardServingListener):
         return "The web dashboard is starting; its live logs can be inspected there once it serves."
 
 
+@dataclass(frozen=True)
+class _PromptRendering:
+    """
+    A prompt template as rendered with one memory manager, with the state of each memory it embedded as it was read.
+    """
+
+    text: str
+    memory_manager: MemoryManager
+    memory_stamps: tuple[tuple[str, MemoryManager.MemoryStamp | None], ...]
+
+    def is_current(self, memory_manager: MemoryManager) -> bool:
+        """
+        :param memory_manager: the memory manager a prompt is to be rendered with
+        :return: whether rendering the template with ``memory_manager`` would give this rendering's text: it was rendered
+            with that memory manager, and none of the memories it embeds has been written, created or deleted since
+        """
+        if memory_manager is not self.memory_manager:
+            return False
+        return all(memory_manager.memory_stamp(name) == stamp for name, stamp in self.memory_stamps)
+
+
 class SerenaAgent:
     _ending_process: bool = False
     """whether the process is ending with the agent (see :meth:`mark_ending_process`); the ends of sessions then release
@@ -2831,24 +2852,85 @@ class SerenaAgent:
             log.warning(f"Error stopping the language servers of project '{project.project_name}': {error}", exc_info=error)
         project.mark_language_servers_stopped()
 
-    def _move_holders_onto_replacement(self, replaced_project: Project, replacement: Project) -> None:
+    def _move_holders_onto_replacement(self, replaced_project: Project, replacement: Project) -> "Future[None]":
         """
         Moves every holder of ``replaced_project`` but the calling context (left to :meth:`_activate_project`) onto
         ``replacement``, built from a changed configuration, with modes and tools derived from it; drops every cursor
         manager over ``replaced_project``, which a call in flight holds until it ends, and stops its servers once unheld.
+        Returns without waiting: the holders are read on the project's holders owner, then each session is moved on its
+        own owner, one after another (see :meth:`_post_moves`), so that no owner waits on another.
+
+        :return: settled once every holder has been moved and the release of ``replaced_project`` decided
         """
-        calling_session_key = _SESSION_KEY_VAR.get(None)
         replaced_id = id(replaced_project)
-        holding_sessions = replaced_project.holders_owner.run(
-            lambda: {*self._session_keys_by_project.get(replaced_id, ()), *self._cursor_session_keys_by_project.get(replaced_id, ())}
-        )
-        # the holders read on the project's owner, then each moved on its session's, so no project's owner waits on a session's
-        for session_key in holding_sessions:
-            self._run_unless_session_ended(
-                session_key, functools.partial(self._move_session, session_key, calling_session_key, replaced_project, replacement)
-            )
-        self._session_owner(None).run(lambda: self._move_legacy_holders(calling_session_key, replaced_project, replacement))
-        self._post_release_decision(replaced_project)
+        moved: Future[None] = Future()
+        move = functools.partial(self._post_moves, _SESSION_KEY_VAR.get(None), replaced_project, replacement, moved)
+
+        def read_holders() -> None:
+            move([*{*self._session_keys_by_project.get(replaced_id, ()), *self._cursor_session_keys_by_project.get(replaced_id, ())}])
+
+        replaced_project.holders_owner.post(read_holders, on_ended=lambda ended: move([]))
+        return moved
+
+    def _post_moves(
+        self,
+        calling_session_key: int | None,
+        replaced_project: Project,
+        replacement: Project,
+        moved: "Future[None]",
+        session_keys: list[str | int],
+    ) -> None:
+        """
+        Posts the move of the first of ``session_keys`` whose session has an owner onto ``replacement`` (see
+        :meth:`_move_session`) to that owner, which posts the move of the rest once it has run; with none left, posts the
+        move of the legacy holders and the release decision of ``replaced_project`` (see :meth:`_move_legacy_and_release`).
+        A session with no owner, or whose owner has ended, has dropped its holders as it ended, and is passed over.
+        """
+        moving = (calling_session_key, replaced_project, replacement)
+        for index, session_key in enumerate(session_keys):
+            owner = self._session_owners.get(session_key)
+            if owner is not None:
+                rest = functools.partial(self._post_moves, *moving, moved, session_keys[index + 1 :])
+                move = functools.partial(self._move_session, session_key, *moving)
+                passed_over = functools.partial(self._pass_over, session_key, owner, rest)
+                owner.post(functools.partial(self._run_then, move, rest), on_ended=passed_over)
+                return
+        self._session_owner(None).post(functools.partial(self._move_legacy_and_release, *moving, moved), on_ended=moved.set_exception)
+
+    def _pass_over(self, session_key: str | int, owner: SerialExecutor, then: Callable[[], None], ended: SerialExecutor.Ended) -> None:
+        """
+        Passes over a session whose owner ended before its holders were moved, then runs ``then``. An owner the agent still
+        maps ended outside its session's end, which is logged as an error, the session's holders staying where they were.
+        """
+        if self._session_owners.get(session_key) is owner:
+            log.error(f"The holders of session {session_key} were not moved onto the replacement, as its owner has ended: {ended}")
+        then()
+
+    @staticmethod
+    def _run_then(work: Callable[[], None], then: Callable[[], None]) -> None:
+        """
+        Runs ``work``, then ``then``, whether or not ``work`` raised.
+        """
+        try:
+            work()
+        finally:
+            then()
+
+    def _move_legacy_and_release(
+        self, calling_session_key: int | None, replaced_project: Project, replacement: Project, moved: "Future[None]"
+    ) -> None:
+        """
+        Moves the legacy holders onto ``replacement`` (see :meth:`_move_legacy_holders`), then posts the release decision of
+        ``replaced_project`` and settles ``moved``. Runs on the owner of the key None.
+        """
+        try:
+            self._move_legacy_holders(calling_session_key, replaced_project, replacement)
+        except BaseException as e:
+            moved.set_exception(e)
+            raise
+        finally:
+            self._post_release_decision(replaced_project)
+        moved.set_result(None)
 
     def _run_unless_session_ended(self, session_key: str | int, work: Callable[[], None]) -> None:
         """
@@ -3160,6 +3242,8 @@ class SerenaAgent:
             (e.g. "find_symbol" to "jet_brains_find_symbol" in JetBrains mode, "find_symbol" to the corresponding API method name
             when using the REPL interface). 
         """
+        renderings: dict[tuple[str, str | None, str | None], "_PromptRendering"] = field(default_factory=dict, compare=False)
+        """the prompts rendered with these parameters, by template, tag and name attribute (see :meth:`SerenaAgent._render_prompt`)"""
 
         def get_function_name(self, tool_class: type[Tool]) -> str:
             """
@@ -3224,9 +3308,8 @@ class SerenaAgent:
         else:
             raise ValueError()
 
-        return self.PromptParams(
-            available_tools=available_tool_names, available_markers=available_tool_marker_names, tool_names_mapping=tool_name_mapping
-        )
+        self._prompt_params = self.PromptParams(available_tool_names, available_tool_marker_names, tool_name_mapping)
+        return self._prompt_params
 
     @staticmethod
     def _format_prompt_tag(text: str, tag: str, tag_name_attr: str | None = None) -> str:
@@ -3236,35 +3319,46 @@ class SerenaAgent:
 
     def _render_prompt(self, prompt_template: str, tag: str | None = None, tag_name_attr: str | None = None) -> str:
         """
-        Renders the given prompt template, providing the necessary variables and functions
+        Renders the given prompt template, providing the necessary variables and functions. A rendering is kept with the
+        prompt parameters it was rendered with, and rendered anew only once a memory it embeds has changed.
 
         :param prompt_template: the template text (jinja2) to render
         :param tag: if not None, wraps the rendered prompt text in a tag
         :param tag_name_attr: for the case where tag is not None, specifies the value of the "name" attribute of the tag
         :return: the rendered prompt
         """
+        prompt_params = self._get_prompt_params()
+        memory_manager = self._get_memory_manager()
+        key = (prompt_template, tag, tag_name_attr)
+        rendering = prompt_params.renderings.get(key)
+        if rendering is None or not rendering.is_current(memory_manager):
+            rendering = self._new_rendering(prompt_template, prompt_params, memory_manager)
+            prompt_params.renderings[key] = rendering
+        if tag is not None:
+            return self._format_prompt_tag(rendering.text, tag=tag, tag_name_attr=tag_name_attr)
+        return rendering.text
+
+    def _new_rendering(self, prompt_template: str, prompt_params: PromptParams, memory_manager: MemoryManager) -> "_PromptRendering":
+        """
+        :return: the rendering of the given prompt template, with the state of each memory it embeds as it was read
+        """
+        memory_stamps: dict[str, MemoryManager.MemoryStamp | None] = {}
 
         def embed_memory(memory_name: str) -> str:
+            memory_stamps[memory_name] = memory_manager.memory_stamp(memory_name)
             try:
-                memory_manager = self._get_memory_manager()
                 return self._format_prompt_tag(memory_manager.load_memory(memory_name), tag="memory", tag_name_attr=memory_name)
             except Exception as e:
                 log.error("Tried to embed memory '%s' but failed to load it: %s", memory_name, e)
                 return ""
 
-        template = JinjaTemplate(prompt_template)
-        prompt_params = self._get_prompt_params()
-        text = template.render(
+        text = JinjaTemplate(prompt_template).render(
             available_tools=prompt_params.available_tools,
             available_markers=prompt_params.available_markers,
             tool_names=prompt_params.tool_names_mapping,
             embed_memory=embed_memory,
         )
-
-        if tag is not None:
-            text = self._format_prompt_tag(text, tag=tag, tag_name_attr=tag_name_attr)
-
-        return text
+        return _PromptRendering(text, memory_manager, tuple(memory_stamps.items()))
 
     def create_connection_prompt(self) -> str:
         """
@@ -3647,9 +3741,9 @@ class SerenaAgent:
         Executes the given task synchronously.
         This is useful for tasks that need to be executed immediately and whose results are needed right away.
 
-        Outside any session, the task runs on the daemon-wide executor. Within a session, it runs on a thread of its
-        own: the calling task holds its session's queue for as long as it waits, so a task queued there would wait on
-        its own caller, and the daemon-wide queue serves the callers outside any session.
+        Outside any session, the task runs on the daemon-wide executor. Within a session, it runs on the calling thread,
+        to its end, whatever the timeout: the calling task holds its session's queue for as long as it runs, so a task
+        queued there would wait on its own caller, and the daemon-wide queue serves the callers outside any session.
 
         :param task: the task to execute
         :param name: the name of the task for logging purposes; if None, use the task function's name
@@ -3657,11 +3751,11 @@ class SerenaAgent:
         :param timeout: the maximum time to wait for task completion in seconds, or None to wait indefinitely
         :return: the result of the task execution
         """
-        # within a session, run on a thread of its own rather than on any queue
+        # within a session, run on the calling thread rather than on any queue
         if _SESSION_KEY_VAR.get(None) is not None:
-            own_thread_task = TaskExecutor.Task(task, name=name or task.__name__, logged=logged, timeout=timeout)
-            own_thread_task.start()
-            return own_thread_task.result()
+            calling_thread_task = TaskExecutor.Task(task, name=name or task.__name__, logged=logged, timeout=timeout)
+            calling_thread_task.run()
+            return calling_thread_task.result()
 
         return self._task_executor.execute_task(task, name=name, logged=logged, timeout=timeout)
 
@@ -3810,12 +3904,12 @@ class SerenaAgent:
         # (:meth:`Project.get_language_server_manager_or_raise`) wait on. The signal lives on the project rather than on a
         # per-agent task handle so concurrent activations in other sessions cannot overwrite it. With a session in scope,
         # this activation runs inside a task of the session's own queue, and that task's read path waits for the signal
-        # when the activation was the self-heal before a tool body, so the initialization is started on a thread of its
-        # own rather than queued behind that task.
+        # when the activation was the self-heal before a tool body, so the initialization is posted to the project's own
+        # owner of its services rather than queued behind that task.
         if _SESSION_KEY_VAR.get(None) is None:
             self.issue_task(init_project_services)
         else:
-            TaskExecutor.Task(init_project_services, name=f"InitProjectServices[{project.project_name}]").start()
+            project.post_services_work(init_project_services)
 
         if self._project_activation_callback is not None:
             self._project_activation_callback()

@@ -34,7 +34,6 @@ from serena.lsp.lsp_backend import LSPLanguageBackend
 from serena.project import Project
 from serena.tools.tools_base import Tool
 from solidlsp.ls_config import LanguageServerId
-from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.session_owners import run_on_session_owners
 from test.serena.test_session_project_binding import _HANG_GUARD_SECONDS, _Gate
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
@@ -890,16 +889,13 @@ class TestReloadAndShutdownAcrossSessionOwners:
         finally:
             _end_on_a_live_owner(agent, _SESSION_2)
 
-    def test_a_reload_that_meets_an_ended_owner_a_holding_session_still_maps_fails(
-        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+    def test_a_reload_that_meets_an_ended_owner_a_holding_session_still_maps_reports_it(
+        self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """
-        Sessions 1 and 2 hold R, and session 2's owner has ended while the agent still maps it; R's project.yml changes and
-        session 1 activates R: the activation fails with the owner's end rather than leaving session 2 where it was.
-
-        Retires session 2's mapped owner directly because no public call reaches the state: an owner ends only in its
-        session's end, which forgets it in the same piece of work, so no owner the agent still maps has ended. The test
-        guards the defensive path for that state.
+        Sessions 1 and 2 hold R, and session 2's owner has ended while the agent still maps it (a state no public call
+        reaches, so the owner is retired directly); R's project.yml changes and session 1 activates R: the activation
+        completes, and the move of R's holders, once it reaches session 2, reports its owner as ended.
         """
         root = _write_project(tmp_path / "R")
         sessions = _Sessions(agent)
@@ -908,9 +904,13 @@ class TestReloadAndShutdownAcrossSessionOwners:
         agent._session_owners[_SESSION_2].retire()
         try:
             _change_project_yml(agent, root, initial_prompt="changed")
+            replaced = agent._active_projects_by_session[_SESSION_1]
 
-            with pytest.raises(SerialExecutor.Ended):
-                sessions.activate(_SESSION_1, root)
+            sessions.activate(_SESSION_1, root)
+            replaced.holders_owner.run(lambda: None)
+            agent._session_owners[_SESSION_1].run(lambda: None)
+
+            assert f"The holders of session {_SESSION_2} were not moved" in caplog.text
         finally:
             _end_on_a_live_owner(agent, _SESSION_2)
 

@@ -256,9 +256,9 @@ def _pin_and_replace(
     agent: SerenaAgent, work_dir: Path, mover: str | None, pin_first: bool
 ) -> tuple[Project, MagicMock, Project, _CallHold]:
     """
-    Activates a project for a session, then has a call of the session pin its project as the move of the project's
-    holders onto a replacement, made from the session ``mover``, starts; the pin queues its work on the session's owner
-    first if ``pin_first``, else the move does.
+    Activates a project for a session, then has a call of the session pin its project and the project's holders moved
+    onto a replacement, from the session ``mover``: the pin queues its work on the session's owner before the move starts
+    if ``pin_first``, else the move has ended before the pin starts.
 
     :return: the replaced project, its manager as it was before the move, its replacement and the call's hold
     """
@@ -267,12 +267,13 @@ def _pin_and_replace(
     assert isinstance(replaced_manager, MagicMock)
     replacement = _project(agent, work_dir / "replacement")
     _activate(agent, "session-calling", replaced)
+    move = lambda: _in_session(mover, lambda: agent._move_holders_onto_replacement(replaced, replacement))  # type: ignore[arg-type]
+    if not pin_first:
+        move().result(_GATE_TIMEOUT)  # type: ignore[attr-defined]
+        return replaced, replaced_manager, replacement, agent._pin_session_project_for_call("session-calling")
     order = _QueuedOrder(agent, ["session-calling", mover, None], ["pin", "move"])
-    actions: dict[str, Callable[[], object]] = {
-        "pin": lambda: agent._pin_session_project_for_call("session-calling"),
-        "move": lambda: _in_session(mover, lambda: agent._move_holders_onto_replacement(replaced, replacement)),  # type: ignore[arg-type]
-    }
-    order.run(**{name: actions[name] for name in (("pin", "move") if pin_first else ("move", "pin"))})
+    order.run(pin=lambda: agent._pin_session_project_for_call("session-calling"), move=move)
+    order.outcomes["move"].result().result(_GATE_TIMEOUT)
     return replaced, replaced_manager, replacement, order.outcomes["pin"].result()
 
 
@@ -464,7 +465,7 @@ class TestReleaseDecisionAtScale:
         replacement = _project(agent, work_dir / "replacement")
         _bind_all(agent, {f"session-replaced-{index}": replaced for index in range(3)})
 
-        agent._move_holders_onto_replacement(replaced, replacement)
+        agent._move_holders_onto_replacement(replaced, replacement).result(_GATE_TIMEOUT)
 
         for index in range(3):
             assert _in_session(f"session-replaced-{index}", agent.get_active_project) is replacement
@@ -472,6 +473,23 @@ class TestReleaseDecisionAtScale:
             assert _in_session(f"session-{index}", agent.get_active_project) is other
         assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
         replaced_manager.close.assert_called_once()
+
+    def test_a_replacement_returns_while_the_holders_owner_of_the_replaced_instance_is_occupied_and_moves_its_holders_once_free(
+        self, agent: SerenaAgent, work_dir: Path
+    ) -> None:
+        replaced = _project(agent, work_dir / "replaced")
+        replacement = _project(agent, work_dir / "replacement")
+        _bind_all(agent, {"session-replaced": replaced})
+        gate = threading.Event()
+        replaced.holders_owner.post(lambda: gate.wait(_GATE_TIMEOUT))
+
+        moved = _in_session("session-moving", lambda: agent._move_holders_onto_replacement(replaced, replacement))
+
+        assert isinstance(moved, Future)
+        assert not moved.done()
+        gate.set()
+        moved.result(_GATE_TIMEOUT)
+        assert _in_session("session-replaced", agent.get_active_project) is replacement
 
 
 class _Session:
@@ -624,6 +642,67 @@ class TestConcurrentTaskExecutors:
         last_executed_task = agent.get_last_executed_task()
         assert last_executed_task is not None
         assert last_executed_task.name.endswith("task-of-session-last")
+
+    def test_a_task_a_session_executes_runs_on_the_calling_thread_and_returns_its_result(
+        self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        started = _ThreadStarts(monkeypatch)
+
+        ran_on, result = _in_session("session-executing", lambda: agent.execute_task(lambda: (threading.current_thread(), "done")))  # type: ignore[misc]
+
+        assert (ran_on, result) == (threading.current_thread(), "done")
+        assert started.names == []
+
+    def test_the_activations_of_one_project_by_many_sessions_initialise_its_services_on_one_thread(
+        self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = _project(agent, work_dir / "shared")
+        for index in range(3):
+            _owner_thread(agent, f"session-{index}")
+        started = _ThreadStarts(monkeypatch)
+
+        for index in range(3):
+            _activate(agent, f"session-{index}", project)
+        project._services_work.run(lambda: None)
+
+        assert [name for name in started.names if "ProjectServices" in name or "InitProjectServices" in name] == ["ProjectServices[shared]"]
+
+
+class _ThreadStarts:
+    """The names of the threads started while it is installed."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.names: list[str] = []
+        start = threading.Thread.start
+
+        def recording_start(thread: threading.Thread) -> None:
+            self.names.append(thread.name)
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", recording_start)
+
+
+class TestActivationMessage:
+    def test_a_reactivation_answers_the_first_activations_message_and_a_memory_edited_between_appears_in_the_next(
+        self, agent: SerenaAgent, work_dir: Path
+    ) -> None:
+        project = _project(agent, work_dir / "remembering")
+        project.project_config.initial_prompt = '{{ embed_memory("notes") }}'
+        project.memory_manager.save_memory("notes", "the first notes", is_tool_context=False)
+
+        def activate_and_answer() -> str:
+            _activate(agent, "session-remembering", project)
+            return _in_session("session-remembering", lambda: agent.get_project_activation_message("session-remembering"))  # type: ignore[return-value]
+
+        first = activate_and_answer()
+        again = activate_and_answer()
+        project.memory_manager.save_memory("notes", "the edited notes", is_tool_context=False)
+        edited = activate_and_answer()
+
+        assert "the first notes" in first
+        assert again == first
+        assert "the edited notes" in edited
+        assert "the first notes" not in edited
 
 
 def _owner_thread(agent: SerenaAgent, session_key: str | None) -> threading.Thread:

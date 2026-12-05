@@ -91,8 +91,8 @@ class TaskExecutor:
             self.logged = logged
             self.timeout = timeout
             self._function = function
-            # capture the caller's ContextVar context at task-issue time; the worker thread
-            # spawned by ``start`` does not inherit ContextVars by default, so without an
+            # capture the caller's ContextVar context at task-issue time; the thread that
+            # runs the task does not inherit ContextVars by default, so without an
             # explicit copy any per-session state set by the caller (e.g. ``_SESSION_KEY_VAR`` /
             # ``_ACTIVE_PROJECT_VAR`` bindings established by ``Tool.apply_ex`` or by
             # ``SerenaAgent.active_project_context``) would be invisible to the task body and
@@ -116,12 +116,6 @@ class TaskExecutor:
             :return: the function's result
             """
             return self._context.copy().run(function)
-
-        def start(self) -> None:
-            """
-            Executes the task in a thread of its own, setting the result or exception on the future.
-            """
-            Thread(target=self.run, name=self.name).start()
 
         def run(self) -> None:
             """

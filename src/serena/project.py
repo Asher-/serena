@@ -188,7 +188,7 @@ class Project(ToStringMixin):
     def _init_language_server_manager_state(self, replaced_project: Optional["Project"]) -> None:
         """
         Creates the state of the project's language server manager: the manager slot, its readiness, the instance it
-        replaces (``replaced_project``, as in :meth:`__init__`), and the owner of the work on the manager.
+        replaces (``replaced_project``, as in :meth:`__init__`), and the owners of the work on the manager and on services.
         """
         self.language_server_manager: LanguageServerManager | None = None
         self._language_server_manager_init_error: Exception | None = None
@@ -204,9 +204,9 @@ class Project(ToStringMixin):
         self._kept_ownership: RegistrationOwnership | None = None
         # set once its language servers stopped for want of a holder (see mark_language_servers_stopped); cleared on creating a manager
         self._language_servers_stopped = threading.Event()
-        self._language_server_manager_work = SerialExecutor(
-            f"LanguageServerManagerWork[{self.project_config.project_name}]", starts_on_first_work=True
-        )
+        name = self.project_config.project_name
+        self._language_server_manager_work = SerialExecutor(f"LanguageServerManagerWork[{name}]", starts_on_first_work=True)
+        self._services_work = SerialExecutor(f"ProjectServices[{name}]", starts_on_first_work=True)
         self._shut_down = False
         """whether the shutdown's close has run; set, and read, on the project's owner thread only"""
 
@@ -963,6 +963,17 @@ class Project(ToStringMixin):
         """
         self._language_server_manager_work.post(work, on_ended)
 
+    def post_services_work(self, work: Callable[[], None]) -> None:
+        """
+        Queues work initialising this project's services, such as its activation command and its language backend, to run
+        on an owner thread of this project's after every piece submitted before it, and returns without waiting for it; an
+        exception it raises is logged. The work may wait, unlike the work on the language server manager, which it is
+        submitted before.
+
+        :param work: the work to run
+        """
+        self._services_work.post(work)
+
     def hold_language_server_manager_work_while(
         self, name: str, phase: Callable[[], T], then: Callable[[T | None, BaseException | None], None]
     ) -> None:
@@ -1010,6 +1021,7 @@ class Project(ToStringMixin):
             while replaced_project is not None:
                 replaced_project._language_servers_stopped.wait()
                 replaced_project._language_server_manager_work.retire()
+                replaced_project._services_work.retire()
                 replaced_project = replaced_project._replaced_project
 
             self._replaced_project = None
@@ -1219,6 +1231,7 @@ class Project(ToStringMixin):
         """
         # trigger additional backend-specific shutdown
         self.language_backend.shutdown_active_project(self, timeout=timeout)
+        self._services_work.retire()
 
         # the owner of the language server manager work ends, and the manager closes, as one piece of work on that owner:
         # a creation that ran before it has put its manager in place, which this piece closes; a creation queued behind it
