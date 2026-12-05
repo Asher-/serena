@@ -833,3 +833,84 @@ def test_a_registration_refused_by_a_manager_whose_pid_the_kernel_gave_another_p
         finally:
             os.kill(other, signal.SIGKILL)
             os.waitpid(other, 0)
+
+
+class _HoldingAs(_RefusingOnce):
+    """
+    A manager that holds every registration, answering it as the manager the server's ``manager`` pid and ``start`` time
+    name and recording the project it names in the server's ``projects``, and answers /health and /unregister.
+    """
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/register":
+            self.server.projects.append(body["project"])  # type: ignore[attr-defined]
+        answer = {"status": "registered", "pid": self.server.manager, "start": self.server.start}  # type: ignore[attr-defined]
+        self._answer(200, json.dumps(answer).encode())
+
+
+def _watch_of(port: int) -> threading.Thread:
+    """:return: the thread that watches the exit of the manager the instance on the port is registered with."""
+    (watch,) = [thread for thread in threading.enumerate() if thread.name == f"tray-manager-watch-{port}"]
+    return watch
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
+def test_a_registration_whose_manager_exits_is_made_again_as_last_stated(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+    with _stand_in_manager(_HoldingAs, requests=[], projects=[], manager=manager, start=supervise.start_time(manager)) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+        try:
+            SerenaDashboardTrayManager.register_instance(port=24283, dashboard_url="u", project=None, started_at="t")
+            watch = _watch_of(24283)
+            SerenaDashboardTrayManager.update_project(24283, "p")
+        finally:
+            os.kill(manager, signal.SIGKILL)
+            os.waitpid(manager, 0)
+
+        watch.join(0.5)
+        try:
+            assert not watch.is_alive()
+            assert server.requests == ["POST /register", "POST /update_project", "POST /register"]  # type: ignore[attr-defined]
+            assert server.projects == [None, "p"]  # type: ignore[attr-defined]
+        finally:
+            SerenaDashboardTrayManager.unregister_instance(24283)
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
+def test_an_unregistered_instance_whose_manager_exits_is_not_registered_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+    with _stand_in_manager(_HoldingAs, requests=[], projects=[], manager=manager, start=supervise.start_time(manager)) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+        try:
+            SerenaDashboardTrayManager.register_instance(port=24284, dashboard_url="u", project=None, started_at="t")
+            watch = _watch_of(24284)
+            SerenaDashboardTrayManager.unregister_instance(24284)
+        finally:
+            os.kill(manager, signal.SIGKILL)
+            os.waitpid(manager, 0)
+
+        watch.join(0.5)
+        assert not watch.is_alive()
+        assert server.requests == ["POST /register", "POST /unregister"]  # type: ignore[attr-defined]
+
+
+class _RefusingAlways(_RefusingOnce):
+    """A server on the manager's port that refuses every registration with a 503 whose body names no pid."""
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._answer(503, b"unavailable")
+
+
+def test_a_registration_refused_once_more_is_warned_of_and_not_made_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with _stand_in_manager(_RefusingAlways, requests=[]) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+
+        SerenaDashboardTrayManager.register_instance(port=24285, dashboard_url="u", project=None, started_at="t")
+        SerenaDashboardTrayManager.unregister_instance(24285)
+
+        assert server.requests == ["POST /register", "GET /health", "POST /register", "POST /unregister"]  # type: ignore[attr-defined]
+        assert "refused the instance on port 24285 once more" in caplog.text

@@ -348,6 +348,9 @@ class SerenaDashboardTrayManager:
     READY_SECONDS = 3
     """the longest a starter waits for a manager it started to report ready, in seconds"""
 
+    _registrations: dict[int, dict[str, Any]] = {}
+    """The instances this process registered and has not unregistered, by port, each as last stated to a manager."""
+
     def __init__(self) -> None:
         """
         Holds no resource: the HTTP thread builds the HTTP service, and the main thread only the tray icon.
@@ -405,7 +408,7 @@ class SerenaDashboardTrayManager:
         # open a viewer immediately if requested
         if data.get("open_viewer", False):
             self._open_dashboard(instance)
-        return {"status": "registered"}, 200
+        return {"status": "registered", "pid": os.getpid(), "start": supervise.own_start_time()}, 200
 
     def _serve_update_project(self) -> dict[str, str]:
         data = request.get_json()
@@ -807,7 +810,8 @@ class SerenaDashboardTrayManager:
 
     @classmethod
     def register_instance(cls, port: int, dashboard_url: str, project: str | None, started_at: str, open_viewer: bool = False) -> None:
-        """Register a dashboard instance with the running tray manager. A manager that refuses it as it ends is waited for
+        """Register a dashboard instance with the running tray manager, and again with a manager made to run whenever the
+        manager it is registered with exits, until it is unregistered. A manager that refuses it as it ends is waited for
         until its process exits, freeing the port; then, as when no manager answers, a manager is made sure to run and is
         asked once more.
 
@@ -818,43 +822,83 @@ class SerenaDashboardTrayManager:
         :param open_viewer: whether the tray manager should immediately open a viewer for this instance
         """
         agent = {"pid": os.getpid(), "start": supervise.own_start_time()}
-        instance = {"port": port, "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
-        data = json.dumps({**agent, **instance, "open_viewer": open_viewer}).encode()
-        again, ending = cls._post_registration(data)
-        if not again:
+        cls._registrations[port] = {**agent, "port": port, "dashboard_url": dashboard_url, "project": project, "started_at": started_at}
+        cls._register(port, open_viewer)
+
+    @classmethod
+    def _register(cls, port: int, open_viewer: bool = False) -> None:
+        """
+        Registers the instance on the port as this process last stated it, and watches the manager that holds it.
+
+        :param port: the port of the instance.
+        :param open_viewer: whether the tray manager should immediately open a viewer for this instance.
+        """
+        data = json.dumps({**cls._registrations.get(port, {}), "open_viewer": open_viewer}).encode()
+        again, manager = cls._post_registration(data)
+        if again:
+            if manager is not None:
+                # OSError: no kernel exit event on this system (await_exit's ENOSYS), so the end is not awaited
+                with contextlib.suppress(psutil.NoSuchProcess, OSError):
+                    supervise.await_exit(_process(*manager))
+            cls.ensure_running()
+            again, manager = cls._post_registration(data)
+        if again:
+            log.warning("The tray manager refused the instance on port %d once more; it is not registered", port)
+        elif manager is not None:
+            threading.Thread(target=cls._register_again, args=(port, manager), name=f"tray-manager-watch-{port}", daemon=True).start()
+
+    @classmethod
+    def _register_again(cls, port: int, manager: tuple[int, str]) -> None:
+        """
+        Registers the instance on the port again once the manager holding it exits, unless it was unregistered by then.
+
+        :param port: the port of the instance.
+        :param manager: the pid and start time of the manager holding it.
+        """
+        try:
+            supervise.await_exit(_process(*manager))
+        except psutil.NoSuchProcess:
+            pass
+        except OSError as e:
+            log.warning("The exit of the tray manager holding the instance on port %d is not watched: %s", port, e)
             return
-        if ending is not None:
-            # OSError: no kernel exit event on this system (await_exit's ENOSYS), so the end is not awaited
-            with contextlib.suppress(psutil.NoSuchProcess, OSError):
-                supervise.await_exit(_process(*ending))
-        cls.ensure_running()
-        cls._post_registration(data)
+        if port in cls._registrations:
+            log.info("The tray manager holding the instance on port %d exited; registering it again", port)
+            cls._register(port)
 
     @classmethod
     def _post_registration(cls, data: bytes) -> tuple[bool, tuple[int, str] | None]:
         """
         :param data: the registration, as JSON.
         :return: whether to ask again, as when a manager refused the registration as it ends or none answered, and the
-            pid and start time of the manager that refused it as it ends, or None.
+            pid and start time of the manager that holds the registration or refused it as it ends, or None.
         """
         req = urllib.request.Request(
             f"http://{cls.HOST}:{cls.PORT}/register", data=data, headers={"Content-Type": "application/json"}, method="POST"
         )
         try:
-            with urllib.request.urlopen(req, timeout=2):
-                return False, None
+            with urllib.request.urlopen(req, timeout=2) as answer:
+                return False, cls._manager_named(answer.read())
         except urllib.error.HTTPError as e:
             log.warning("The tray manager refused the registration: %s", e)
             if e.code != HTTPStatus.SERVICE_UNAVAILABLE:
                 return False, None
-            try:
-                return True, operator.itemgetter("pid", "start")(json.loads(e.read()))
-            except (ValueError, KeyError, TypeError):
-                return True, None  # a refusal that names no ending manager: nothing to wait for
+            return True, cls._manager_named(e.read())
         except (OSError, http.client.HTTPException) as e:
             # urllib raises a reset or timeout awaiting the answer unwrapped, as when an end resets an unaccepted connection
             log.warning("No tray manager answered the registration: %s", e)
             return True, None
+
+    @staticmethod
+    def _manager_named(body: bytes) -> tuple[int, str] | None:
+        """
+        :param body: a manager's answer to a registration.
+        :return: the pid and start time of the manager it names, or None for an answer that names none.
+        """
+        try:
+            return operator.itemgetter("pid", "start")(json.loads(body))
+        except (ValueError, KeyError, TypeError):
+            return None
 
     @classmethod
     def update_project(cls, port: int, project: str | None) -> None:
@@ -863,6 +907,9 @@ class SerenaDashboardTrayManager:
         :param port: the port of the dashboard API
         :param project: the new active project name, or None
         """
+        registration = cls._registrations.get(port)
+        if registration is not None:
+            registration["project"] = project
         url = f"http://{cls.HOST}:{cls.PORT}/update_project"
         data = json.dumps({"port": port, "project": project}).encode()
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -877,6 +924,7 @@ class SerenaDashboardTrayManager:
 
         :param port: the port of the dashboard API to unregister
         """
+        cls._registrations.pop(port, None)
         url = f"http://{cls.HOST}:{cls.PORT}/unregister"
         data = json.dumps({"port": port}).encode()
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
