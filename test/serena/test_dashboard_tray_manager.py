@@ -528,6 +528,33 @@ class TestRealTrayManager:
             # a manager reported ready runs its tray icon, which stops at once
             assert exited.wait(0.2)
 
+    def test_a_manager_started_through_ensure_running_reports_ready_and_ends_on_its_agents_exit(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO)
+        port = _free_port()
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
+
+        started_at = time.monotonic()
+        SerenaDashboardTrayManager.ensure_running()
+
+        # a manager that does not report holds its starter for the whole bound
+        assert time.monotonic() - started_at < SerenaDashboardTrayManager.READY_SECONDS
+        assert "started successfully" in caplog.text
+        manager = _manager_process(port)
+        agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
+        try:
+            assert _register(port, agent) == 200
+            assert not _exits(manager, 0.1)
+            os.kill(agent, signal.SIGKILL)
+            assert _exits(manager, 0.5)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(agent, signal.SIGKILL)
+            os.waitpid(agent, 0)
+            with contextlib.suppress(psutil.NoSuchProcess):
+                manager.kill()
+
     def test_a_registration_whose_pid_the_kernel_gave_another_process_is_not_held(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _started_manager(monkeypatch) as (port, manager, agent):
             other = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)

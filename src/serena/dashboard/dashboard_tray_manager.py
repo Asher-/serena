@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import contextlib
+import functools
 import http.client
 import importlib
 import io
@@ -16,11 +17,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import Any, cast
 
 import psutil
 from flask import Flask, request
@@ -32,9 +34,6 @@ from serena.config.serena_paths import SerenaPaths
 from serena.constants import SERENA_DASHBOARD_DIR, SerenaPorts
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from solidlsp.util import supervise
-
-if TYPE_CHECKING:
-    import pystray
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +88,160 @@ class TrayManagedInstance:
 
     started_at: str
     """ISO 8601 timestamp of when the agent instance was started"""
+
+
+@dataclass
+class _MenuEntry:
+    """An item of a status item's menu."""
+
+    title: str
+    """the item's title"""
+
+    action: Callable[[Any, Any], None] | None
+    """called on the UI thread with the menu's delegate and the item when the item is chosen; None disables the item"""
+
+
+@functools.cache
+def _status_item_menu_class() -> Any:
+    """
+    :return: the Objective-C class, defined once per process, of the delegate that fills a status item's menu from its
+        ``entries`` each time it opens; called off the main thread, where it loads AppKit and objc.
+    """
+    appkit = cast(Any, importlib.import_module("AppKit"))
+    objc = cast(Any, importlib.import_module("objc"))
+
+    class SerenaStatusItemMenu(appkit.NSObject, protocols=[objc.protocolNamed("NSMenuDelegate")]):
+        def menuNeedsUpdate_(self, menu):
+            menu.removeAllItems()
+            self.actions = []
+            for entry in self.entries():
+                item = appkit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(entry.title, "open:" if entry.action else None, "")
+                item.setEnabled_(entry.action is not None)
+                item.setTarget_(self)
+                item.setTag_(len(self.actions))
+                self.actions.append(entry.action)
+                menu.addItem_(item)
+
+        def open_(self, sender):
+            self.actions[sender.tag()](self, sender)
+
+    return SerenaStatusItemMenu
+
+
+class _TrayIcon(ABC):
+    """The icon a tray manager shows in the system tray or menu bar, with a menu of the instances it holds."""
+
+    @abstractmethod
+    def run(self, setup: Callable[[], None]) -> None:
+        """
+        Runs the icon's UI loop on this thread, the main thread, until :meth:`stop` (blocking).
+
+        :param setup: run on a thread of its own as the loop starts.
+        """
+
+    @abstractmethod
+    def show(self, image_path: Path) -> bool:
+        """
+        Shows the icon with an image read and converted on the calling thread, off the UI thread.
+
+        :param image_path: the image file.
+        :return: whether the icon was shown; False when the loop was stopped first.
+        """
+
+    @abstractmethod
+    def update_menu(self) -> None:
+        """Shows a change of the menu's items; called on the UI thread."""
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Ends the UI loop; called on the UI thread."""
+
+
+class _PystrayTrayIcon(_TrayIcon):
+    """A tray icon pystray drives, whose module :meth:`SerenaDashboardTrayManager.start` loaded."""
+
+    def __init__(self, menu_items: Callable[[], tuple[Any, ...]]) -> None:
+        """:param menu_items: gives the menu's items each time the menu is shown."""
+        pystray = sys.modules["pystray"]
+        self._icon = pystray.Icon("serena_tray_manager", None, "Serena", menu=pystray.Menu(menu_items))
+
+    def run(self, setup: Callable[[], None]) -> None:
+        self._icon.run(setup=lambda _icon: setup())
+
+    def show(self, image_path: Path) -> bool:
+        image = Image.open(image_path)
+        image.load()
+        self._icon.icon = image
+        self._icon.visible = True
+        return True
+
+    def update_menu(self) -> None:
+        self._icon.update_menu()
+
+    def stop(self) -> None:
+        self._icon.stop()
+
+
+class _StatusItemTrayIcon(_TrayIcon):
+    """
+    A macOS menu bar item driven through AppKit directly, made on the main thread under the accessory activation policy,
+    so no Dock icon shows. A click opens its menu, which is filled each time it opens. Its modules are those
+    :meth:`SerenaDashboardTrayManager.start` loaded, off the main thread.
+    """
+
+    def __init__(self, entries: Callable[[], list[_MenuEntry]]) -> None:
+        """:param entries: gives the menu's entries each time the menu opens."""
+        appkit = sys.modules["AppKit"]
+        self._app = appkit.NSApplication.sharedApplication()
+        self._app.setActivationPolicy_(appkit.NSApplicationActivationPolicyAccessory)
+        self._status_bar = appkit.NSStatusBar.systemStatusBar()
+        self._thickness: float = self._status_bar.thickness()
+        self._item = self._status_bar.statusItemWithLength_(appkit.NSVariableStatusItemLength)
+        self._item.button().setHidden_(True)
+        self._delegate = _status_item_menu_class().alloc().init()
+        self._delegate.entries = entries
+        menu = appkit.NSMenu.alloc().init()
+        menu.setAutoenablesItems_(False)
+        menu.setDelegate_(self._delegate)
+        self._item.setMenu_(menu)
+        self._settled = threading.Event()
+        """set on the main thread once the item is shown, or once the UI loop is stopped first"""
+        self._shown = False
+
+    def run(self, setup: Callable[[], None]) -> None:
+        threading.Thread(target=setup, name="tray-setup", daemon=True).start()
+        try:
+            self._app.run()
+        finally:
+            self._status_bar.removeStatusItem_(self._item)
+
+    def show(self, image_path: Path) -> bool:
+        image = status_item_image(image_path, self._thickness)
+
+        def show_image() -> None:
+            if not self._settled.is_set():
+                self._item.button().setImage_(image)
+                self._item.button().setHidden_(False)
+                self._shown = True
+            self._settled.set()
+
+        sys.modules["PyObjCTools.AppHelper"].callAfter(show_image)
+        self._settled.wait()
+        return self._shown
+
+    def update_menu(self) -> None:
+        """Does nothing: the menu is filled each time it opens."""
+
+    def stop(self) -> None:
+        self._settled.set()
+        self._app.stop_(None)
+
+        # stop_ takes effect once the loop handles an event, so one is posted
+        appkit = sys.modules["AppKit"]
+        event = appkit.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+            appkit.NSEventTypeApplicationDefined, appkit.NSMakePoint(0, 0), 0, 0.0, 0, None, 0, 0, 0
+        )
+        self._app.postEvent_atStart_(event, False)
 
 
 class TrayManagerReadiness:
@@ -379,7 +532,7 @@ class SerenaDashboardTrayManager:
         NOTE: This constructor is called in the program `_spawn` runs (string execution)
         """
         self._instances = TrayInstances(on_empty=self._end, on_change=self._update_menu)
-        self._tray_icon: Optional["pystray.Icon"] = None
+        self._tray_icon: _TrayIcon | None = None
         self._ended = False
         """whether the manager was ended, which a tray icon set up after the end stops at once"""
         self._started = threading.Event()
@@ -491,11 +644,23 @@ class SerenaDashboardTrayManager:
             return (Item("No instances", None, enabled=False),)
 
         is_single = len(instances) == 1
-        items = [Item(f"{inst.project or 'SerenaAgent'} ({inst.started_at})", self._opener(inst), default=is_single) for inst in instances]
+        items = [Item(self._menu_title(inst), self._opener(inst), default=is_single) for inst in instances]
         if not is_single:
             # a hidden default item that opens the menu on left-click
             items.insert(0, Item("Instances", self._force_show_menu, default=True, visible=False))
         return tuple(items)
+
+    def _menu_entries(self) -> list[_MenuEntry]:
+        """:return: the entries of the status item's menu: one per instance held, by start, or a disabled one for none."""
+        instances = sorted(self._instances.list(), key=lambda i: i.started_at)
+        if not instances:
+            return [_MenuEntry("No instances", None)]
+        return [_MenuEntry(self._menu_title(inst), self._opener(inst)) for inst in instances]
+
+    @staticmethod
+    def _menu_title(instance: TrayManagedInstance) -> str:
+        """:return: the title of the menu item of the instance."""
+        return f"{instance.project or 'SerenaAgent'} ({instance.started_at})"
 
     @staticmethod
     def _force_show_menu(icon: Any, _item: Any) -> None:
@@ -547,7 +712,7 @@ class SerenaDashboardTrayManager:
         if wake is not None:
             wake[1].send(b"\0")
 
-    def _set_up_tray_icon(self, tray_icon: Any) -> None:
+    def _set_up_tray_icon(self, tray_icon: _TrayIcon) -> None:
         """
         Shows the tray icon once the manager serves HTTP, its image read here, off the UI thread, and then reports the
         manager ready, so a manager reported ready ends at once; for a manager that ended first, stops the icon unreported.
@@ -561,16 +726,16 @@ class SerenaDashboardTrayManager:
                 reporter.close()
             self._run_in_ui_thread(tray_icon.stop)
             return
-        image = Image.open(Path(SERENA_DASHBOARD_DIR) / ("serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png"))
-        image.load()
-
-        def show() -> None:
-            tray_icon.icon = image
-            tray_icon.visible = True
-
-        self._run_in_ui_thread(show)  # an end from here on has the HTTP thread stop the icon
-        if reporter is not None:
+        # an end from here on has the HTTP thread stop the icon
+        shown = tray_icon.show(
+            Path(SERENA_DASHBOARD_DIR) / ("serena-icon-tray-mac.png" if sys.platform == "darwin" else "serena-icon-48.png")
+        )
+        if reporter is None:
+            return
+        if shown:
             reporter.ready()
+        else:
+            reporter.close()
 
     def start(self, ready_port: int | None = None, spawner: tuple[int, str] | None = None) -> None:
         """
@@ -583,17 +748,20 @@ class SerenaDashboardTrayManager:
             while no instance is held, or None.
         """
         threading.Thread(target=self._serve, args=(ready_port, spawner), name="tray-manager-http", daemon=True).start()
-        importlib.import_module("pystray")
         if sys.platform == "darwin":
-            importlib.import_module("AppKit")
+            importlib.import_module("PyObjCTools.AppHelper")
+            _status_item_menu_class()
+        else:
+            importlib.import_module("pystray")
 
     def run(self) -> None:
         """
         Runs the tray icon on this thread, the main thread, until the manager ends (blocking); :meth:`start` comes first.
         """
         # blocks until stop() is called; the icon's setup waits for the HTTP service, off this thread
-        self._tray_icon = self._make_tray_icon()
-        self._tray_icon.run(setup=self._set_up_tray_icon)
+        tray_icon = self._make_tray_icon()
+        self._tray_icon = tray_icon
+        tray_icon.run(lambda: self._set_up_tray_icon(tray_icon))
 
     def _serve(self, ready_port: int | None, spawner: tuple[int, str] | None) -> None:
         """
@@ -730,21 +898,14 @@ class SerenaDashboardTrayManager:
             log.warning("The tray manager's starter no longer waits for its readiness report: %s", e)
             return None
 
-    def _make_tray_icon(self) -> Any:
+    def _make_tray_icon(self) -> _TrayIcon:
         """
-        :return: the tray icon, with a menu whose items are built each time it opens; its image is set as it is set up. Its
-            modules are those :meth:`start` loaded, off this thread.
+        :return: the tray icon, with a menu whose items are built each time it opens; its image is set as it is set up:
+            on macOS a menu bar item driven through AppKit directly, elsewhere a pystray icon.
         """
-        pystray = sys.modules["pystray"]
-        kwargs: dict[str, Any] = {}
         if sys.platform == "darwin":
-            appkit = sys.modules["AppKit"]
-            nsapp = appkit.NSApplication.sharedApplication()
-            # run as an accessory app so that only the menu bar icon is shown (no Dock icon)
-            nsapp.setActivationPolicy_(appkit.NSApplicationActivationPolicyAccessory)
-            kwargs["darwin_nsapplication"] = nsapp
-
-        return pystray.Icon("serena_tray_manager", None, "Serena", menu=pystray.Menu(self._build_menu_items), **kwargs)
+            return _StatusItemTrayIcon(self._menu_entries)
+        return _PystrayTrayIcon(self._build_menu_items)
 
     def _configure_logging(self) -> None:
         """Logs at debug level to stderr and a log file of its own when the manager runs in debug mode."""
