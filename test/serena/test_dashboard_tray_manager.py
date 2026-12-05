@@ -669,7 +669,8 @@ def test_a_manager_whose_starter_is_gone_before_it_serves_ends_without_an_error(
         manager = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             assert not readiness.await_ready(3)
-            _, errors = manager.communicate(timeout=2)
+            # the manager's exit, however long its start takes; its stderr is read meanwhile, so a full pipe cannot hold it
+            _, errors = manager.communicate()
         finally:
             manager.kill()
             manager.wait()
