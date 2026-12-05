@@ -2,6 +2,7 @@
 
 import contextlib
 import http.client
+import importlib
 import itertools
 import json
 import operator
@@ -458,7 +459,7 @@ class SerenaDashboardTrayManager:
         When there are multiple instances, a hidden default item forces the menu
         to appear on left-click (Windows only; macOS always shows the menu).
         """
-        from pystray import MenuItem as Item
+        Item = sys.modules["pystray"].MenuItem  # loaded off this thread by start
 
         instances = sorted(self._instances.list(), key=lambda i: i.started_at)
         if not instances:
@@ -546,9 +547,10 @@ class SerenaDashboardTrayManager:
         if reporter is not None:
             reporter.ready()
 
-    def run(self, ready_port: int | None = None, spawner: tuple[int, str] | None = None) -> None:
+    def start(self, ready_port: int | None = None, spawner: tuple[int, str] | None = None) -> None:
         """
-        Run the tray manager (blocking). Serves HTTP on a background thread and runs the tray icon on this one.
+        Starts serving HTTP on a thread of its own and loads the modules the tray icon needs, so that :meth:`run`, on the
+        main thread, does only the work AppKit requires there. Called off the main thread.
 
         :param ready_port: the loopback port the process that started the manager waits for its readiness report on
             (see :class:`TrayManagerReadiness`), or None when nothing waits.
@@ -556,7 +558,14 @@ class SerenaDashboardTrayManager:
             while no instance is held, or None.
         """
         threading.Thread(target=self._serve, args=(ready_port, spawner), name="tray-manager-http", daemon=True).start()
+        importlib.import_module("pystray")
+        if sys.platform == "darwin":
+            importlib.import_module("AppKit")
 
+    def run(self) -> None:
+        """
+        Runs the tray icon on this thread, the main thread, until the manager ends (blocking); :meth:`start` comes first.
+        """
         # blocks until stop() is called; the icon's setup waits for the HTTP service, off this thread
         self._tray_icon = self._make_tray_icon()
         self._tray_icon.run(setup=self._set_up_tray_icon)
@@ -697,16 +706,17 @@ class SerenaDashboardTrayManager:
             return None
 
     def _make_tray_icon(self) -> Any:
-        """:return: the tray icon, with a menu whose items are built each time it opens; its image is set as it is set up."""
-        import pystray
-
+        """
+        :return: the tray icon, with a menu whose items are built each time it opens; its image is set as it is set up. Its
+            modules are those :meth:`start` loaded, off this thread.
+        """
+        pystray = sys.modules["pystray"]
         kwargs: dict[str, Any] = {}
         if sys.platform == "darwin":
-            from AppKit import NSApplication, NSApplicationActivationPolicyAccessory  # ty: ignore[unresolved-import]  (macOS only)
-
-            nsapp = NSApplication.sharedApplication()
+            appkit = sys.modules["AppKit"]
+            nsapp = appkit.NSApplication.sharedApplication()
             # run as an accessory app so that only the menu bar icon is shown (no Dock icon)
-            nsapp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+            nsapp.setActivationPolicy_(appkit.NSApplicationActivationPolicyAccessory)
             kwargs["darwin_nsapplication"] = nsapp
 
         return pystray.Icon("serena_tray_manager", None, "Serena", menu=pystray.Menu(self._build_menu_items), **kwargs)
@@ -771,7 +781,7 @@ class SerenaDashboardTrayManager:
         """
         # no call waits on it
         supervise.Popen(
-            cls._command(ready_port),
+            cls.command(ready_port, (os.getpid(), supervise.own_start_time())),
             call_id="",
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -780,21 +790,21 @@ class SerenaDashboardTrayManager:
         )
 
     @classmethod
-    def _command(cls, ready_port: int) -> list[str]:
+    def command(cls, ready_port: int, spawner: tuple[int, str]) -> list[str]:
         """
         :param ready_port: the loopback port the manager reports its readiness on.
-        :return: the command that runs a manager serving on this class's port, started by this process: its arguments are
-            the ready port, this process's pid, the port and this process's start time. The manager is imported and made on
-            a thread of its own, so the main thread, which the tray icon's UI loop runs on, does no other work.
+        :param spawner: the pid and start time of the process that starts the manager, whose exit while no instance is
+            held ends it.
+        :return: the command that runs a manager serving on this class's port. A thread of its own imports, makes and
+            starts the manager; the main thread, which the tray icon's UI loop runs on, waits for it and then runs the icon.
         """
         program = (
             "import importlib, sys, threading; made = []; "
             "make = lambda: (M := importlib.import_module('serena.dashboard.dashboard_tray_manager').SerenaDashboardTrayManager, "
-            "setattr(M, 'PORT', int(sys.argv[3])), made.append(M())); "
-            "maker = threading.Thread(target=make); maker.start(); maker.join(); "
-            "made[0].run(int(sys.argv[1]), (int(sys.argv[2]), sys.argv[4]))"
+            "setattr(M, 'PORT', int(sys.argv[3])), made.append(M()), made[0].start(int(sys.argv[1]), (int(sys.argv[2]), sys.argv[4]))); "
+            "maker = threading.Thread(target=make); maker.start(); maker.join(); made[0].run()"
         )
-        return [sys.executable, "-c", program, str(ready_port), str(os.getpid()), str(cls.PORT), supervise.own_start_time()]
+        return [sys.executable, "-c", program, str(ready_port), str(spawner[0]), str(cls.PORT), spawner[1]]
 
     @staticmethod
     def _detachment() -> dict[str, Any]:

@@ -639,11 +639,11 @@ def _stand_in_manager(handler: type[http.server.BaseHTTPRequestHandler], **state
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="a real manager's tray icon needs the macOS menu bar")
-def test_a_manager_whose_starter_is_gone_before_it_serves_ends_without_an_error() -> None:
-    command = SerenaDashboardTrayManager._command(0)
+def test_a_manager_whose_starter_is_gone_before_it_serves_ends_without_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", _free_port())
     with TrayManagerReadiness() as readiness:
         # the starter named is this process, but by a start time not its own: a starter gone before the manager serves
-        command[3:] = [str(readiness.port), str(os.getpid()), str(_free_port()), "1.000000"]
+        command = SerenaDashboardTrayManager.command(readiness.port, (os.getpid(), "1.000000"))
         manager = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             assert not readiness.await_ready(3)
@@ -837,61 +837,62 @@ def test_a_registration_refused_by_a_manager_whose_pid_the_kernel_gave_another_p
 
 class _HoldingAs(_RefusingOnce):
     """
-    A manager that holds every registration, answering it as the manager the server's ``manager`` pid and ``start`` time
-    name and recording the project it names in the server's ``projects``, and answers /health and /unregister.
+    A manager that holds every registration, answering the n-th as the manager the n-th pid of the server's ``managers``
+    names (the last for any later one), with its start time, recording the project it names in the server's ``projects`` and releasing the server's ``registered`` semaphore,
+    and answers /health and /unregister.
     """
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/register":
             self.server.projects.append(body["project"])  # type: ignore[attr-defined]
-        answer = {"status": "registered", "pid": self.server.manager, "start": self.server.start}  # type: ignore[attr-defined]
+        managers: list[int] = self.server.managers  # type: ignore[attr-defined]
+        manager = managers[min(len(self.server.projects), len(managers)) - 1]  # type: ignore[attr-defined]
+        answer = {"status": "registered", "pid": manager, "start": supervise.start_time(manager)}
         self._answer(200, json.dumps(answer).encode())
-
-
-def _watch_of(port: int) -> threading.Thread:
-    """:return: the thread that watches the exit of the manager the instance on the port is registered with."""
-    (watch,) = [thread for thread in threading.enumerate() if thread.name == f"tray-manager-watch-{port}"]
-    return watch
+        if self.path == "/register":
+            self.server.registered.release()  # type: ignore[attr-defined]
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
 def test_a_registration_whose_manager_exits_is_made_again_as_last_stated(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
-    with _stand_in_manager(_HoldingAs, requests=[], projects=[], manager=manager, start=supervise.start_time(manager)) as server:
+    managers = [os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ) for _ in range(2)]
+    state = {"requests": [], "projects": [], "registered": threading.Semaphore(0)}
+    with _stand_in_manager(_HoldingAs, **state, managers=managers) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
         try:
             SerenaDashboardTrayManager.register_instance(port=24283, dashboard_url="u", project=None, started_at="t")
-            watch = _watch_of(24283)
             SerenaDashboardTrayManager.update_project(24283, "p")
-        finally:
-            os.kill(manager, signal.SIGKILL)
-            os.waitpid(manager, 0)
+            os.kill(managers[0], signal.SIGKILL)
 
-        watch.join(0.5)
-        try:
-            assert not watch.is_alive()
+            # the second registration is held by the second manager
+            assert server.registered.acquire(timeout=0.5)  # type: ignore[attr-defined]
+            assert server.registered.acquire(timeout=0.5)  # type: ignore[attr-defined]
             assert server.requests == ["POST /register", "POST /update_project", "POST /register"]  # type: ignore[attr-defined]
             assert server.projects == [None, "p"]  # type: ignore[attr-defined]
         finally:
             SerenaDashboardTrayManager.unregister_instance(24283)
+            for manager in managers:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(manager, signal.SIGKILL)
+                os.waitpid(manager, 0)
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
 def test_an_unregistered_instance_whose_manager_exits_is_not_registered_again(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
-    with _stand_in_manager(_HoldingAs, requests=[], projects=[], manager=manager, start=supervise.start_time(manager)) as server:
+    state = {"requests": [], "projects": [], "registered": threading.Semaphore(0)}
+    with _stand_in_manager(_HoldingAs, **state, managers=[manager]) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
         try:
             SerenaDashboardTrayManager.register_instance(port=24284, dashboard_url="u", project=None, started_at="t")
-            watch = _watch_of(24284)
             SerenaDashboardTrayManager.unregister_instance(24284)
         finally:
             os.kill(manager, signal.SIGKILL)
             os.waitpid(manager, 0)
 
-        watch.join(0.5)
-        assert not watch.is_alive()
+        assert server.registered.acquire(timeout=0.5)  # type: ignore[attr-defined]
+        assert not server.registered.acquire(timeout=0.3)  # type: ignore[attr-defined]
         assert server.requests == ["POST /register", "POST /unregister"]  # type: ignore[attr-defined]
 
 
