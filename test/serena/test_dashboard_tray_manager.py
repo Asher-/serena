@@ -746,13 +746,26 @@ class _RefusingOnce(http.server.BaseHTTPRequestHandler):
         pass
 
 
+@pytest.fixture
+def instance_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
+    """
+    :return: a port no other test registers an instance on, whose registration is withdrawn when the test ends, while the
+        manager's port the test patched is still patched.
+    """
+    port = _free_port()
+    yield port
+    SerenaDashboardTrayManager.unregister_instance(port)
+
+
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
-def test_a_registration_an_ending_manager_refuses_is_made_once_more_once_that_manager_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_registration_an_ending_manager_refuses_is_made_once_more_once_that_manager_exits(
+    monkeypatch: pytest.MonkeyPatch, instance_port: int
+) -> None:
     ending = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
     with _stand_in_manager(_RefusingOnce, requests=[], ending=ending, start=supervise.start_time(ending)) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
         registered = threading.Event()
-        register = lambda: SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        register = lambda: SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
         threading.Thread(target=lambda: (register(), registered.set()), daemon=True).start()
         try:
             # the refusing manager still runs: no manager is made sure of yet
@@ -783,11 +796,12 @@ class _DroppingOnce(_RefusingOnce):
 
 def test_a_registration_whose_connection_breaks_unanswered_is_made_once_more_with_a_manager_made_to_run(
     monkeypatch: pytest.MonkeyPatch,
+    instance_port: int,
 ) -> None:
     with _stand_in_manager(_DroppingOnce, requests=[]) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
-        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
 
         assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
 
@@ -800,11 +814,13 @@ class _RefusingUnreadably(_RefusingOnce):
         self._answer(503 if self.server.requests.count("POST /register") == 0 else 200, b"unavailable")  # type: ignore[attr-defined]
 
 
-def test_a_registration_refused_without_a_pid_is_made_once_more_with_a_manager_made_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_registration_refused_without_a_pid_is_made_once_more_with_a_manager_made_to_run(
+    monkeypatch: pytest.MonkeyPatch, instance_port: int
+) -> None:
     with _stand_in_manager(_RefusingUnreadably, requests=[]) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
-        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
 
         assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
 
@@ -817,23 +833,25 @@ class _Failing(_RefusingOnce):
         self._answer(500)
 
 
-def test_a_registration_a_manager_fails_with_another_error_is_not_made_again(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_registration_a_manager_fails_with_another_error_is_not_made_again(monkeypatch: pytest.MonkeyPatch, instance_port: int) -> None:
     with _stand_in_manager(_Failing, requests=[]) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
-        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
 
         assert server.requests == ["POST /register"]  # type: ignore[attr-defined]
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
-def test_a_registration_refused_by_a_manager_already_gone_is_made_once_more_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_registration_refused_by_a_manager_already_gone_is_made_once_more_at_once(
+    monkeypatch: pytest.MonkeyPatch, instance_port: int
+) -> None:
     gone = os.posix_spawn("/usr/bin/true", ["/usr/bin/true"], os.environ)
     os.waitpid(gone, 0)
     with _stand_in_manager(_RefusingOnce, requests=[], ending=gone, start="1.000000") as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
-        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
 
         assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
 
@@ -841,13 +859,14 @@ def test_a_registration_refused_by_a_manager_already_gone_is_made_once_more_at_o
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
 def test_a_registration_refused_by_a_manager_whose_pid_the_kernel_gave_another_process_is_made_once_more_at_once(
     monkeypatch: pytest.MonkeyPatch,
+    instance_port: int,
 ) -> None:
     other = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
     # a running process holds the refusing manager's pid, but its start time is not the manager's
     with _stand_in_manager(_RefusingOnce, requests=[], ending=other, start="1.000000") as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
         registered = threading.Event()
-        register = lambda: SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+        register = lambda: SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
         threading.Thread(target=lambda: (register(), registered.set()), daemon=True).start()
         try:
             assert registered.wait(0.5)
