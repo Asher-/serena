@@ -348,6 +348,34 @@ class TestReloadStopsAnInstanceOnlyWhenNothingHoldsIt:
             "the replaced instance's language servers were not stopped once nothing held it"
         )
 
+    def test_a_reload_whose_moves_meet_an_ended_legacy_owner_reports_it_and_stops_the_replaced_instance(
+        self,
+        agent: SerenaAgent,
+        managers: _ManagerFactory,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from solidlsp.util.serial_executor import SerialExecutor
+
+        root = _write_project(tmp_path / "R")
+        sessions = _Sessions(agent)
+        sessions.activate(_SESSION_1, root)
+        (old_manager,) = managers.await_managers(root, 1)
+        ended = SerialExecutor("SerenaAgentSessionState[None]")
+        ended_thread = ended.run(threading.current_thread)
+        ended.retire()
+        ended_thread.join(_HANG_GUARD_SECONDS)
+        session_owner = agent._session_owner
+        _change_project_yml(agent, root, initial_prompt="changed")
+
+        with monkeypatch.context() as patched, caplog.at_level(logging.ERROR):
+            patched.setattr(agent, "_session_owner", lambda session_key: ended if session_key is None else session_owner(session_key))
+            sessions.activate(_SESSION_1, root)
+            assert old_manager.stopped.wait(_HANG_GUARD_SECONDS), "the replaced instance's language servers were not stopped"
+
+        assert "were not all moved" in caplog.text
+
 
 class TestActivationBindsTheCurrentInstance:
     """pg://serena/session/project/instance/currency"""
