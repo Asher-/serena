@@ -713,6 +713,9 @@ class TestActivationMessage:
         for project in projects.values():
             project.project_config.initial_prompt = '{{ embed_memory("notes") }}'
             project.memory_manager.save_memory("notes", f"notes of {project.project_name}", is_tool_context=False)
+        # the memories' version held still: FSEvents may report the saves above after the watch starts, which this test,
+        # about the keying of renderings, does not observe
+        monkeypatch.setattr(MemoryManager, "version", lambda self: (0, 0))
         renderings: list[str] = []
         new_rendering = agent._new_rendering
         monkeypatch.setattr(agent, "_new_rendering", lambda *args: (renderings.append("rendered"), new_rendering(*args))[1])
@@ -808,10 +811,15 @@ class TestMoveOntoReplacementRoutes:
 class TestPromptRenderingRoutes:
     def test_a_rendering_is_current_only_for_the_memory_manager_it_was_rendered_with(self, work_dir: Path) -> None:
         rendered_with = MemoryManager(work_dir / "first")
-        rendering = serena.agent._PromptRendering("text", rendered_with, ())
+        rendering = serena.agent._PromptRendering("text", rendered_with, rendered_with.version())
 
         assert rendering.is_current(rendered_with)
         assert not rendering.is_current(MemoryManager(work_dir / "second"))
+
+    def test_a_rendering_made_while_its_memories_were_not_watched_is_never_current(self, work_dir: Path) -> None:
+        rendered_with = MemoryManager(work_dir / "unwatched")
+
+        assert not serena.agent._PromptRendering("text", rendered_with, None).is_current(rendered_with)
 
     def test_an_untagged_prompt_is_answered_as_rendered(self, agent: SerenaAgent) -> None:
         assert agent._render_prompt("plain {{ 1 + 1 }}") == "plain 2"
@@ -1252,7 +1260,10 @@ def test_a_call_holds_no_cursor_manager_whose_owner_has_ended(agent: SerenaAgent
     manager = MagicMock()
     owner = SerialExecutor("EndedCursorManagerOwner", starts_on_first_work=True)
     owner.retire()
-    agent._cursor_manager_uses[id(manager)] = _CursorManagerUse(manager, "session/ended", owner)
+    # an owner ends only once the use, which holds the manager's project, is over and the manager closed
+    use = _CursorManagerUse(manager, "session/ended", owner)
+    use.dropped = use.closing = use.closed = True
+    agent._cursor_manager_uses[id(manager)] = use
     call_hold = _CallHold(None, "session/ended")
 
     assert agent._hold_cursor_manager_for_call(call_hold, manager) is False

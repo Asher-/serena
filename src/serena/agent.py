@@ -252,15 +252,25 @@ class _CursorManagerUse:
         self.session_key = session_key
         self.owner = owner
         self.calls = 0
-        """the tool calls in flight holding the manager"""
+        """the tool calls in flight holding the manager whose count reached the owner"""
+        self.taken_up: dict[int, None] = {}
+        """the tool calls marked in flight on their calling threads whose count has not yet reached the owner; written
+        from any thread, a single dict operation each (decision://serena/lock_removal/cursor_manager_call_marks_exception_user_ruled)"""
         self.dropped = False
         """whether the agent no longer keeps the manager"""
+        self.closing = False
+        """set on the owner, after :attr:`dropped`, before it reads :attr:`taken_up` to close the manager, and kept once it
+        closed it; a call that reads either set after marking itself backs out"""
+        self.closed = False
+        """whether the owner closed the manager"""
+        self.uncounted = False
+        """whether the project's registration refused the use's hold, so that its release counts nothing"""
 
     def is_over(self) -> bool:
         """
-        :return: whether the agent dropped the manager and no tool call holds it
+        :return: whether the agent dropped the manager and no tool call holds it or is marked in flight on it
         """
-        return self.dropped and self.calls == 0
+        return self.dropped and self.calls == 0 and not self.taken_up
 
 
 class _IdleDeadlines:
@@ -1309,22 +1319,22 @@ class _AgentDashboardServingListener(DashboardServingListener):
 @dataclass(frozen=True)
 class _PromptRendering:
     """
-    A prompt template as rendered with one memory manager, with the state of each memory it embedded as it was read.
+    A prompt template as rendered with one memory manager, with the version of the memories it was rendered from.
     """
 
     text: str
     memory_manager: MemoryManager
-    memory_stamps: tuple[tuple[str, MemoryManager.MemoryStamp | None], ...]
+    memory_version: tuple[int, int] | None
 
     def is_current(self, memory_manager: MemoryManager) -> bool:
         """
         :param memory_manager: the memory manager a prompt is to be rendered with
         :return: whether rendering the template with ``memory_manager`` would give this rendering's text: it was rendered
-            with that memory manager, and none of the memories it embeds has been written, created or deleted since
+            with that memory manager, and the memories have not changed since, by serena or outside it
         """
-        if memory_manager is not self.memory_manager:
+        if memory_manager is not self.memory_manager or self.memory_version is None:
             return False
-        return all(memory_manager.memory_stamp(name) == stamp for name, stamp in self.memory_stamps)
+        return memory_manager.version() == self.memory_version
 
 
 class SerenaAgent:
@@ -2547,7 +2557,15 @@ class SerenaAgent:
         """
         project = use.cursor_manager.project
 
-        use.owner.run(lambda: project.holds.hold(project))
+        def hold() -> None:
+            if project.holds.refusal() is None:
+                project.holds.hold(project)
+            else:
+                log.warning(f"Cursor manager not counted as a holder of project '{project.project_name}': {project.holds.refusal()}")
+                use.uncounted = True
+
+        # posted without waiting: the owner is FIFO, so the hold is counted before any release of the use
+        use.owner.post(hold)
         # no other thread has the manager before this
         self._cursor_manager_uses[id(use.cursor_manager)] = use
 
@@ -2558,23 +2576,28 @@ class SerenaAgent:
 
         :param call_hold: the call's hold
         :param cursor_manager: the manager the call uses
-        :return: False if the manager's use is over, so that the call may not use it; True otherwise
+        :return: False if the agent dropped the manager or its use is over, so that the call may not use it; True otherwise
         """
         use = self._cursor_manager_uses.get(id(cursor_manager))
-        if use is None:
+        if use is None or use in call_hold.cursor_manager_uses:
+            return use is not None
+        # marked before the close's flags are read, which the owner sets before reading the marks: one sees the other
+        use.taken_up[id(call_hold)] = None
+        if use.dropped or use.closing:
+            del use.taken_up[id(call_hold)]
+            use.owner.post(functools.partial(self._end_cursor_manager_use_if_over, use))
             return False
+        use.owner.post(functools.partial(self._count_cursor_manager_call, use, call_hold))
+        call_hold.cursor_manager_uses.append(use)
+        return True
 
-        def hold() -> bool:
-            if not use.is_over() and use not in call_hold.cursor_manager_uses:
-                use.calls += 1
-                call_hold.cursor_manager_uses.append(use)
-            return not use.is_over()
-
-        try:
-            return use.owner.run(hold)
-        except SerialExecutor.Ended:
-            # the owner ends only once the use, which holds the manager's project, is over
-            return False
+    @staticmethod
+    def _count_cursor_manager_call(use: _CursorManagerUse, call_hold: _CallHold) -> None:
+        """
+        Turns a tool call's in-flight mark on a cursor manager's use into a count. Must be called on the owner of the use.
+        """
+        use.calls += 1
+        del use.taken_up[id(call_hold)]
 
     def _drop_cursor_manager(self, cursor_manager: "CursorManager") -> None:
         """
@@ -2611,8 +2634,13 @@ class SerenaAgent:
 
         :param use: the manager's use
         """
-        if not use.is_over():
+        if use.closed or not use.is_over():
             return
+        use.closing = True
+        if use.taken_up:
+            use.closing = False
+            return
+        use.closed = True
         self._close_cursor_manager(use.session_key, use.cursor_manager)
         self._release_project_of_cursor_manager(use)
 
@@ -2626,7 +2654,7 @@ class SerenaAgent:
         """
         project = use.cursor_manager.project
         del self._cursor_manager_uses[id(use.cursor_manager)]
-        if not self._unhold(project):
+        if not use.uncounted and not self._unhold(project):
             self._release_project_if_unheld_soon(project)
 
     def _forgo_cursor_manager(self, cursor_manager: "CursorManager") -> None:
@@ -3374,12 +3402,11 @@ class SerenaAgent:
 
     def _new_rendering(self, prompt_template: str, prompt_params: PromptParams, memory_manager: MemoryManager) -> "_PromptRendering":
         """
-        :return: the rendering of the given prompt template, with the state of each memory it embeds as it was read
+        :return: the rendering of the given prompt template, with the version of the memories read before it embeds any
         """
-        memory_stamps: dict[str, MemoryManager.MemoryStamp | None] = {}
+        memory_version = memory_manager.version()
 
         def embed_memory(memory_name: str) -> str:
-            memory_stamps[memory_name] = memory_manager.memory_stamp(memory_name)
             try:
                 return self._format_prompt_tag(memory_manager.load_memory(memory_name), tag="memory", tag_name_attr=memory_name)
             except Exception as e:
@@ -3392,7 +3419,7 @@ class SerenaAgent:
             tool_names=prompt_params.tool_names_mapping,
             embed_memory=embed_memory,
         )
-        return _PromptRendering(text, memory_manager, tuple(memory_stamps.items()))
+        return _PromptRendering(text, memory_manager, memory_version)
 
     def create_connection_prompt(self) -> str:
         """

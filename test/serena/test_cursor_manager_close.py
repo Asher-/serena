@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import _CALL_HOLD_VAR, _SESSION_KEY_VAR, SerenaAgent
+from serena.agent import _CALL_HOLD_VAR, _SESSION_KEY_VAR, SerenaAgent, _CallHold
 from serena.config.serena_config import ProjectHolds, SerenaConfig
 from serena.project import Project, UnregisteredProjectInstanceError
 from solidlsp.util.serial_executor import SerialExecutor
@@ -555,7 +555,8 @@ def test_after_a_sessions_owner_has_ended_no_map_holds_its_key(agent: SerenaAgen
     agent.evict_pipe_session("s")
 
     assert not any("s" in state for state in _state_maps(agent))
-    assert not project.holds.holds(project)
+    # read on the holders owner, after the holds and releases posted to it
+    assert not project.holders_owner.run(lambda: project.holds.holds(project))
 
 
 def test_a_late_change_of_a_sessions_modes_gets_ended_and_leaves_no_state(
@@ -667,3 +668,77 @@ def test_the_shutdown_waits_for_two_closes_of_one_session_whose_failures_are_eac
     assert not agent._cursor_manager_closes
     for name in ("first", "second"):
         _assert_reported_once(caplog, f"failure-{name}", "session-one")
+
+
+def _occupy(owner: SerialExecutor) -> threading.Event:
+    """:return: the gate whose setting frees ``owner``, which until then runs a task held on it"""
+    gate = threading.Event()
+    owner.post(lambda: gate.wait(_BOUND))
+    return gate
+
+
+def _returns_while_occupied(owner: SerialExecutor, work: Callable[[], Any]) -> Any:
+    """:return: what ``work`` returned, run on a thread of its own while ``owner`` is occupied; fails if it waited"""
+    gate, answer = _occupy(owner), queue.Queue()  # type: ignore[var-annotated]
+    try:
+        threading.Thread(target=lambda: answer.put(work()), daemon=True).start()
+        return answer.get(timeout=_BOUND / 2)
+    finally:
+        gate.set()
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_cursor_manager_is_taken_up_while_its_projects_holders_owner_is_occupied(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = _returns_while_occupied(project.holders_owner, lambda: agent._construct_cursor_manager("s", project))
+
+    assert project.holders_owner.run(lambda: project.holds._counts.get(id(project))) == 1
+    assert cursor_manager.project is project
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_call_holds_a_cursor_manager_while_its_projects_holders_owner_is_occupied(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    call_hold = _CallHold(project, "s")
+
+    assert _returns_while_occupied(project.holders_owner, lambda: agent._hold_cursor_manager_for_call(call_hold, cursor_manager))
+    assert project.holders_owner.run(lambda: agent._cursor_manager_uses[id(cursor_manager)].calls) == 1
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_cursor_manager_dropped_before_a_calls_count_lands_closes_only_after_the_call(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    call_hold = _CallHold(project, "s")
+    gate = _occupy(project.holders_owner)
+    project.holders_owner.post(lambda: agent._drop_cursor_manager(cursor_manager))  # queued ahead of the call's count
+    assert agent._hold_cursor_manager_for_call(call_hold, cursor_manager)
+    gate.set()
+    project.holders_owner.run(lambda: None)  # the drop and the count have run
+
+    assert not cursor_manager.closed.is_set()
+    for use in call_hold.cursor_manager_uses:
+        use.owner.post(lambda use=use: agent._release_cursor_manager(use))
+    assert cursor_manager.closed.wait(_BOUND)
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_call_may_not_hold_a_cursor_manager_whose_use_has_ended(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    use = project.holders_owner.run(lambda: agent._cursor_manager_uses[id(cursor_manager)])
+    agent._drop_cursor_manager(cursor_manager)
+
+    assert cursor_manager.closed.wait(_BOUND)
+    assert not agent._hold_cursor_manager_for_call(_CallHold(project, "s"), cursor_manager)
+    assert not use.taken_up
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_cursor_manager_whose_projects_registration_refused_its_hold_releases_nothing(agent: SerenaAgent, project: Any) -> None:
+    project.holds.removed = True
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    use = project.holders_owner.run(lambda: agent._cursor_manager_uses[id(cursor_manager)])
+
+    agent._drop_cursor_manager(cursor_manager)
+
+    assert use.uncounted
+    assert cursor_manager.closed.wait(_BOUND)
+    assert project.holds._counts == {}

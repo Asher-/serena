@@ -7,6 +7,8 @@ and :meth:`_prepare_name`).
 import os
 import stat
 import sys
+import threading
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -889,13 +891,35 @@ def test_a_memory_path_resolving_outside_the_memories_directory_is_refused(fs_ma
         fs_manager._resolve_memory_path(tmp_path / "memories", ["..", "escaped"])
 
 
-def test_the_stamp_of_a_memory_with_no_file_is_none_and_a_written_memory_has_one(fs_manager: MemoryManager) -> None:
-    assert fs_manager.memory_stamp("absent") is None
-    assert fs_manager.memory_stamp("../escaped") is None
-
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda m: m.save_memory("present", "changed", is_tool_context=False),
+        lambda m: m.delete_memory("present", is_tool_context=False),
+        lambda m: m.move_memory("present", "moved", is_tool_context=False),
+    ],
+    ids=["save", "delete", "move"],
+)
+def test_a_change_made_through_serena_changes_the_memory_version(fs_manager: MemoryManager, change) -> None:
     fs_manager.save_memory("present", "content", is_tool_context=False)
+    before = fs_manager.version()
 
-    assert fs_manager.memory_stamp("present") is not None
+    change(fs_manager)
+
+    assert before is not None
+    assert fs_manager.version() != before
+
+
+def test_an_edit_made_outside_serena_changes_the_memory_version_through_the_watch(fs_manager: MemoryManager, tmp_path) -> None:
+    fs_manager.save_memory("present", "content", is_tool_context=False)
+    before = fs_manager.version()
+    changed = threading.Event()
+    fs_manager.on_version_change(changed.set)
+
+    (tmp_path / "memories" / "present.md").write_text("edited outside serena")
+
+    assert changed.wait(timeout=5), "the watch reported no change"
+    assert fs_manager.version() != before
 
 
 def test_saving_a_memory_an_ignored_pattern_matches_is_refused(tmp_path) -> None:
@@ -910,3 +934,13 @@ def test_saving_a_read_only_memory_from_a_tool_is_refused(tmp_path) -> None:
 
     with pytest.raises(PermissionError):
         manager.save_memory("fixed_notes", "content", is_tool_context=True)
+
+
+def test_the_version_of_memories_whose_directory_cannot_be_watched_is_none(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena.memories import memory_manager
+
+    refusing = MagicMock()
+    refusing.schedule.side_effect = OSError("too many watches")
+    monkeypatch.setattr(memory_manager, "_memory_observer", lambda: refusing)
+
+    assert MemoryManager(serena_data_folder=tmp_path).version() is None

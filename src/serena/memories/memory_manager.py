@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import itertools
 import logging
 import os
 import re
 import shutil
-from collections.abc import Iterator, Sequence
+import sys
+import weakref
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Literal
+
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
+from watchdog.observers import Observer
+from watchdog.observers.api import BaseObserver
 
 from serena.config.serena_config import (
     SerenaPaths,
@@ -14,6 +21,7 @@ from serena.config.serena_config import (
 from serena.constants import SERENA_FILE_ENCODING
 from serena.util.file_system import walk_dir_entries, write_file_atomic
 from serena.util.text_utils import ContentReplacer
+from solidlsp.util.elected_slot import ElectedSlot
 
 from .memory_reference_analysis import (
     MEMORY_REF_PREFIX,
@@ -23,6 +31,79 @@ from .memory_reference_analysis import (
 )
 
 log = logging.getLogger(__name__)
+
+
+class _MemoryVersion(FileSystemEventHandler):
+    """
+    The version of a memory directory's content: a number that a change to the directory advances, whether serena makes
+    it or the kernel's file-system events report it. Each advance is one ``next`` of a counter, so concurrent changes
+    never take the version back, and no change is lost to another.
+    """
+
+    def __init__(self) -> None:
+        self._numbers = itertools.count(1)
+        self.value = 0
+        self.watched = ElectedSlot[object]()
+        """elects the one claimant that schedules the directory's watch; held once it is claimed"""
+        self.is_watched = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    def advance(self) -> None:
+        self.value = next(self._numbers)
+        for callback in self._callbacks:
+            callback()
+
+    def on_change(self, callback: Callable[[], None]) -> None:
+        self._callbacks.append(callback)
+
+    def on_any_event(self, event: FileSystemEvent) -> None:
+        self.advance()
+
+    def watch(self, directory: Path, owner: object | None) -> bool:
+        """
+        Watches the directory once: the claimant elected schedules the watch, unscheduled once ``owner`` is collected.
+
+        :param directory: the memory directory
+        :param owner: the object whose life bounds the watch, or None for a watch kept for the process's life
+        :return: whether the directory is watched, so that a version read now reflects every later change
+        """
+        if not self.is_watched:
+            candidate = object()
+            if self.watched.claim(candidate) is candidate:
+                try:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    observer = _memory_observer()
+                    watch = observer.schedule(self, str(directory), recursive=True)
+                    if owner is not None:
+                        weakref.finalize(owner, observer.unschedule, watch)
+                    self.is_watched = True
+                except OSError as e:
+                    log.warning("Could not watch the memory directory %s, so its memories are read anew each time: %s", directory, e)
+        return self.is_watched
+
+
+_OBSERVER = ElectedSlot[BaseObserver]()
+_GLOBAL_MEMORY_VERSION = _MemoryVersion()
+
+
+def _memory_observer() -> BaseObserver:
+    """
+    :return: the one observer of the memory directories' file-system events (FSEvents on macOS, without coalescing
+        latency), started by the claimant elected to create it
+    """
+    observer = _OBSERVER.held()
+    if observer is None:
+        if sys.platform == "darwin":
+            from watchdog.observers.fsevents import FSEventsObserver
+
+            candidate: BaseObserver = FSEventsObserver(latency=0.0)
+        else:
+            candidate = Observer()
+        candidate.daemon = True
+        observer = _OBSERVER.claim(candidate)
+        if observer is candidate:
+            observer.start()
+    return observer
 
 
 class MemoryManager:
@@ -50,6 +131,7 @@ class MemoryManager:
         self._encoding = SERENA_FILE_ENCODING
         self._read_only_memory_patterns = [re.compile(pattern) for pattern in set(read_only_memory_patterns)]
         self._ignored_memory_patterns = [re.compile(pattern) for pattern in set(ignored_memory_patterns)]
+        self._project_version = _MemoryVersion()
 
     def _is_read_only_memory(self, name: str) -> bool:
         for pattern in self._read_only_memory_patterns:
@@ -211,19 +293,31 @@ class MemoryManager:
         with open(memory_file_path, encoding=self._encoding) as f:
             return f.read()
 
-    MemoryStamp = tuple[int, int, int]
-    """the state of a memory's file, which writing it changes: its modification time, size and inode"""
-
-    def memory_stamp(self, name: str) -> MemoryStamp | None:
+    def version(self) -> tuple[int, int] | None:
         """
-        :param name: the name of a memory
-        :return: the state of the memory's file, without reading it; None if the memory has no file or no valid name
+        :return: the version of the memories, which every later change to them, made by serena or outside it, changes;
+            None while a memory directory is not watched, so that a reader then reads the memories anew
         """
-        try:
-            stat = os.stat(self.get_memory_file_path(self._sanitize_name(name)))
-        except (OSError, ValueError, AssertionError):
+        project_watched = self._project_memory_dir is None or self._project_version.watch(self._project_memory_dir, self)
+        global_watched = _GLOBAL_MEMORY_VERSION.watch(self._global_memory_dir, None)
+        if not (project_watched and global_watched):
             return None
-        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+        return self._project_version.value, _GLOBAL_MEMORY_VERSION.value
+
+    def on_version_change(self, callback: Callable[[], None]) -> None:
+        """
+        :param callback: called after each change of the version of the project's memories
+        """
+        self._project_version.on_change(callback)
+
+    def _change(self, names: Sequence[str], operation: Callable[..., object], *args: object, **kwargs: object) -> None:
+        """
+        Runs an operation changing the files of the named memories, then advances the version of the memories each
+        belongs to.
+        """
+        operation(*args, **kwargs)
+        for name in names:
+            (_GLOBAL_MEMORY_VERSION if self._is_global(name) else self._project_version).advance()
 
     def save_memory(self, name: str, content: str, is_tool_context: bool) -> str:
         name = self._sanitize_name(name)
@@ -231,7 +325,7 @@ class MemoryManager:
         self._check_write_access(name, is_tool_context)
         memory_file_path = self.get_memory_file_path(name)
         memory_file_path.parent.mkdir(parents=True, exist_ok=True)
-        write_file_atomic(str(memory_file_path), content, encoding=self._encoding)
+        self._change([name], write_file_atomic, str(memory_file_path), content, encoding=self._encoding)
         return f"Memory {name} written."
 
     class MemoriesList:
@@ -329,7 +423,7 @@ class MemoryManager:
         memory_file_path = self.get_memory_file_path(name)
         if not memory_file_path.exists():
             return f"Memory {name} not found."
-        memory_file_path.unlink()
+        self._change([name], memory_file_path.unlink)
         return f"Memory {name} deleted."
 
     def move_memory(self, old_name: str, new_name: str, is_tool_context: bool) -> str:
@@ -353,7 +447,7 @@ class MemoryManager:
             raise FileExistsError(f"Memory {new_name} already exists.")
 
         new_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(old_path, new_path)
+        self._change([old_name, new_name], shutil.move, old_path, new_path)
 
         return f"Memory renamed from {old_name} to {new_name}."
 
@@ -423,7 +517,7 @@ class MemoryManager:
             original_content = f.read()
         replacer = ContentReplacer(mode=mode, allow_multiple_occurrences=allow_multiple_occurrences, regex_multiline=regex_multiline)
         updated_content = replacer.replace(original_content, needle, repl)
-        write_file_atomic(str(memory_file_path), updated_content, encoding=self._encoding)
+        self._change([name], write_file_atomic, str(memory_file_path), updated_content, encoding=self._encoding)
         return f"Memory {name} edited successfully."
 
     def validate_referential_integrity(

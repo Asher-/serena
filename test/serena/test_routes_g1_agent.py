@@ -72,7 +72,7 @@ def _released_cursor_manager_use(unhold_decided_release: bool) -> SimpleNamespac
     :param unhold_decided_release: whether the use's unhold was the last of an ending registration, deciding its release
     :return: an agent double whose cursor manager use was released
     """
-    use = SimpleNamespace(cursor_manager=MagicMock())
+    use = SimpleNamespace(cursor_manager=MagicMock(), uncounted=False)
     agent = SimpleNamespace(
         _cursor_manager_uses={id(use.cursor_manager): use},
         _unhold=MagicMock(return_value=unhold_decided_release),
