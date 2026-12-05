@@ -561,41 +561,61 @@ class SerenaDashboardTrayManager:
     def _serve(self, ready_port: int | None, spawner: tuple[int, str] | None) -> None:
         """
         Serves HTTP until the manager ends, leaving the readiness report to the tray icon's setup once the server listens;
-        a server that cannot listen ends the manager.
+        a server that cannot listen, or that fails to start serving, ends the manager.
 
         :param ready_port: the loopback port the starter waits for the readiness report on, or None.
         :param spawner: the pid and start time of the process that started the manager, or None.
         """
         reporter = self._connect_reporter(ready_port)
-        self._configure_logging()
-        server = self._listen()
-        if server is None:
+        try:
+            serving = self._start_serving(reporter, spawner)
+        except Exception as e:
+            log.error("The tray manager failed to start serving: %s", e, exc_info=e)
+            serving = None
+        if serving is None:
             if reporter is not None:
                 reporter.close()
             self._end()
             self._started.set()
             return
+        self._started.set()
+        self._serve_until_ended(*serving)
+
+    def _start_serving(
+        self, reporter: TrayManagerReadiness.Reporter | None, spawner: tuple[int, str] | None
+    ) -> tuple[ThreadedWSGIServer, selectors.BaseSelector] | None:
+        """
+        :param reporter: the readiness report the tray icon's setup sends, or None.
+        :param spawner: the pid and start time of the process that started the manager, or None.
+        :return: the listening server and the selector that waits on it and on the wake connection, registered before the
+            starter is watched, so an end its exit makes finds them; None when the server cannot listen.
+        """
+        self._configure_logging()
+        server = self._listen()
+        if server is None:
+            return None
         self._wake = socket.socketpair()
+        selector = selectors.DefaultSelector()
+        selector.register(server.socket, selectors.EVENT_READ)
+        selector.register(self._wake[0], selectors.EVENT_READ)
         self._reporter = reporter
         if spawner is not None:
             self._instances.hold_for(*spawner)
-        self._started.set()
-        self._serve_until_ended(server, self._wake[0])
+        return server, selector
 
-    def _serve_until_ended(self, server: ThreadedWSGIServer, wake_reader: socket.socket) -> None:
+    def _serve_until_ended(self, server: ThreadedWSGIServer, selector: selectors.BaseSelector) -> None:
         """
         Serves each request as it arrives, each on a thread of its own, until the end, which closes the server and wakes
         this thread through the wake connection; then stops the tray icon once every request accepted is answered or given
         up by its handler's timeout, so the manager process outlives no request and no request outlives it.
 
-        :param server: the HTTP server, listening.
-        :param wake_reader: the end of the wake connection this thread reads.
+        :param server: the HTTP server, listening, or closed by an end.
+        :param selector: the selector that waits on the server socket and on the end of the wake connection this thread
+            reads.
         """
         handlers: dict[int, threading.Thread] = {}
         tokens = itertools.count()
-        with selectors.DefaultSelector() as selector:
-            selector.register(server.socket, selectors.EVENT_READ)
-            selector.register(wake_reader, selectors.EVENT_READ)
+        with selector:
             while not self._ended:
                 if self._holds_connection(selector, server):
                     self._accept(server, handlers, next(tokens))
@@ -610,14 +630,16 @@ class SerenaDashboardTrayManager:
         :param selector: the selector the HTTP thread waits in, on the server socket and the wake connection.
         :param server: the HTTP server.
         :return: whether the server socket holds a connection to accept; False when the wake connection woke the thread,
-            or when the end closed the server socket as the thread began to wait on it, which Windows' select refuses.
+            or when the end closed the server socket as the thread began to wait on it, which Windows' select refuses, or
+            when the wait failed otherwise, which ends the manager.
         """
         try:
             events = selector.select()
-        except OSError:
-            if self._ended:
-                return False
-            raise
+        except OSError as e:
+            if not self._ended:
+                log.error("The tray manager's HTTP service failed to wait for requests; the manager ends: %s", e, exc_info=e)
+                self._end()
+            return False
         return any(key.fileobj is server.socket for key, _ in events)
 
     @staticmethod
@@ -744,15 +766,32 @@ class SerenaDashboardTrayManager:
 
         :param ready_port: the loopback port the manager reports its readiness on.
         """
-        program = (
-            "import sys; from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager as M; "
-            "M.PORT = int(sys.argv[3]); M().run(int(sys.argv[1]), (int(sys.argv[2]), sys.argv[4]))"
-        )
-        cmd = [sys.executable, "-c", program, str(ready_port), str(os.getpid()), str(cls.PORT), supervise.own_start_time()]
         # no call waits on it
         supervise.Popen(
-            cmd, call_id="", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **cls._detachment()
+            cls._command(ready_port),
+            call_id="",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **cls._detachment(),
         )
+
+    @classmethod
+    def _command(cls, ready_port: int) -> list[str]:
+        """
+        :param ready_port: the loopback port the manager reports its readiness on.
+        :return: the command that runs a manager serving on this class's port, started by this process: its arguments are
+            the ready port, this process's pid, the port and this process's start time. The manager is imported and made on
+            a thread of its own, so the main thread, which the tray icon's UI loop runs on, does no other work.
+        """
+        program = (
+            "import importlib, sys, threading; made = []; "
+            "make = lambda: (M := importlib.import_module('serena.dashboard.dashboard_tray_manager').SerenaDashboardTrayManager, "
+            "setattr(M, 'PORT', int(sys.argv[3])), made.append(M())); "
+            "maker = threading.Thread(target=make); maker.start(); maker.join(); "
+            "made[0].run(int(sys.argv[1]), (int(sys.argv[2]), sys.argv[4]))"
+        )
+        return [sys.executable, "-c", program, str(ready_port), str(os.getpid()), str(cls.PORT), supervise.own_start_time()]
 
     @staticmethod
     def _detachment() -> dict[str, Any]:

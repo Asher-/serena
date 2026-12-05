@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -635,6 +636,23 @@ def _stand_in_manager(handler: type[http.server.BaseHTTPRequestHandler], **state
         socket.create_connection(server.server_address).close()
         thread.join()
         server.server_close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="a real manager's tray icon needs the macOS menu bar")
+def test_a_manager_whose_starter_is_gone_before_it_serves_ends_without_an_error() -> None:
+    command = SerenaDashboardTrayManager._command(0)
+    with TrayManagerReadiness() as readiness:
+        # the starter named is this process, but by a start time not its own: a starter gone before the manager serves
+        command[3:] = [str(readiness.port), str(os.getpid()), str(_free_port()), "1.000000"]
+        manager = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            assert not readiness.await_ready(3)
+            _, errors = manager.communicate(timeout=2)
+        finally:
+            manager.kill()
+            manager.wait()
+
+    assert b"Traceback" not in errors
 
 
 @pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
