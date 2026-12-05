@@ -765,6 +765,25 @@ class TestMoveOntoReplacementRoutes:
             with pytest.raises(SerialExecutor.Ended):
                 moved.result(_GATE_TIMEOUT)
 
+    def test_a_move_whose_legacy_owner_has_ended_still_decides_the_release(
+        self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        replaced = _project(agent, work_dir / "replaced")
+        replaced_manager = replaced.language_server_manager
+        assert isinstance(replaced_manager, MagicMock)
+        replacement = _project(agent, work_dir / "replacement")
+        ended = SerialExecutor("SerenaAgentSessionState[None]")
+        ended_thread = ended.run(threading.current_thread)
+        ended.retire()
+        ended_thread.join(_GATE_TIMEOUT)
+        session_owner = agent._session_owner
+
+        with monkeypatch.context() as patched:
+            patched.setattr(agent, "_session_owner", lambda session_key: ended if session_key is None else session_owner(session_key))
+            agent._move_holders_onto_replacement(replaced, replacement)
+
+            assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
+
     def test_a_move_whose_legacy_move_raises_fails_its_future_and_still_decides_the_release(
         self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1493,14 +1512,30 @@ class _EndedOwner:
         on_ended(SerialExecutor.Ended("the joining owner has ended"))
 
 
-def test_moves_whose_joining_owner_has_ended_fail_their_future_once_and_run_nothing_after() -> None:
+def test_moves_whose_joining_owner_has_ended_fail_their_future_and_make_the_release_decision_once() -> None:
     moved: Future[None] = Future()
     followed: list[str] = []
-    join = _MovesJoin(1, _EndedOwner(), lambda: followed.append("then"), moved)  # type: ignore[arg-type]
+    join = _MovesJoin(1, _EndedOwner(), lambda: followed.append("then"), moved, lambda: followed.append("release"))  # type: ignore[arg-type]
 
     join.arrive()
     join.arrive()
 
     with pytest.raises(SerialExecutor.Ended, match="the joining owner has ended"):
         moved.result(_GATE_TIMEOUT)
-    assert followed == []
+    assert followed == ["release"]
+
+
+@pytest.mark.parametrize("failure", [None, SerialExecutor.Ended("the joining owner has ended")], ids=["moved", "failed"])
+def test_moves_no_caller_waits_for_are_reported_only_when_they_fail(
+    failure: BaseException | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    moved: Future[None] = Future()
+    if failure is None:
+        moved.set_result(None)
+    else:
+        moved.set_exception(failure)
+
+    with caplog.at_level(logging.ERROR):
+        SerenaAgent._report_failed_moves(moved)
+
+    assert ("were not all moved" in caplog.text) == (failure is not None)

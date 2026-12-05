@@ -181,17 +181,22 @@ class _MovesJoin:
     the last has arrived.
     """
 
-    def __init__(self, moves: int, owner: SerialExecutor, then: Callable[[], None], moved: "Future[None]") -> None:
+    def __init__(
+        self, moves: int, owner: SerialExecutor, then: Callable[[], None], moved: "Future[None]", release: Callable[[], None]
+    ) -> None:
         """
         :param moves: the number of moves posted
         :param owner: the joining owner, on which the arrivals are counted and ``then`` runs
         :param then: the work that follows the moves
         :param moved: the future the moves settle, failed if the joining owner has ended
+        :param release: the release decision of the replaced project, which ``then`` makes, made instead if the joining
+            owner has ended
         """
         self._remaining = moves + 1
         self._owner = owner
         self._then = then
         self._moved = moved
+        self._release = release
 
     def arrive(self) -> None:
         """
@@ -209,12 +214,14 @@ class _MovesJoin:
 
     def _fail(self, ended: SerialExecutor.Ended) -> None:
         """
-        Fails the moves' future with the end of the joining owner, unless an earlier arrival failed it already.
+        Fails the moves' future with the end of the joining owner and makes the release decision, unless an earlier arrival
+        failed it already.
         """
         try:
             self._moved.set_exception(ended)
         except InvalidStateError:
-            pass
+            return
+        self._release()
 
 
 class _SessionOwner:
@@ -2955,6 +2962,17 @@ class SerenaAgent:
         replaced_project.holders_owner.post(read_holders, on_ended=lambda ended: move([]))
         return moved
 
+    @staticmethod
+    def _report_failed_moves(moved: "Future[None]") -> None:
+        """
+        Logs the failure of moves onto a replacement whose completion no caller waits for.
+
+        :param moved: the moves, settled
+        """
+        failure = moved.exception()
+        if failure is not None:
+            log.error(f"The holders of a replaced project were not all moved onto its replacement: {failure!r}")
+
     def _post_moves(
         self,
         calling_session_key: int | None,
@@ -2972,7 +2990,8 @@ class SerenaAgent:
         moving = (calling_session_key, replaced_project, replacement)
         owners = {key: owner for key in session_keys if (owner := self._session_owners.get(key)) is not None}
         then = functools.partial(self._move_legacy_and_release, *moving, moved)
-        join = _MovesJoin(len(owners), self._session_owner(None), then, moved)
+        release = functools.partial(self._post_release_decision, replaced_project)
+        join = _MovesJoin(len(owners), self._session_owner(None), then, moved, release)
         for session_key, owner in owners.items():
             move = functools.partial(self._run_then, functools.partial(self._move_session, session_key, *moving), join.arrive)
             owner.post(move, on_ended=functools.partial(self._pass_over, session_key, owner, join.arrive))
@@ -4083,7 +4102,7 @@ class SerenaAgent:
                     "Configuration changed for project '%s'; moving the sessions holding it onto a new instance.",
                     registered_project.project_name,
                 )
-                self._move_holders_onto_replacement(replaced_project, project_instance)
+                self._move_holders_onto_replacement(replaced_project, project_instance).add_done_callback(self._report_failed_moves)
         elif os.path.isdir(project_root_or_name):
             registered_project = self.serena_config.get_or_register_project_from_path(project_root_or_name)
             project_instance = registered_project.get_project_instance(serena_config=self.serena_config)
