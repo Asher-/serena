@@ -981,3 +981,15 @@ def test_watching_an_absent_memory_directory_creates_no_directory(tmp_path) -> N
     _MemoryVersion().watch(absent, None)
 
     assert not absent.exists()
+
+
+def test_a_change_to_a_global_memory_advances_the_global_memories_version(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena.memories import memory_manager
+
+    monkeypatch.setattr(MemoryManager, "_global_memory_dir", tmp_path / "global")
+    manager = MemoryManager(serena_data_folder=tmp_path)
+    before = memory_manager._GLOBAL_MEMORY_VERSION.value
+
+    manager.save_memory("global/shared", "content", is_tool_context=False)
+
+    assert memory_manager._GLOBAL_MEMORY_VERSION.value != before
