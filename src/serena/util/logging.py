@@ -36,7 +36,7 @@ class MemoryLogHandler(logging.Handler):
         self.setFormatter(logging.Formatter(SERENA_LOG_FORMAT))
         self._log_buffer = LogBuffer(max_messages=max_messages)
         # the worker thread's input: a message with its emission number, or None to stop
-        self._log_queue: queue.Queue[tuple[int, str] | None] = queue.Queue()
+        self._log_queue: queue.SimpleQueue[tuple[int, str] | None] = queue.SimpleQueue()
         self._stop_event = threading.Event()
         self._emit_callbacks: list[Callable[[str], None]] = []
 
@@ -50,6 +50,15 @@ class MemoryLogHandler(logging.Handler):
         The callback should accept a single string argument (the log message).
         """
         self._emit_callbacks.append(callback)
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        """
+        Queues the record unless a filter rejects it, taking no handler lock.
+        """
+        accepted = bool(self.filter(record))
+        if accepted:
+            self.emit(record)
+        return accepted
 
     def emit(self, record: logging.LogRecord) -> None:
         msg = self.format(record)
@@ -65,18 +74,15 @@ class MemoryLogHandler(logging.Handler):
     def _process_queue(self) -> None:
         while True:
             item = self._log_queue.get()
-            try:
-                if item is None:  # None is explicitly inserted in close() to signal the thread to exit
-                    return
-                emission, msg = item
-                self._log_buffer.append(emission, msg)
-                for callback in self._emit_callbacks:
-                    try:
-                        callback(msg)
-                    except:
-                        pass
-            finally:
-                self._log_queue.task_done()
+            if item is None:  # None is explicitly inserted in close() to signal the thread to exit
+                return
+            emission, msg = item
+            self._log_buffer.append(emission, msg)
+            for callback in self._emit_callbacks:
+                try:
+                    callback(msg)
+                except:
+                    pass
 
     def get_log_messages(self, from_idx: int = 0) -> LogMessages:
         return self._log_buffer.get_log_messages(from_idx=from_idx)

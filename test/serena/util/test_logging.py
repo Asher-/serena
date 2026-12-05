@@ -113,6 +113,36 @@ def test_memory_log_handler_formats_the_records_a_logger_hands_it_from_many_thre
     assert all(message.startswith("INFO") for message in messages_logged_from_many_threads)
 
 
+def test_memory_log_handler_log_call_returns_while_another_thread_holds_the_handlers_lock() -> None:
+    handler = MemoryLogHandler()
+    logger = _appending_logger("test.memory.unlocked", handler)
+    handler.acquire()
+    try:
+        logging_call = threading.Thread(target=lambda: logger.info("logged past the lock"))
+        logging_call.start()
+        logging_call.join(timeout=2)
+        returned = not logging_call.is_alive()
+    finally:
+        handler.release()
+        handler.close()
+    handler.worker_thread.join(timeout=2)
+
+    assert returned, "the log call waited for the handler's lock"
+    assert handler.get_log_messages().messages[0].endswith("logged past the lock")
+
+
+def test_memory_log_handler_does_not_buffer_a_record_its_filter_rejects() -> None:
+    handler = MemoryLogHandler()
+    handler.addFilter(lambda record: record.getMessage() != "rejected")
+    logger = _appending_logger("test.memory.filtered", handler)
+    for message in ("kept", "rejected"):
+        logger.info(message)
+    handler.close()
+    handler.worker_thread.join(timeout=2)
+
+    assert [message.rsplit(" - ", 1)[-1] for message in handler.get_log_messages().messages] == ["kept"]
+
+
 def test_memory_log_handler_closed_twice_queues_one_stop() -> None:
     handler = MemoryLogHandler()
     worker = handler.worker_thread
@@ -328,33 +358,27 @@ def test_no_record_is_lost_across_rotations(tmp_path: Path) -> None:
         assert [line for line in lines if line.startswith(prefix + "-")] == messages
 
 
+def _log_at_once(logger: logging.Logger, messages: list[str]) -> None:
+    """Logs each message from a thread of its own, the threads released together by a barrier."""
+    barrier = threading.Barrier(len(messages))
+    threads = [threading.Thread(target=lambda m=m: (barrier.wait(), logger.info(m))) for m in messages]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=2)
+
+
 def test_one_crossing_of_the_ceiling_makes_one_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log_path = tmp_path / "serena.log"
     log_path.write_text("p" * 9999 + "\n")
     replace = os.replace
-
-    def slow_replace(source: Path, target: Path) -> None:
-        # holds the rotator inside its rotation while the other crossing writers check the file's size
-        time.sleep(0.05)
-        replace(source, target)
-
-    monkeypatch.setattr(os, "replace", slow_replace)
+    # holds the rotator inside its rotation while the other crossing writers check the file's size
+    monkeypatch.setattr(os, "replace", lambda source, target: (time.sleep(0.05), replace(source, target)))
     handler = AppendingLogHandler.to_file(log_path, rotation=LogRotation(max_bytes=10000, backup_count=5))
     handler.setFormatter(logging.Formatter("%(message)s"))
-    logger = _appending_logger("test.appending.crossing", handler)
     messages = [f"crossing-{i}" for i in range(8)]
-    barrier = threading.Barrier(len(messages))
-
-    def log_at_once(message: str) -> None:
-        barrier.wait()
-        logger.info(message)
-
-    threads = [threading.Thread(target=log_at_once, args=(message,)) for message in messages]
     try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=2)
+        _log_at_once(_appending_logger("test.appending.crossing", handler), messages)
     finally:
         handler.close()
 

@@ -3274,7 +3274,7 @@ class SerenaAgent:
             (e.g. "find_symbol" to "jet_brains_find_symbol" in JetBrains mode, "find_symbol" to the corresponding API method name
             when using the REPL interface). 
         """
-        renderings: dict[tuple[str, str | None, str | None], "_PromptRendering"] = field(default_factory=dict, compare=False)
+        renderings: dict[tuple[str, str | None, str | None, str | None], "_PromptRendering"] = field(default_factory=dict, compare=False)
         """the prompts rendered with these parameters, by template, tag and name attribute (see :meth:`SerenaAgent._render_prompt`)"""
 
         def get_function_name(self, tool_class: type[Tool]) -> str:
@@ -3361,7 +3361,9 @@ class SerenaAgent:
         """
         prompt_params = self._get_prompt_params()
         memory_manager = self._get_memory_manager()
-        key = (prompt_template, tag, tag_name_attr)
+        # one rendering per template and project root, so that sessions on different projects keep theirs
+        active_project = self._active_project
+        key = (prompt_template, tag, tag_name_attr, active_project.project_root if active_project is not None else None)
         rendering = prompt_params.renderings.get(key)
         if rendering is None or not rendering.is_current(memory_manager):
             rendering = self._new_rendering(prompt_template, prompt_params, memory_manager)
@@ -3640,9 +3642,9 @@ class SerenaAgent:
             self._active_tools = active_tools
         log.info(f"Active tools ({len(active_tools)}): {', '.join(active_tools.tool_names)}")
 
-        # reset members that depend on the active tools, so that they are re-created on demand with the new active tools
+        # reset what depends on the active tools (under the tool interface, prompt parameters depend only on exposed tools)
         self._repl = None
-        self._prompt_params = None
+        self._prompt_params = self._prompt_params if self._agent_interface.is_tools() else None
 
         # check if a tool was activated that is not in the exposed tool set and issue a warning if so
         active_tools_not_exposed = set(active_tools.tool_names) - set(self._exposed_tools.tool_names)

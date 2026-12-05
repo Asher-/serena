@@ -20,13 +20,14 @@ import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import MagicMock
 
 import pytest
 
 from serena import gui_log_viewer
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
-from serena.gui_log_viewer import GuiLogViewer
+from serena.gui_log_viewer import GuiLogViewer, GuiLogViewerHandler
 from serena.util.logging import MemoryLogHandler
 
 
@@ -824,7 +825,7 @@ class TestViewerWithoutWindow:
         assert later.wait(timeout=5.0), "the later message was not emitted"
         handler.close()
 
-        queued = "\n".join(str(message) for message in viewer.message_queue.queue)
+        queued = "\n".join(str(viewer.message_queue.get_nowait()) for _ in range(viewer.message_queue.qsize()))
         assert "logged before the viewer" in queued
         assert "logged after the viewer" in queued
 
@@ -927,3 +928,38 @@ class TestAgentGuiLogWindow:
         assert own.log_thread is not None
         own.log_thread.join(timeout=5.0)
         assert not own.log_thread.is_alive()
+
+
+def test_a_gui_log_viewer_handler_log_call_returns_while_another_thread_holds_the_handlers_lock() -> None:
+    added: list[str] = []
+    viewer = MagicMock(running=True, add_log=added.append)
+    handler = GuiLogViewerHandler(viewer)
+    logger = logging.getLogger("test.gui.unlocked")
+    logger.propagate = False
+    logger.handlers = [handler]
+    logger.setLevel(logging.INFO)
+    handler.acquire()
+    try:
+        logging_call = threading.Thread(target=lambda: logger.info("logged past the lock"))
+        logging_call.start()
+        logging_call.join(timeout=2)
+        returned = not logging_call.is_alive()
+    finally:
+        handler.release()
+
+    assert returned, "the log call waited for the handler's lock"
+    assert added[0].endswith("logged past the lock")
+
+
+def test_a_gui_log_viewer_handler_does_not_send_a_record_its_filter_rejects() -> None:
+    added: list[str] = []
+    handler = GuiLogViewerHandler(MagicMock(running=True, add_log=added.append))
+    handler.addFilter(lambda record: record.getMessage() != "rejected")
+    logger = logging.getLogger("test.gui.filtered")
+    logger.propagate = False
+    logger.handlers = [handler]
+    logger.setLevel(logging.INFO)
+    for message in ("kept", "rejected"):
+        logger.info(message)
+
+    assert [message.rsplit(" - ", 1)[-1] for message in added] == ["kept"]

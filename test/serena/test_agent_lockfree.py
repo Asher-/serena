@@ -145,7 +145,7 @@ def _in_session(session_key: str, function: Callable[[], object]) -> object:
 
 
 def _activate(agent: SerenaAgent, session_key: str, project: Project) -> None:
-    _in_session(session_key, lambda: agent._activate_project(project, update_active_modes=False, update_active_tools=False))
+    _in_session(session_key, lambda project=project: agent._activate_project(project, update_active_modes=False, update_active_tools=False))
 
 
 def _bind(agent: SerenaAgent, session_key: str, project: Project | None) -> None:
@@ -704,6 +704,29 @@ class TestActivationMessage:
         assert again == first
         assert "the edited notes" in edited
         assert "the first notes" not in edited
+
+    @pytest.mark.parametrize("update_active_tools", [False, True])
+    def test_sessions_alternating_activations_of_two_projects_render_each_projects_prompt_once(
+        self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch, update_active_tools: bool
+    ) -> None:
+        projects = {f"session-{name}": _project(agent, work_dir / name) for name in ("left", "right")}
+        for project in projects.values():
+            project.project_config.initial_prompt = '{{ embed_memory("notes") }}'
+            project.memory_manager.save_memory("notes", f"notes of {project.project_name}", is_tool_context=False)
+        renderings: list[str] = []
+        new_rendering = agent._new_rendering
+        monkeypatch.setattr(agent, "_new_rendering", lambda *args: (renderings.append("rendered"), new_rendering(*args))[1])
+
+        for session_key, project in [*projects.items(), *projects.items()]:
+            _in_session(
+                session_key,
+                lambda project=project: agent._activate_project(
+                    project, update_active_modes=False, update_active_tools=update_active_tools
+                ),
+            )
+            _in_session(session_key, lambda key=session_key: agent.get_project_activation_message(key))
+
+        assert len(renderings) == len(projects)
 
 
 class _OwnerFoundEndedOnce(dict):  # type: ignore[type-arg]

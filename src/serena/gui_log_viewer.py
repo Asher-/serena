@@ -224,7 +224,7 @@ class GuiLogViewer:
         self.title = title
         self.width = width
         self.height = height
-        self.message_queue = queue.Queue()
+        self.message_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._dashboard_url_queue: queue.Queue[str] = queue.Queue()
         self.running = False
         self.log_thread = None
@@ -576,6 +576,15 @@ class GuiLogViewerHandler(logging.Handler):
             if isinstance(h, cls):
                 return True
         return False
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        """
+        Sends the record to the viewer unless a filter rejects it, taking no handler lock.
+        """
+        accepted = bool(self.filter(record))
+        if accepted:
+            self.emit(record)
+        return accepted
 
     def emit(self, record):
         """
