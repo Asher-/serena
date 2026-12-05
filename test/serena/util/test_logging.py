@@ -430,3 +430,28 @@ def test_the_descriptor_a_rotation_supersedes_is_closed_once_its_last_record_is_
         assert not _is_open(superseded)
     finally:
         handler.close()
+
+
+def test_a_writer_whose_generation_a_rotation_supersedes_as_it_starts_writes_to_the_new_generation(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    handler = AppendingLogHandler.to_file(log_path, rotation=LogRotation(max_bytes=10**6, backup_count=5))
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    superseded = handler._log
+
+    class _RotatedAsMarked(dict):
+        """the writers of the generation, which a rotation supersedes as the first writer marks itself on it"""
+
+        def __setitem__(self, writer: object, value: None) -> None:
+            super().__setitem__(writer, value)
+            if superseded.rotator.held() is None:
+                handler._rotate(superseded)
+
+    superseded.writers = _RotatedAsMarked()
+    try:
+        _appending_logger("test.appending.superseded.writer", handler).info("written after the rotation")
+    finally:
+        handler.close()
+
+    assert log_path.read_text() == "written after the rotation\n"
+    assert (tmp_path / "serena.log.1").read_text() == ""
+    assert not _is_open(superseded.descriptor)

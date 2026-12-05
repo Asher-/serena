@@ -804,3 +804,19 @@ def test_a_cursor_manager_is_forgone_while_its_projects_holders_owner_is_occupie
 
     assert project.holders_owner.run(lambda: project.holds._counts.get(id(project))) is None
     assert id(cursor_manager) not in agent._cursor_manager_uses
+
+
+def test_closing_the_cursor_managers_leaves_the_close_of_one_a_call_holds_to_the_calls_end(agent: SerenaAgent, project: Any) -> None:
+    manager = _FakeCursorManager(project)
+    _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", manager))  # type: ignore[arg-type]
+    call = agent._pin_session_project_for_call("s")
+    assert agent._hold_cursor_manager_for_call(call, manager)  # type: ignore[arg-type]
+    closing = threading.Thread(target=agent._close_cursor_managers, daemon=True)
+
+    closing.start()
+    closing.join(_BOUND)
+
+    assert not closing.is_alive()
+    assert not manager.closed.is_set()
+    agent._unpin_project_for_call(call)
+    assert manager.closed.wait(_BOUND)

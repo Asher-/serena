@@ -1014,3 +1014,115 @@ def test_a_memory_manager_follows_edits_made_outside_serena_after_another_of_its
     (tmp_path / "memories" / "present.md").write_text("edited outside serena")
 
     assert changed.wait(timeout=5), "the watch reported no change"
+
+
+def test_a_memory_manager_closed_before_its_version_is_read_has_none(fs_manager: MemoryManager) -> None:
+    fs_manager.close()
+
+    assert fs_manager.version() is None
+
+
+def test_a_memory_manager_closed_twice_has_no_version(fs_manager: MemoryManager) -> None:
+    fs_manager.version()
+    fs_manager.close()
+
+    fs_manager.close()
+
+    assert fs_manager.version() is None
+
+
+def test_a_watch_whose_watching_ends_as_it_is_scheduled_is_taken_off_again(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from serena.memories import memory_manager
+
+    version = memory_manager._MemoryVersion()
+    observer = MagicMock()
+    observer.schedule.side_effect = lambda *args, **kwargs: (version.end(), "watch")[1]
+    monkeypatch.setattr(memory_manager, "_memory_observer", lambda: observer)
+
+    assert not version.watch(tmp_path)
+    observer.remove_handler_for_watch.assert_called_once_with(version, "watch")
+
+
+def test_an_observer_whose_creation_loses_the_election_is_not_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    import watchdog.observers.fsevents
+
+    from serena.memories import memory_manager
+
+    elected = MagicMock()
+    lost = MagicMock()
+    monkeypatch.setattr(memory_manager, "_OBSERVER", MagicMock(held=lambda: None, claim=lambda candidate: elected))
+    monkeypatch.setattr(watchdog.observers.fsevents, "FSEventsObserver", lambda **kwargs: lost)
+    monkeypatch.setattr(memory_manager, "Observer", lambda: lost)
+
+    assert memory_manager._memory_observer() is elected
+    lost.start.assert_not_called()
+
+
+_MEMORY_CHANGES = {
+    "delete": lambda manager, name, is_tool_context: manager.delete_memory(name, is_tool_context=is_tool_context),
+    "move": lambda manager, name, is_tool_context: manager.move_memory(name, "elsewhere", is_tool_context=is_tool_context),
+    "edit": lambda manager, name, is_tool_context: manager.edit_memory(
+        name, "content", "edited", "literal", False, is_tool_context=is_tool_context
+    ),
+}
+
+
+@pytest.mark.parametrize("change", _MEMORY_CHANGES.values(), ids=_MEMORY_CHANGES.keys())
+def test_a_change_of_a_memory_an_ignored_pattern_matches_is_refused(tmp_path, change) -> None:
+    manager = MemoryManager(str(tmp_path), ignored_memory_patterns=["secret.*"])
+
+    with pytest.raises(ValueError, match="ignored_memory_patterns"):
+        change(manager, "secret_notes", False)
+
+
+@pytest.mark.parametrize("change", _MEMORY_CHANGES.values(), ids=_MEMORY_CHANGES.keys())
+def test_a_change_of_a_read_only_memory_from_a_tool_is_refused(tmp_path, change) -> None:
+    manager = MemoryManager(str(tmp_path), read_only_memory_patterns=["fixed.*"])
+    manager.save_memory("fixed_notes", "content", is_tool_context=False)
+
+    with pytest.raises(PermissionError):
+        change(manager, "fixed_notes", True)
+
+
+def test_deleting_an_absent_memory_reports_it_not_found(fs_manager: MemoryManager) -> None:
+    assert fs_manager.delete_memory("absent", is_tool_context=False) == "Memory absent not found."
+
+
+@pytest.mark.parametrize("change", [_MEMORY_CHANGES["move"], _MEMORY_CHANGES["edit"]], ids=["move", "edit"])
+def test_moving_or_editing_an_absent_memory_is_refused(fs_manager: MemoryManager, change) -> None:
+    with pytest.raises(FileNotFoundError):
+        change(fs_manager, "absent", False)
+
+
+def test_moving_a_memory_onto_an_existing_one_is_refused(fs_manager: MemoryManager) -> None:
+    fs_manager.save_memory("present", "content", is_tool_context=False)
+    fs_manager.save_memory("elsewhere", "other", is_tool_context=False)
+
+    with pytest.raises(FileExistsError):
+        fs_manager.move_memory("present", "elsewhere", is_tool_context=False)
+
+
+def test_a_deleted_memory_is_gone(fs_manager: MemoryManager) -> None:
+    fs_manager.save_memory("present", "content", is_tool_context=False)
+
+    assert fs_manager.delete_memory("present", is_tool_context=False) == "Memory present deleted."
+    with pytest.raises(FileNotFoundError):
+        fs_manager.load_memory("present")
+
+
+def test_a_moved_memory_is_found_under_its_new_name_only(fs_manager: MemoryManager) -> None:
+    fs_manager.save_memory("present", "content", is_tool_context=False)
+
+    fs_manager.move_memory("present", "elsewhere", is_tool_context=False)
+
+    assert fs_manager.load_memory("elsewhere") == "content"
+    with pytest.raises(FileNotFoundError):
+        fs_manager.load_memory("present")
+
+
+def test_an_edited_memory_holds_its_replacement(fs_manager: MemoryManager) -> None:
+    fs_manager.save_memory("present", "the content", is_tool_context=False)
+
+    fs_manager.edit_memory("present", "content", "edited", "literal", False, is_tool_context=False)
+
+    assert fs_manager.load_memory("present") == "the edited"

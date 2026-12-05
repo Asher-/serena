@@ -4356,15 +4356,14 @@ class SerenaAgent:
         call holding it ends; then waits until every close under way has ended, each having reported its own failure
         (decision://serena/lock_removal/close_failure_reported_when_it_fails).
         """
-        kept = [*self._cursor_managers_by_session.values(), *filter(None, [self._legacy_cursor_manager])]
-        owners = {id(use.owner): use.owner for use in (self._cursor_manager_uses[id(manager)] for manager in kept)}
-        for cursor_manager in kept:
+        for cursor_manager in [*self._cursor_managers_by_session.values(), *filter(None, [self._legacy_cursor_manager])]:
             self._drop_cursor_manager(cursor_manager)
 
-        # the drops taken on their owners, outside any tool call, so that each close they began is under way
-        for owner in owners.values():
-            with suppress(SerialExecutor.Ended):
-                owner.run(lambda: None)
+        # every drop posted so far taken on the owner of a use whose close has not begun, outside any tool call, so that each
+        # close it began is under way
+        unclosed = [use for use in list(self._cursor_manager_uses.values()) if not (use.close.running() or use.close.done())]
+        for owner in {id(use.owner): use.owner for use in unclosed}.values():
+            owner.run(lambda: None)
         for close in list(self._cursor_manager_closes):
             if close.running() or close.done():
                 with suppress(Exception):
