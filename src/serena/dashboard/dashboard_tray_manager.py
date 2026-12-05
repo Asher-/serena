@@ -3,6 +3,7 @@
 import contextlib
 import http.client
 import importlib
+import io
 import itertools
 import json
 import operator
@@ -49,6 +50,25 @@ def _process(pid: int, start: str) -> psutil.Process:
     if not supervise.alive(pid, start):
         raise psutil.NoSuchProcess(pid)
     return process
+
+
+def status_item_image(path: Path, thickness: float) -> Any:
+    """
+    Converts an image file into the NSImage a macOS status item shows, so the main thread only sets it; called off the
+    main thread, where it loads AppKit and Foundation.
+
+    :param path: the image file.
+    :param thickness: the status bar's thickness, in points.
+    :return: the image, scaled to a square of the thickness, as an NSImage.
+    """
+    side = int(thickness)
+    with Image.open(path) as image:
+        scaled = image.convert("RGBA").resize((side, side), Image.Resampling.LANCZOS)
+    png = io.BytesIO()
+    scaled.save(png, "png")
+    foundation = cast(Any, importlib.import_module("Foundation"))
+    appkit = cast(Any, importlib.import_module("AppKit"))
+    return appkit.NSImage.alloc().initWithData_(foundation.NSData.dataWithBytes_length_(png.getvalue(), len(png.getvalue())))
 
 
 @dataclass

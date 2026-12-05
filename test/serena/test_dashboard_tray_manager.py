@@ -13,13 +13,21 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from types import FrameType
 from typing import Any
 
 import psutil
 import pytest
 
-from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager, TrayInstances, TrayManagedInstance, TrayManagerReadiness
+from serena.constants import SERENA_DASHBOARD_DIR
+from serena.dashboard.dashboard_tray_manager import (
+    SerenaDashboardTrayManager,
+    TrayInstances,
+    TrayManagedInstance,
+    TrayManagerReadiness,
+    status_item_image,
+)
 from solidlsp.util import supervise
 
 _REPORTING_MANAGER = (
@@ -915,3 +923,10 @@ def test_a_registration_refused_once_more_is_warned_of_and_not_made_again(
 
         assert server.requests == ["POST /register", "GET /health", "POST /register", "POST /unregister"]  # type: ignore[attr-defined]
         assert "refused the instance on port 24285 once more" in caplog.text
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="a status item image is an AppKit NSImage")
+def test_the_status_item_image_is_the_tray_image_at_the_status_bar_thickness() -> None:
+    image = status_item_image(Path(SERENA_DASHBOARD_DIR) / "serena-icon-tray-mac.png", 22.0)
+
+    assert (image.size().width, image.size().height) == (22.0, 22.0)
