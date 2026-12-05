@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
-from typing import TextIO, Optional
+from typing import Optional, TextIO
 
 from sensai.util import logging
 

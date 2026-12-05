@@ -58,3 +58,19 @@ def test_builtin_contexts_load_and_prompt_templates_render(context_name: str):
     assert context.name == context_name
     assert isinstance(context.excluded_tools, list)
     assert rendered_prompt == "" or rendered_prompt.strip()
+
+
+def test_the_custom_mode_names_follow_the_mode_files_added_and_removed(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(tmp_path))
+    (tmp_path / "first.yml").write_text("name: first\n")
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+
+    (tmp_path / "second.yml").write_text("name: second\n")
+    assert sorted(SerenaAgentMode.list_custom_mode_names()) == ["first", "second"]
+
+    (tmp_path / "first.yml").unlink()
+    assert SerenaAgentMode.list_custom_mode_names() == ["second"]
+    assert "second" in SerenaAgentMode.list_registered_mode_names()

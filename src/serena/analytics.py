@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
 
-from solidlsp.util.serial_executor import IdleEndingExecutor
+from solidlsp.util.serial_executor import SerialExecutor
 
 if TYPE_CHECKING:
     # Imported for annotations only: loading the anthropic package costs seconds on some
@@ -132,12 +132,12 @@ class ToolUsageStats:
         self._token_estimator_name = token_count_estimator.value
         self._tool_stats: dict[str, ToolUsageStats.Entry] = {}
         """
-        the statistics of each tool; each tool's entry changed only by that tool's owner (see :meth:`_owner`), each change
-        replacing one immutable entry, so that a read takes them as they stand without waiting on it
+        the statistics of each tool; changed only by :attr:`_owner`, each change replacing one immutable entry, so that a
+        read takes them as they stand without waiting on it
         """
-        self._owners: dict[str, IdleEndingExecutor] = {}
-        """the owner of each tool's entry, elected by one setdefault and kept for the life of the statistics
-        (decision://serena/lock_removal/r2_b_k_permanent_owner_maps); an owner with nothing to apply holds no thread"""
+        self._owner = SerialExecutor("tool-usage-stats", starts_on_first_work=True)
+        """the owner of the entries, which applies the recordings and clearings in turn; a recording is posted to it
+        without waiting (decision://serena/lock_removal/tool_usage_stats_single_owner)"""
         self._closed = False
 
     @property
@@ -184,40 +184,40 @@ class ToolUsageStats:
             if not self._closed:
                 input_tokens = self._estimate_token_count(input_str)
                 output_tokens = self._estimate_token_count(output_str)
-                self._tool_stats[tool_name] = self._tool_stats.get(tool_name, ToolUsageStats.Entry()).after_call(input_tokens, output_tokens)
+                self._tool_stats[tool_name] = self._tool_stats.get(tool_name, ToolUsageStats.Entry()).after_call(
+                    input_tokens, output_tokens
+                )
 
-        self._owner(tool_name).post(record)
-
-    def _owner(self, tool_name: str) -> IdleEndingExecutor:
-        """
-        :param tool_name: the name of a tool
-        :return: the owner of the tool's entry, elected at the tool's first recording; the recordings of different tools
-            never wait on each other
-        """
-        owner = self._owners.get(tool_name)
-        if owner is None:
-            owner = self._owners.setdefault(tool_name, IdleEndingExecutor(f"tool-usage-stats[{tool_name}]"))
-        return owner
+        self._owner.post(record)
 
     def close(self) -> None:
         """
         Closes the statistics once they reflect every recording made before this call; a later recording or clearing does
         nothing. Called at the agent's shutdown.
         """
-        for owner in list(self._owners.values()):
-            owner.run(lambda: None)
+        if self._closed:
+            return
+        self._owner.run(lambda: None)
         self._closed = True
+        self._owner.retire()
 
     def get_tool_stats_dict(self) -> dict[str, dict[str, int]]:
         # the entries as they stand, taken in one step, so that no recording changes the mapping while it is read
         return {name: asdict(entry) for name, entry in dict(self._tool_stats).items()}
 
     def clear(self) -> None:
-        for tool_name, owner in list(self._owners.items()):
+        """
+        Discards the recordings made before this call; on closed statistics, does nothing.
+        """
 
-            def clear_entry(tool_name: str = tool_name) -> None:
-                # the statistics of a closed agent change no more
-                if not self._closed:
-                    self._tool_stats.pop(tool_name, None)
+        def clear_entries() -> None:
+            # the statistics of a closed agent change no more
+            if not self._closed:
+                self._tool_stats.clear()
 
-            owner.run(clear_entry)
+        # statistics closed meanwhile have retired their owner, and change no more
+        if not self._closed:
+            try:
+                self._owner.run(clear_entries)
+            except SerialExecutor.Ended:
+                pass

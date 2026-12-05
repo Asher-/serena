@@ -49,7 +49,7 @@ class _RecordingHeldBehindTheOwner:
         self.stats.record_tool_usage("find_symbol", "hello world", "result")
         self.release = threading.Event()
         self._entered = threading.Event()
-        threading.Thread(target=lambda: self.stats._owner("find_symbol").run(self._hold_owner), daemon=True).start()
+        threading.Thread(target=lambda: self.stats._owner.run(self._hold_owner), daemon=True).start()
         assert self._entered.wait(1)
         # the hold follows the first recording on the owner, so that recording has applied
         self.first = self.stats.get_stats("find_symbol")

@@ -488,7 +488,9 @@ class IdleEndingExecutor:
 
         :param work: the work to run
         """
-        submitted = IdleEndingExecutor._Work(functools.partial(IdleEndingExecutor._outcome_of_posted, self._name, contextvars.copy_context(), work))
+        submitted = IdleEndingExecutor._Work(
+            functools.partial(IdleEndingExecutor._outcome_of_posted, self._name, contextvars.copy_context(), work)
+        )
         before = self._append(submitted)
         if isinstance(before, IdleEndingExecutor._Retirement):
             log.info("%s has ended, so the work posted to it is not run", self._name)

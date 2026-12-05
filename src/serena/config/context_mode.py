@@ -31,6 +31,55 @@ def looks_like_yaml_path(s: str) -> bool:
     return os.sep in s or (os.altsep and os.altsep in s) or s.lower().endswith((".yml", ".yaml"))
 
 
+class _YamlFileStems:
+    """
+    The stems of the ``*.yml`` files of a directory, read anew only once the directory's modification time has changed, which
+    the addition, removal or renaming of a file in it changes.
+    """
+
+    @dataclass(frozen=True)
+    class _Reading:
+        """
+        The stems read at one modification time of the directory.
+        """
+
+        mtime_ns: int
+        """the directory's modification time when it was read"""
+        stems: tuple[str, ...]
+        """the stems of its ``*.yml`` files"""
+
+    _of_directory: "dict[str, _YamlFileStems]" = {}
+
+    def __init__(self, directory: str) -> None:
+        """
+        :param directory: the directory
+        """
+        self._directory = directory
+        self._reading: _YamlFileStems._Reading | None = None
+
+    @classmethod
+    def of(cls, directory: str) -> list[str]:
+        """
+        :param directory: a directory
+        :return: the stems of the ``*.yml`` files the directory holds; none if it does not exist
+        """
+        stems = cls._of_directory.get(directory)
+        if stems is None:
+            stems = cls._of_directory.setdefault(directory, cls(directory))
+        return list(stems._current())
+
+    def _current(self) -> tuple[str, ...]:
+        try:
+            mtime_ns = os.stat(self._directory).st_mtime_ns
+        except FileNotFoundError:
+            return ()
+        reading = self._reading
+        if reading is None or reading.mtime_ns != mtime_ns:
+            reading = self._Reading(mtime_ns, tuple(f.stem for f in Path(self._directory).glob("*.yml")))
+            self._reading = reading
+        return reading.stems
+
+
 @dataclass(kw_only=True)
 class SerenaAgentMode(ToolInclusionDefinition, ApiInclusionDefinition, ToStringMixin):
     """Represents a mode of operation for the agent, typically read off a YAML file.
@@ -117,7 +166,7 @@ class SerenaAgentMode(ToolInclusionDefinition, ApiInclusionDefinition, ToStringM
     @classmethod
     def list_registered_mode_names(cls, include_user_modes: bool = True) -> list[str]:
         """Names of all registered modes (from the corresponding YAML files in the serena repo)."""
-        modes = [f.stem for f in Path(SERENAS_OWN_MODE_YAMLS_DIR).glob("*.yml") if f.name != "mode.template.yml"]
+        modes = [stem for stem in _YamlFileStems.of(SERENAS_OWN_MODE_YAMLS_DIR) if stem != "mode.template"]
         if include_user_modes:
             modes += cls.list_custom_mode_names()
         return sorted(set(modes))
@@ -125,7 +174,7 @@ class SerenaAgentMode(ToolInclusionDefinition, ApiInclusionDefinition, ToStringM
     @classmethod
     def list_custom_mode_names(cls) -> list[str]:
         """Names of all custom modes defined by the user."""
-        return [f.stem for f in Path(SerenaPaths().user_modes_dir).glob("*.yml")]
+        return _YamlFileStems.of(SerenaPaths().user_modes_dir)
 
     @classmethod
     def load(cls, name_or_path: str | Path) -> Self:

@@ -725,9 +725,7 @@ class _ProjectInstanceSlot:
     The instance is built once, by the caller of :meth:`get` that claims the build; every other caller waits for it.
     """
 
-    def __init__(
-        self, project_config: "ProjectConfig", replaced: Optional["Project"] = None, instance: Optional["Project"] = None
-    ) -> None:
+    def __init__(self, project_config: "ProjectConfig", replaced: Optional["Project"] = None, instance: Optional["Project"] = None) -> None:
         """
         :param project_config: the configuration the instance is built from
         :param replaced: the instance that the instance built here replaces
@@ -749,7 +747,7 @@ class _ProjectInstanceSlot:
     @property
     def instance(self) -> Optional["Project"]:
         """
-        the instance built here, None while none has been built
+        The instance built here, None while none has been built
         """
         return self._instance if self._settled.is_set() else None
 
@@ -893,8 +891,9 @@ class RegisteredProject(ToStringMixin):
         self.project_root = Path(project_root).resolve()
         # the configuration in effect with the instance built from it, replaced as a whole by this registration's owner
         self._slot = _ProjectInstanceSlot(project_config, instance=project_instance)
-        # project.yml's state when registered from an instance, None once it has changed since (see reload_if_changed)
-        self._registered_project_yml_state: tuple | None = None
+        # the state of project.yml (and its local override) the configuration in effect was last compared with: set when
+        # registered from an instance and at each comparison (see reload_if_changed); None before either
+        self._compared_project_yml_state: tuple | None = None
         # the registries holding this project, which index it by name
         self._registries: list["ProjectRegistry"] = []
         # the owner with the holds, set at the election at the root, replaced whole by a registration anew after a removal
@@ -1049,7 +1048,7 @@ class RegisteredProject(ToStringMixin):
             project_instance=project_instance,
         )
         # the instance's configuration may have been given in memory rather than read from project.yml
-        registered_project._registered_project_yml_state = _project_yml_state(project_instance.path_to_project_yml())
+        registered_project._compared_project_yml_state = _project_yml_state(project_instance.path_to_project_yml())
         return registered_project
 
     @classmethod
@@ -1156,21 +1155,20 @@ class RegisteredProject(ToStringMixin):
         :param serena_config: the global Serena configuration (used to resolve the project.yml path)
         :param slot: the slot in effect
         :return: the configuration on disk (``project.yml``, including the ``project.local.yml`` override) if it differs
-            from the slot's; None if it does not, if project.yml is unchanged since this project was registered from an
-            instance, or if it could not be loaded (e.g., project.yml no longer exists or is malformed), in which case the
+            from the slot's; None if it does not, if project.yml is unchanged since the configuration in effect was last
+            compared with it, or if it could not be loaded (e.g., project.yml no longer exists or is malformed), in which case the
             cached configuration is kept
         """
-        registered_state = self._registered_project_yml_state
-        if registered_state is not None:
-            if registered_state == _project_yml_state(serena_config.get_project_yml_location(self.project_root)):
-                # the configuration of the instance this project was registered from stays in effect until project.yml changes
-                return None
-            self._registered_project_yml_state = None
+        # the configuration last compared with project.yml stays in effect until project.yml changes
+        state = _project_yml_state(serena_config.get_project_yml_location(self.project_root))
+        if state == self._compared_project_yml_state:
+            return None
         try:
             new_config = ProjectConfig.load(self.project_root, serena_config=serena_config)
         except Exception as e:
             log.warning("Could not reload project configuration for %s from disk: %s. Keeping cached configuration.", self.project_root, e)
             return None
+        self._compared_project_yml_state = state
         return None if new_config == slot.project_config else new_config
 
     def _replace_slot(self, expected: _ProjectInstanceSlot, replacement: _ProjectInstanceSlot) -> bool:
@@ -1220,7 +1218,9 @@ class RegisteredProject(ToStringMixin):
         """
         :return: the failure of a change of this registration once its owner has ended
         """
-        return ProjectGoneError(f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed")
+        return ProjectGoneError(
+            f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed"
+        )
 
 
 class _RegistrationClaim:
@@ -1807,7 +1807,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             )
             instance.projects.append(project)
 
-
         # determine language backend
         language_backend = get_dataclass_default(SerenaConfig, "language_backend")
         if SavedSetting.LANGUAGE_BACKEND.value in settings:
@@ -1843,7 +1842,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         # the Boolean field "jetbrains"
         if "jetbrains" in configured and SavedSetting.LANGUAGE_BACKEND.value not in settings:
             builtin = BuiltinLanguageBackend.JETBRAINS if configured["jetbrains"] else BuiltinLanguageBackend.LSP
-            settings[SavedSetting.LANGUAGE_BACKEND.value] = saved.save_if_unsaved(SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key())
+            settings[SavedSetting.LANGUAGE_BACKEND.value] = saved.save_if_unsaved(
+                SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key()
+            )
 
         # the field "gui_log_level"
         if "gui_log_level" in configured and SavedSetting.LOG_LEVEL.value not in settings:
@@ -1895,7 +1896,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         return project_root, project_config
 
     @staticmethod
-    def _move_legacy_project_config_file(path: Path, project_root: Path, registrations: ProjectRegistrations, project_yml_path: str) -> None:
+    def _move_legacy_project_config_file(
+        path: Path, project_root: Path, registrations: ProjectRegistrations, project_yml_path: str
+    ) -> None:
         """
         Registers the root of a legacy project configuration file, then moves the file to the project's configuration file.
         Registered before the move: a migration ended between the two still finds the legacy file next time, while the
@@ -2007,7 +2010,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :return: the project registered at the project's root: the given one, unless another was registered there before,
             in which case nothing is added
         """
-
         registrations = self._registrations()
         persist = None if registrations is None else lambda: registrations.register(registered_project.project_root)
         return self.projects.register(registered_project, persist)
@@ -2024,7 +2026,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
-
         registrations = self._registrations()
 
         def persist() -> None:

@@ -219,18 +219,22 @@ def test_queued_log_delivery_delivers_every_record_to_every_sink_in_emission_ord
 def test_queued_log_delivery_writes_a_record_to_the_operator_log_once(tmp_path: Path, stderr_is_log_file: bool) -> None:
     log_path = tmp_path / "serena.log"
     log_path.touch()
-    stderr = open(log_path, "a") if stderr_is_log_file else io.StringIO()
-    delivery = QueuedLogDelivery.to_operator_log(
-        formatter=logging.Formatter("%(message)s"), memory_log_handler=None, stderr=stderr, log_path=log_path, max_bytes=1 << 20, backup_count=1
-    )
-    logger = _delivery_logger("test.queued.operator", delivery)
-    try:
-        logger.info("operator message")
-    finally:
-        delivery.stop()
-        stderr.flush()
+    with open(log_path, "a") if stderr_is_log_file else io.StringIO() as stderr:
+        delivery = QueuedLogDelivery.to_operator_log(
+            formatter=logging.Formatter("%(message)s"),
+            memory_log_handler=None,
+            stderr=stderr,
+            log_path=log_path,
+            max_bytes=1 << 20,
+            backup_count=1,
+        )
+        logger = _delivery_logger("test.queued.operator", delivery)
+        try:
+            logger.info("operator message")
+        finally:
+            delivery.stop()
+            stderr.flush()
+        stderr_text = "" if stderr_is_log_file else stderr.getvalue()
 
     file_text = log_path.read_text()
-    stderr_text = "" if stderr_is_log_file else stderr.getvalue()
     assert (file_text + stderr_text).count("operator message") == (1 if stderr_is_log_file else 2)
-    stderr.close()
