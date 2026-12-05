@@ -944,3 +944,29 @@ def test_the_version_of_memories_whose_directory_cannot_be_watched_is_none(tmp_p
     monkeypatch.setattr(memory_manager, "_memory_observer", lambda: refusing)
 
     assert MemoryManager(serena_data_folder=tmp_path).version() is None
+
+
+def test_a_memory_directory_whose_watch_another_claimant_schedules_is_not_yet_watched(tmp_path) -> None:
+    from serena.memories.memory_manager import _MemoryVersion
+
+    version = _MemoryVersion()
+    version.watched.claim(object())
+
+    assert not version.watch(tmp_path, None)
+
+
+def test_the_observer_of_the_memory_directories_is_created_and_started_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import watchdog.observers
+    import watchdog.observers.fsevents
+
+    from serena.memories import memory_manager
+    from solidlsp.util.elected_slot import ElectedSlot
+
+    monkeypatch.setattr(memory_manager, "_OBSERVER", ElectedSlot())
+    monkeypatch.setattr(watchdog.observers.fsevents, "FSEventsObserver", MagicMock)
+    monkeypatch.setattr(memory_manager, "Observer", MagicMock)
+
+    first = memory_manager._memory_observer()
+
+    assert memory_manager._memory_observer() is first
+    first.start.assert_called_once_with()

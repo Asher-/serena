@@ -742,3 +742,37 @@ def test_a_cursor_manager_whose_projects_registration_refused_its_hold_releases_
     assert use.uncounted
     assert cursor_manager.closed.wait(_BOUND)
     assert project.holds._counts == {}
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_call_holding_a_cursor_manager_again_is_counted_once(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    call_hold = _CallHold(project, "s")
+
+    assert agent._hold_cursor_manager_for_call(call_hold, cursor_manager)
+    assert agent._hold_cursor_manager_for_call(call_hold, cursor_manager)
+    assert project.holders_owner.run(lambda: agent._cursor_manager_uses[id(cursor_manager)].calls) == 1
+
+
+class _MarkedAfterFirstRead(dict):  # type: ignore[type-arg]
+    """the marks of a use, empty on their first read and holding a call's mark from then on, as when a call marks itself
+    in flight between the owner's check that the use is over and its setting of the close's flag
+    """
+
+    def __bool__(self) -> bool:
+        empty = len(self) == 0
+        self[0] = None
+        return not empty
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_call_marked_in_flight_as_the_owner_starts_closing_keeps_the_manager_open(agent: SerenaAgent, project: Any) -> None:
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    use = project.holders_owner.run(lambda: agent._cursor_manager_uses[id(cursor_manager)])
+    use.taken_up = _MarkedAfterFirstRead()
+    use.dropped = True
+
+    project.holders_owner.run(lambda: agent._end_cursor_manager_use_if_over(use))
+
+    assert not cursor_manager.closed.is_set()
+    assert not use.closing
