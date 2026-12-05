@@ -532,28 +532,15 @@ class TestRealTrayManager:
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         caplog.set_level(logging.INFO)
-        port = _free_port()
-        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
+        # no manager answers a health check, so only the started manager's readiness report makes its start succeed
+        monkeypatch.setattr(SerenaDashboardTrayManager, "is_running", classmethod(lambda cls: False))
 
-        started_at = time.monotonic()
-        SerenaDashboardTrayManager.ensure_running()
-
-        # a manager that does not report holds its starter for the whole bound
-        assert time.monotonic() - started_at < SerenaDashboardTrayManager.READY_SECONDS
-        assert "started successfully" in caplog.text
-        manager = _manager_process(port)
-        agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
-        try:
-            assert _register(port, agent) == 200
+        with _started_manager(monkeypatch) as (_port, manager, agent):
+            assert "started successfully" in caplog.text
             assert not _exits(manager, 0.1)
             os.kill(agent, signal.SIGKILL)
+
             assert _exits(manager, 0.5)
-        finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(agent, signal.SIGKILL)
-            os.waitpid(agent, 0)
-            with contextlib.suppress(psutil.NoSuchProcess):
-                manager.kill()
 
     def test_a_registration_whose_pid_the_kernel_gave_another_process_is_not_held(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _started_manager(monkeypatch) as (port, manager, agent):

@@ -150,7 +150,10 @@ class _TrayIcon(ABC):
 
     @abstractmethod
     def update_menu(self) -> None:
-        """Shows a change of the menu's items; called on the UI thread."""
+        """
+        Shows a change of the menu's items. Called on any thread; it runs on the UI thread only what the platform's UI
+        toolkit requires there.
+        """
 
     @abstractmethod
     def stop(self) -> None:
@@ -176,6 +179,7 @@ class _PystrayTrayIcon(_TrayIcon):
         return True
 
     def update_menu(self) -> None:
+        # off darwin, pystray takes a menu update on any thread
         self._icon.update_menu()
 
     def stop(self) -> None:
@@ -611,8 +615,8 @@ class SerenaDashboardTrayManager:
 
         On macOS, AppKit demands that mutations of the status item happen on the main thread, and
         recent macOS versions terminate the process with SIGTRAP when they do not. The tray manager
-        reaches such mutations from Flask request handlers and from the instance exit watchers, so the
-        call has to be marshalled. On other platforms it is made directly.
+        stops the tray icon from its HTTP thread and from the icon's setup thread, so the call has to be
+        marshalled. On other platforms it is made directly.
 
         :param fn: the UI mutation to run
         """
@@ -625,7 +629,7 @@ class SerenaDashboardTrayManager:
 
     def _update_menu(self) -> None:
         if self._tray_icon:
-            self._run_in_ui_thread(self._tray_icon.update_menu)
+            self._tray_icon.update_menu()
 
     def _build_menu_items(self) -> tuple[Any, ...]:
         """
