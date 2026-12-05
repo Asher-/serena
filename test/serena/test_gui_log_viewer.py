@@ -829,6 +829,18 @@ class TestViewerWithoutWindow:
         assert "logged before the viewer" in queued
         assert "logged after the viewer" in queued
 
+    def test_a_record_a_logger_hands_a_viewers_handler_is_queued_on_the_viewer(self) -> None:
+        viewer = GuiLogViewer("dashboard")
+        viewer.running = True  # the handler then starts no window
+        logger = logging.getLogger("test.gui.viewer")
+        logger.propagate = False
+        logger.handlers = [GuiLogViewerHandler(viewer)]
+        logger.setLevel(logging.INFO)
+
+        logger.info("logged to the viewer")
+
+        assert str(viewer.message_queue.get_nowait()).endswith("logged to the viewer")
+
     def test_a_viewer_without_a_memory_log_handler_queues_nothing(self) -> None:
         assert GuiLogViewer("dashboard").message_queue.empty()
 

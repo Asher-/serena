@@ -1394,6 +1394,18 @@ class TestActivationRoutes:
         dashboard_manager.update_active_project.assert_called_once_with(project)
 
 
+@pytest.mark.parametrize(("interface", "kept"), [(AgentInterface.TOOLS, True), (AgentInterface.REPL, False)])
+def test_an_update_of_the_active_tools_keeps_the_prompt_parameters_only_under_the_tool_interface(
+    agent: SerenaAgent, interface: AgentInterface, kept: bool
+) -> None:
+    agent._agent_interface = interface
+    prompt_params = agent._prompt_params = MagicMock()
+
+    agent._update_active_tools()
+
+    assert (agent._prompt_params is prompt_params) is kept
+
+
 def test_forgetting_a_project_drops_its_record_of_calls_taken_up(agent: SerenaAgent) -> None:
     project = _bare_project("forgotten")
     idle_stop = agent._language_server_idle_stop
