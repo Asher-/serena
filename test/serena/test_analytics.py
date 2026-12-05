@@ -58,6 +58,7 @@ def test_tool_usage_stats_records_special_token_literals(monkeypatch: pytest.Mon
     output_text = "Wrote <|endofprompt|> literally"
 
     stats.record_tool_usage("read_file", input_text, output_text)
+    stats.close()
 
     assert stats.get_stats("read_file") == ToolUsageStats.Entry(
         num_times_called=1,

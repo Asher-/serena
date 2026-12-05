@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import atexit
 import collections
 import faulthandler
 import glob
@@ -540,16 +541,12 @@ class TopLevelCommands(AutoRegisteringGroup):
             backup_count=5,
         )
         Logger.root.addHandler(log_delivery.handler)
-
-        def end_log_delivery() -> None:
-            Logger.root.removeHandler(log_delivery.handler)
-            log_delivery.stop()
-
-        # the records emitted until the command ends are written before its streams close; called outside a click
-        # command, the caller owns the streams and the delivery outlives the call
+        # the records emitted until the command ends are written before its streams close, and those emitted until the
+        # process exits before it exits
         command_context = click.get_current_context(silent=True)
         if command_context is not None:
-            command_context.call_on_close(end_log_delivery)
+            command_context.call_on_close(log_delivery.drain)
+        atexit.register(log_delivery.stop)
         # preserve the contract that ``SerenaPaths().last_returned_log_file_path`` points
         # to the active log file so ``SerenaAgent.get_log_inspection_instructions`` can
         # report a real path; without this the dashboard-off branch returns a generic

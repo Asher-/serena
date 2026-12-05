@@ -1008,3 +1008,32 @@ def test_a_call_failing_for_want_of_file_descriptors_tears_down_held_projects_an
     assert "ran out of file descriptors" in result, result
     assert project_shutdown.call_count == 1
     assert signals == [(os.getpid(), signal.SIGTERM)]
+
+
+def test_a_call_of_a_session_is_answered_while_the_holders_owner_of_its_project_is_occupied(
+    agent: SerenaAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    While work of another session occupies the holders owner of the project session B holds, a call of B on that project
+    is answered: the call's hold of the project is counted on that owner without the call waiting for it.
+    """
+    agent.serena_config.tool_timeout = 10.0
+    immediate = _activated(_ImmediateProbeTool(agent), monkeypatch)
+    project = _bind_project(agent, "session-b", tmp_path)
+    occupied, release, vacated = threading.Event(), threading.Event(), threading.Event()
+
+    def occupy() -> None:
+        occupied.set()
+        release.wait(5)
+        vacated.set()
+
+    project.holders_owner.post(occupy)
+    assert occupied.wait(1)
+    try:
+        result = immediate.apply_ex(mcp_ctx=_ForwardedMcpContext.for_session("session-b"))
+        vacated_before_answered = vacated.is_set()
+    finally:
+        release.set()
+
+    assert result == "ran"
+    assert not vacated_before_answered

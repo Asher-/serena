@@ -177,6 +177,13 @@ class QueuedLogDelivery:
         """
         self._listener.stop()
 
+    def drain(self) -> None:
+        """
+        Delivers the records enqueued so far, and goes on delivering those enqueued later.
+        """
+        self._listener.stop()
+        self._listener.start()
+
 
 class LogBuffer:
     """

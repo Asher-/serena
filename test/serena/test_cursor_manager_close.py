@@ -415,9 +415,13 @@ def test_a_rebind_takes_the_new_project_before_it_drops_the_old(agent: SerenaAge
     project.holds.unhold = lambda instance: (changes.append("drop old"), unhold(instance))[1]
     try:
         _in_call(call, lambda: setattr(agent, "_active_project", other))
+        other.holders_owner.run(lambda: None)
+        project.holders_owner.run(lambda: None)
 
-        # the slot's hold moves, then the call's
-        assert changes == ["hold new", "drop old"] * 2
+        # the slot's hold moves, taking the new project before it drops the old; the call's, counted on each project's
+        # owner, then follows
+        assert changes[:2] == ["hold new", "drop old"]
+        assert sorted(changes[2:]) == ["drop old", "hold new"]
         assert not project.holds.holds(project)
         assert call.project is other
     finally:

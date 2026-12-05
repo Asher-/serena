@@ -340,6 +340,10 @@ class _LanguageServerIdleStop:
         self._stopping: dict[int, threading.Event] = {}
         # the number of tool calls in flight holding each watched project instance, keyed by the instance's identity
         self._calls: dict[int, int] = {}
+        # the tool calls that have taken up each project instance and not yet put it down, keyed by the instance's
+        # identity and then by the call's; each call changes its own entry from its own thread, so that no call waits on
+        # the project's holders owner to be seen in flight by a stop
+        self._calls_taken_up: dict[int, dict[int, None]] = {}
         # the idle deadline of each watched project no call is in flight on: armed at its last use, cancelled as a call
         # takes it up, and firing the project's stop
         self._deadlines = _IdleDeadlines(idle_timeout, self._expire)
@@ -367,6 +371,27 @@ class _LanguageServerIdleStop:
         """
         self._last_use.pop(id(project), None)
         self._cancel(project)
+
+    def take_up(self, project: Project, call: object) -> None:
+        """
+        Publishes a tool call as in flight on a project, before the call's check for a stop under way (see
+        :meth:`wait_for_stop`), so that a stop deciding after it sees the call. Called on any thread.
+
+        :param project: the project the call takes up
+        :param call: the call
+        """
+        self._calls_taken_up.setdefault(id(project), {})[id(call)] = None
+
+    def put_down(self, project: Project, call: object) -> None:
+        """
+        Withdraws a tool call published by :meth:`take_up` as in flight on a project. Called on any thread.
+
+        :param project: the project the call took up
+        :param call: the call
+        """
+        taken_up = self._calls_taken_up.get(id(project))
+        if taken_up is not None:
+            taken_up.pop(id(call), None)
 
     def begin_call(self, project: Project) -> None:
         """
@@ -478,7 +503,7 @@ class _LanguageServerIdleStop:
             return None
         stop = threading.Event()
         self._stopping[key] = stop
-        in_flight = key in self._calls
+        in_flight = key in self._calls or bool(self._calls_taken_up.get(key))
         idle = time.monotonic() - self._last_use.get(key, time.monotonic()) >= self._idle_timeout
         if in_flight or not idle:
             self._stopping.pop(key, None)
@@ -2083,10 +2108,11 @@ class SerenaAgent:
             self._language_server_idle_stop.record_use(project)
         if call_hold is None or call_hold.project is project:
             return None, False
-        # the new project is taken before the old is dropped, so that at no point the call holds neither
-        self._hold_for_call(project)
+        # the call's count moves from the old project's owner to the new one's; the slot, bound above, holds the new
+        # project meanwhile
+        self._hold_for_call(project, call_hold)
         left_project, call_hold.project = call_hold.project, project
-        self._unhold_for_call(left_project)
+        self._unhold_for_call(left_project, call_hold)
         return left_project, True
 
     def _register_session_close(self, connection: "Connection", session_key: str | int) -> None:
@@ -2228,34 +2254,43 @@ class SerenaAgent:
             return
         project.holders_owner.run(lambda: project.holds.hold(project))
 
-    def _hold_for_call(self, project: Project | None) -> None:
+    def _hold_for_call(self, project: Project | None, call_hold: _CallHold) -> None:
         """
         Counts a tool call as one more holder of a project instance, and as a call in flight on it (see
-        :class:`_LanguageServerIdleStop`), in one change on the registration's owner, waiting for it.
+        :class:`_LanguageServerIdleStop`). The call is published as in flight at once, and the count is posted to the
+        registration's owner, without waiting for it. Runs on the session's owner, so that the count precedes any release
+        of the project by the session.
 
         :param project: the project the call took, or None
+        :param call_hold: the call's hold
         """
         if project is None:
             return
+        self._language_server_idle_stop.take_up(project, call_hold)
 
         def hold() -> None:
             project.holds.hold(project)
             self._language_server_idle_stop.begin_call(project)
 
-        project.holders_owner.run(hold)
+        project.holders_owner.post(hold)
 
-    def _unhold_for_call(self, project: Project | None) -> bool:
+    def _unhold_for_call(self, project: Project | None, call_hold: _CallHold) -> None:
         """
         Counts a tool call as one holder fewer of a project instance and as a call no longer in flight on it, the
-        counterpart of :meth:`_hold_for_call`. The call's end is posted to the registration's owner ahead of the count,
-        without waiting for it.
+        counterpart of :meth:`_hold_for_call`. The call's end and the count are posted to the registration's owner, without
+        waiting for them.
 
         :param project: the project the call left, or None
-        :return: as :meth:`_unhold`
+        :param call_hold: the call's hold
         """
         if project is not None:
-            project.holders_owner.post(lambda: self._language_server_idle_stop.end_call(project))
-        return self._unhold(project)
+            self._language_server_idle_stop.put_down(project, call_hold)
+
+            def unhold() -> None:
+                self._language_server_idle_stop.end_call(project)
+                self._unhold(project)
+
+            project.holders_owner.post(unhold)
 
     def _unhold(self, project: Project | None) -> bool:
         """
@@ -2290,6 +2325,9 @@ class SerenaAgent:
         :param project: the project the slot holds from now on, or None to empty it
         :return: the project the slot held before, or None
         """
+        # a slot bound anew to the project it holds keeps its hold as it is
+        if project is not None and self._active_projects_by_session.get(session_key) is project:
+            return project
         # held before the slot changes, so a refused hold leaves the slot as it was
         self._hold(project)
         if project is None:
@@ -2603,7 +2641,7 @@ class SerenaAgent:
         held_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
         pinned = _CallHold(held_project, session_key, owner)
         self._projects_held_by_calls[id(pinned)] = pinned
-        self._hold_for_call(held_project)
+        self._hold_for_call(held_project, pinned)
         return pinned
 
     def _unpin_project_for_call(self, call_hold: _CallHold) -> None:
@@ -2629,6 +2667,7 @@ class SerenaAgent:
             if not self._unhold(project):
                 self._release_project_if_unheld_soon(project)
 
+        self._language_server_idle_stop.put_down(project, call_hold)
         project.holders_owner.post(unpin)
 
     def _post_release_decision(self, project: Project | None) -> None:

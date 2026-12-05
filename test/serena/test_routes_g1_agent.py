@@ -14,7 +14,7 @@ def test_a_pin_outside_any_session_holds_the_legacy_slots_project() -> None:
     agent = SimpleNamespace(_legacy_active_project=project, _projects_held_by_calls={}, _hold_for_call=MagicMock())
     hold = SerenaAgent._pin(agent, None, MagicMock())
     assert hold.project is project
-    agent._hold_for_call.assert_called_once_with(project)
+    agent._hold_for_call.assert_called_once_with(project, hold)
 
 
 def test_a_pin_in_a_session_holds_the_sessions_project() -> None:
