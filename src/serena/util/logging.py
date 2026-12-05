@@ -158,13 +158,11 @@ class AppendingLogHandler(logging.Handler):
             return False
         return (stream_stat.st_dev, stream_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
 
-    def handle(self, record: logging.LogRecord) -> logging.LogRecord | bool:
+    def handle(self, record: logging.LogRecord) -> bool:
         """
         Writes the record unless a filter rejects it, taking no handler lock.
         """
-        accepted = self.filter(record)
-        if isinstance(accepted, logging.LogRecord):
-            record = accepted
+        accepted = bool(self.filter(record))
         if accepted:
             self.emit(record)
         return accepted

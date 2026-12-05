@@ -276,3 +276,24 @@ def test_a_record_is_written_to_the_operator_log_once(tmp_path: Path, stderr_is_
 
     written = log_path.read_text() + ("" if stderr_is_log_file else stderr_path.read_text())
     assert written.count("operator message") == (1 if stderr_is_log_file else 2)
+
+
+def test_a_record_whose_write_fails_is_reported_and_the_log_call_returns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    handler = AppendingLogHandler.to_file(tmp_path / "serena.log")
+    reported: list[logging.LogRecord] = []
+    monkeypatch.setattr(handler, "handleError", reported.append)
+    handler.close()
+
+    _appending_logger("test.appending.failed", handler).info("not written")
+
+    assert [record.getMessage() for record in reported] == ["not written"]
+
+
+def test_closing_a_stderr_handler_leaves_the_stream_writable(tmp_path: Path) -> None:
+    with open(tmp_path / "stderr.log", "a") as stderr:
+        (handler,) = AppendingLogHandler.to_stderr(stderr)
+        handler.close()
+
+        stderr.write("still writable\n")
+
+    assert (tmp_path / "stderr.log").read_text() == "still writable\n"
