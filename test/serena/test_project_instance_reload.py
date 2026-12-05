@@ -665,9 +665,9 @@ class TestARemovalIsTheRegistrationsLastOperation:
 
         agent.serena_config.remove_project(held.project_name)
 
-        # the agent's private hold, which every holder takes, is refused
+        # a new hold of the removed instance, which every slot takes, is refused
         with pytest.raises(RuntimeError, match="removed from Serena's configuration"):
-            agent._hold(held)
+            agent._post_slot_hold(_SESSION_2, held)
 
     @pytest.fixture
     def registered_anew(self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path) -> _RegisteredAnew:

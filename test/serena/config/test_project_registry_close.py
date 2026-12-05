@@ -72,7 +72,8 @@ def test_close_ends_a_held_registrations_owner_only_as_its_last_holder_leaves(tm
         registry = ProjectRegistry()
         project = _project(tmp_path / "p", agent.serena_config)
         owner = _registered(registry, project)
-        agent._hold(project)
+        agent._post_slot_hold("holder", project)
+        project.holders_owner.run(lambda: None)
 
         registry.close()
         project.holders_owner.run(lambda: None)
@@ -102,7 +103,8 @@ class _Race:
         assert executor is not None and holds is not None
         self.holds = holds
         self.owner = executor.run(threading.current_thread)
-        agent._hold(project)
+        agent._post_slot_hold("holder", project)
+        executor.run(lambda: None)
         self.running = {"removal": threading.Event(), "unhold": threading.Event()}
         self.called = {"removal": threading.Event(), "unhold": threading.Event()}
         self.retirements: list[None] = []
@@ -197,8 +199,8 @@ def test_a_removal_racing_the_last_unhold_ends_the_owner_once_after_both(agent: 
     race.owner.join(_BOUND)
     assert not race.owner.is_alive()
     assert race.owner not in SerialExecutor.unretired()
-    with pytest.raises(SerialExecutor.Ended):
-        agent._hold(race.project)
+    with pytest.raises(RuntimeError, match="removed from Serena's configuration"):
+        agent._post_slot_hold("holder", race.project)
     assert race.holds.is_empty()
 
 

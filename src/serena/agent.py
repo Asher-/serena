@@ -15,7 +15,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -172,6 +172,49 @@ class _CallHold:
         self.cursor_manager_uses: list[_CursorManagerUse] = []
         """the uses of the cursor managers the call holds until it ends (see SerenaAgent.get_cursor_manager), each entered on
         its own owner"""
+
+
+class _MovesJoin:
+    """
+    The join of the session moves onto a replacement that are posted at once: the end of each move, and the poster's own
+    arrival once every move is posted, are counted on one joining owner, which runs the work that follows the moves once
+    the last has arrived.
+    """
+
+    def __init__(self, moves: int, owner: SerialExecutor, then: Callable[[], None], moved: "Future[None]") -> None:
+        """
+        :param moves: the number of moves posted
+        :param owner: the joining owner, on which the arrivals are counted and ``then`` runs
+        :param then: the work that follows the moves
+        :param moved: the future the moves settle, failed if the joining owner has ended
+        """
+        self._remaining = moves + 1
+        self._owner = owner
+        self._then = then
+        self._moved = moved
+
+    def arrive(self) -> None:
+        """
+        Posts one arrival to the joining owner, without waiting for it.
+        """
+        self._owner.post(self._count, on_ended=self._fail)
+
+    def _count(self) -> None:
+        """
+        Counts one arrival, and runs the work that follows the moves once the last has arrived. Runs on the joining owner.
+        """
+        self._remaining -= 1
+        if self._remaining == 0:
+            self._then()
+
+    def _fail(self, ended: SerialExecutor.Ended) -> None:
+        """
+        Fails the moves' future with the end of the joining owner, unless an earlier arrival failed it already.
+        """
+        try:
+            self._moved.set_exception(ended)
+        except InvalidStateError:
+            pass
 
 
 class _SessionOwner:
@@ -371,6 +414,7 @@ class _LanguageServerIdleStop:
         :param project: the project
         """
         self._last_use.pop(id(project), None)
+        self._calls_taken_up.pop(id(project), None)
         self._cancel(project)
 
     def take_up(self, project: Project, call: object) -> None:
@@ -2264,23 +2308,12 @@ class SerenaAgent:
         """
         return project.holds.holds(project)
 
-    def _hold(self, project: Project | None) -> None:
-        """
-        Counts one more holder of a project instance in its registration's holds, on the registration's owner, waiting for
-        it.
-
-        :param project: the project a holder took, or None
-        """
-        if project is None:
-            return
-        project.holders_owner.run(lambda: project.holds.hold(project))
-
     def _hold_for_call(self, project: Project | None, call_hold: _CallHold) -> None:
         """
         Counts a tool call as one more holder of a project instance, and as a call in flight on it (see
-        :class:`_LanguageServerIdleStop`). The call is published as in flight at once, and the count is posted to the
-        registration's owner, without waiting for it. Runs on the session's owner, so that the count precedes any release
-        of the project by the session.
+        :class:`_LanguageServerIdleStop`), which a removed or closed registration counts while the instance is held. The call
+        is published as in flight at once, and the count posted to the registration's owner, without waiting for it. Runs on
+        the session's owner, so that the count precedes any release of the project by the session.
 
         :param project: the project the call took, or None
         :param call_hold: the call's hold
@@ -2290,10 +2323,10 @@ class SerenaAgent:
         self._language_server_idle_stop.take_up(project, call_hold)
 
         def hold() -> None:
-            try:
+            if project.holds.refusal() is None:
                 project.holds.hold(project)
-            except RuntimeError as e:
-                log.warning(f"Tool call not counted as a holder of project '{project.project_name}': {e}")
+            elif not project.holds.extend(project):
+                log.warning(f"Tool call not counted as a holder of project '{project.project_name}': {project.holds.refusal()}")
                 call_hold.uncounted.add(id(project))
                 return
             self._language_server_idle_stop.begin_call(project)
@@ -2586,7 +2619,8 @@ class SerenaAgent:
     def _release_project_of_cursor_manager(self, use: _CursorManagerUse) -> None:
         """
         Ends the hold of a cursor manager's use on the manager's project instance, whose language servers stop if this was
-        its last holder. Must be called on the owner of the use.
+        its last holder. Must be called on the owner of the use, which is the project's holders owner, so that the count
+        is taken there at once, waiting on no other owner.
 
         :param use: the manager's use
         """
@@ -2858,7 +2892,7 @@ class SerenaAgent:
         ``replacement``, built from a changed configuration, with modes and tools derived from it; drops every cursor
         manager over ``replaced_project``, which a call in flight holds until it ends, and stops its servers once unheld.
         Returns without waiting: the holders are read on the project's holders owner, then each session is moved on its
-        own owner, one after another (see :meth:`_post_moves`), so that no owner waits on another.
+        own owner, all at once (see :meth:`_post_moves`), so that no owner waits on another.
 
         :return: settled once every holder has been moved and the release of ``replaced_project`` decided
         """
@@ -2881,21 +2915,19 @@ class SerenaAgent:
         session_keys: list[str | int],
     ) -> None:
         """
-        Posts the move of the first of ``session_keys`` whose session has an owner onto ``replacement`` (see
-        :meth:`_move_session`) to that owner, which posts the move of the rest once it has run; with none left, posts the
-        move of the legacy holders and the release decision of ``replaced_project`` (see :meth:`_move_legacy_and_release`).
+        Posts the move of each of ``session_keys`` whose session has an owner onto ``replacement`` (see
+        :meth:`_move_session`) to that owner, all at once; once every move has run or been passed over, the owner of the key
+        None moves the legacy holders and decides the release of ``replaced_project`` (see :meth:`_move_legacy_and_release`).
         A session with no owner, or whose owner has ended, has dropped its holders as it ended, and is passed over.
         """
         moving = (calling_session_key, replaced_project, replacement)
-        for index, session_key in enumerate(session_keys):
-            owner = self._session_owners.get(session_key)
-            if owner is not None:
-                rest = functools.partial(self._post_moves, *moving, moved, session_keys[index + 1 :])
-                move = functools.partial(self._move_session, session_key, *moving)
-                passed_over = functools.partial(self._pass_over, session_key, owner, rest)
-                owner.post(functools.partial(self._run_then, move, rest), on_ended=passed_over)
-                return
-        self._session_owner(None).post(functools.partial(self._move_legacy_and_release, *moving, moved), on_ended=moved.set_exception)
+        owners = {key: owner for key in session_keys if (owner := self._session_owners.get(key)) is not None}
+        then = functools.partial(self._move_legacy_and_release, *moving, moved)
+        join = _MovesJoin(len(owners), self._session_owner(None), then, moved)
+        for session_key, owner in owners.items():
+            move = functools.partial(self._run_then, functools.partial(self._move_session, session_key, *moving), join.arrive)
+            owner.post(move, on_ended=functools.partial(self._pass_over, session_key, owner, join.arrive))
+        join.arrive()
 
     def _pass_over(self, session_key: str | int, owner: SerialExecutor, then: Callable[[], None], ended: SerialExecutor.Ended) -> None:
         """

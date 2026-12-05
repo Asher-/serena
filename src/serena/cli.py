@@ -238,9 +238,8 @@ PROJECT_TYPE = ProjectType()
 def _deliver_root_logging(formatter: logging.Formatter, memory_log_handler: MemoryLogHandler, log_path: Path, max_bytes: int) -> None:
     """
     Delivers the root logger's records off the logging thread to the memory log, stderr and the operator log file at
-    ``log_path``, rotated at ``max_bytes`` (see :meth:`QueuedLogDelivery.to_operator_log`). The records emitted until the
-    current click command ends are written before its streams close, and those emitted until the process exits before
-    it exits.
+    ``log_path``, rotated at ``max_bytes`` (see :meth:`QueuedLogDelivery.to_operator_log` and
+    :func:`_attach_root_log_delivery`).
     """
     log_delivery = QueuedLogDelivery.to_operator_log(
         formatter=formatter,
@@ -250,6 +249,14 @@ def _deliver_root_logging(formatter: logging.Formatter, memory_log_handler: Memo
         max_bytes=max_bytes,
         backup_count=5,
     )
+    _attach_root_log_delivery(log_delivery)
+
+
+def _attach_root_log_delivery(log_delivery: QueuedLogDelivery) -> None:
+    """
+    Delivers the root logger's records through ``log_delivery``. The records emitted until the current click command ends
+    are written before its streams close, and those emitted until the process exits before it exits.
+    """
     Logger.root.addHandler(log_delivery.handler)
     command_context = click.get_current_context(silent=True)
     if command_context is not None:
@@ -790,7 +797,8 @@ class TopLevelCommands(AutoRegisteringGroup):
     @staticmethod
     def _init_project_server_logging(log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None) -> str:
         """
-        Logs the project server to stderr and to a log file of its own.
+        Logs the project server to stderr and to a log file of its own, off the logging thread (see
+        :func:`_attach_root_log_delivery`).
 
         :param log_level: the log level, or None for INFO
         :return: the path of the log file
@@ -799,11 +807,10 @@ class TopLevelCommands(AutoRegisteringGroup):
         formatter = logging.Formatter(SERENA_LOG_FORMAT)
         stderr_handler = logging.StreamHandler(stream=sys.stderr)
         stderr_handler.formatter = formatter
-        Logger.root.addHandler(stderr_handler)
         log_path = SerenaPaths().get_next_log_file_path("project-server")
         file_handler = logging.FileHandler(log_path, mode="w")
         file_handler.formatter = formatter
-        Logger.root.addHandler(file_handler)
+        _attach_root_log_delivery(QueuedLogDelivery([stderr_handler, file_handler]))
 
         if log_level is not None:
             Logger.root.setLevel(logging.getLevelNamesMapping()[log_level])

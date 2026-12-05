@@ -29,7 +29,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import serena.agent
-from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold, _CursorManagerUse
+from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold, _CursorManagerUse, _MovesJoin
 from serena.config.serena_config import ProjectConfig, ProjectHolds, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
@@ -725,6 +725,20 @@ class TestMoveOntoReplacementRoutes:
 
         agent._move_holders_onto_replacement(replaced, replacement).result(_GATE_TIMEOUT)
 
+    def test_a_move_whose_legacy_owner_has_ended_fails_its_future(self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
+        replaced, replacement = _bare_project("replaced"), _bare_project("replacement")
+        ended = SerialExecutor("SerenaAgentSessionState[None]")
+        ended_thread = ended.run(threading.current_thread)
+        ended.retire()
+        ended_thread.join(_GATE_TIMEOUT)
+        session_owner = agent._session_owner
+
+        with monkeypatch.context() as patched:
+            patched.setattr(agent, "_session_owner", lambda session_key: ended if session_key is None else session_owner(session_key))
+            moved = agent._move_holders_onto_replacement(replaced, replacement)
+            with pytest.raises(SerialExecutor.Ended):
+                moved.result(_GATE_TIMEOUT)
+
     def test_a_move_whose_legacy_move_raises_fails_its_future_and_still_decides_the_release(
         self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1315,3 +1329,90 @@ class TestActivationOfAProjectWhoseOwnerEnded:
             gate.set()
 
             assert agent.issue_task(lambda: "later", name="later").result(timeout=_GATE_TIMEOUT) == "later"
+
+
+def test_forgetting_a_project_drops_its_record_of_calls_taken_up(agent: SerenaAgent) -> None:
+    project = _bare_project("forgotten")
+    idle_stop = agent._language_server_idle_stop
+    call = object()
+    idle_stop.take_up(project, call)
+    idle_stop.put_down(project, call)
+
+    project.holders_owner.run(lambda: idle_stop.forget(project))
+
+    assert id(project) not in idle_stop._calls_taken_up
+
+
+@pytest.mark.parametrize("occupied", ["session-a", "session-b"])
+def test_a_replacement_moves_a_session_while_another_moved_sessions_owner_is_occupied(
+    agent: SerenaAgent, work_dir: Path, occupied: str
+) -> None:
+    replaced = _project(agent, work_dir / "replaced")
+    replacement = _project(agent, work_dir / "replacement")
+    _bind_all(agent, {"session-a": replaced, "session-b": replaced})
+    free = "session-b" if occupied == "session-a" else "session-a"
+    gate = threading.Event()
+    agent._session_owners[occupied].post(lambda: gate.wait(_GATE_TIMEOUT))
+
+    moved = agent._move_holders_onto_replacement(replaced, replacement)
+    replaced.holders_owner.run(lambda: None)
+    agent._session_owners[free].run(lambda: None)
+
+    try:
+        assert _in_session(free, agent.get_active_project) is replacement
+        assert not moved.done()
+    finally:
+        gate.set()
+    moved.result(_GATE_TIMEOUT)
+    assert _in_session(occupied, agent.get_active_project) is replacement
+
+
+def test_a_call_whose_hold_a_removal_refused_keeps_its_project_while_its_session_rebinds(agent: SerenaAgent, work_dir: Path) -> None:
+    project = _project(agent, work_dir / "removed")
+    manager = project.language_server_manager
+    assert isinstance(manager, MagicMock)
+    _bind(agent, "session-calling", project)
+    registration = project._registration
+    assert registration is not None
+    registration._registries[0].remove(registration)
+
+    call_hold = agent._pin_session_project_for_call("session-calling")
+    _bind(agent, "session-calling", None)
+    _await_posted_work(agent)
+
+    assert project.holders_owner.run(lambda: agent._is_project_held(project)), "the removed project was released while a call ran on it"
+    agent._unpin_project_for_call(call_hold)
+    assert manager.stopped.wait(_GATE_TIMEOUT)
+
+
+def test_a_call_on_a_removed_project_nothing_holds_is_not_counted_as_its_holder(
+    agent: SerenaAgent, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="serena.agent")
+    project = _bare_project("unheld")
+    project.holds.removed = True
+
+    agent._hold_for_call(project, _CallHold(project, "session-calling"))
+
+    assert not project.holders_owner.run(lambda: agent._is_project_held(project))
+    assert "Tool call not counted as a holder of project 'unheld'" in caplog.text
+
+
+class _EndedOwner:
+    """an owner that has ended: each piece of work posted to it fails at once, on the poster's thread"""
+
+    def post(self, work: Callable[[], None], on_ended: Callable[[SerialExecutor.Ended], None]) -> None:
+        on_ended(SerialExecutor.Ended("the joining owner has ended"))
+
+
+def test_moves_whose_joining_owner_has_ended_fail_their_future_once_and_run_nothing_after() -> None:
+    moved: Future[None] = Future()
+    followed: list[str] = []
+    join = _MovesJoin(1, _EndedOwner(), lambda: followed.append("then"), moved)  # type: ignore[arg-type]
+
+    join.arrive()
+    join.arrive()
+
+    with pytest.raises(SerialExecutor.Ended, match="the joining owner has ended"):
+        moved.result(_GATE_TIMEOUT)
+    assert followed == []

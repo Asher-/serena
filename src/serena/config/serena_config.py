@@ -849,6 +849,19 @@ class ProjectHolds:
             raise refusal
         self._counts[id(instance)] = self._counts.get(id(instance), 0) + 1
 
+    def extend(self, instance: object) -> bool:
+        """
+        Counts one more holder of an instance something holds already, which a removed or closed registration takes too:
+        the instance stays in use until its last holder leaves.
+
+        :param instance: an instance of the registration one more holder took
+        :return: whether the instance was held, so that the holder was counted
+        """
+        if id(instance) not in self._counts:
+            return False
+        self._counts[id(instance)] += 1
+        return True
+
     def unhold(self, instance: object) -> bool:
         """
         :param instance: an instance of the registration a holder left

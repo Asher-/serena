@@ -2,6 +2,7 @@
 
 import logging
 import os
+import threading
 from logging import Logger
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,9 @@ import serena.project_server
 from serena.cli import MemoryCommands, ProjectCommands, SerenaConfigCommands, TopLevelCommands
 from serena.config.serena_config import SerenaPaths
 from solidlsp import SolidLanguageServer
+
+_BOUND = 5.0
+"""the seconds a test waits at most for an event another thread sets"""
 
 
 @pytest.fixture
@@ -148,6 +152,31 @@ def test_init_project_server_logging_logs_to_its_own_file_at_the_given_level(
     finally:
         for handler in Logger.root.handlers:
             handler.close()
+
+
+def test_a_project_server_log_call_returns_while_its_log_file_write_is_blocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(SerenaPaths(), "get_next_log_file_path", lambda prefix: str(tmp_path / f"{prefix}.log"))
+    monkeypatch.setattr(Logger.root, "handlers", [])
+    monkeypatch.setattr(Logger.root, "level", Logger.root.level)
+    writing, written = threading.Event(), threading.Event()
+    emit = logging.FileHandler.emit
+
+    def blocked_emit(handler: logging.FileHandler, record: logging.LogRecord) -> None:
+        writing.set()
+        written.wait(_BOUND)
+        emit(handler, record)
+
+    monkeypatch.setattr(logging.FileHandler, "emit", blocked_emit)
+    with click.Context(TopLevelCommands.start_project_server):
+        TopLevelCommands._init_project_server_logging("INFO")
+        logging_call = threading.Thread(target=lambda: logging.getLogger("probe").info("the probe record"))
+        logging_call.start()
+        assert writing.wait(_BOUND)
+        logging_call.join(_BOUND)
+        returned = not logging_call.is_alive()
+        written.set()
+    assert returned, "the log call waited for the blocked write of the log file"
+    assert "the probe record" in (tmp_path / "project-server.log").read_text()
 
 
 def test_start_project_server_logs_to_its_own_file_and_shuts_the_server_down_after_it_runs(

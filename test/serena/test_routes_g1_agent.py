@@ -67,15 +67,29 @@ def test_a_warning_already_entered_for_a_session_is_not_entered_again() -> None:
     assert SerenaAgent._enters_missing_forwarded_session_warning(agent, "s") is False
 
 
-def test_a_cursor_managers_project_another_holder_keeps_is_not_released() -> None:
+def _released_cursor_manager_use(unhold_decided_release: bool) -> SimpleNamespace:
+    """
+    :param unhold_decided_release: whether the use's unhold was the last of an ending registration, deciding its release
+    :return: an agent double whose cursor manager use was released
+    """
     use = SimpleNamespace(cursor_manager=MagicMock())
     agent = SimpleNamespace(
         _cursor_manager_uses={id(use.cursor_manager): use},
-        _unhold=MagicMock(return_value=True),
+        _unhold=MagicMock(return_value=unhold_decided_release),
         _release_project_if_unheld_soon=MagicMock(),
     )
     SerenaAgent._release_project_of_cursor_manager(agent, use)
+    return agent
+
+
+def test_a_cursor_managers_project_another_holder_keeps_is_not_released() -> None:
+    agent = _released_cursor_manager_use(unhold_decided_release=True)
     agent._release_project_if_unheld_soon.assert_not_called()
+
+
+def test_a_cursor_managers_project_left_by_its_use_is_released_if_unheld() -> None:
+    agent = _released_cursor_manager_use(unhold_decided_release=False)
+    agent._release_project_if_unheld_soon.assert_called_once_with(agent._unhold.call_args.args[0])
 
 
 def test_a_calls_unpin_of_a_project_released_by_its_unhold_posts_no_release() -> None:
