@@ -592,6 +592,8 @@ def _project_sentinel() -> MagicMock:
     """
     mock = MagicMock()
     mock.project_root = "/tmp/test-project-sentinel"
+    # as a cursor manager, its project's holders owner runs the work posted to it at once, as an owner with nothing queued does
+    mock.project.holders_owner.post.side_effect = lambda work, on_ended=None: work()
     return mock
 
 
