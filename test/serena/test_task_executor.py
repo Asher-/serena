@@ -592,3 +592,16 @@ def test_consecutive_tasks_run_on_one_thread_with_no_thread_started_per_task(exe
     threads = [task.result(timeout=1) for task in tasks]
 
     assert all(thread is threads[0] for thread in threads)
+
+
+def test_an_unlogged_task_cancelled_while_queued_is_skipped_without_running_its_function(executor) -> None:
+    release = threading.Event()
+    ran: list[str] = []
+    executor.issue_task(lambda: release.wait(1), name="holding")
+    cancelled = executor.issue_task(lambda: ran.append("cancelled"), name="cancelled", logged=False)
+    cancelled.cancel()
+    release.set()
+
+    assert executor.issue_task(lambda: "after", name="after").result(timeout=1) == "after"
+    assert cancelled.has_body_ended()
+    assert ran == []

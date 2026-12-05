@@ -36,6 +36,7 @@ from serena.tools.cursor_tools import CursorFindTool
 from serena.tools.file_tools import StatTool
 from serena.tools.tools_base import Tool, ToolCallError, ToolMarkerDoesNotRequireActiveProject
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.ends import config_closed_with_test, end_with_test
 from test.serena.session_owners import run_on_session_owners
 from test.serena.test_language_server_retention import _CountingLanguageServerFactory
@@ -1073,3 +1074,60 @@ def test_binding_a_sessions_slot_completes_while_the_holders_owner_of_the_projec
 
     assert not vacated_before_bound
     assert project.holders_owner.run(lambda: project.holds.holds(project))
+
+
+class _RebindingProbeTool(Tool, ToolMarkerDoesNotRequireActiveProject):
+    """A tool whose call binds its session to another project before it completes."""
+
+    rebind_to: "Project | None" = None
+
+    def apply(self) -> str:
+        """
+        Binds the calling session to :attr:`rebind_to`.
+
+        :return: a fixed marker
+        """
+        self.agent._active_project = self.rebind_to
+        return "rebound"
+
+
+def test_a_slots_hold_a_removal_refuses_on_the_owner_is_left_uncounted_and_its_release_counts_nothing(
+    agent: SerenaAgent, tmp_path: Path
+) -> None:
+    project = _bind_project(agent, "session-a", tmp_path / "removed_meanwhile")
+    removed_on_owner = threading.Event()
+
+    def remove_when_released() -> None:
+        # as the registry's removal does on the owner: marked removed, and its owner kept, as session-a holds it
+        removed_on_owner.wait(2.0)
+        project.holds.removed = True
+
+    project.holders_owner.post(remove_when_released)
+    agent._session_owner("session-b").run(lambda: agent._set_session_slot("session-b", project))
+    removed_on_owner.set()
+    agent._session_owner("session-b").run(lambda: agent._set_session_slot("session-b", None))
+
+    assert project.holders_owner.run(lambda: set(project.holds.uncounted)) == set()
+    agent._session_owner("session-a").run(lambda: agent._set_session_slot("session-a", None))
+
+
+def test_a_call_whose_refused_hold_moves_to_another_project_releases_nothing_of_the_project_it_left(
+    agent: SerenaAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent.serena_config.tool_timeout = 10.0
+    rebinding = _activated(_RebindingProbeTool(agent), monkeypatch)
+    left = _bind_project(agent, "session-b", tmp_path / "left")
+    rebinding.rebind_to = _project(tmp_path / "taken", agent)
+    left.holders_owner.run(lambda: setattr(left.holds, "removed", True))
+
+    result = rebinding.apply_ex(mcp_ctx=_ForwardedMcpContext.for_session("session-b"))
+
+    assert result == "rebound"
+    assert agent._session_owner("session-b").run(lambda: agent._active_projects_by_session.get("session-b")) is rebinding.rebind_to
+    # the removed project the session left is held by nothing: released, its owner ends once that is decided
+    try:
+        still_held = left.holders_owner.run(lambda: left.holds.holds(left))
+    except SerialExecutor.Ended:
+        still_held = False
+    assert still_held is False
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []

@@ -1,5 +1,6 @@
+import queue
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 
 import pytest
@@ -121,3 +122,96 @@ class TestToolUsageStatsWithItsOwnerThread:
 
         assert stats.get_stats("read_file").num_times_called == 1
         assert stats.get_stats("find_symbol").num_times_called == 1
+
+
+class _OwnerAfterCloseBarrier:
+    """
+    The owner of a recorded tool's entry, held so that work submitted to it runs after :meth:`ToolUsageStats.close` has
+    closed the statistics but before the owner is retired: behind held work come close's barrier, then ``gate``, then
+    the late work. The owner is wrapped in the stats' own map of owners, as no public operation holds it.
+    """
+
+    def __init__(self, stats: ToolUsageStats, tool_name: str) -> None:
+        self._stats, self._owner = stats, stats._owners[tool_name]
+        self._runs_queued: queue.SimpleQueue[None] = queue.SimpleQueue()
+        self.gate = threading.Event()
+        stats._owners[tool_name] = self  # type: ignore[assignment]
+
+    def run(self, work):  # type: ignore[no-untyped-def]
+        result: Future = Future()
+        self._owner.post(lambda: result.set_result(work()))
+        self._runs_queued.put(None)
+        return result.result(timeout=1)
+
+    def post(self, work, on_ended=None) -> None:  # type: ignore[no-untyped-def]
+        self._owner.post(work, on_ended)
+
+    def retire(self) -> None:
+        self._owner.retire()
+
+    def close_then(self, late: Callable[[], None]) -> threading.Thread:
+        """
+        Closes the statistics on a thread of its own, with ``late`` queueing its work behind close's barrier and ``gate``.
+
+        :return: the closing thread, which ends once the statistics are closed
+        """
+        held = threading.Event()
+        self._owner.post(lambda: held.wait(1))
+        closing = threading.Thread(target=self._stats.close)
+        closing.start()
+        self._runs_queued.get(timeout=1)
+        self._owner.post(lambda: self.gate.wait(1))
+        late()
+        held.set()
+        return closing
+
+    def started_run(self, target: Callable[[], None]) -> threading.Thread:
+        """:return: a thread running ``target``, started and returned once the run it makes on this owner is queued"""
+        thread = threading.Thread(target=target)
+        thread.start()
+        self._runs_queued.get(timeout=1)
+        return thread
+
+
+class TestToolUsageStatsAtClose:
+    def test_a_recording_that_runs_after_the_close_changes_nothing(self) -> None:
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats.record_tool_usage("find_symbol", "x", "y")
+        owner = _OwnerAfterCloseBarrier(stats, "find_symbol")
+        ran = threading.Event()
+        closing = owner.close_then(lambda: (stats.record_tool_usage("find_symbol", "late", "call"), owner.post(ran.set)))
+        closing.join(1)
+
+        owner.gate.set()
+
+        assert ran.wait(1)
+        assert stats.get_stats("find_symbol").num_times_called == 1
+
+    def test_a_clearing_that_runs_after_the_close_changes_nothing(self) -> None:
+        stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
+        stats.record_tool_usage("find_symbol", "x", "y")
+        owner = _OwnerAfterCloseBarrier(stats, "find_symbol")
+        clearing: list[threading.Thread] = []
+        closing = owner.close_then(lambda: clearing.append(owner.started_run(stats.clear)))
+        closing.join(1)
+
+        owner.gate.set()
+        clearing[0].join(1)
+
+        assert not clearing[0].is_alive()
+        assert stats.get_stats("find_symbol").num_times_called == 1
+
+
+class _ElectionLostAfterLookup(dict):  # type: ignore[type-arg]
+    """A map of owners whose lookup misses the owner another caller elected first, as a caller racing that election sees it."""
+
+    def get(self, key, default=None):  # type: ignore[no-untyped-def]
+        return default
+
+
+def test_an_owner_lookup_that_loses_the_election_takes_the_elected_owner() -> None:
+    stats = _stats(RegisteredTokenCountEstimator.CHAR_COUNT)
+    elected = stats._owner("find_symbol")
+    stats._owners = _ElectionLostAfterLookup(stats._owners)
+
+    assert stats._owner("find_symbol") is elected

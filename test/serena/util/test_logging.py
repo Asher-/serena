@@ -238,3 +238,18 @@ def test_queued_log_delivery_writes_a_record_to_the_operator_log_once(tmp_path: 
 
     file_text = log_path.read_text()
     assert (file_text + stderr_text).count("operator message") == (1 if stderr_is_log_file else 2)
+
+
+def test_queued_log_delivery_delivers_no_record_its_handler_filter_rejects() -> None:
+    sink = _RecordingSink()
+    delivery = QueuedLogDelivery([sink])
+    delivery.handler.addFilter(lambda record: record.getMessage() != "rejected")
+    logger = _delivery_logger("test.queued.filtered", delivery)
+    try:
+        logger.info("kept")
+        logger.info("rejected")
+        logger.info("kept again")
+    finally:
+        delivery.stop()
+
+    assert sink.messages == ["kept", "kept again"]

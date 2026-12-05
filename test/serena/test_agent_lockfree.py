@@ -33,6 +33,7 @@ from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold, _CursorManage
 from serena.config.serena_config import ProjectConfig, ProjectHolds, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
+from serena.memories.memory_manager import MemoryManager
 from serena.project import Project
 from serena.task_executor import TaskExecutor
 from serena.util.session_project_roots import ExplicitProjectRootStore
@@ -703,6 +704,119 @@ class TestActivationMessage:
         assert again == first
         assert "the edited notes" in edited
         assert "the first notes" not in edited
+
+
+class _OwnerFoundEndedOnce(dict):  # type: ignore[type-arg]
+    """A map of session owners whose first lookup of one key finds an owner that ended, which the map no longer holds."""
+
+    def __init__(self, owners: dict, key: str, ended: SerialExecutor) -> None:  # type: ignore[type-arg]
+        super().__init__(owners)
+        self._found = {key: ended}
+
+    def get(self, key, default=None):  # type: ignore[no-untyped-def]
+        found = self._found.pop(key, None)
+        return found if found is not None else super().get(key, default)
+
+
+class TestMoveOntoReplacementRoutes:
+    def test_a_move_whose_replaced_holders_owner_has_ended_moves_the_legacy_holders_and_settles(self, agent: SerenaAgent) -> None:
+        replaced, replacement = _bare_project("replaced"), _bare_project("replacement")
+        replaced.holders_owner.retire()
+
+        agent._move_holders_onto_replacement(replaced, replacement).result(_GATE_TIMEOUT)
+
+    def test_a_move_whose_legacy_move_raises_fails_its_future_and_still_decides_the_release(
+        self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        replaced = _project(agent, work_dir / "replaced")
+        replaced_manager = replaced.language_server_manager
+        assert isinstance(replaced_manager, MagicMock)
+        replacement = _project(agent, work_dir / "replacement")
+
+        def refuse(*args: object) -> None:
+            raise RuntimeError("legacy slot refused")
+
+        monkeypatch.setattr(agent, "_move_legacy_holders", refuse)
+        moved = agent._move_holders_onto_replacement(replaced, replacement)
+
+        with pytest.raises(RuntimeError, match="legacy slot refused"):
+            moved.result(_GATE_TIMEOUT)
+        assert replaced_manager.stopped.wait(_GATE_TIMEOUT)
+
+    def test_a_session_whose_owner_ended_with_its_session_is_passed_over_without_an_error(
+        self, agent: SerenaAgent, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        replaced, replacement = _bare_project("replaced"), _bare_project("replacement")
+        ended = SerialExecutor("SerenaAgentSessionState[session-gone]")
+        ended.retire()
+        agent._session_owners = _OwnerFoundEndedOnce(agent._session_owners, "session-gone", ended)  # type: ignore[assignment]
+        moved: Future[None] = Future()
+
+        agent._post_moves(None, replaced, replacement, moved, ["session-gone"])
+
+        moved.result(_GATE_TIMEOUT)
+        assert "were not moved" not in caplog.text
+
+    def test_work_run_then_its_follow_up_runs_the_follow_up_when_the_work_raises(self) -> None:
+        followed: list[str] = []
+
+        def fail() -> None:
+            raise ValueError("work failed")
+
+        with pytest.raises(ValueError, match="work failed"):
+            SerenaAgent._run_then(fail, lambda: followed.append("then"))
+        assert followed == ["then"]
+
+
+class TestPromptRenderingRoutes:
+    def test_a_rendering_is_current_only_for_the_memory_manager_it_was_rendered_with(self, work_dir: Path) -> None:
+        rendered_with = MemoryManager(work_dir / "first")
+        rendering = serena.agent._PromptRendering("text", rendered_with, ())
+
+        assert rendering.is_current(rendered_with)
+        assert not rendering.is_current(MemoryManager(work_dir / "second"))
+
+    def test_an_untagged_prompt_is_answered_as_rendered(self, agent: SerenaAgent) -> None:
+        assert agent._render_prompt("plain {{ 1 + 1 }}") == "plain 2"
+
+    def test_a_memory_that_cannot_be_loaded_is_embedded_as_nothing(self, agent: SerenaAgent, work_dir: Path) -> None:
+        project = _project(agent, work_dir / "forgetful")
+        _activate(agent, "session-forgetful", project)
+
+        rendered = _in_session("session-forgetful", lambda: agent._render_prompt('[{{ embed_memory("no_such_memory") }}]'))
+
+        assert rendered == "[]"
+
+    def test_prompt_parameters_for_an_unknown_agent_interface_are_refused(
+        self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(agent, "_agent_interface", object())
+        monkeypatch.setattr(agent, "_prompt_params", None)
+
+        with pytest.raises(ValueError):
+            agent._get_prompt_params()
+
+
+def test_putting_down_a_call_on_a_project_no_call_took_up_records_nothing(agent: SerenaAgent) -> None:
+    project = _bare_project("untaken")
+    idle_stop = agent._language_server_idle_stop
+
+    idle_stop.put_down(project, object())
+
+    assert id(project) not in idle_stop._calls_taken_up
+
+
+def test_the_services_owner_of_a_project_ends_at_its_shutdown(agent: SerenaAgent, work_dir: Path) -> None:
+    project = _project(agent, work_dir / "served")
+    served_on: Future[threading.Thread] = Future()
+    project.post_services_work(lambda: served_on.set_result(threading.current_thread()))
+    services_thread = served_on.result(_GATE_TIMEOUT)
+
+    project.shutdown(timeout=0.1)
+
+    services_thread.join(_GATE_TIMEOUT)
+    assert not services_thread.is_alive()
+    assert services_thread not in SerialExecutor.unretired()
 
 
 def _owner_thread(agent: SerenaAgent, session_key: str | None) -> threading.Thread:

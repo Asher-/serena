@@ -74,3 +74,31 @@ def test_the_custom_mode_names_follow_the_mode_files_added_and_removed(tmp_path,
     (tmp_path / "first.yml").unlink()
     assert SerenaAgentMode.list_custom_mode_names() == ["second"]
     assert "second" in SerenaAgentMode.list_registered_mode_names()
+
+
+def test_the_registered_mode_names_leave_out_the_custom_modes_when_asked_to(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(tmp_path))
+    (tmp_path / "custom_only.yml").write_text("name: custom_only\n")
+
+    own = SerenaAgentMode.list_registered_mode_names(include_user_modes=False)
+
+    assert "custom_only" not in own
+    assert "mode.template" not in own
+    assert own and own == sorted(set(own))
+    assert "custom_only" in SerenaAgentMode.list_registered_mode_names()
+
+
+def test_the_registered_context_names_leave_out_the_custom_contexts_when_asked_to(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena.config.serena_paths import SerenaPaths
+
+    monkeypatch.setattr(SerenaPaths(), "user_contexts_dir", str(tmp_path))
+    (tmp_path / "custom_only.yml").write_text("name: custom_only\n")
+
+    own = SerenaAgentContext.list_registered_context_names(include_user_contexts=False)
+
+    assert "custom_only" not in own
+    assert own and own == sorted(set(own))
+    assert "custom_only" in SerenaAgentContext.list_registered_context_names()

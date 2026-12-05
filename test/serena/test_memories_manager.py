@@ -882,3 +882,31 @@ class TestRenameMemorySparesReadOnlyMemories:
         assert manager.load_memory("frozen/notes") == "see `mem:auth/signin`"
         assert manager.load_memory("docs") == "first `mem:auth/signin`, then `mem:auth/signin`"
         assert n_updated == 3
+
+
+def test_a_memory_path_resolving_outside_the_memories_directory_is_refused(fs_manager: MemoryManager, tmp_path) -> None:
+    with pytest.raises(ValueError, match="outside the memories directory"):
+        fs_manager._resolve_memory_path(tmp_path / "memories", ["..", "escaped"])
+
+
+def test_the_stamp_of_a_memory_with_no_file_is_none_and_a_written_memory_has_one(fs_manager: MemoryManager) -> None:
+    assert fs_manager.memory_stamp("absent") is None
+    assert fs_manager.memory_stamp("../escaped") is None
+
+    fs_manager.save_memory("present", "content", is_tool_context=False)
+
+    assert fs_manager.memory_stamp("present") is not None
+
+
+def test_saving_a_memory_an_ignored_pattern_matches_is_refused(tmp_path) -> None:
+    manager = MemoryManager(str(tmp_path), ignored_memory_patterns=["secret.*"])
+
+    with pytest.raises(ValueError, match="ignored_memory_patterns"):
+        manager.save_memory("secret_notes", "content", is_tool_context=False)
+
+
+def test_saving_a_read_only_memory_from_a_tool_is_refused(tmp_path) -> None:
+    manager = MemoryManager(str(tmp_path), read_only_memory_patterns=["fixed.*"])
+
+    with pytest.raises(PermissionError):
+        manager.save_memory("fixed_notes", "content", is_tool_context=True)
