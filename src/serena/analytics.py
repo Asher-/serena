@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -127,17 +128,29 @@ class ToolUsageStats:
     A class to record and manage tool usage statistics.
     """
 
-    def __init__(self, token_count_estimator: RegisteredTokenCountEstimator = RegisteredTokenCountEstimator.TIKTOKEN_GPT4O):
+    def __init__(
+        self, token_count_estimator: RegisteredTokenCountEstimator = RegisteredTokenCountEstimator.TIKTOKEN_GPT4O, tool_names: Iterable[str] = ()
+    ):
+        """
+        :param token_count_estimator: the estimator of the tokens of a call's input and output
+        :param tool_names: the tools whose owners are made now, none started before its tool's first recording; the owner
+            of another tool is made at that tool's first recording
+        """
         self._token_count_estimator = token_count_estimator.load_estimator()
         self._token_estimator_name = token_count_estimator.value
         self._tool_stats: dict[str, ToolUsageStats.Entry] = {}
         """
-        the statistics of each tool; changed only by :attr:`_owner`, each change replacing one immutable entry, so that a
-        read takes them as they stand without waiting on it
+        the statistics of each tool; each tool's entry changed only by that tool's owner (see :meth:`_owner`), each change
+        replacing one immutable entry, so that a read takes them as they stand without waiting on it
         """
-        self._owner = SerialExecutor("tool-usage-stats", starts_on_first_work=True)
-        """the owner of the entries, which applies the recordings and clearings in turn; a recording is posted to it
-        without waiting (decision://serena/lock_removal/tool_usage_stats_single_owner)"""
+        self._owners: dict[str, SerialExecutor] = {}
+        """the owner of each tool's entry, elected by one setdefault at the tool's first recording and kept for the life of
+        the statistics; a recording is posted to it without waiting
+        (decision://serena/lock_removal/tool_usage_stats_permanent_per_tool_owners)"""
+        for tool_name in tool_names:
+            self._owner(tool_name)
+        self._recorded: set[str] = set()
+        """the tools recorded at least once, whose owners have been started"""
         self._closed = False
 
     @property
@@ -188,7 +201,21 @@ class ToolUsageStats:
                     input_tokens, output_tokens
                 )
 
-        self._owner.post(record)
+        self._recorded.add(tool_name)
+        self._owner(tool_name).post(record)
+
+    def _owner(self, tool_name: str) -> SerialExecutor:
+        """
+        :param tool_name: the name of a tool
+        :return: the owner of the tool's entry; the recordings of different tools never wait on each other
+        """
+        owner = self._owners.get(tool_name)
+        if owner is None:
+            candidate = SerialExecutor(f"tool-usage-stats[{tool_name}]", starts_on_first_work=True)
+            owner = self._owners.setdefault(tool_name, candidate)
+            if owner is not candidate:
+                candidate.retire()
+        return owner
 
     def close(self) -> None:
         """
@@ -197,9 +224,11 @@ class ToolUsageStats:
         """
         if self._closed:
             return
-        self._owner.run(lambda: None)
+        for tool_name in list(self._recorded):
+            self._owners[tool_name].run(lambda: None)
         self._closed = True
-        self._owner.retire()
+        for owner in list(self._owners.values()):
+            owner.retire()
 
     def get_tool_stats_dict(self) -> dict[str, dict[str, int]]:
         # the entries as they stand, taken in one step, so that no recording changes the mapping while it is read
@@ -209,15 +238,20 @@ class ToolUsageStats:
         """
         Discards the recordings made before this call; on closed statistics, does nothing.
         """
+        for tool_name, owner in list(self._owners.items()):
+            self._clear_entry(tool_name, owner)
 
-        def clear_entries() -> None:
-            # the statistics of a closed agent change no more
+    def _clear_entry(self, tool_name: str, owner: SerialExecutor) -> None:
+        """
+        Discards the recordings of one tool made before this call, on the tool's owner; on closed statistics, whose owners
+        are retired, does nothing.
+        """
+
+        def clear_entry() -> None:
             if not self._closed:
-                self._tool_stats.clear()
+                self._tool_stats.pop(tool_name, None)
 
-        # statistics closed meanwhile have retired their owner, and change no more
-        if not self._closed:
-            try:
-                self._owner.run(clear_entries)
-            except SerialExecutor.Ended:
-                pass
+        try:
+            owner.run(clear_entry)
+        except SerialExecutor.Ended:
+            pass

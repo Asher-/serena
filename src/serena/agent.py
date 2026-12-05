@@ -166,6 +166,9 @@ class _CallHold:
         self.project = project
         self.session_key = session_key
         self.session_owner = session_owner
+        self.uncounted: set[int] = set()
+        """the identities of the projects whose registration refused to count the call as a holder (it was removed, or
+        its registry closed), each added and read on that project's holders owner"""
         self.cursor_manager_uses: list[_CursorManagerUse] = []
         """the uses of the cursor managers the call holds until it ends (see SerenaAgent.get_cursor_manager), each entered on
         its own owner"""
@@ -340,9 +343,7 @@ class _LanguageServerIdleStop:
         self._stopping: dict[int, threading.Event] = {}
         # the number of tool calls in flight holding each watched project instance, keyed by the instance's identity
         self._calls: dict[int, int] = {}
-        # the tool calls that have taken up each project instance and not yet put it down, keyed by the instance's
-        # identity and then by the call's; each call changes its own entry from its own thread, so that no call waits on
-        # the project's holders owner to be seen in flight by a stop
+        # the calls that took up each project instance and have not put it down, by instance and call identity
         self._calls_taken_up: dict[int, dict[int, None]] = {}
         # the idle deadline of each watched project no call is in flight on: armed at its last use, cancelled as a call
         # takes it up, and firing the project's stop
@@ -1432,7 +1433,7 @@ class SerenaAgent:
 
         token_count_estimator = RegisteredTokenCountEstimator[self.serena_config.token_count_estimator]
         log.info(f"Will record tool usage statistics with token count estimator: {token_count_estimator.name}.")
-        self._tool_usage_stats = ToolUsageStats(token_count_estimator)
+        self._tool_usage_stats = ToolUsageStats(token_count_estimator, tool_names)
 
         # the dashboard frontend manager (if enabled), built before any session call can activate a project, so every
         # activation gives it its project; it serves once the dashboard is bound
@@ -2108,8 +2109,7 @@ class SerenaAgent:
             self._language_server_idle_stop.record_use(project)
         if call_hold is None or call_hold.project is project:
             return None, False
-        # the call's count moves from the old project's owner to the new one's; the slot, bound above, holds the new
-        # project meanwhile
+        # the call's count moves to the new project, which the slot bound above holds meanwhile
         self._hold_for_call(project, call_hold)
         left_project, call_hold.project = call_hold.project, project
         self._unhold_for_call(left_project, call_hold)
@@ -2269,7 +2269,12 @@ class SerenaAgent:
         self._language_server_idle_stop.take_up(project, call_hold)
 
         def hold() -> None:
-            project.holds.hold(project)
+            try:
+                project.holds.hold(project)
+            except RuntimeError as e:
+                log.warning(f"Tool call not counted as a holder of project '{project.project_name}': {e}")
+                call_hold.uncounted.add(id(project))
+                return
             self._language_server_idle_stop.begin_call(project)
 
         project.holders_owner.post(hold)
@@ -2287,8 +2292,9 @@ class SerenaAgent:
             self._language_server_idle_stop.put_down(project, call_hold)
 
             def unhold() -> None:
-                self._language_server_idle_stop.end_call(project)
-                self._unhold(project)
+                if id(project) not in call_hold.uncounted:
+                    self._language_server_idle_stop.end_call(project)
+                    self._unhold(project)
 
             project.holders_owner.post(unhold)
 
@@ -2329,7 +2335,7 @@ class SerenaAgent:
         if project is not None and self._active_projects_by_session.get(session_key) is project:
             return project
         # held before the slot changes, so a refused hold leaves the slot as it was
-        self._hold(project)
+        self._post_slot_hold(session_key, project)
         if project is None:
             previous = self._active_projects_by_session.pop(session_key, None)
         else:
@@ -2337,7 +2343,7 @@ class SerenaAgent:
             self._active_projects_by_session[session_key] = project
         # indexed before the unhold, whose last unhold of a removed registration ends the owner the index is changed on
         self._index_session(self._session_keys_by_project, session_key, previous, project)
-        self._unhold(previous)
+        self._post_slot_unhold(session_key, previous)
         return previous
 
     @staticmethod
@@ -2384,9 +2390,52 @@ class SerenaAgent:
         """
         previous = self._legacy_active_project
         # held before the slot changes, so a hold refused to an instance of no registration leaves the slot as it was
-        self._hold(project)
+        self._post_slot_hold(None, project)
         self._legacy_active_project = project
-        self._unhold(previous)
+        self._post_slot_unhold(None, previous)
+
+    def _post_slot_hold(self, slot_key: str | int | None, project: Project | None) -> None:
+        """
+        Counts a slot as one more holder of a project instance, posted to the registration's owner without waiting for it.
+        A registration found removed or closed refuses the hold at once; one found so only as the count is taken leaves the
+        slot's hold uncounted, which its unhold then skips (see :meth:`_post_slot_unhold`).
+
+        :param slot_key: the key of the slot's session, or None for the legacy slot
+        :param project: the project the slot takes, or None
+        :raises RuntimeError: if the project's registration was removed, or its registry closed
+        """
+        if project is None:
+            return
+        refusal = project.holds.refusal()
+        if isinstance(refusal, RuntimeError):
+            raise refusal
+
+        def hold() -> None:
+            try:
+                project.holds.hold(project)
+            except RuntimeError:
+                project.holds.uncounted.add((slot_key, id(project)))
+
+        project.holders_owner.post(hold)
+
+    def _post_slot_unhold(self, slot_key: str | int | None, project: Project | None) -> None:
+        """
+        Counts a slot as one holder fewer of a project instance, the counterpart of :meth:`_post_slot_hold`, posted to the
+        registration's owner without waiting for it.
+
+        :param slot_key: the key of the slot's session, or None for the legacy slot
+        :param project: the project the slot left, or None
+        """
+        if project is None:
+            return
+
+        def unhold() -> None:
+            if (slot_key, id(project)) in project.holds.uncounted:
+                project.holds.uncounted.discard((slot_key, id(project)))
+                return
+            self._unhold(project)
+
+        project.holders_owner.post(unhold)
 
     def _set_session_cursor_manager(self, session_key: str | int, cursor_manager: "CursorManager | None") -> None:
         """
@@ -2661,14 +2710,23 @@ class SerenaAgent:
             self._projects_held_by_calls.pop(id(call_hold), None)
             return
 
-        def unpin() -> None:
-            self._projects_held_by_calls.pop(id(call_hold), None)
-            self._language_server_idle_stop.end_call(project)
-            if not self._unhold(project):
-                self._release_project_if_unheld_soon(project)
-
         self._language_server_idle_stop.put_down(project, call_hold)
-        project.holders_owner.post(unpin)
+        project.holders_owner.post(functools.partial(self._unpin_on_owner, call_hold, project))
+
+    def _unpin_on_owner(self, call_hold: _CallHold, project: Project) -> None:
+        """
+        Ends a tool call's hold of a project, and stops the project's servers if this was its last holder. Runs on the
+        project's holders owner, after the call's count there.
+
+        :param call_hold: the call's hold
+        :param project: the project the call held
+        """
+        self._projects_held_by_calls.pop(id(call_hold), None)
+        if id(project) in call_hold.uncounted:
+            return
+        self._language_server_idle_stop.end_call(project)
+        if not self._unhold(project):
+            self._release_project_if_unheld_soon(project)
 
     def _post_release_decision(self, project: Project | None) -> None:
         """

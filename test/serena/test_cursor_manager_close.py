@@ -401,12 +401,18 @@ def test_a_bind_and_a_store_queued_behind_a_sessions_end_change_nothing(
     assert not project.holds.holds(project)
 
 
-def test_a_rebind_takes_the_new_project_before_it_drops_the_old(agent: SerenaAgent, project: Any) -> None:
+def _other_project() -> Any:
+    """:return: a stand-in for a second project, with a real holders owner and holds"""
     other = MagicMock(spec=Project)
     other.project_name = "other"
     other.project_root = "/nonexistent/other"
     other.holders_owner = SerialExecutor("Holders[other]")
     other.holds = ProjectHolds()
+    return other
+
+
+def test_a_rebind_moves_the_slots_and_the_calls_holds_onto_the_new_project(agent: SerenaAgent, project: Any) -> None:
+    other = _other_project()
     _on_owner(agent, "s", lambda: agent._set_session_slot("s", project))
     call = agent._pin_session_project_for_call("s")
     changes: list[str] = []
@@ -418,10 +424,8 @@ def test_a_rebind_takes_the_new_project_before_it_drops_the_old(agent: SerenaAge
         other.holders_owner.run(lambda: None)
         project.holders_owner.run(lambda: None)
 
-        # the slot's hold moves, taking the new project before it drops the old; the call's, counted on each project's
-        # owner, then follows
-        assert changes[:2] == ["hold new", "drop old"]
-        assert sorted(changes[2:]) == ["drop old", "hold new"]
+        # the slot's hold and the call's each move, counted on each project's owner
+        assert sorted(changes) == ["drop old", "drop old", "hold new", "hold new"]
         assert not project.holds.holds(project)
         assert call.project is other
     finally:

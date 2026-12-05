@@ -49,7 +49,7 @@ class _RecordingHeldBehindTheOwner:
         self.stats.record_tool_usage("find_symbol", "hello world", "result")
         self.release = threading.Event()
         self._entered = threading.Event()
-        threading.Thread(target=lambda: self.stats._owner.run(self._hold_owner), daemon=True).start()
+        threading.Thread(target=lambda: self.stats._owner("find_symbol").run(self._hold_owner), daemon=True).start()
         assert self._entered.wait(1)
         # the hold follows the first recording on the owner, so that recording has applied
         self.first = self.stats.get_stats("find_symbol")
@@ -112,3 +112,12 @@ class TestToolUsageStatsWithItsOwnerThread:
         held_recording.release.set()
         stats.close()
         assert stats.get_stats("find_symbol").num_times_called == 3
+
+    def test_a_recording_of_one_tool_applies_while_the_owner_of_another_is_busy(self, held_recording: _RecordingHeldBehindTheOwner) -> None:
+        stats = held_recording.stats
+
+        stats.record_tool_usage("read_file", "x", "y")
+        stats._owner("read_file").run(lambda: None)
+
+        assert stats.get_stats("read_file").num_times_called == 1
+        assert stats.get_stats("find_symbol").num_times_called == 1

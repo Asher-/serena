@@ -87,7 +87,8 @@ def test_a_calls_unpin_of_a_project_released_by_its_unhold_posts_no_release() ->
         _unhold=MagicMock(return_value=True),
         _release_project_if_unheld_soon=MagicMock(),
     )
-    SerenaAgent._unpin_project_for_call(agent, SimpleNamespace(cursor_manager_uses=[], project=project))
+    agent._unpin_on_owner = lambda call_hold, held: SerenaAgent._unpin_on_owner(agent, call_hold, held)
+    SerenaAgent._unpin_project_for_call(agent, SimpleNamespace(cursor_manager_uses=[], project=project, uncounted=set()))
     agent._release_project_if_unheld_soon.assert_not_called()
 
 

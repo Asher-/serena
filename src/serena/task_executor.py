@@ -127,33 +127,34 @@ class TaskExecutor:
             """
             Executes the task on the calling thread, in the issuer's context, setting the result or exception on the future.
             """
-
-            def run_task() -> None:
-                try:
-                    if self.future.done():
-                        if self.logged:
-                            log.info(f"Task {self.name} was already completed/cancelled; skipping execution")
-                        return
-                    with LogTime(self.name, logger=log, enabled=self.logged):
-                        result = self._function()
-                    self._body_ended.set()
-                    if not self.future.done():
-                        self.future.set_result(result)
-                except BaseException as e:
-                    self._body_ended.set()
-                    # BaseException, not Exception: a task thread that dies on anything (e.g. pyo3's
-                    # PanicException) without completing its future would hold the queue worker, which
-                    # waits on that future before it starts the next task
-                    if not self.future.done():
-                        log.error(f"Error during execution of {self.name}: {e}", exc_info=e)
-                        self.future.set_exception(e)
-
-            # run the task body inside the issuing context so per-session ContextVars and
-            # any other context bindings established by the caller are visible to the task
+            # the issuing context, so that per-session ContextVars and any other context bindings established by the
+            # caller are visible to the task
             try:
-                self._context.run(run_task)
+                self._context.run(self._run_body)
             finally:
                 self._body_ended.set()
+
+        def _run_body(self) -> None:
+            """
+            Runs the task's function unless its future is done already, and completes the future with its outcome.
+            """
+            try:
+                if self.future.done():
+                    if self.logged:
+                        log.info(f"Task {self.name} was already completed/cancelled; skipping execution")
+                    return
+                with LogTime(self.name, logger=log, enabled=self.logged):
+                    result = self._function()
+                self._body_ended.set()
+                if not self.future.done():
+                    self.future.set_result(result)
+            except BaseException as e:
+                # BaseException, not Exception: a body that ends on anything (e.g. pyo3's PanicException) without
+                # completing its future would hold the queue worker, which waits on that future
+                self._body_ended.set()
+                if not self.future.done():
+                    log.error(f"Error during execution of {self.name}: {e}", exc_info=e)
+                    self.future.set_exception(e)
 
         def has_body_ended(self) -> bool:
             """
@@ -273,8 +274,8 @@ class TaskExecutor:
 
     def _run_task(self, task: "TaskExecutor.Task", runner: "TaskExecutor._TaskRunner") -> bool:
         """
-        Runs a taken task, current before it leaves the queued tasks, on the runner to its end or timeout; records it;
-        calls back.
+        Runs a taken task, current before it leaves the queued tasks, on the runner to its end or timeout, then finishes it
+        (see :meth:`_finish_task`).
 
         :param task: the task
         :param runner: the runner to run it on
@@ -287,9 +288,18 @@ class TaskExecutor:
         runner.run(task)
 
         # wait for task completion
-        is_done = task.wait_until_done()
-        if not is_done:
+        if not task.wait_until_done():
             log.warning("Task %s did not complete within the timeout of %s seconds; continuing ...", task.name, task.timeout)
+        self._finish_task(task)
+        return task.has_body_ended()
+
+    def _finish_task(self, task: "TaskExecutor.Task") -> None:
+        """
+        Records a task the worker no longer waits on as the last executed, if it is logged, and calls the completion
+        callback.
+
+        :param task: the task
+        """
         if task.logged:
             self._task_executor_last_executed_task_info = self.TaskInfo.from_task(
                 task, is_running=False, completion_index=next(TaskExecutor._completion_indices)
@@ -302,7 +312,6 @@ class TaskExecutor:
                 self._task_completion_callback()
             except Exception as e:
                 log.error(f"Error in task completion callback after executing {task.name}: {e}", exc_info=e)
-        return task.has_body_ended()
 
     def _take_task(self) -> "TaskExecutor.Task | None":
         """

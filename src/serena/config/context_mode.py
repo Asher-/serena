@@ -310,7 +310,7 @@ class SerenaAgentContext(ToolInclusionDefinition, ApiInclusionDefinition, ToStri
     @classmethod
     def list_registered_context_names(cls, include_user_contexts: bool = True) -> list[str]:
         """Names of all registered contexts (from the corresponding YAML files in the serena repo)."""
-        contexts = [f.stem for f in Path(SERENAS_OWN_CONTEXT_YAMLS_DIR).glob("*.yml")]
+        contexts = _YamlFileStems.of(SERENAS_OWN_CONTEXT_YAMLS_DIR)
         if include_user_contexts:
             contexts += cls.list_custom_context_names()
         return sorted(set(contexts))
@@ -318,7 +318,7 @@ class SerenaAgentContext(ToolInclusionDefinition, ApiInclusionDefinition, ToStri
     @classmethod
     def list_custom_context_names(cls) -> list[str]:
         """Names of all custom contexts defined by the user."""
-        return [f.stem for f in Path(SerenaPaths().user_contexts_dir).glob("*.yml")]
+        return _YamlFileStems.of(SerenaPaths().user_contexts_dir)
 
     @classmethod
     def load_default(cls) -> Self:

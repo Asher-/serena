@@ -292,14 +292,12 @@ def test_task_executor_cancelled_running_task_stays_cancelled_and_next_task_runs
     ended = threading.Event()
 
     def cancelled_task() -> str:
-        try:
-            started.set()
-            release.wait()
-            if outcome == "raises":
-                raise _TaskThreadDied("raised after the task was cancelled")
-            return "discarded"
-        finally:
-            ended.set()
+        started.set()
+        release.wait()
+        ended.set()
+        if outcome == "raises":
+            raise _TaskThreadDied("raised after the task was cancelled")
+        return "discarded"
 
     first = executor.issue_task(cancelled_task, name="cancelled-while-running")
     started.wait()

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import errno
+import logging
 import os
 import signal
 import threading
@@ -1013,10 +1014,7 @@ def test_a_call_failing_for_want_of_file_descriptors_tears_down_held_projects_an
 def test_a_call_of_a_session_is_answered_while_the_holders_owner_of_its_project_is_occupied(
     agent: SerenaAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """
-    While work of another session occupies the holders owner of the project session B holds, a call of B on that project
-    is answered: the call's hold of the project is counted on that owner without the call waiting for it.
-    """
+    """A call of session B is answered while another session's work occupies the holders owner of B's project."""
     agent.serena_config.tool_timeout = 10.0
     immediate = _activated(_ImmediateProbeTool(agent), monkeypatch)
     project = _bind_project(agent, "session-b", tmp_path)
@@ -1037,3 +1035,41 @@ def test_a_call_of_a_session_is_answered_while_the_holders_owner_of_its_project_
 
     assert result == "ran"
     assert not vacated_before_answered
+
+
+def test_a_call_whose_hold_the_removed_registration_refuses_leaves_the_sessions_hold_counted(
+    agent: SerenaAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    A call of a session whose project's registration was removed is answered, and its end takes no count it was refused:
+    the session's own hold of the project is still counted afterwards.
+    """
+    agent.serena_config.tool_timeout = 10.0
+    immediate = _activated(_ImmediateProbeTool(agent), monkeypatch)
+    project = _bind_project(agent, "session-b", tmp_path)
+    project.holders_owner.run(lambda: setattr(project.holds, "removed", True))
+
+    result = immediate.apply_ex(mcp_ctx=_ForwardedMcpContext.for_session("session-b"))
+
+    assert result == "ran"
+    assert project.holders_owner.run(lambda: project.holds.holds(project))
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_binding_a_sessions_slot_completes_while_the_holders_owner_of_the_project_is_occupied(agent: SerenaAgent, tmp_path: Path) -> None:
+    """
+    The binding of a session's slot to a project, as its activation makes it, completes while work of another session
+    occupies the project's holders owner; the slot's hold is counted once that work ends.
+    """
+    project = _project(tmp_path, agent)
+    occupied, release, vacated = threading.Event(), threading.Event(), threading.Event()
+    project.holders_owner.post(lambda: (occupied.set(), release.wait(5), vacated.set()))
+    assert occupied.wait(1)
+    try:
+        agent._session_owner("session-b").run(lambda: agent._set_session_slot("session-b", project))
+        vacated_before_bound = vacated.is_set()
+    finally:
+        release.set()
+
+    assert not vacated_before_bound
+    assert project.holders_owner.run(lambda: project.holds.holds(project))

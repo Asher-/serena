@@ -480,36 +480,6 @@ class IdleEndingExecutor:
             self._start_owner(submitted)
         return future.result()
 
-    def post(self, work: Callable[[], None]) -> None:
-        """
-        Queues the work to run on an owner thread, after every piece submitted before it, in the context variables of the
-        caller, and returns without waiting for it. An exception the work raises is logged on the owner thread. Work posted
-        once the executor is retired is not run, which is logged.
-
-        :param work: the work to run
-        """
-        submitted = IdleEndingExecutor._Work(
-            functools.partial(IdleEndingExecutor._outcome_of_posted, self._name, contextvars.copy_context(), work)
-        )
-        before = self._append(submitted)
-        if isinstance(before, IdleEndingExecutor._Retirement):
-            log.info("%s has ended, so the work posted to it is not run", self._name)
-        elif isinstance(before, IdleEndingExecutor._End):
-            self._start_owner(submitted)
-
-    @staticmethod
-    def _outcome_of_posted(name: str, context: contextvars.Context, work: Callable[[], None]) -> Callable[[], None]:
-        """
-        Runs a piece of posted work in the given context variables, logging what it raises.
-
-        :return: what hands the outcome on, which no one awaits
-        """
-        try:
-            context.run(work)
-        except Exception as e:
-            log.error("Work posted to %s failed: %s", name, e, exc_info=e)
-        return lambda: None
-
     def _start_owner(self, first: "IdleEndingExecutor._Work") -> None:
         """
         Starts an owner for work that found none; with no thread to be had, the caller serves the work itself, so none is

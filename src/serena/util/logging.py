@@ -131,31 +131,28 @@ class QueuedLogDelivery:
         backup_count: int,
     ) -> "QueuedLogDelivery":
         """
-        Creates the delivery to the sinks of a server: the memory log, the stderr stream and the rotating operator log file.
-        The stderr stream is left out when it writes to the operator log file itself (as when a service manager captures
-        stderr into that file), so that no record is written to the file twice.
-
-        :param formatter: the formatter of the stream and file sinks
-        :param memory_log_handler: the memory log sink, if any
-        :param stderr: the stderr stream
-        :param log_path: the path of the operator log file
-        :param max_bytes: the size at which the operator log file is rotated
-        :param backup_count: the number of rotated operator log files kept
-        :return: the delivery
+        Creates the delivery to the sinks of a server: the memory log (if given), the stderr stream (see
+        :meth:`_stderr_sinks`) and the operator log file, rotated at ``max_bytes`` with ``backup_count`` files kept.
+        The stream and file sinks use ``formatter``.
         """
         sinks: list[logging.Handler] = [] if memory_log_handler is None else [memory_log_handler]
-
-        # stderr stream, unless it is the operator log file
-        if not cls._writes_to(stderr, log_path):
-            stderr_handler = logging.StreamHandler(stream=stderr)
-            stderr_handler.setFormatter(formatter)
-            sinks.append(stderr_handler)
-
-        # operator log file
+        sinks += cls._stderr_sinks(formatter, stderr, log_path)
         file_handler = RotatingFileHandler(str(log_path), maxBytes=max_bytes, backupCount=backup_count)
         file_handler.setFormatter(formatter)
         sinks.append(file_handler)
         return cls(sinks)
+
+    @classmethod
+    def _stderr_sinks(cls, formatter: logging.Formatter, stderr: TextIO, log_path: Path) -> list[logging.Handler]:
+        """
+        :return: the sink writing to the stderr stream with the formatter; none when the stream writes to the operator log
+            file itself (as when a service manager captures stderr into that file), so that no record is written twice
+        """
+        if cls._writes_to(stderr, log_path):
+            return []
+        stderr_handler = logging.StreamHandler(stream=stderr)
+        stderr_handler.setFormatter(formatter)
+        return [stderr_handler]
 
     @staticmethod
     def _writes_to(stream: TextIO, path: Path) -> bool:

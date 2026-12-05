@@ -235,6 +235,28 @@ class ProjectType(click.ParamType):
 PROJECT_TYPE = ProjectType()
 
 
+def _deliver_root_logging(formatter: logging.Formatter, memory_log_handler: MemoryLogHandler, log_path: Path, max_bytes: int) -> None:
+    """
+    Delivers the root logger's records off the logging thread to the memory log, stderr and the operator log file at
+    ``log_path``, rotated at ``max_bytes`` (see :meth:`QueuedLogDelivery.to_operator_log`). The records emitted until the
+    current click command ends are written before its streams close, and those emitted until the process exits before
+    it exits.
+    """
+    log_delivery = QueuedLogDelivery.to_operator_log(
+        formatter=formatter,
+        memory_log_handler=memory_log_handler,
+        stderr=sys.stderr,
+        log_path=log_path,
+        max_bytes=max_bytes,
+        backup_count=5,
+    )
+    Logger.root.addHandler(log_delivery.handler)
+    command_context = click.get_current_context(silent=True)
+    if command_context is not None:
+        command_context.call_on_close(log_delivery.drain)
+    atexit.register(log_delivery.stop)
+
+
 class TopLevelCommands(AutoRegisteringGroup):
     """Root CLI group containing the core Serena commands."""
 
@@ -532,21 +554,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         legacy_log_path = operator_log_dir / "serena.log.legacy"
         if operator_log_path.exists() and not legacy_log_path.exists() and operator_log_path.stat().st_size > _OPERATOR_LOG_MAX_BYTES:
             operator_log_path.rename(legacy_log_path)
-        log_delivery = QueuedLogDelivery.to_operator_log(
-            formatter=formatter,
-            memory_log_handler=memory_log_handler,
-            stderr=sys.stderr,
-            log_path=operator_log_path,
-            max_bytes=_OPERATOR_LOG_MAX_BYTES,
-            backup_count=5,
-        )
-        Logger.root.addHandler(log_delivery.handler)
-        # the records emitted until the command ends are written before its streams close, and those emitted until the
-        # process exits before it exits
-        command_context = click.get_current_context(silent=True)
-        if command_context is not None:
-            command_context.call_on_close(log_delivery.drain)
-        atexit.register(log_delivery.stop)
+        _deliver_root_logging(formatter, memory_log_handler, operator_log_path, _OPERATOR_LOG_MAX_BYTES)
         # preserve the contract that ``SerenaPaths().last_returned_log_file_path`` points
         # to the active log file so ``SerenaAgent.get_log_inspection_instructions`` can
         # report a real path; without this the dashboard-off branch returns a generic
