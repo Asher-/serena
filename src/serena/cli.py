@@ -513,7 +513,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         from serena.mcp import SerenaMCPFactory, SessionEndRoute, serve_over_http
 
         # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config);
-        # the root logger's records are delivered, without a lock or a wait, to
+        # the root logger's records are delivered, without a lock, as each log call is made (a blocked sink blocks it), to
         #   * the memory log handler (for use by GUI/Dashboard)
         #   * stderr (for direct console output, which will also be captured by clients like Claude Desktop)
         #   * the operator log file

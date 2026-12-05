@@ -755,9 +755,7 @@ def test_a_cursor_manager_whose_projects_registration_refused_its_hold_releases_
 
 
 @pytest.mark.usefixtures("fake_cursor_managers")
-def test_a_cursor_manager_taken_up_on_a_removed_registration_whose_instance_is_held_keeps_it_held(
-    agent: SerenaAgent, project: Any
-) -> None:
+def test_a_cursor_manager_taken_up_on_a_removed_registration_whose_instance_is_held_keeps_it_held(agent: SerenaAgent, project: Any) -> None:
     project.holders_owner.run(lambda: project.holds.hold(project))
     project.holds.removed = True
     cursor_manager = agent._construct_cursor_manager("s", project)

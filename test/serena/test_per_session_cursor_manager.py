@@ -56,6 +56,7 @@ def agent() -> Iterator[SerenaAgent]:
     a._legacy_cursor_manager = None
     a._cursor_manager_uses = {}
     a._cursor_manager_closes = {}
+    a._cursor_manager_drops = {}
     a._session_close_registrations = {}
     a._session_owners = {}
     a._init_ended_session_index()

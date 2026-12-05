@@ -1856,7 +1856,10 @@ def _pipe_project_stub(name: str) -> Project:
 def _seed_session(agent: SerenaAgent, session_id: str, name: str) -> None:
     """Seed both per-session dicts under ``session_id``: a project stub ``{name}-project`` and a cursor-manager mock."""
     run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, _pipe_project_stub(f"{name}-project")))
-    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, MagicMock(name=f"{name}-cursor-manager")))
+    cursor_manager = MagicMock(name=f"{name}-cursor-manager")
+    # its project's holders owner runs the work posted to it at once, as an owner with nothing queued does
+    cursor_manager.project.holders_owner.post.side_effect = lambda work, on_ended=None: work()
+    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, cursor_manager))
 
 
 class TestParallelSiblingWorkerIsolation:
