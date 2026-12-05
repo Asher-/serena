@@ -576,9 +576,10 @@ def _stand_in_manager(handler: type[http.server.BaseHTTPRequestHandler], **state
     """
     :param handler: answers the requests.
     :param state: attributes set on the server, which the handler reads.
-    :return: a server on a loopback port, which serves each request as it arrives until the block ends.
+    :return: a server on a loopback port, which answers each request on a thread of its own as it arrives until the
+        block ends.
     """
-    server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.__dict__.update(state)
     ended = threading.Event()
 

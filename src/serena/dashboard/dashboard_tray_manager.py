@@ -165,8 +165,8 @@ class TrayInstances:
     open to closing, looks at the instances again, and moves the gate on to closed or back to open, setting its closing
     event either way; an addition holds its instance first and reads the gate after, and on a closing gate waits on that
     event and reads the gate again. Either the end's second look sees the addition, which reopens the gate, or the
-    addition came after that look, and the end closes the gate. Every step is one atomic operation on a dictionary or a
-    counter.
+    addition came after that look, and the end closes the gate. Every step on the instances and the gate is one atomic
+    operation on a dictionary or a counter; an addition waits on the end's outcome in its closing event.
     """
 
     _CLOSING = "closing"
