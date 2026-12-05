@@ -132,12 +132,17 @@ class _TrayIcon(ABC):
     """The icon a tray manager shows in the system tray or menu bar, with a menu of the instances it holds."""
 
     @abstractmethod
-    def run(self, setup: Callable[[], None]) -> None:
+    def begin(self, setup: Callable[[], None]) -> None:
         """
-        Runs the icon's UI loop on this thread, the main thread, until :meth:`stop` (blocking).
+        Arranges for the setup to run on a thread of its own once the UI loop can show the icon; called off the main
+        thread, before :meth:`run`.
 
-        :param setup: run on a thread of its own as the loop starts.
+        :param setup: shows the icon, or stops it.
         """
+
+    @abstractmethod
+    def run(self) -> None:
+        """Runs the icon's UI loop on this thread, the main thread, until :meth:`stop` (blocking)."""
 
     @abstractmethod
     def show(self, image_path: Path) -> bool:
@@ -165,11 +170,20 @@ class _PystrayTrayIcon(_TrayIcon):
 
     def __init__(self, menu_items: Callable[[], tuple[Any, ...]]) -> None:
         """:param menu_items: gives the menu's items each time the menu is shown."""
-        pystray = sys.modules["pystray"]
-        self._icon = pystray.Icon("serena_tray_manager", None, "Serena", menu=pystray.Menu(menu_items))
+        self._menu_items = menu_items
+        self._setup: Callable[[], None] = lambda: None
+        self._icon: Any = None
+        """the pystray icon, made on the thread that runs it; a stop before it is made has no effect, as pystray's own
+        stop of an icon not yet running has none"""
 
-    def run(self, setup: Callable[[], None]) -> None:
-        self._icon.run(setup=lambda _icon: setup())
+    def begin(self, setup: Callable[[], None]) -> None:
+        # pystray starts the setup's thread as its loop starts
+        self._setup = setup
+
+    def run(self) -> None:
+        pystray = sys.modules["pystray"]
+        self._icon = pystray.Icon("serena_tray_manager", None, "Serena", menu=pystray.Menu(self._menu_items))
+        self._icon.run(setup=lambda _icon: self._setup())
 
     def show(self, image_path: Path) -> bool:
         image = Image.open(image_path)
@@ -180,46 +194,65 @@ class _PystrayTrayIcon(_TrayIcon):
 
     def update_menu(self) -> None:
         # off darwin, pystray takes a menu update on any thread
-        self._icon.update_menu()
+        if self._icon is not None:
+            self._icon.update_menu()
 
     def stop(self) -> None:
-        self._icon.stop()
+        if self._icon is not None:
+            self._icon.stop()
 
 
 class _StatusItemTrayIcon(_TrayIcon):
     """
-    A macOS menu bar item driven through AppKit directly, made on the main thread under the accessory activation policy,
-    so no Dock icon shows. A click opens its menu, which is filled each time it opens. Its modules are those
-    :meth:`SerenaDashboardTrayManager.start` loaded, off the main thread.
+    A macOS menu bar item driven through AppKit directly. It is made off the main thread, and :meth:`run` makes its
+    AppKit objects on the main thread, under the accessory activation policy, so no Dock icon shows. A click opens its
+    menu, which is filled each time it opens. Its modules are those :meth:`SerenaDashboardTrayManager.start` loaded, off
+    the main thread.
     """
 
     def __init__(self, entries: Callable[[], list[_MenuEntry]]) -> None:
         """:param entries: gives the menu's entries each time the menu opens."""
-        appkit = sys.modules["AppKit"]
-        self._app = appkit.NSApplication.sharedApplication()
-        self._app.setActivationPolicy_(appkit.NSApplicationActivationPolicyAccessory)
-        self._status_bar = appkit.NSStatusBar.systemStatusBar()
-        self._thickness: float = self._status_bar.thickness()
-        self._item = self._status_bar.statusItemWithLength_(appkit.NSVariableStatusItemLength)
-        self._item.button().setHidden_(True)
-        self._delegate = _status_item_menu_class().alloc().init()
-        self._delegate.entries = entries
-        menu = appkit.NSMenu.alloc().init()
-        menu.setAutoenablesItems_(False)
-        menu.setDelegate_(self._delegate)
-        self._item.setMenu_(menu)
+        self._entries = entries
+        self._app: Any = None
+        self._status_bar: Any = None
+        self._item: Any = None
+        self._delegate: Any = None
+        self._thickness = 0.0
+        self._made = threading.Event()
+        """set on the main thread once the AppKit objects are made and the status bar's thickness is known"""
         self._settled = threading.Event()
         """set on the main thread once the item is shown, or once the UI loop is stopped first"""
         self._shown = False
 
-    def run(self, setup: Callable[[], None]) -> None:
+    def begin(self, setup: Callable[[], None]) -> None:
         threading.Thread(target=setup, name="tray-setup", daemon=True).start()
+
+    def run(self) -> None:
+        self._make()
         try:
             self._app.run()
         finally:
             self._status_bar.removeStatusItem_(self._item)
 
+    def _make(self) -> None:
+        """Makes the application's accessory policy, the hidden status item and its menu; called on the main thread."""
+        appkit = sys.modules["AppKit"]
+        self._app = appkit.NSApplication.sharedApplication()
+        self._app.setActivationPolicy_(appkit.NSApplicationActivationPolicyAccessory)
+        self._status_bar = appkit.NSStatusBar.systemStatusBar()
+        self._thickness = self._status_bar.thickness()
+        self._item = self._status_bar.statusItemWithLength_(appkit.NSVariableStatusItemLength)
+        self._item.button().setHidden_(True)
+        self._delegate = _status_item_menu_class().alloc().init()
+        self._delegate.entries = self._entries
+        menu = appkit.NSMenu.alloc().init()
+        menu.setAutoenablesItems_(False)
+        menu.setDelegate_(self._delegate)
+        self._item.setMenu_(menu)
+        self._made.set()
+
     def show(self, image_path: Path) -> bool:
+        self._made.wait()
         image = status_item_image(image_path, self._thickness)
 
         def show_image() -> None:
@@ -743,8 +776,9 @@ class SerenaDashboardTrayManager:
 
     def start(self, ready_port: int | None = None, spawner: tuple[int, str] | None = None) -> None:
         """
-        Starts serving HTTP on a thread of its own and loads the modules the tray icon needs, so that :meth:`run`, on the
-        main thread, does only the work AppKit requires there. Called off the main thread.
+        Starts serving HTTP on a thread of its own, loads the modules the tray icon needs, makes the tray icon and begins
+        its setup, so that :meth:`run`, on the main thread, does only the work AppKit requires there. Called off the main
+        thread.
 
         :param ready_port: the loopback port the process that started the manager waits for its readiness report on
             (see :class:`TrayManagerReadiness`), or None when nothing waits.
@@ -758,14 +792,17 @@ class SerenaDashboardTrayManager:
         else:
             importlib.import_module("pystray")
 
+        # the icon is held before its setup begins, so an end either finds it to stop or is seen by the setup
+        tray_icon = self._make_tray_icon()
+        self._tray_icon = tray_icon
+        tray_icon.begin(lambda: self._set_up_tray_icon(tray_icon))
+
     def run(self) -> None:
         """
         Runs the tray icon on this thread, the main thread, until the manager ends (blocking); :meth:`start` comes first.
         """
         # blocks until stop() is called; the icon's setup waits for the HTTP service, off this thread
-        tray_icon = self._make_tray_icon()
-        self._tray_icon = tray_icon
-        tray_icon.run(lambda: self._set_up_tray_icon(tray_icon))
+        cast(_TrayIcon, self._tray_icon).run()
 
     def _serve(self, ready_port: int | None, spawner: tuple[int, str] | None) -> None:
         """
