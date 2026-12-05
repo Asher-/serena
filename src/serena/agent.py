@@ -2562,7 +2562,7 @@ class SerenaAgent:
         def hold() -> None:
             if project.holds.refusal() is None:
                 project.holds.hold(project)
-            else:
+            elif not project.holds.extend(project):
                 log.warning(f"Cursor manager not counted as a holder of project '{project.project_name}': {project.holds.refusal()}")
                 use.uncounted = True
 

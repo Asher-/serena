@@ -755,6 +755,24 @@ def test_a_cursor_manager_whose_projects_registration_refused_its_hold_releases_
 
 
 @pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_cursor_manager_taken_up_on_a_removed_registration_whose_instance_is_held_keeps_it_held(
+    agent: SerenaAgent, project: Any
+) -> None:
+    project.holders_owner.run(lambda: project.holds.hold(project))
+    project.holds.removed = True
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    use = project.holders_owner.run(lambda: agent._cursor_manager_uses[id(cursor_manager)])
+
+    project.holders_owner.run(lambda: project.holds.unhold(project))
+
+    assert not use.uncounted
+    assert project.holders_owner.run(lambda: project.holds.holds(project))
+    agent._drop_cursor_manager(cursor_manager)
+    assert cursor_manager.closed.wait(_BOUND)
+    assert project.holds._counts == {}
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
 def test_a_call_holding_a_cursor_manager_again_is_counted_once(agent: SerenaAgent, project: Any) -> None:
     cursor_manager = agent._construct_cursor_manager("s", project)
     call_hold = _CallHold(project, "s")
