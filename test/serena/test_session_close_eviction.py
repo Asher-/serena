@@ -92,6 +92,8 @@ class TestSessionCloseEviction:
         connection = _FakeConnection()
         session_key = id(connection)
         cursor_mgr = MagicMock(name="cursor_manager")
+        # its project's holders owner runs the work posted to it at once, as an owner with nothing queued does
+        cursor_mgr.project.holders_owner.post.side_effect = lambda work, on_ended=None: work()
 
         agent._register_session_close(connection, session_key)
         run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
@@ -108,7 +110,10 @@ class TestSessionCloseEviction:
 
         agent._register_session_close(connection, session_key)
         run_on_session_owners(agent, lambda: agent._set_session_slot(session_key, _project_stub("both")))
-        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_key, MagicMock(name="cursor_manager")))
+        cursor_mgr = MagicMock(name="cursor_manager")
+        # its project's holders owner runs the work posted to it at once, as an owner with nothing queued does
+        cursor_mgr.project.holders_owner.post.side_effect = lambda work, on_ended=None: work()
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_key, cursor_mgr))
 
         connection.close()
         run_on_session_owners(agent, lambda: None)  # the eviction the close posted
