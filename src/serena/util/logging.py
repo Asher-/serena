@@ -7,7 +7,6 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
 from typing import Optional, TextIO
 
@@ -89,70 +88,61 @@ class MemoryLogHandler(logging.Handler):
         self._log_buffer.clear()
 
 
-class QueuedLogDelivery:
+class AppendingLogHandler(logging.Handler):
     """
-    The delivery of log records to a set of sinks by a single writer thread.
+    A handler writing each record, formatted, to a file descriptor with a single ``os.write``.
 
-    The emitting thread only formats the record's message and enqueues it on :attr:`handler`; it never waits on a sink,
-    nor on a lock shared with other emitting threads. The writer thread hands each record to every sink in the order
-    the records were enqueued.
+    A log file's descriptor is opened with ``O_APPEND``, so each record lands whole at the file's end, whatever other
+    writers append meanwhile. A log call takes no handler lock and queues nothing: the record is written once the call
+    returns, so a crash loses no record logged before it.
     """
 
-    class _EntryHandler(QueueHandler):
+    def __init__(self, descriptor: int, owns_descriptor: bool) -> None:
         """
-        The handler through which records enter the queue; it takes no handler lock, since the queue it puts to is safe
-        for concurrent use on its own.
+        :param descriptor: the file descriptor each record is written to
+        :param owns_descriptor: whether :meth:`close` closes the descriptor
         """
-
-        def handle(self, record: logging.LogRecord) -> bool:
-            accepted = bool(self.filter(record))
-            if accepted:
-                self.emit(record)
-            return accepted
-
-    def __init__(self, sinks: list[logging.Handler]) -> None:
-        """
-        :param sinks: the handlers each record is delivered to, each consulted for its own level
-        """
-        records: queue.SimpleQueue[logging.LogRecord | None] = queue.SimpleQueue()
-        self.handler: logging.Handler = self._EntryHandler(records)
-        """the handler to attach to a logger whose records are to be delivered"""
-        self._listener = QueueListener(records, *sinks, respect_handler_level=True)
-        self._listener.start()
+        super().__init__()
+        self._descriptor = descriptor
+        self._owns_descriptor = owns_descriptor
 
     @classmethod
-    def to_operator_log(
-        cls,
-        formatter: logging.Formatter,
-        memory_log_handler: logging.Handler | None,
-        stderr: TextIO,
-        log_path: Path,
-        max_bytes: int,
-        backup_count: int,
-    ) -> "QueuedLogDelivery":
+    def to_file(cls, path: Path, truncate: bool = False) -> "AppendingLogHandler":
         """
-        Creates the delivery to the sinks of a server: the memory log (if given), the stderr stream (see
-        :meth:`_stderr_sinks`) and the operator log file, rotated at ``max_bytes`` with ``backup_count`` files kept.
-        The stream and file sinks use ``formatter``.
+        :param path: the log file, created if absent
+        :param truncate: whether the file is emptied as it is opened
+        :return: a handler appending to the file
         """
-        sinks: list[logging.Handler] = [] if memory_log_handler is None else [memory_log_handler]
-        sinks += cls._stderr_sinks(formatter, stderr, log_path)
-        file_handler = RotatingFileHandler(str(log_path), maxBytes=max_bytes, backupCount=backup_count)
-        file_handler.setFormatter(formatter)
-        sinks.append(file_handler)
-        return cls(sinks)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | (os.O_TRUNC if truncate else 0)
+        return cls(os.open(path, flags, 0o644), owns_descriptor=True)
 
     @classmethod
-    def _stderr_sinks(cls, formatter: logging.Formatter, stderr: TextIO, log_path: Path) -> list[logging.Handler]:
+    def to_stderr(cls, stderr: TextIO, log_path: Path | None = None) -> list["AppendingLogHandler"]:
         """
-        :return: the sink writing to the stderr stream with the formatter; none when the stream writes to the operator log
-            file itself (as when a service manager captures stderr into that file), so that no record is written twice
+        :param stderr: the stderr stream; the handler does not close its descriptor
+        :param log_path: the log file the process also writes, if any
+        :return: a handler writing to the stream's descriptor; none when the stream has no descriptor (as under a runner
+            capturing it) or writes to the file at ``log_path`` itself (as when a service manager captures stderr into it),
+            so that no record is written twice
         """
-        if cls._writes_to(stderr, log_path):
+        try:
+            descriptor = stderr.fileno()
+        except (OSError, ValueError, AttributeError):
             return []
-        stderr_handler = logging.StreamHandler(stream=stderr)
-        stderr_handler.setFormatter(formatter)
-        return [stderr_handler]
+        if log_path is not None and cls._writes_to(stderr, log_path):
+            return []
+        return [cls(descriptor, owns_descriptor=False)]
+
+    @classmethod
+    def to_operator_log(cls, formatter: logging.Formatter, stderr: TextIO, log_path: Path) -> list["AppendingLogHandler"]:
+        """
+        :return: the handlers of a server's operator log, each with ``formatter``: the log file at ``log_path``, and the
+            stderr stream (see :meth:`to_stderr`)
+        """
+        handlers = [cls.to_file(log_path), *cls.to_stderr(stderr, log_path)]
+        for handler in handlers:
+            handler.setFormatter(formatter)
+        return handlers
 
     @staticmethod
     def _writes_to(stream: TextIO, path: Path) -> bool:
@@ -168,18 +158,29 @@ class QueuedLogDelivery:
             return False
         return (stream_stat.st_dev, stream_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
 
-    def stop(self) -> None:
+    def handle(self, record: logging.LogRecord) -> logging.LogRecord | bool:
         """
-        Delivers the records enqueued so far and ends the writer thread.
+        Writes the record unless a filter rejects it, taking no handler lock.
         """
-        self._listener.stop()
+        accepted = self.filter(record)
+        if isinstance(accepted, logging.LogRecord):
+            record = accepted
+        if accepted:
+            self.emit(record)
+        return accepted
 
-    def drain(self) -> None:
-        """
-        Delivers the records enqueued so far, and goes on delivering those enqueued later.
-        """
-        self._listener.stop()
-        self._listener.start()
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            os.write(self._descriptor, (self.format(record) + "\n").encode("utf-8", "backslashreplace"))
+        except Exception:
+            self.handleError(record)
+
+    def close(self) -> None:
+        if self._owns_descriptor:
+            descriptor, self._descriptor = self._descriptor, -1
+            if descriptor >= 0:
+                os.close(descriptor)
+        super().close()
 
 
 class LogBuffer:

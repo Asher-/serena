@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-import atexit
 import collections
 import faulthandler
 import glob
@@ -48,7 +47,7 @@ from serena.project import Project
 from serena.prompt_factory import SerenaPromptFactory
 from serena.tools import ActivateProjectTool
 from serena.util.cli_util import AutoRegisteringGroup
-from serena.util.logging import MemoryLogHandler, QueuedLogDelivery
+from serena.util.logging import AppendingLogHandler, MemoryLogHandler
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
 from solidlsp.ls_types import SymbolKind
 from solidlsp.util.subprocess_util import subprocess_kwargs
@@ -235,33 +234,14 @@ class ProjectType(click.ParamType):
 PROJECT_TYPE = ProjectType()
 
 
-def _deliver_root_logging(formatter: logging.Formatter, memory_log_handler: MemoryLogHandler, log_path: Path, max_bytes: int) -> None:
+def _deliver_root_logging(formatter: logging.Formatter, memory_log_handler: MemoryLogHandler, log_path: Path) -> None:
     """
-    Delivers the root logger's records off the logging thread to the memory log, stderr and the operator log file at
-    ``log_path``, rotated at ``max_bytes`` (see :meth:`QueuedLogDelivery.to_operator_log` and
-    :func:`_attach_root_log_delivery`).
+    Delivers the root logger's records to the memory log, and to stderr and the operator log file at ``log_path`` as each
+    log call is made (see :meth:`AppendingLogHandler.to_operator_log`).
     """
-    log_delivery = QueuedLogDelivery.to_operator_log(
-        formatter=formatter,
-        memory_log_handler=memory_log_handler,
-        stderr=sys.stderr,
-        log_path=log_path,
-        max_bytes=max_bytes,
-        backup_count=5,
-    )
-    _attach_root_log_delivery(log_delivery)
-
-
-def _attach_root_log_delivery(log_delivery: QueuedLogDelivery) -> None:
-    """
-    Delivers the root logger's records through ``log_delivery``. The records emitted until the current click command ends
-    are written before its streams close, and those emitted until the process exits before it exits.
-    """
-    Logger.root.addHandler(log_delivery.handler)
-    command_context = click.get_current_context(silent=True)
-    if command_context is not None:
-        command_context.call_on_close(log_delivery.drain)
-    atexit.register(log_delivery.stop)
+    Logger.root.addHandler(memory_log_handler)
+    for handler in AppendingLogHandler.to_operator_log(formatter=formatter, stderr=sys.stderr, log_path=log_path):
+        Logger.root.addHandler(handler)
 
 
 class TopLevelCommands(AutoRegisteringGroup):
@@ -561,7 +541,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         legacy_log_path = operator_log_dir / "serena.log.legacy"
         if operator_log_path.exists() and not legacy_log_path.exists() and operator_log_path.stat().st_size > _OPERATOR_LOG_MAX_BYTES:
             operator_log_path.rename(legacy_log_path)
-        _deliver_root_logging(formatter, memory_log_handler, operator_log_path, _OPERATOR_LOG_MAX_BYTES)
+        _deliver_root_logging(formatter, memory_log_handler, operator_log_path)
         # preserve the contract that ``SerenaPaths().last_returned_log_file_path`` points
         # to the active log file so ``SerenaAgent.get_log_inspection_instructions`` can
         # report a real path; without this the dashboard-off branch returns a generic
@@ -797,20 +777,18 @@ class TopLevelCommands(AutoRegisteringGroup):
     @staticmethod
     def _init_project_server_logging(log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None) -> str:
         """
-        Logs the project server to stderr and to a log file of its own, off the logging thread (see
-        :func:`_attach_root_log_delivery`).
+        Logs the project server to stderr and to a log file of its own, each record written as its log call is made (see
+        :class:`AppendingLogHandler`).
 
         :param log_level: the log level, or None for INFO
         :return: the path of the log file
         """
         Logger.root.setLevel(logging.INFO)
         formatter = logging.Formatter(SERENA_LOG_FORMAT)
-        stderr_handler = logging.StreamHandler(stream=sys.stderr)
-        stderr_handler.formatter = formatter
         log_path = SerenaPaths().get_next_log_file_path("project-server")
-        file_handler = logging.FileHandler(log_path, mode="w")
-        file_handler.formatter = formatter
-        _attach_root_log_delivery(QueuedLogDelivery([stderr_handler, file_handler]))
+        for handler in (*AppendingLogHandler.to_stderr(sys.stderr), AppendingLogHandler.to_file(Path(log_path), truncate=True)):
+            handler.setFormatter(formatter)
+            Logger.root.addHandler(handler)
 
         if log_level is not None:
             Logger.root.setLevel(logging.getLevelNamesMapping()[log_level])

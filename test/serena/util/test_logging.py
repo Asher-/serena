@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import gc
-import io
 import logging
+import os
+import subprocess
+import sys
 import threading
-import time
 import weakref
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from serena.util.logging import MemoryLogHandler, QueuedLogDelivery
+from serena.util.logging import AppendingLogHandler, MemoryLogHandler
 
 
 def test_memory_log_handler_close_drains_queue_and_releases_worker() -> None:
@@ -147,109 +148,131 @@ def test_memory_log_handler_runs_every_callback_after_one_that_raises() -> None:
         handler.close()
 
 
-class _RecordingSink(logging.Handler):
-    """
-    A sink recording the messages it is handed, whose writes wait while it is held.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.messages: list[str] = []
-        self.released = threading.Event()
-        self.released.set()
-        self.received = threading.Event()
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.released.wait(timeout=2)
-        self.messages.append(record.getMessage())
-        self.received.set()
-
-
-def _delivery_logger(name: str, delivery: "QueuedLogDelivery") -> logging.Logger:
+def _appending_logger(name: str, handler: logging.Handler) -> logging.Logger:
     logger = logging.getLogger(name)
     logger.propagate = False
-    logger.handlers = [delivery.handler]
+    logger.handlers = [handler]
     logger.setLevel(logging.INFO)
     return logger
 
 
-def test_queued_log_delivery_log_call_returns_while_sink_write_is_blocked() -> None:
-    sink = _RecordingSink()
-    sink.released.clear()
-    delivery = QueuedLogDelivery([sink])
-    logger = _delivery_logger("test.queued.blocked", delivery)
+def test_a_record_is_in_the_log_file_once_its_log_call_returns(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    handler = AppendingLogHandler.to_file(log_path)
+    handler.setFormatter(logging.Formatter("%(message)s"))
     try:
-        start = time.perf_counter()
-        logger.info("first")
-        logger.info("second")
-        elapsed = time.perf_counter() - start
+        _appending_logger("test.appending.written", handler).info("written at once")
 
-        assert elapsed < 0.2
-        assert sink.messages == []
+        assert log_path.read_text() == "written at once\n"
     finally:
-        sink.released.set()
-        delivery.stop()
-    assert sink.messages == ["first", "second"]
+        handler.close()
 
 
-def test_queued_log_delivery_delivers_every_record_to_every_sink_in_emission_order() -> None:
-    sinks = [_RecordingSink(), _RecordingSink()]
-    delivery = QueuedLogDelivery(sinks)
-    logger = _delivery_logger("test.queued.order", delivery)
-    per_thread = {f"t{i}": [f"t{i}-{n}" for n in range(_PER_THREAD)] for i in range(_THREADS)}
+def test_a_record_logged_before_a_hard_crash_is_in_the_log_file(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    crashing = (
+        "import logging, os, sys\n"
+        "from pathlib import Path\n"
+        "from serena.util.logging import AppendingLogHandler\n"
+        "logger = logging.getLogger('crash')\n"
+        "logger.addHandler(AppendingLogHandler.to_file(Path(sys.argv[1])))\n"
+        "logger.warning('the last record before the crash')\n"
+        "os._exit(1)\n"
+    )
 
-    def log_all(messages: list[str]) -> None:
-        for message in messages:
-            logger.info(message)
+    crash = subprocess.run(
+        [sys.executable, "-c", crashing, str(log_path)], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=5, check=False
+    )
 
-    threads = [threading.Thread(target=log_all, args=(messages,)) for messages in per_thread.values()]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=2)
-    delivery.stop()
+    assert crash.returncode == 1
 
-    assert sinks[0].messages == sinks[1].messages
-    assert len(sinks[0].messages) == _THREADS * _PER_THREAD
+    assert log_path.read_text() == "the last record before the crash\n"
+
+
+def test_concurrent_records_reach_the_log_file_whole_and_each_in_its_threads_order(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    handler = AppendingLogHandler.to_file(log_path)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = _appending_logger("test.appending.concurrent", handler)
+    per_thread = {f"t{i}": [f"t{i}-{n}-" + "x" * 200 for n in range(_PER_THREAD)] for i in range(_THREADS)}
+    threads = [threading.Thread(target=lambda messages=messages: [logger.info(m) for m in messages]) for messages in per_thread.values()]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+    finally:
+        handler.close()
+
+    lines = log_path.read_text().splitlines()
+    assert sorted(lines) == sorted(m for messages in per_thread.values() for m in messages)
     for prefix, messages in per_thread.items():
-        assert [m for m in sinks[0].messages if m.startswith(prefix + "-")] == messages
+        assert [line for line in lines if line.startswith(prefix + "-")] == messages
+
+
+def test_a_log_call_returns_while_another_thread_holds_the_handlers_lock(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    handler = AppendingLogHandler.to_file(log_path)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = _appending_logger("test.appending.unlocked", handler)
+    handler.acquire()
+    try:
+        logging_call = threading.Thread(target=lambda: logger.info("logged past the lock"))
+        logging_call.start()
+        logging_call.join(timeout=2)
+        returned = not logging_call.is_alive()
+    finally:
+        handler.release()
+        handler.close()
+
+    assert returned, "the log call waited for the handler's lock"
+    assert log_path.read_text() == "logged past the lock\n"
+
+
+def test_a_record_the_handlers_filter_rejects_is_not_written(tmp_path: Path) -> None:
+    log_path = tmp_path / "serena.log"
+    handler = AppendingLogHandler.to_file(log_path)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler.addFilter(lambda record: record.getMessage() != "rejected")
+    logger = _appending_logger("test.appending.filtered", handler)
+    try:
+        for message in ("kept", "rejected", "kept again"):
+            logger.info(message)
+    finally:
+        handler.close()
+
+    assert log_path.read_text() == "kept\nkept again\n"
+
+
+def test_a_log_file_opened_truncated_starts_empty(tmp_path: Path) -> None:
+    log_path = tmp_path / "project-server.log"
+    log_path.write_text("an earlier run\n")
+    handler = AppendingLogHandler.to_file(log_path, truncate=True)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    try:
+        _appending_logger("test.appending.truncated", handler).info("this run")
+    finally:
+        handler.close()
+
+    assert log_path.read_text() == "this run\n"
 
 
 @pytest.mark.parametrize("stderr_is_log_file", [True, False])
-def test_queued_log_delivery_writes_a_record_to_the_operator_log_once(tmp_path: Path, stderr_is_log_file: bool) -> None:
+def test_a_record_is_written_to_the_operator_log_once(tmp_path: Path, stderr_is_log_file: bool) -> None:
     log_path = tmp_path / "serena.log"
     log_path.touch()
-    with open(log_path, "a") if stderr_is_log_file else io.StringIO() as stderr:
-        delivery = QueuedLogDelivery.to_operator_log(
-            formatter=logging.Formatter("%(message)s"),
-            memory_log_handler=None,
-            stderr=stderr,
-            log_path=log_path,
-            max_bytes=1 << 20,
-            backup_count=1,
-        )
-        logger = _delivery_logger("test.queued.operator", delivery)
+    stderr_path = log_path if stderr_is_log_file else tmp_path / "stderr.log"
+    with open(stderr_path, "a") as stderr:
+        handlers = AppendingLogHandler.to_operator_log(formatter=logging.Formatter("%(message)s"), stderr=stderr, log_path=log_path)
+        logger = logging.getLogger("test.appending.operator")
+        logger.propagate = False
+        logger.handlers = list(handlers)
+        logger.setLevel(logging.INFO)
         try:
             logger.info("operator message")
         finally:
-            delivery.stop()
-            stderr.flush()
-        stderr_text = "" if stderr_is_log_file else stderr.getvalue()
+            for handler in handlers:
+                handler.close()
 
-    file_text = log_path.read_text()
-    assert (file_text + stderr_text).count("operator message") == (1 if stderr_is_log_file else 2)
-
-
-def test_queued_log_delivery_delivers_no_record_its_handler_filter_rejects() -> None:
-    sink = _RecordingSink()
-    delivery = QueuedLogDelivery([sink])
-    delivery.handler.addFilter(lambda record: record.getMessage() != "rejected")
-    logger = _delivery_logger("test.queued.filtered", delivery)
-    try:
-        logger.info("kept")
-        logger.info("rejected")
-        logger.info("kept again")
-    finally:
-        delivery.stop()
-
-    assert sink.messages == ["kept", "kept again"]
+    written = log_path.read_text() + ("" if stderr_is_log_file else stderr_path.read_text())
+    assert written.count("operator message") == (1 if stderr_is_log_file else 2)
