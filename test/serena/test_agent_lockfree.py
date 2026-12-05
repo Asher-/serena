@@ -30,7 +30,7 @@ import pytest
 
 import serena.agent
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent, _CallHold, _CursorManagerUse, _MovesJoin
-from serena.config.serena_config import ProjectConfig, ProjectHolds, ProjectRegistry, RegisteredProject, SerenaConfig
+from serena.config.serena_config import AgentInterface, ProjectConfig, ProjectHolds, ProjectRegistry, RegisteredProject, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
@@ -1329,6 +1329,46 @@ class TestActivationOfAProjectWhoseOwnerEnded:
             gate.set()
 
             assert agent.issue_task(lambda: "later", name="later").result(timeout=_GATE_TIMEOUT) == "later"
+
+
+class TestActivationRoutes:
+    """verifies the routes of SerenaAgent._activate_project that its language backend, callback and dashboard decide."""
+
+    def test_a_project_requiring_another_backend_is_refused_under_the_tool_interface(self, agent: SerenaAgent, work_dir: Path) -> None:
+        project = _project(agent, work_dir / "other_backend")
+        project.project_config.language_backend = BuiltinLanguageBackend.JETBRAINS.get_instance()
+        agent._agent_interface = AgentInterface.TOOLS
+
+        with pytest.raises(ValueError, match="requires the"):
+            agent._activate_project(project, update_active_modes=False, update_active_tools=False)
+
+        assert agent._language_backend == BuiltinLanguageBackend.LSP.get_instance()
+
+    def test_a_project_requiring_another_backend_switches_it_under_the_repl_interface(
+        self, agent: SerenaAgent, work_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = _project(agent, work_dir / "switched_backend")
+        project.project_config.language_backend = BuiltinLanguageBackend.JETBRAINS.get_instance()
+        agent._agent_interface = AgentInterface.REPL
+        monkeypatch.setattr(agent, "_start_language_backend_if_held", lambda project, initialised: initialised.set())
+
+        assert agent._activate_project(project, update_active_modes=False, update_active_tools=False)
+
+        assert agent._language_backend == BuiltinLanguageBackend.JETBRAINS.get_instance()
+
+    def test_an_activation_calls_the_activation_callback_and_notifies_the_dashboard(self, agent: SerenaAgent, work_dir: Path) -> None:
+        project = _project(agent, work_dir / "notified")
+        callback = MagicMock()
+        dashboard_manager = MagicMock()
+        agent._project_activation_callback = callback
+        agent._dashboard_manager = dashboard_manager
+        try:
+            assert agent._activate_project(project, update_active_modes=False, update_active_tools=False)
+        finally:
+            agent._dashboard_manager = None
+
+        callback.assert_called_once_with()
+        dashboard_manager.update_active_project.assert_called_once_with(project)
 
 
 def test_forgetting_a_project_drops_its_record_of_calls_taken_up(agent: SerenaAgent) -> None:
