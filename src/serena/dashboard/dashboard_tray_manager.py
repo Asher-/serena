@@ -769,7 +769,8 @@ class SerenaDashboardTrayManager:
         if not again:
             return
         if ending is not None:
-            with contextlib.suppress(psutil.NoSuchProcess):
+            # OSError: no kernel exit event on this system (await_exit's ENOSYS), so the end is not awaited
+            with contextlib.suppress(psutil.NoSuchProcess, OSError):
                 supervise.await_exit(psutil.Process(ending))
         cls.ensure_running()
         cls._post_registration(data)
@@ -789,12 +790,14 @@ class SerenaDashboardTrayManager:
                 return False, None
         except urllib.error.HTTPError as e:
             log.warning("The tray manager refused the registration: %s", e)
-            if e.code == HTTPStatus.SERVICE_UNAVAILABLE:
+            if e.code != HTTPStatus.SERVICE_UNAVAILABLE:
+                return False, None
+            try:
                 return True, json.loads(e.read())["pid"]
-            return False, None
+            except (ValueError, KeyError, TypeError):
+                return True, None  # a refusal that names no ending manager: nothing to wait for
         except (OSError, http.client.HTTPException) as e:
-            # urllib wraps only the sending in URLError: a connection reset or timed out while awaiting the answer, as
-            # an end that closes the server resets a connection it had not yet accepted, is raised unwrapped
+            # urllib raises a reset or timeout awaiting the answer unwrapped, as when an end resets an unaccepted connection
             log.warning("No tray manager answered the registration: %s", e)
             return True, None
 

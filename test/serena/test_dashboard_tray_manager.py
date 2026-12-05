@@ -576,8 +576,7 @@ def _stand_in_manager(handler: type[http.server.BaseHTTPRequestHandler], **state
     """
     :param handler: answers the requests.
     :param state: attributes set on the server, which the handler reads.
-    :return: a server on a loopback port, which answers each request on a thread of its own as it arrives until the
-        block ends.
+    :return: a loopback server answering each request on a thread of its own as it arrives, until the block ends.
     """
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.__dict__.update(state)
@@ -707,6 +706,23 @@ def test_a_registration_whose_connection_breaks_unanswered_is_made_once_more_wit
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with _stand_in_manager(_DroppingOnce, requests=[]) as server:
+        monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
+
+        SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
+
+        assert server.requests == ["POST /register", "GET /health", "POST /register"]  # type: ignore[attr-defined]
+
+
+class _RefusingUnreadably(_RefusingOnce):
+    """A server on the manager's port that refuses the first registration with a 503 whose body names no pid."""
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._answer(503 if self.server.requests.count("POST /register") == 0 else 200, b"unavailable")  # type: ignore[attr-defined]
+
+
+def test_a_registration_refused_without_a_pid_is_made_once_more_with_a_manager_made_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _stand_in_manager(_RefusingUnreadably, requests=[]) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
         SerenaDashboardTrayManager.register_instance(port=24282, dashboard_url="u", project=None, started_at="t")
