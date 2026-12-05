@@ -1197,6 +1197,7 @@ class RegisteredProject(ToStringMixin):
             new_config = ProjectConfig.load(self.project_root, serena_config=serena_config)
         except Exception as e:
             log.warning("Could not reload project configuration for %s from disk: %s. Keeping cached configuration.", self.project_root, e)
+            self._compared_project_yml_state = state
             return None
         if new_config == slot.project_config:
             self._compared_project_yml_state = state

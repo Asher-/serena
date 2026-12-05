@@ -949,3 +949,20 @@ class TestTheAgentFixtureShutsDownOverStandInManagers:
         agent.on_shutdown = activate_then_shut_down  # type: ignore[method-assign]
 
         assert managers.built_for(root) == [], "R's manager was built before the agent's shutdown"
+
+
+def test_an_unchanged_malformed_project_yml_is_read_once_over_repeated_activations(
+    agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _write_project(tmp_path / "R")
+    sessions = _Sessions(agent)
+    sessions.activate(_SESSION_1, root)
+    (root / SERENA_MANAGED_DIR_NAME / ProjectConfig.SERENA_PROJECT_FILE).write_text("project_name: [unclosed\n")
+    loads: list[Path] = []
+    load = ProjectConfig.load
+    monkeypatch.setattr(ProjectConfig, "load", staticmethod(lambda *args, **kwargs: (loads.append(args[0]), load(*args, **kwargs))[1]))
+
+    sessions.activate(_SESSION_1, root)
+    sessions.activate(_SESSION_1, root)
+
+    assert len(loads) == 1
