@@ -168,7 +168,7 @@ def test_closing_the_cursor_managers_drops_the_sessions_and_the_legacy_ones() ->
         _cursor_managers_by_session={"s": session_manager},
         _legacy_cursor_manager=legacy_manager,
         _cursor_manager_closes={},
-        _cursor_manager_uses={},
+        _cursor_manager_drops={},
         _drop_cursor_manager=MagicMock(),
     )
     SerenaAgent._close_cursor_managers(agent)

@@ -1361,6 +1361,8 @@ class SerenaAgent:
         self._cursor_manager_uses: dict[int, _CursorManagerUse] = {}
         # the closes of cursor managers under way, each with its session's key; each close removes its own entry
         self._cursor_manager_closes: dict[Future[None], str | int | None] = {}
+        self._cursor_manager_drops: dict[Future[None], None] = {}
+        """the drops of cursor managers posted to their uses' owners and not yet taken there"""
         # the projects whose language backend the agent began to start or whose servers' stop it queued, by instance; each
         # shuts down with the agent
         self._projects_started: dict[int, Project] = {}
@@ -2609,15 +2611,30 @@ class SerenaAgent:
         use = self._cursor_manager_uses.get(id(cursor_manager))
         if use is None:
             raise RuntimeError(f"The cursor manager {cursor_manager!r} was dropped though its use is over")
-        # recorded at once, so that a shutdown or an eviction finds the close to wait for
+        # recorded at once, so that a shutdown or an eviction finds the drop and the close to wait for
         self._cursor_manager_closes[use.close] = use.session_key
+        dropped: Future[None] = Future()
+        self._cursor_manager_drops[dropped] = None
+        drop = functools.partial(self._take_drop, use, dropped)
 
-        def drop() -> None:
+        # posted without waiting: the owner is shared with other sessions (task://lock_removal.15); an ended owner runs
+        # nothing, as that of a use whose hold its project's registration refused, so the drop then runs here
+        use.owner.post(drop, on_ended=lambda _: drop())
+
+    def _take_drop(self, use: _CursorManagerUse, dropped: "Future[None]") -> None:
+        """
+        Records that the agent no longer keeps a use's manager, ending the use if it is over, and completes the drop. Must be
+        called on the owner of the use, or once that owner has ended.
+
+        :param use: the manager's use
+        :param dropped: the drop, completed once taken
+        """
+        try:
             use.dropped = True
             self._end_cursor_manager_use_if_over(use)
-
-        # posted without waiting: the owner is shared with other sessions (task://lock_removal.15)
-        use.owner.post(drop)
+        finally:
+            del self._cursor_manager_drops[dropped]
+            dropped.set_result(None)
 
     def _release_cursor_manager(self, use: _CursorManagerUse) -> None:
         """
@@ -2667,7 +2684,10 @@ class SerenaAgent:
         """
         use = self._cursor_manager_uses[id(cursor_manager)]
         # posted without waiting: the owner is shared with other sessions (task://lock_removal.15)
-        use.owner.post(lambda: self._release_project_of_cursor_manager(use))
+        # an ended owner runs nothing, so the release then runs here
+        use.owner.post(
+            lambda: self._release_project_of_cursor_manager(use), on_ended=lambda _: self._release_project_of_cursor_manager(use)
+        )
 
     def _close_cursor_manager(self, session_key: str | int | None, cursor_manager: "CursorManager", closed: "Future[None]") -> None:
         """
@@ -4359,11 +4379,9 @@ class SerenaAgent:
         for cursor_manager in [*self._cursor_managers_by_session.values(), *filter(None, [self._legacy_cursor_manager])]:
             self._drop_cursor_manager(cursor_manager)
 
-        # every drop posted so far taken on the owner of a use whose close has not begun, outside any tool call, so that each
-        # close it began is under way
-        unclosed = [use for use in list(self._cursor_manager_uses.values()) if not (use.close.running() or use.close.done())]
-        for owner in {id(use.owner): use.owner for use in unclosed}.values():
-            owner.run(lambda: None)
+        # every drop posted so far taken, outside any tool call, so that each close it began is under way
+        for dropped in list(self._cursor_manager_drops):
+            dropped.result()
         for close in list(self._cursor_manager_closes):
             if close.running() or close.done():
                 with suppress(Exception):

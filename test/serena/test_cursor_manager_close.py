@@ -821,3 +821,32 @@ def test_closing_the_cursor_managers_leaves_the_close_of_one_a_call_holds_to_the
     assert not manager.closed.is_set()
     agent._unpin_project_for_call(call)
     assert manager.closed.wait(_BOUND)
+
+
+def _refused_with_owner_ended(project: Any) -> None:
+    """Retires the project's holders owner, as the last slot release of a project whose registration was removed does."""
+    project.holders_owner.run(lambda: None)
+    project.holders_owner.retire()
+
+
+@pytest.mark.usefixtures("fake_cursor_managers")
+def test_a_cursor_manager_whose_hold_was_refused_closes_when_dropped_after_its_owner_ended(agent: SerenaAgent, project: Any) -> None:
+    project.holds.removed = True
+    cursor_manager = agent._construct_cursor_manager("s", project)
+    _refused_with_owner_ended(project)
+
+    agent._drop_cursor_manager(cursor_manager)
+
+    assert cursor_manager.closed.wait(_BOUND)
+
+
+def test_closing_the_cursor_managers_closes_one_whose_hold_was_refused_and_whose_owner_ended(agent: SerenaAgent, project: Any) -> None:
+    project.holds.removed = True
+    manager = _FakeCursorManager(project)
+    _on_owner(agent, "s", lambda: agent._set_session_cursor_manager("s", manager))  # type: ignore[arg-type]
+    _refused_with_owner_ended(project)
+
+    agent._close_cursor_managers()
+
+    assert manager.closed.wait(_BOUND)
+    assert "s" not in agent._cursor_managers_by_session
