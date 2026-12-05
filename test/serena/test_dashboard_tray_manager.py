@@ -525,7 +525,7 @@ class TestRealTrayManager:
             other = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
             try:
                 # a running process holds the pid, but its start time is not the agent's
-                assert _register(port, other, start="1.000000", instance_port=25001) == 500
+                assert _register(port, other, start="1.000000", instance_port=25001) == 410
                 os.kill(agent, signal.SIGKILL)
 
                 # the manager holds only the agent's instance, so the agent's exit ends it

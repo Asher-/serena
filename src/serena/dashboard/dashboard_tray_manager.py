@@ -394,9 +394,14 @@ class SerenaDashboardTrayManager:
 
     def _serve_register(self) -> tuple[dict[str, str | int], int]:
         data = request.get_json()
+        try:
+            agent = _process(data["pid"], data["start"])
+        except psutil.NoSuchProcess:
+            log.info("Refused the instance on port %d: its agent has exited", data["port"])
+            return {"status": "gone"}, 410
         instance = TrayManagedInstance(
             port=data["port"],
-            parent_process=_process(data["pid"], data["start"]),
+            parent_process=agent,
             dashboard_url=data["dashboard_url"],
             project=data.get("project"),
             started_at=data["started_at"],
