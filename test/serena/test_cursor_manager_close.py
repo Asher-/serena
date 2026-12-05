@@ -536,7 +536,8 @@ def test_a_new_session_that_meets_an_eviction_of_its_key_without_an_owner_keeps_
     assert "s" in agent._active_modes_by_session
     assert "s" in agent._active_tools_by_session
     assert "s" in agent._mode_overrides_by_session
-    assert project.holds.holds(project)
+    # read on the holders owner, after the hold posted to it
+    assert project.holders_owner.run(lambda: project.holds.holds(project))
 
 
 def test_an_eviction_of_a_key_without_an_owner_leaves_no_owner_and_no_state(agent: SerenaAgent) -> None:
