@@ -386,6 +386,72 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         assert closed.result(timeout=1) is None
         assert persisted.is_set()
 
+    def test_an_unregistration_whose_claim_another_holds_reports_the_project_unregistered(self, tmp_path: Path) -> None:
+        """
+        The registry's unregistration claims are replaced by a map that already holds another call's claim on the project:
+        that instant, between two concurrent calls' elections, is reached only there.
+        """
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        project = _project(tmp_path)
+        registry.register(project)
+        registry._unregistrations = {id(project): object()}
+
+        assert not registry.unregister(project)
+
+        assert registry.find_by_root(tmp_path) is project
+
+    def test_an_unregistration_whose_owner_has_ended_is_applied_by_its_caller(self, tmp_path: Path) -> None:
+        first, second = ProjectRegistry(), ProjectRegistry()
+        end_with_test(second.close)
+        project = _project(tmp_path)
+        first.register(project)
+        second.register(project)
+        registry_settled(second)
+        owner = project.owner
+        assert owner is not None
+        first.close().result(timeout=1)
+        second.close().result(timeout=1)
+        persisted = threading.Event()
+
+        assert second.unregister(project, persisted.set)
+
+        assert persisted.is_set()
+        assert second.find_by_name(tmp_path.name) == []
+
+    def test_a_registration_whose_owner_has_ended_indexes_nothing(self, tmp_path: Path) -> None:
+        first, second = ProjectRegistry(), ProjectRegistry()
+        end_with_test(second.close)
+        project = _project(tmp_path)
+        first.register(project)
+        first.close().result(timeout=1)
+        persisted = threading.Event()
+
+        assert second.register(project, persisted.set) is project
+        registry_settled(second)
+
+        assert not persisted.is_set()
+        assert second.find_by_name(tmp_path.name) == []
+
+    def test_a_project_registered_again_before_its_removal_runs_stays_registered_under_its_owner(self, tmp_path: Path) -> None:
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        project = _project(tmp_path)
+        registry.register(project)
+        owner = project.owner
+        assert owner is not None
+        _taken(owner)
+        freed = _occupy(owner)
+
+        assert registry.unregister(project)
+        assert registry.register(project) is project
+
+        freed.set()
+        registry_settled(registry)
+        assert project.owner is owner
+        assert project.holds is not None and not project.holds.removed
+        assert registry.find_by_name(tmp_path.name) == [project]
+
     def test_a_close_returns_while_an_owner_is_occupied_and_completes_once_the_owner_ran_its_end(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
         project = _project(tmp_path)
