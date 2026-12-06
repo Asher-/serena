@@ -469,6 +469,76 @@ class TestProjectRegistryUnregister:
         assert project.owner.run(lambda: "running") == "running"
 
 
+class _RemovalInRegistrationWindow:
+    """
+    The window of a registration in one registry between its check that its election is current and its index, in which
+    the removal of the same project from another registry is made, and from which the registration goes on once that
+    removal has been applied or is queued behind the registration on the owner the registration runs on. The window is
+    gated at the registration's root key lookup, and the owners are observed at the registries' root owner lookups, because
+    no public operation ends inside the window.
+    """
+
+    def __init__(self, registering: ProjectRegistry, removing: ProjectRegistry, project: RegisteredProject) -> None:
+        self._removing = removing
+        self._project = project
+        self._root_key = registering._root_key
+        self._registration_owner = self._observed_root_owner(registering)
+        self._removal_owner = self._observed_root_owner(removing)
+        self.removal: Future | None = None
+        registering._root_key = self  # type: ignore[method-assign]
+
+    @staticmethod
+    def _observed_root_owner(registry: ProjectRegistry) -> Future:
+        observed: Future = Future()
+        root_owner = registry._root_owner
+
+        def observe(project: RegisteredProject) -> Any:
+            owner = root_owner(project)
+            if not observed.done():
+                observed.set_result(owner)
+            return owner
+
+        registry._root_owner = observe  # type: ignore[method-assign]
+        return observed
+
+    def __call__(self, resolved_root: Path) -> Any:
+        if self.removal is None:
+            self.removal = _in_thread(lambda: self._removing.unregister(self._project))
+            if self._removal_owner.result(timeout=1) is not self._registration_owner.result(timeout=1):
+                self.removal.result(timeout=1)
+        return self._root_key(resolved_root)
+
+
+class TestProjectRegistryChangesOfOneRootInTwoRegistries:
+    """
+    The registration and removal of one root apply one at a time, in the order they were made, even when made in different
+    registries (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled).
+    """
+
+    def test_a_project_removed_from_one_registry_while_registered_in_another_stays_registered_there_under_a_live_owner(
+        self, tmp_path: Path
+    ) -> None:
+        first, second = ProjectRegistry(), ProjectRegistry()
+        end_with_test(first.close)
+        end_with_test(second.close)
+        project = _project(tmp_path)
+        first.register(project)
+        ownership = project.ownership
+        assert ownership is not None
+        window = _RemovalInRegistrationWindow(second, first, project)
+
+        assert second.register(project) is project
+        assert window.removal is not None and window.removal.result(timeout=1) is True
+        # the end of the holds a removal posts has run
+        _drained(ownership.owner)
+
+        assert first.find_by_root(tmp_path) is None
+        assert second.find_by_root(tmp_path) is project
+        assert second.find_by_name(tmp_path.name) == [project]
+        assert project.holds is not None and not project.holds.removed
+        assert project.owner is not None and project.owner.run(lambda: project.holds.refusal()) is None
+
+
 def _occupy(owner: SerialExecutor) -> threading.Event:
     """
     Occupies the owner with work that runs until the returned event is set, which the test sets at its end at the latest.
