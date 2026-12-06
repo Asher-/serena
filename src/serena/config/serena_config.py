@@ -1371,6 +1371,8 @@ class ProjectRegistry(Collection[RegisteredProject]):
     def __init__(self, projects: Iterable[RegisteredProject] = ()) -> None:
         """
         :param projects: the projects to register initially
+        :raises Exception: what the election or registration of an initial project raised, once every other initial
+            registration has ended and no root is reserved any longer
         """
         # None marks a root reserved for an initial project, in the given order, whose registration has not yet applied
         self._by_root: dict[tuple[int, int] | str, RegisteredProject | None] = {}
@@ -1381,20 +1383,60 @@ class ProjectRegistry(Collection[RegisteredProject]):
         self._names: dict[str, str] = {}
         # the registrations under way, by the key of their root
         self._claims: dict[tuple[int, int] | str, _RegistrationClaim] = {}
-        # every project is elected and submitted to its root's owner before any is awaited, so that the registrations of
-        # different roots do not wait on each other; the projects whose elections a removal of their root overtook are
-        # elected anew together (see register), as many times as removals overtake them
         pending = list(projects)
-        # each root is reserved in the given order before any registration is submitted, while no other thread can reach
-        # this registry, so that the registrations, applied on different roots' owners, keep that order
+
+        # each root reserved in the given order before any registration is submitted, while no other thread can reach this
+        # registry, so that the registrations, applied on different roots' owners, keep that order
         for project in pending:
             self._by_root.setdefault(self._root_key(project.project_root), None)
+
+        # every project elected and submitted to its root's owner before any is awaited, so that the registrations of
+        # different roots do not wait on each other; the projects whose elections a removal of their root overtook are
+        # elected anew together (see register), as many times as removals overtake them
         while pending:
-            submitted = [
-                (project, self._root_owner(project).submit(functools.partial(self._register_on_root, project, project._elect_owner(), None)))
-                for project in pending
+            submitted = [(project, self._submit_initial(project)) for project in pending]
+            failures = [registered.exception() for _, registered in submitted]
+            pending = [
+                project
+                for (project, registered), failure in zip(submitted, failures, strict=True)
+                if failure is not None or registered.result() is None
             ]
-            pending = [project for project, registered in submitted if registered.result() is None]
+            failure = next((failure for failure in failures if failure is not None), None)
+            if failure is not None:
+                self._release_reservations(pending)
+                raise failure
+
+    def _submit_initial(self, project: RegisteredProject) -> "Future[RegisteredProject | None]":
+        """
+        Elects an initial project and submits its registration to the owner of its root.
+
+        :return: the registration's outcome: the project registered at the root, None if the election is stale (see
+            :meth:`register`), or what the election or the registration raised
+        """
+        try:
+            election = project._elect_owner()
+        except Exception as e:
+            failed: Future[RegisteredProject | None] = Future()
+            failed.set_exception(e)
+            return failed
+        return self._root_owner(project).submit(functools.partial(self._register_on_root, project, election, None))
+
+    def _release_reservations(self, projects: list[RegisteredProject]) -> None:
+        """
+        Releases the roots reserved for the given initial projects, not registered, on the owners of the roots, and waits
+        for every release.
+        """
+        releases = [self._root_owner(project).submit(functools.partial(self._release_reservation, project)) for project in projects]
+        for release in releases:
+            release.result()
+
+    def _release_reservation(self, project: RegisteredProject) -> None:
+        """
+        Releases the root reserved for an initial project, unless a registration has filled it; runs on the owner of its root.
+        """
+        key = self._root_key(project.project_root)
+        if key in self._by_root and self._by_root[key] is None:
+            del self._by_root[key]
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
         """

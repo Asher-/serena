@@ -298,6 +298,50 @@ def test_a_registration_waits_on_no_other_roots_persistence(work_dir: Path, new_
     assert registry.find_by_name("one") == [one]
 
 
+def test_a_configuration_file_of_two_roots_registers_the_second_while_the_first_roots_owner_is_held(
+    work_dir: Path, monkeypatch: pytest.MonkeyPatch, new_registry: Callable[[], ProjectRegistry]
+) -> None:
+    """The index of a project on its root's owner is observed, a private hook: from_config_file returns only once it registered all."""
+    _use_new_serena_home(work_dir, monkeypatch)
+    probe = config_closed_with_test(SerenaConfig.from_config_file())
+    first, second = _new_project_root(work_dir / "first"), _new_project_root(work_dir / "second")
+    for root in (first, second):
+        project_file = Path(probe.get_project_yml_location(str(root)))
+        project_file.parent.mkdir(parents=True)
+        project_file.write_text(f"project_name: {root.name}\nlanguages: []\n")
+    (Path(SerenaPaths().serena_user_home_dir) / "serena_config.yml").write_text(f"projects:\n- {first}\n- {second}\n")
+    second_indexed, index = threading.Event(), ProjectRegistry._index
+
+    def observed_index(registry: ProjectRegistry, project: RegisteredProject, key: tuple[int, int] | str) -> None:
+        index(registry, project, key)
+        if project.project_root == second:
+            second_indexed.set()
+
+    monkeypatch.setattr(ProjectRegistry, "_index", observed_index)
+    persisting, release = threading.Event(), threading.Event()
+
+    def held() -> None:
+        persisting.set()
+        release.wait(_WAIT)
+
+    holder = threading.Thread(target=new_registry().register, args=(RegisteredProject(str(first), _project_config("held")), held))
+    loaded: list[SerenaConfig] = []
+    loader = threading.Thread(target=lambda: loaded.append(SerenaConfig.from_config_file()))
+    holder.start()
+    try:
+        assert persisting.wait(_WAIT)
+        loader.start()
+
+        # while the first root's owner is held by another registration's persistence
+        assert second_indexed.wait(1)
+    finally:
+        release.set()
+        holder.join(_WAIT)
+        if loader.is_alive():
+            loader.join(_WAIT)
+    assert config_closed_with_test(loaded[0]).project_paths == [str(first), str(second)]
+
+
 def test_a_root_registered_twice_elects_the_first_project_and_persists_once(
     work_dir: Path, new_registry: Callable[[], ProjectRegistry]
 ) -> None:

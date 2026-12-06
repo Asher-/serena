@@ -1000,6 +1000,63 @@ class TestProjectRegistryInitialProjectsOrder:
         end_with_test(registry.close)
         assert list(registry) == [first, second]
 
+    def test_a_lookup_during_construction_does_not_see_a_root_reserved_for_a_registration_not_yet_applied(self, tmp_path: Path) -> None:
+        """The registry under construction is reached through the indexed project's registries, a private hook."""
+        (first_root := tmp_path / "first").mkdir()
+        (second_root := tmp_path / "second").mkdir()
+        holding, held = ProjectRegistry(), _HeldPersistence("held", [])
+        end_with_test(holding.close)
+        _in_thread(lambda: holding.register(_project(first_root), held))
+        assert held.entered.wait(1)
+        second_config = _IndexedOnRootOwner(second_root.name)
+        first, second = _project(first_root), RegisteredProject(str(second_root), second_config)  # type: ignore[arg-type]
+        constructed = _in_thread(lambda: ProjectRegistry([first, second]))
+        assert second_config.indexed.wait(1)
+        _drained(second.owner)  # type: ignore[arg-type]
+
+        under_construction = second._registries[0]
+        assert under_construction.find_by_root(first_root) is None and under_construction.find_by_name(first_root.name) == []
+        assert list(under_construction) == [second]
+        held.release.set()
+        end_with_test(constructed.result(timeout=1).close)
+
+    def test_no_root_stays_reserved_for_an_initial_project_whose_registration_failed(self, tmp_path: Path) -> None:
+        """The election of the failing project raises, a private hook: no public operation fails a registry's registration."""
+        (first_root := tmp_path / "first").mkdir()
+        (second_root := tmp_path / "second").mkdir()
+        failing, second = _project(first_root), _project(second_root)
+        error = RuntimeError("election failed")
+
+        def fail() -> Any:
+            raise error
+
+        failing._elect_owner = fail  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError) as raised:
+            ProjectRegistry([failing, second])
+
+        assert raised.value is error
+        constructed = second._registries[0]
+        end_with_test(constructed.close)
+        assert len(constructed) == 1 and list(constructed) == [second]
+
+    def test_an_initial_project_at_the_root_of_one_whose_registration_failed_stays_registered(self, tmp_path: Path) -> None:
+        """The election of the failing project raises, a private hook: no public operation fails a registry's registration."""
+        failing, namesake = _project(tmp_path), _project(tmp_path)
+        error = RuntimeError("election failed")
+
+        def fail() -> Any:
+            raise error
+
+        failing._elect_owner = fail  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError):
+            ProjectRegistry([failing, namesake])
+
+        constructed = namesake._registries[0]
+        end_with_test(constructed.close)
+        assert constructed.find_by_root(tmp_path) is namesake and list(constructed) == [namesake]
+
     def test_of_two_initial_projects_at_one_root_the_first_is_registered(self, tmp_path: Path) -> None:
         first, second = _project(tmp_path), _project(tmp_path)
 
