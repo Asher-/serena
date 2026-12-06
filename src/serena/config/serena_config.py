@@ -14,6 +14,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from concurrent import futures
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1324,6 +1325,33 @@ class RegisteredProject(ToStringMixin):
         return ProjectGoneError(f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed")
 
 
+class _RootSlot:
+    """
+    The entry of one root directory in a :class:`ProjectRegistry`: made for the directory before a project is registered
+    there, and filled by the project elected for it. The election is one setdefault, so of the projects elected for one
+    directory on different threads, exactly one fills the slot.
+    """
+
+    def __init__(self) -> None:
+        # the elected project, under the single key "project"
+        self._elected: dict[str, RegisteredProject] = {}
+
+    @property
+    def project(self) -> "RegisteredProject | None":
+        """
+        The project elected for the directory, None while the slot is unfilled.
+        """
+        return self._elected.get("project")
+
+    def elect(self, project: "RegisteredProject") -> "RegisteredProject":
+        """
+        Fills the slot with the given project unless another project has filled it.
+
+        :return: the project the slot holds: the given one, unless another was elected before
+        """
+        return self._elected.setdefault("project", project)
+
+
 class _RegistrationClaim:
     """
     The claim of one caller to register the project of a root, on which every other caller registering that root
@@ -1363,8 +1391,8 @@ class _RegistrationClaim:
 
 class ProjectRegistry(Collection[RegisteredProject]):
     """
-    The projects registered in a Serena configuration, in the order of their registration, indexed by the identity
-    of their root directory taken at registration and by name. A lookup reads an index directly; every change of the
+    The projects registered in a Serena configuration, indexed by the identity of their root directory and by name: the
+    initial projects in the order given, then the others in the order of their registration. A lookup reads an index directly; every change of the
     indexes is applied on the owner of the root it changes, which every registry shares (see :meth:`_root_owner`).
     """
 
@@ -1372,10 +1400,10 @@ class ProjectRegistry(Collection[RegisteredProject]):
         """
         :param projects: the projects to register initially
         :raises Exception: what the election or registration of an initial project raised, once every other initial
-            registration has ended and no root is reserved any longer
+            registration has ended and the registry is closed
         """
-        # None marks a root reserved for an initial project, in the given order, whose registration has not yet applied
-        self._by_root: dict[tuple[int, int] | str, RegisteredProject | None] = {}
+        # the slot of each root directory, by the identity of the directory (see _root_key), in the order of their making
+        self._by_root: dict[tuple[int, int] | str, _RootSlot] = {}
         # the key under which each resolved root was registered
         self._root_keys: dict[str, tuple[int, int] | str] = {}
         self._by_name: dict[str, dict[str, RegisteredProject]] = {}
@@ -1383,32 +1411,53 @@ class ProjectRegistry(Collection[RegisteredProject]):
         self._names: dict[str, str] = {}
         # the registrations under way, by the key of their root
         self._claims: dict[tuple[int, int] | str, _RegistrationClaim] = {}
-        pending = list(projects)
+        self._register_initial([(project, self._root_key(project.project_root)) for project in projects])
 
-        # each root reserved in the given order before any registration is submitted, while no other thread can reach this
-        # registry, so that the registrations, applied on different roots' owners, keep that order
-        for project in pending:
-            self._by_root.setdefault(self._root_key(project.project_root), None)
-
-        # every project elected and submitted to its root's owner before any is awaited, so that the registrations of
-        # different roots do not wait on each other; the projects whose elections a removal of their root overtook are
-        # elected anew together (see register), as many times as removals overtake them
-        while pending:
-            submitted = [(project, self._submit_initial(project)) for project in pending]
-            failures = [registered.exception() for _, registered in submitted]
-            pending = [
-                project
-                for (project, registered), failure in zip(submitted, failures, strict=True)
-                if failure is not None or registered.result() is None
-            ]
-            failure = next((failure for failure in failures if failure is not None), None)
-            if failure is not None:
-                self._release_reservations(pending)
-                raise failure
-
-    def _submit_initial(self, project: RegisteredProject) -> "Future[RegisteredProject | None]":
+    def _register_initial(self, initial: "list[tuple[RegisteredProject, tuple[int, int] | str]]") -> None:
         """
-        Elects an initial project and submits its registration to the owner of its root.
+        Registers the initial projects, each under the key of its root taken once, and closes the registry if one fails.
+
+        :param initial: the initial projects, in the order given, each with the key of its root
+        :raises Exception: what the election or registration of an initial project raised
+        """
+        # each root's slot made in the given order before any registration is submitted, while no other thread can reach
+        # this registry, so that the registrations, applied on different roots' owners, keep that order
+        for _, key in initial:
+            self._by_root.setdefault(key, _RootSlot())
+
+        failed, failure = self._await_initial({self._submit_initial(project, key): (project, key) for project, key in initial})
+        if failure is not None:
+            self._release_reservations(failed)
+            self.close_and_await()
+            raise failure
+
+    def _await_initial(
+        self, under_way: "dict[Future[RegisteredProject | None], tuple[RegisteredProject, tuple[int, int] | str]]"
+    ) -> "tuple[list[tuple[RegisteredProject, tuple[int, int] | str]], BaseException | None]":
+        """
+        Awaits the initial registrations under way, each as it completes, electing anew and resubmitting a project whose
+        election went stale (see :meth:`register`) as soon as its own registration returns.
+
+        :param under_way: the projects whose registrations are under way, each with the key of its root, by registration
+        :return: the projects whose election or registration failed, and the first error raised, None if none failed
+        """
+        failed: list[tuple[RegisteredProject, tuple[int, int] | str]] = []
+        failure: BaseException | None = None
+        while under_way:
+            done, _ = futures.wait(under_way, return_when=futures.FIRST_COMPLETED)
+            for registered in done:
+                project, key = under_way.pop(registered)
+                error = registered.exception()
+                if error is not None:
+                    failed.append((project, key))
+                    failure = failure or error
+                elif registered.result() is None:
+                    under_way[self._submit_initial(project, key)] = (project, key)
+        return failed, failure
+
+    def _submit_initial(self, project: RegisteredProject, key: tuple[int, int] | str) -> "Future[RegisteredProject | None]":
+        """
+        Elects an initial project and submits its registration, under the given key of its root, to the owner of its root.
 
         :return: the registration's outcome: the project registered at the root, None if the election is stale (see
             :meth:`register`), or what the election or the registration raised
@@ -1419,23 +1468,26 @@ class ProjectRegistry(Collection[RegisteredProject]):
             failed: Future[RegisteredProject | None] = Future()
             failed.set_exception(e)
             return failed
-        return self._root_owner(project).submit(functools.partial(self._register_on_root, project, election, None))
+        return self._root_owner(project).submit(functools.partial(self._register_on_root, project, election, None, key))
 
-    def _release_reservations(self, projects: list[RegisteredProject]) -> None:
+    def _release_reservations(self, failed: "list[tuple[RegisteredProject, tuple[int, int] | str]]") -> None:
         """
-        Releases the roots reserved for the given initial projects, not registered, on the owners of the roots, and waits
-        for every release.
+        Releases the slots of the roots of the given initial projects, whose registrations failed, unless another initial
+        project filled them, on the owners of the roots, and waits for every release.
+
+        :param failed: the initial projects whose registrations failed, each with the key of its root
         """
-        releases = [self._root_owner(project).submit(functools.partial(self._release_reservation, project)) for project in projects]
+        releases = [self._root_owner(project).submit(functools.partial(self._release_reservation, key)) for project, key in failed]
         for release in releases:
             release.result()
 
-    def _release_reservation(self, project: RegisteredProject) -> None:
+    def _release_reservation(self, key: tuple[int, int] | str) -> None:
         """
-        Releases the root reserved for an initial project, unless a registration has filled it; runs on the owner of its root.
+        Removes the slot under the given key if it is unfilled; runs on the owner of its root once every initial registration
+        has ended, when nothing else changes the registry's slots.
         """
-        key = self._root_key(project.project_root)
-        if key in self._by_root and self._by_root[key] is None:
+        slot = self._by_root.get(key)
+        if slot is not None and slot.project is None:
             del self._by_root[key]
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
@@ -1450,7 +1502,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         :return: the project registered at the root
         """
         key = self._root_key(root)
-        registered = self._by_root.get(key)
+        registered = self._project_at(key)
         if registered is not None:
             return registered
 
@@ -1472,7 +1524,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         """
         try:
             # a registration may have ended between the lookup and the claim
-            registered = self._by_root.get(key)
+            registered = self._project_at(key)
             if registered is None:
                 registered = register()
         except BaseException as e:
@@ -1515,21 +1567,22 @@ class ProjectRegistry(Collection[RegisteredProject]):
         return self._root_owner(project).run(change)
 
     def _register_on_root(
-        self, project: RegisteredProject, election: "RegisteredProject._OwnerElection", persist: Callable[[], None] | None
+        self,
+        project: RegisteredProject,
+        election: "RegisteredProject._OwnerElection",
+        persist: Callable[[], None] | None,
+        key: tuple[int, int] | str | None = None,
     ) -> RegisteredProject | None:
         """
-        Publishes the elected project at its root, indexes it and persists its registration, or withdraws the election if
-        another project is registered there; runs on the owner of its root.
+        Elects the project for the slot under its root's key (taken here if not given), indexes it and persists its
+        registration, or withdraws the election if another project fills the slot; runs on the owner of its root.
 
         :return: the project registered at the root; None if the election is stale (see :meth:`register`)
         """
         if election.is_stale:
             return None
-        key = self._root_key(project.project_root)
-        registered = self._by_root.get(key)
-        if registered is None:
-            # the root is unregistered, or reserved for this project
-            self._by_root[key] = registered = project
+        key = self._root_key(project.project_root) if key is None else key
+        registered = self._by_root.setdefault(key, _RootSlot()).elect(project)
         if registered is not project:
             election.withdraw()
             return registered
@@ -1556,7 +1609,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         """
         ownership = project.ownership
         key = self._root_keys.get(str(project.project_root))
-        if ownership is None or key is None or self._by_root.get(key) is not project:
+        if ownership is None or key is None or self._project_at(key) is not project:
             return False
         del self._by_root[key]
         self._unindex(project)
@@ -1598,7 +1651,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
         :return: the close, completed once every registration's owner has taken its end
         """
-        published = [project for project in self._by_root.values() if project is not None]
+        published = list(self)
         closed: Future[None] = Future()
         arrivals = itertools.count(1)
 
@@ -1645,7 +1698,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         :param root: a path to a project root
         :return: the project registered at the directory the path names, None if there is none
         """
-        return self._by_root.get(self._root_key(Path(root).resolve()))
+        return self._project_at(self._root_key(Path(root).resolve()))
 
     def find_by_name(self, name: str) -> list[RegisteredProject]:
         """
@@ -1662,13 +1715,21 @@ class ProjectRegistry(Collection[RegisteredProject]):
             raise ValueError(f"{project} is not registered")
 
     def __contains__(self, project: object) -> bool:
-        return isinstance(project, RegisteredProject) and self._by_root.get(self._root_key(project.project_root)) is project
+        return isinstance(project, RegisteredProject) and self._project_at(self._root_key(project.project_root)) is project
 
     def __iter__(self) -> Iterator[RegisteredProject]:
-        return iter([project for project in self._by_root.values() if project is not None])
+        return iter([project for slot in list(self._by_root.values()) if (project := slot.project) is not None])
 
     def __len__(self) -> int:
-        return len(self._by_root)
+        # one root key is recorded per indexed project, that is, per filled slot
+        return len(self._root_keys)
+
+    def _project_at(self, key: tuple[int, int] | str) -> RegisteredProject | None:
+        """
+        :return: the project filling the slot under the given root key, None if there is none or it is unfilled
+        """
+        slot = self._by_root.get(key)
+        return None if slot is None else slot.project
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Sequence | ProjectRegistry):
@@ -1977,41 +2038,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         registrations = ProjectRegistrations(home)
         instance._project_registrations = registrations
         # the file's projects are registered together once read, so that registrations at different roots run concurrently
-        projects: list[RegisteredProject] = []
-        for path in registrations.load(loaded_commented_yaml["projects"] or []):
-            try:
-                path_exists = path.exists()
-            except OSError as e:
-                log.warning(f"Project path {path} is not accessible ({e}), skipping.")
-                continue
-            if not path_exists or (path.is_dir() and not os.path.isfile(instance.get_project_yml_location(str(path)))):
-                log.warning(f"Project path {path} does not exist or no associated project configuration file found, skipping.")
-                continue
-            if path.is_file():
-                legacy = cls._read_legacy_project_config_file(path, registrations)
-                if legacy is None:
-                    continue
-                path, legacy_project_config = legacy
-                projects.append(RegisteredProject(project_root=str(path), project_config=legacy_project_config))
-                continue
-            try:
-                project_config = ProjectConfig.load(path, serena_config=instance)  # instance is sufficiently populated
-            except Exception as e:
-                log.error(
-                    "Failed to load project configuration for %s: %s. "
-                    "This project will be skipped. Fix or delete its "
-                    ".serena/project.yml (or remove the project "
-                    "from Serena's configuration) to re-enable it.",
-                    path,
-                    e,
-                )
-                continue
-            project = RegisteredProject(
-                project_root=str(path),
-                project_config=project_config,
-            )
-            projects.append(project)
-        instance.projects = projects
+        instance.projects = instance._load_registered_projects(registrations, loaded_commented_yaml["projects"] or [])
 
 
         # determine language backend
@@ -2076,6 +2103,56 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             del configured[key]
         log.info("Removing the legacy keys %s from the Serena configuration %s", legacy_keys, config_file_path)
         save_yaml(config_file_path, configured)
+
+    def _load_registered_projects(self, registrations: ProjectRegistrations, listed: list[str]) -> list[RegisteredProject]:
+        """
+        Loads the projects the configuration file lists and the registrations hold, skipping those that cannot be loaded.
+
+        :param registrations: the registrations of this configuration
+        :param listed: the roots the configuration file lists
+        :return: the loaded projects, in the order :meth:`ProjectRegistrations.load` gives their roots
+        """
+        loaded = [self._load_registered_project(path, registrations) for path in registrations.load(listed)]
+        return [project for project in loaded if project is not None]
+
+    def _load_registered_project(self, path: Path, registrations: ProjectRegistrations) -> RegisteredProject | None:
+        """
+        :param path: a registered root or legacy project configuration file
+        :param registrations: the registrations a legacy project's root is added to on its first save
+        :return: the project the path names; None if it names none or its configuration cannot be read
+        """
+        if not self._names_project(path):
+            return None
+        if path.is_file():
+            legacy = self._read_legacy_project_config_file(path, registrations)
+            return None if legacy is None else RegisteredProject(project_root=str(legacy[0]), project_config=legacy[1])
+        try:
+            project_config = ProjectConfig.load(path, serena_config=self)
+        except Exception as e:
+            log.error(
+                "Failed to load project configuration for %s: %s. This project will be skipped. Fix or delete its "
+                ".serena/project.yml (or remove the project from Serena's configuration) to re-enable it.",
+                path,
+                e,
+            )
+            return None
+        return RegisteredProject(project_root=str(path), project_config=project_config)
+
+    def _names_project(self, path: Path) -> bool:
+        """
+        :param path: a registered root or legacy project configuration file
+        :return: whether the path is accessible and is a legacy project configuration file or a directory holding a project
+            configuration; if not, the reason is logged
+        """
+        try:
+            path_exists = path.exists()
+        except OSError as e:
+            log.warning(f"Project path {path} is not accessible ({e}), skipping.")
+            return False
+        if not path_exists or (path.is_dir() and not os.path.isfile(self.get_project_yml_location(str(path)))):
+            log.warning(f"Project path {path} does not exist or no associated project configuration file found, skipping.")
+            return False
+        return True
 
     @classmethod
     def _read_legacy_project_config_file(cls, path: Path, registrations: ProjectRegistrations) -> "tuple[Path, ProjectConfig] | None":

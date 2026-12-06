@@ -10,9 +10,11 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from serena.config import serena_config
 from serena.config.serena_config import (
     ProjectConfig,
     ProjectGoneError,
@@ -35,27 +37,29 @@ def _registration(root: Path) -> RegisteredProject:
     return RegisteredProject(str(root), ProjectConfig(project_name=root.name, language_servers=[]))
 
 
-class _HeldPublication(dict):
+class _HeldPublication:
     """
-    The registrations of a registry by root, where a registration that has just been published goes on only once released.
-    The publication is gated at this dictionary because no public operation ends between it and the registration's end.
+    The election of a registry's root slots, where a registration that has just been published goes on only once released.
+    The publication is gated at the slot's election because no public operation ends between it and the registration's end.
     """
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.published = threading.Event()
         self.released = threading.Event()
+        elect = serena_config._RootSlot.elect
 
-    def __setitem__(self, key, value):  # type: ignore[no-untyped-def]
-        super().__setitem__(key, value)
-        self.published.set()
-        assert self.released.wait(_GATE_TIMEOUT)
+        def held_elect(slot: Any, project: RegisteredProject) -> RegisteredProject:
+            elected = elect(slot, project)
+            self.published.set()
+            assert self.released.wait(_GATE_TIMEOUT)
+            return elected
+
+        monkeypatch.setattr(serena_config._RootSlot, "elect", held_elect)
 
 
-def test_a_project_found_as_its_registration_is_under_way_has_an_owner(tmp_path: Path) -> None:
+def test_a_project_found_as_its_registration_is_under_way_has_an_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     registry = ProjectRegistry()
-    publication = _HeldPublication()
-    registry._by_root = publication
+    publication = _HeldPublication(monkeypatch)
     project = _registration(tmp_path)
     registering = threading.Thread(target=lambda: registry.register(project))
     registering.start()

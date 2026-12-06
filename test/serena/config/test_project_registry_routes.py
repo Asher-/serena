@@ -1,5 +1,6 @@
 import itertools
 import logging
+import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -937,6 +938,18 @@ class TestProjectRegistryInitialProjects:
         assert project.holds is not None and not project.holds.removed
 
 
+def _held_root(root: Path) -> _HeldPersistence:
+    """
+    Holds the owner of the root, by the registration of another project there in a registry of its own, held at its
+    persistence until released.
+    """
+    holding, held = ProjectRegistry(), _HeldPersistence("held", [])
+    end_with_test(holding.close)
+    _in_thread(lambda: holding.register(_project(root), held))
+    assert held.entered.wait(1)
+    return held
+
+
 def _queued_removal(project: RegisteredProject) -> _HeldPersistence:
     """
     Registers the project in a registry of its own and starts its removal from it, held at its persistence on the owner of
@@ -1016,7 +1029,7 @@ class TestProjectRegistryInitialProjectsOrder:
 
         under_construction = second._registries[0]
         assert under_construction.find_by_root(first_root) is None and under_construction.find_by_name(first_root.name) == []
-        assert list(under_construction) == [second]
+        assert list(under_construction) == [second] and len(under_construction) == 1
         held.release.set()
         end_with_test(constructed.result(timeout=1).close)
 
@@ -1037,8 +1050,9 @@ class TestProjectRegistryInitialProjectsOrder:
 
         assert raised.value is error
         constructed = second._registries[0]
-        end_with_test(constructed.close)
         assert len(constructed) == 1 and list(constructed) == [second]
+        # the discarded registry is closed: the end of its registration has run on the registration's owner
+        assert second.holds is not None and second.holds.closed
 
     def test_an_initial_project_at_the_root_of_one_whose_registration_failed_stays_registered(self, tmp_path: Path) -> None:
         """The election of the failing project raises, a private hook: no public operation fails a registry's registration."""
@@ -1054,8 +1068,35 @@ class TestProjectRegistryInitialProjectsOrder:
             ProjectRegistry([failing, namesake])
 
         constructed = namesake._registries[0]
-        end_with_test(constructed.close)
         assert constructed.find_by_root(tmp_path) is namesake and list(constructed) == [namesake]
+
+    @pytest.mark.skipif(not os.path.exists(str(Path(__file__)).swapcase()), reason="needs a case-insensitive file system")
+    def test_of_two_initial_projects_at_two_spellings_of_one_directory_one_owns_its_slot(self, tmp_path: Path) -> None:
+        """The spellings differ in case, so their roots' owners, one per path, differ while the directory is one."""
+        (tmp_path / "Proj").mkdir()
+        upper, lower = _project(tmp_path / "Proj"), _project(tmp_path / "proj")
+
+        registry = ProjectRegistry([upper, lower])
+        end_with_test(registry.close)
+
+        owner = registry.find_by_root(tmp_path / "Proj")
+        assert owner in (upper, lower) and list(registry) == [owner] and len(registry) == 1
+        assert {upper in registry, lower in registry} == {True, False}
+
+    def test_a_root_whose_directory_is_made_after_its_slot_leaves_no_unfilled_slot(self, tmp_path: Path) -> None:
+        """The election is observed, a private hook: no public operation ends between a construction's slots and its submissions."""
+        root = tmp_path / "made"
+        held, project = _held_root(root), _project(root)
+        elected = _observed_election(project)
+
+        constructed = _in_thread(lambda: ProjectRegistry([project]))
+        assert elected.wait(1)
+        root.mkdir()
+        held.release.set()
+
+        registry = constructed.result(timeout=1)
+        end_with_test(registry.close)
+        assert list(registry) == [project] and len(registry) == 1
 
     def test_of_two_initial_projects_at_one_root_the_first_is_registered(self, tmp_path: Path) -> None:
         first, second = _project(tmp_path), _project(tmp_path)
@@ -1092,3 +1133,22 @@ class TestProjectRegistryInitialProjectsElectedAnew:
         end_with_test(registry.close)
         # no root stays reserved once the stale registrations have been made anew
         assert list(registry) == [first, second] and len(registry) == 2
+
+    def test_a_stale_project_is_registered_anew_while_another_roots_owner_is_held_from_the_first_election_on(self, tmp_path: Path) -> None:
+        (first_root := tmp_path / "first").mkdir()
+        (second_root := tmp_path / "second").mkdir()
+        second_config = _IndexedOnRootOwner(second_root.name)
+        first, second = _project(first_root), RegisteredProject(str(second_root), second_config)  # type: ignore[arg-type]
+        removal, second_elected = _queued_removal(second), _observed_election(second)
+        second_config.indexed.clear()
+        held = _held_root(first_root)
+
+        constructed = _in_thread(lambda: ProjectRegistry([first, second]))
+        assert second_elected.wait(1)
+        removal.release.set()
+
+        assert second_config.indexed.wait(1)
+        held.release.set()
+        registry = constructed.result(timeout=1)
+        end_with_test(registry.close)
+        assert list(registry) == [first, second]
