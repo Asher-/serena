@@ -17,7 +17,7 @@ from serena.config.serena_config import (
     SerenaConfig,
     _ProjectInstanceSlot,
 )
-from test.serena.ends import config_closed_with_test
+from test.serena.ends import config_closed_with_test, end_with_test
 
 FORKED_SAVE_HANG_THRESHOLD = 10.0
 """
@@ -194,3 +194,44 @@ def test_a_forked_child_saves_a_project_file_whose_save_the_parent_has_under_way
     finally:
         parent_save_released.set()
         parent_save.join()
+
+
+def _fork_a_registering_child(project_root: Path) -> int:
+    """
+    Forks a child that registers a project at the given root in a registry of its own and exits 0 only if it is then
+    registered there.
+
+    :return: the child's pid
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        registered = False
+        try:
+            registry, project = ProjectRegistry(), _project(project_root)
+            registered = registry.register(project) is project and registry.find_by_root(project_root) is project
+        finally:
+            os._exit(0 if registered else 1)
+    return pid
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_registers_a_project_at_a_root_whose_registration_the_parent_has_under_way(tmp_path: Path) -> None:
+    registry = ProjectRegistry()
+    end_with_test(registry.close)
+    parent_persist_started, parent_persist_released = threading.Event(), threading.Event()
+    end_with_test(parent_persist_released.set)
+
+    def held_persist() -> None:
+        parent_persist_started.set()
+        parent_persist_released.wait()
+
+    parent_registration = threading.Thread(target=registry.register, args=(_project(tmp_path), held_persist))
+    parent_registration.start()
+    try:
+        assert parent_persist_started.wait(FORKED_SAVE_HANG_THRESHOLD)
+        assert _exit_code_within(_fork_a_registering_child(tmp_path), FORKED_SAVE_HANG_THRESHOLD) == 0
+    finally:
+        parent_persist_released.set()
+        parent_registration.join()

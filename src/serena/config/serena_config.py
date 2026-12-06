@@ -53,9 +53,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 T = TypeVar("T")
 
-_ROOT_OWNER_ENDED = object()
-"""the outcome of a change of a root that reached the root's owner after it ended (see ProjectRegistry._run_on_root)"""
-
 DEFAULT_TOOL_TIMEOUT: float = 240
 DictType = dict | CommentedMap
 TDict = TypeVar("TDict", bound=DictType)
@@ -262,8 +259,37 @@ class _ProjectFileOwners:
         cls._owners = {}
 
 
+class _ProjectRootOwners:
+    """
+    The owners of the changes of the projects' roots in every :class:`ProjectRegistry`: one :class:`IdleEndingExecutor` per
+    resolved root path, elected by one setdefault and kept for the life of the process
+    (decision://serena/lock_removal/registry_root_owners_process_wide_coordinator_ruled), so that the changes of one root
+    apply one at a time in the order of submission whichever registry they change. The changes of different roots never
+    wait on each other, and an owner with no change to apply holds no thread. A process forked from this one gets owners of
+    its own (see :meth:`_renew`), since it holds none of this process's threads.
+    """
+
+    _owners: dict[str, IdleEndingExecutor]
+
+    @classmethod
+    def of(cls, root: str) -> IdleEndingExecutor:
+        """
+        :param root: a resolved project root path
+        :return: the owner of the root's changes
+        """
+        owner = cls._owners.get(root)
+        if owner is None:
+            owner = cls._owners.setdefault(root, IdleEndingExecutor(f"serena-project-root[{root}]"))
+        return owner
+
+    @classmethod
+    def _renew(cls) -> None:
+        cls._owners = {}
+
+
 def _renew_config_owners() -> None:
     _ProjectFileOwners._renew()
+    _ProjectRootOwners._renew()
 
 
 _renew_config_owners()
@@ -1339,7 +1365,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
     """
     The projects registered in a Serena configuration, in the order of their registration, indexed by the identity
     of their root directory taken at registration and by name. A lookup reads an index directly; every change of the
-    indexes is applied on the owner of the root it changes (see :meth:`_root_owner`).
+    indexes is applied on the owner of the root it changes, which every registry shares (see :meth:`_root_owner`).
     """
 
     def __init__(self, projects: Iterable[RegisteredProject] = ()) -> None:
@@ -1354,10 +1380,8 @@ class ProjectRegistry(Collection[RegisteredProject]):
         self._names: dict[str, str] = {}
         # the registrations under way, by the key of their root
         self._claims: dict[tuple[int, int] | str, _RegistrationClaim] = {}
-        # the owners of the changes of each root path (see _root_owner)
-        self._root_owners: dict[str, IdleEndingExecutor] = {}
         for project in projects:
-            self._register_on_root(project, project._elect_owner(), None)
+            self.register(project)
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
         """
@@ -1426,54 +1450,21 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
     def _run_on_root(self, project: RegisteredProject, change: Callable[[], T]) -> T:
         """
-        Runs a change on the owner of the project's root, after every change of that root made before, and waits for it.
-        A change that reaches an owner which has ended, or ends before the change's turn, is made again on the root's next
-        owner: each owner ends once, so each end makes one more attempt.
+        Runs a change on the owner of the project's root, after every change of that root made before in any registry, and
+        waits for it.
 
         :param project: the project whose root the change changes
         :param change: the change; runs on the root's owner
         :return: the change's result
         """
-        root = str(project.project_root)
-        while True:
-            owner = self._root_owner(project)
-            try:
-                outcome = owner.run(functools.partial(self._change_on_root, root, owner, change))
-            except SerialExecutor.Ended:
-                continue
-            if outcome is not _ROOT_OWNER_ENDED:
-                return outcome
-
-    def _change_on_root(self, root: str, owner: IdleEndingExecutor, change: Callable[[], T]) -> "T | object":
-        """
-        Makes a change on the owner of its root, unless that owner has ended, and ends the owner if the root is then
-        registered no longer; runs on the owner.
-
-        :return: the change's result; :data:`_ROOT_OWNER_ENDED` if the owner ended before the change's turn
-        """
-        if self._root_owners.get(root) is not owner:
-            return _ROOT_OWNER_ENDED
-        try:
-            return change()
-        finally:
-            self._end_root_owner_if_unregistered(root, owner)
-
-    def _end_root_owner_if_unregistered(self, root: str, owner: IdleEndingExecutor) -> None:
-        """
-        Ends the owner of a root registered no longer and takes it out of the registry, so that the next change of the root
-        elects a new owner; runs on the owner, which is the root's.
-        """
-        if root not in self._root_keys:
-            del self._root_owners[root]
-            owner.retire()
+        return self._root_owner(project).run(change)
 
     def _register_on_root(
         self, project: RegisteredProject, election: "RegisteredProject._OwnerElection", persist: Callable[[], None] | None
     ) -> RegisteredProject | None:
         """
         Publishes the elected project at its root, indexes it and persists its registration, or withdraws the election if
-        another project is registered there; runs on the owner of its root, or before the registry is reachable by any
-        other thread.
+        another project is registered there; runs on the owner of its root.
 
         :return: the project registered at the root; None if the election is stale (see :meth:`register`)
         """
@@ -1523,18 +1514,13 @@ class ProjectRegistry(Collection[RegisteredProject]):
         ownership.owner.post(end, on_ended=lambda _: end())
         return True
 
-    def _root_owner(self, project: RegisteredProject) -> IdleEndingExecutor:
+    @staticmethod
+    def _root_owner(project: RegisteredProject) -> IdleEndingExecutor:
         """
-        :return: the owner of the changes of the project's root, one per root path
-            (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled); it is elected by one setdefault,
-            holds no thread while it has no change to apply, and ends once a change leaves the root registered no longer
-            (see :meth:`_end_root_owner_if_unregistered`)
+        :return: the owner of the changes of the project's root, one per root path shared by every registry
+            (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled, see :class:`_ProjectRootOwners`)
         """
-        root = str(project.project_root)
-        owner = self._root_owners.get(root)
-        if owner is None:
-            owner = self._root_owners.setdefault(root, IdleEndingExecutor(f"serena-project-root[{root}]"))
-        return owner
+        return _ProjectRootOwners.of(str(project.project_root))
 
     @staticmethod
     def _end_removed_holds(ownership: RegistrationOwnership) -> None:
@@ -1682,15 +1668,11 @@ class ProjectRegistry(Collection[RegisteredProject]):
         of its root, without waiting for it (decision://serena/lock_removal/reindex_posted_to_root_owner_coordinator_ruled);
         it applies if the project is still indexed here once that owner reaches it.
         """
-        root = str(project.project_root)
-        owner = self._root_owner(project)
-        owner.post(functools.partial(self._change_on_root, root, owner, functools.partial(self._reindex_name_on_root, project)))
+        self._root_owner(project).post(functools.partial(self._reindex_name_on_root, project))
 
     def _reindex_name_on_root(self, project: RegisteredProject) -> None:
         """
-        Reindexes the project's name if it is still indexed here; runs on the owner of its root. A reindex that reaches an
-        owner which has ended changes nothing: the root was then registered no longer, and a registration since indexes the
-        project under its name as it is, which this reindex's rename precedes.
+        Reindexes the project's name if it is still indexed here; runs on the owner of its root.
         """
         root = str(project.project_root)
         name = self._names.get(root)
