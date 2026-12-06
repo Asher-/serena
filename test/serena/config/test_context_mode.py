@@ -74,6 +74,7 @@ def test_the_custom_mode_names_follow_the_mode_files_added_and_removed(tmp_path,
     (tmp_path / "first.yml").unlink()
     assert SerenaAgentMode.list_custom_mode_names() == ["second"]
     assert "second" in SerenaAgentMode.list_registered_mode_names()
+    _rescanned(tmp_path)
 
 
 def test_a_mode_file_added_within_the_directorys_timestamp_granularity_is_listed(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,7 +92,70 @@ def test_a_mode_file_added_within_the_directorys_timestamp_granularity_is_listed
     (tmp_path / "second.yml").write_text("name: second\n")
     os.utime(tmp_path, ns=(listed_at, listed_at))
 
+    # the call answers from the last reading and posts the directory's rescan, which lists the addition
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    _rescanned(tmp_path)
     assert sorted(SerenaAgentMode.list_custom_mode_names()) == ["first", "second"]
+    _rescanned(tmp_path)
+
+
+def _rescanned(directory) -> None:
+    """
+    Returns once the rescans posted for the directory have run: their owner is reached directly, a private hook, since no
+    public operation ends with a posted rescan.
+    """
+    from serena.config.context_mode import _YamlFileStems
+
+    _YamlFileStems._of_directory[str(directory)]._rescans.run(lambda: None)
+
+
+def test_a_call_within_the_timestamp_granularity_reads_no_directory(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    from pathlib import Path
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(tmp_path))
+    (tmp_path / "first.yml").write_text("name: first\n")
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    reading_threads: list[threading.Thread] = []
+    glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: reading_threads.append(threading.current_thread()) or glob(self, pattern))
+
+    for _ in range(3):
+        assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    _rescanned(tmp_path)
+
+    # the rescans posted read the directory, none on the calling thread
+    assert reading_threads
+    assert threading.current_thread() not in reading_threads
+
+
+def test_a_directory_modified_ahead_of_the_clock_is_read_once(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import threading
+    import time
+    from pathlib import Path
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(tmp_path))
+    (tmp_path / "first.yml").write_text("name: first\n")
+    # as on a network volume whose clock runs ahead of this one
+    ahead = time.time_ns() + 60 * 1_000_000_000
+    os.utime(tmp_path, ns=(ahead, ahead))
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    reading_threads: list[threading.Thread] = []
+    glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: reading_threads.append(threading.current_thread()) or glob(self, pattern))
+
+    for _ in range(3):
+        assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    _rescanned(tmp_path)
+
+    assert reading_threads == []
 
 
 def test_the_registered_mode_names_leave_out_the_custom_modes_when_asked_to(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,3 +184,73 @@ def test_the_registered_context_names_leave_out_the_custom_contexts_when_asked_t
     assert "custom_only" not in own
     assert own and own == sorted(set(own))
     assert "custom_only" in SerenaAgentContext.list_registered_context_names()
+
+
+def _held_rescans(directory):
+    """
+    Holds the directory's rescans until the returned event is set: their owner is reached directly, a private hook, since
+    no public operation ends between a rescan's posting and its run.
+
+    :return: the event that releases them
+    """
+    import threading
+
+    from serena.config.context_mode import _YamlFileStems
+
+    holding, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        holding.set()
+        release.wait(5)
+
+    _YamlFileStems._of_directory[str(directory)]._rescans.post(hold)
+    assert holding.wait(1)
+    return release
+
+
+def test_a_rescan_overtaken_by_a_reading_of_a_changed_directory_reads_nothing(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import threading
+    from pathlib import Path
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(tmp_path))
+    (tmp_path / "first.yml").write_text("name: first\n")
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    release = _held_rescans(tmp_path)
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    (tmp_path / "second.yml").write_text("name: second\n")
+    changed = os.stat(tmp_path).st_mtime_ns + 1_000_000_000
+    os.utime(tmp_path, ns=(changed, changed))
+    assert sorted(SerenaAgentMode.list_custom_mode_names()) == ["first", "second"]
+    reading_threads: list[threading.Thread] = []
+    glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: reading_threads.append(threading.current_thread()) or glob(self, pattern))
+
+    release.set()
+    _rescanned(tmp_path)
+
+    assert reading_threads == []
+
+
+def test_a_rescan_of_a_directory_removed_meanwhile_reads_nothing(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+
+    modes = tmp_path / "modes"
+    modes.mkdir()
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(modes))
+    (modes / "first.yml").write_text("name: first\n")
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    release = _held_rescans(modes)
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    shutil.rmtree(modes)
+
+    release.set()
+    _rescanned(modes)
+
+    assert SerenaAgentMode.list_custom_mode_names() == []

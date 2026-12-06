@@ -124,9 +124,9 @@ class _Race:
         """
         end = self.registry._end_removed_holds
 
-        def gated_end(project: RegisteredProject, ownership: Any) -> None:
+        def gated_end(ownership: Any) -> None:
             self._gate("removal")
-            end(project, ownership)
+            end(ownership)
 
         monkeypatch.setattr(self.registry, "_end_removed_holds", gated_end)
 
@@ -204,6 +204,8 @@ def race(agent: SerenaAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, re
 def test_a_removal_racing_the_last_unhold_ends_the_owner_once_after_both(agent: SerenaAgent, race: _Race) -> None:
     """decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises, ruling A, in both orders."""
     race.run()
+    # the owner ends only once both have run on it: the removal's end of the holds may run after its caller returned
+    race.owner.join(_BOUND)
 
     # neither operation ended the owner before the other ran, and the removal came before the unhold only if it was first
     assert race.retired_before == {"removal": 0, "unhold": 0}
@@ -211,7 +213,6 @@ def test_a_removal_racing_the_last_unhold_ends_the_owner_once_after_both(agent: 
     # the second decided the end: the last unhold of a removed project, or the removal of a project nothing holds
     assert race.outcomes == {"removal": True, "unhold": race.removal_first}
     assert race.retirements == [None]
-    race.owner.join(_BOUND)
     assert not race.owner.is_alive()
     assert race.owner not in SerialExecutor.unretired()
     with pytest.raises(RuntimeError, match="removed from Serena's configuration"):

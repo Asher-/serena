@@ -921,6 +921,22 @@ class TestRegisteredProjectReloadIfChanged:
         assert self.registered.reload_if_changed(self.serena_config) is True
         assert self.registered.project_config.project_name == "reload_test_projecX"
 
+    def test_files_modified_ahead_of_the_clock_and_unchanged_since_the_last_comparison_are_not_parsed_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # as on a network volume whose clock runs ahead of this one
+        ahead = time.time_ns() + 60 * 1_000_000_000
+        for path in self.yml_path.parent.iterdir():
+            os.utime(path, ns=(ahead, ahead))
+        assert self.registered.reload_if_changed(self.serena_config) is False
+        loads: list[object] = []
+        load = ProjectConfig.load
+        monkeypatch.setattr(ProjectConfig, "load", lambda *args, **kwargs: loads.append(args) or load(*args, **kwargs))
+
+        assert self.registered.reload_if_changed(self.serena_config) is False
+
+        assert loads == []
+
     def test_settled_files_unchanged_since_the_last_comparison_are_not_parsed_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
         aged = time.time_ns() - 10 * 1_000_000_000
         for path in self.yml_path.parent.iterdir():

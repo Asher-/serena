@@ -228,12 +228,6 @@ def _ended_owner(name: str) -> SerialExecutor:
     return ended
 
 
-def _remove_project(agent: SerenaAgent, held: Project) -> None:
-    """Removes the held project from the agent's configuration, returning once its holders' owner has taken the removal's end."""
-    agent.serena_config.remove_project(held.project_name)
-    owner_taken(held.holders_owner)
-
-
 def _change_project_yml(agent: SerenaAgent, root: Path, **changes: object) -> None:
     """
     Changes the project.yml at ``root`` on disk, as a user editing it does.
@@ -685,13 +679,13 @@ class TestARemovalIsTheRegistrationsLastOperation:
         owner = held.holders_owner.run(threading.current_thread)
 
         if removal_first:
-            _remove_project(agent, held)
+            agent.serena_config.remove_project(held.project_name)
             assert owner.is_alive(), "the owner of a removed project ended while a session still held it"
             assert not manager.stopped.is_set(), "a removal stopped the servers of a project a session still held"
             sessions.activate(_SESSION_1, root_p)
         else:
             sessions.activate(_SESSION_1, root_p)
-            _remove_project(agent, held)
+            agent.serena_config.remove_project(held.project_name)
 
         assert manager.stopped.wait(_GATE_TIMEOUT), "the removed project was not released once its last holder left"
         owner.join(_GATE_TIMEOUT)
@@ -732,7 +726,6 @@ class TestARemovalIsTheRegistrationsLastOperation:
         removed_owner = held.holders_owner.run(threading.current_thread)
 
         agent.serena_config.remove_registered_project(registered)
-        owner_taken(held.holders_owner)
         agent.serena_config.add_registered_project(registered)
         sessions.activate(_SESSION_2, root)
         arrived = sessions.held(_SESSION_2)

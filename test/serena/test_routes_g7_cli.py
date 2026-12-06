@@ -51,14 +51,14 @@ def test_load_memory_manager_returns_the_registered_projects_memory_manager(conf
     registered = config.get_registered_project.return_value
     manager = MemoryCommands._load_memory_manager("p")
     assert manager is registered.get_project_instance.return_value.memory_manager
-    config.projects.close.assert_called_once_with()
+    config.projects.close_and_await.assert_called_once_with()
 
 
 def test_load_memory_manager_refuses_an_unregistered_project(config: MagicMock) -> None:
     config.get_registered_project.return_value = None
     with pytest.raises(click.UsageError, match="No Serena project found for 'p'"):
         MemoryCommands._load_memory_manager("p")
-    config.projects.close.assert_called_once_with()
+    config.projects.close_and_await.assert_called_once_with()
 
 
 @pytest.fixture
@@ -93,7 +93,7 @@ def test_config_edit_opens_the_configuration_file(monkeypatch: pytest.MonkeyPatc
     result = CliRunner().invoke(SerenaConfigCommands.edit, [])
     assert result.exit_code == 0, result.output
     opened.assert_called_once_with("/config/serena_config.yml")
-    config.projects.close.assert_called_once_with()
+    config.projects.close_and_await.assert_called_once_with()
 
 
 @pytest.mark.parametrize(("absolute", "ignored", "word"), [(True, True, "IS"), (False, False, "IS NOT")])

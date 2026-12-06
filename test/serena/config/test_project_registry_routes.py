@@ -1,3 +1,4 @@
+import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -278,6 +279,156 @@ class TestProjectRegistryChangesOfOneRoot:
         registrant.result(timeout=1)
 
 
+class _GatedRootOwner:
+    """
+    The lookup of a registry's root owners, where the next registration, once elected, goes on to its root's owner only once
+    released. The window is gated at this lookup because no public operation ends between a registration's election and its
+    publication.
+    """
+
+    def __init__(self, registry: ProjectRegistry) -> None:
+        self._root_owner = registry._root_owner
+        self.elected = threading.Event()
+        self.release = threading.Event()
+        end_with_test(self.release.set)
+        registry._root_owner = self  # type: ignore[method-assign]
+
+    def __call__(self, project: RegisteredProject) -> Any:
+        if not self.elected.is_set():
+            self.elected.set()
+            assert self.release.wait(1)
+        return self._root_owner(project)
+
+
+def _drained(owner: SerialExecutor) -> None:
+    """Returns once the owner has run the work posted to it before, or has ended."""
+    try:
+        owner.run(lambda: None)
+    except SerialExecutor.Ended:
+        pass
+
+
+class TestProjectRegistryRemovalBetweenElectionAndIndex:
+    """
+    A registration anew after a removal gets a fresh owner and fresh holds
+    (decision://serena/lock_removal/reregistration_fresh_owner_and_holds), even when the removal lands between the
+    registration's election and its index.
+    """
+
+    def test_a_project_whose_removal_lands_between_its_registration_anew_and_its_index_is_registered_under_a_fresh_owner(
+        self, tmp_path: Path
+    ) -> None:
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        project = _project(tmp_path)
+        registry.register(project)
+        removed = project.ownership
+        assert removed is not None
+        gate = _GatedRootOwner(registry)
+
+        registrant = _in_thread(lambda: registry.register(project))
+        assert gate.elected.wait(1)
+        assert registry.unregister(project)
+        # the removal's end of the holds has run before the registration anew is indexed
+        _drained(removed.owner)
+        gate.release.set()
+
+        assert registrant.result(timeout=1) is project
+        assert project.ownership is not removed
+        assert project.holds is not None and not project.holds.removed
+        assert project.owner is not None and project.owner.run(lambda: project.holds.refusal()) is None
+        assert registry.find_by_root(tmp_path) is project
+        assert removed.holds.removed
+        with pytest.raises(SerialExecutor.Ended):
+            removed.owner.run(lambda: None)
+
+
+class TestProjectRegistryRootOwnerEnd:
+    """
+    The owner of a root's changes ends, and leaves the registry, once a change leaves the root with no registration; a change
+    that reaches it after that runs on the root's next owner.
+    """
+
+    def test_the_root_owners_return_to_empty_once_their_roots_have_no_registration(self, tmp_path: Path) -> None:
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        first, second, never = tmp_path / "first", tmp_path / "second", tmp_path / "never"
+        for root in (first, second, never):
+            root.mkdir()
+        projects = [registry.register(_project(first)), registry.register(_project(second))]
+
+        assert not registry.unregister(_project(never))
+        for project in projects:
+            assert registry.unregister(project)
+
+        assert registry._root_owners == {}
+
+    def test_a_change_queued_on_a_root_owner_that_ends_runs_on_the_roots_next_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        The ending owner's append is observed, a private hook, since no public operation ends between a change's submission
+        to the owner and its run there.
+        """
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        project = registry.register(_project(tmp_path))
+        held = _HeldPersistence("removed", [])
+        remover = _in_thread(lambda: registry.unregister(project, held))
+        assert held.entered.wait(1)
+        ending = registry._root_owners[str(project.project_root)]
+        queued = threading.Event()
+        append = ending._append
+
+        def observed_append(node: Any) -> Any:
+            before = append(node)
+            queued.set()
+            return before
+
+        monkeypatch.setattr(ending, "_append", observed_append)
+        registrant = _in_thread(lambda: registry.register(project))
+        assert queued.wait(1)
+        held.release.set()
+
+        assert remover.result(timeout=1) is True
+        assert registrant.result(timeout=1) is project
+        assert registry.find_by_root(tmp_path) is project
+        assert registry._root_owners[str(project.project_root)] is not ending
+        assert project.holds is not None and not project.holds.removed
+
+    def test_a_change_whose_root_owner_ended_before_its_submission_runs_on_the_roots_next_owner(self, tmp_path: Path) -> None:
+        """
+        The registry's lookup of its root owners is gated after it answers, a private hook, since no public operation ends
+        between a change's lookup of the owner and its submission to it.
+        """
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        project = registry.register(_project(tmp_path))
+        ending = registry._root_owners[str(project.project_root)]
+        root_owner = registry._root_owner
+        looked_up, release = threading.Event(), threading.Event()
+        end_with_test(release.set)
+
+        def gated(looked_for: RegisteredProject) -> Any:
+            owner = root_owner(looked_for)
+            if not looked_up.is_set():
+                looked_up.set()
+                assert release.wait(1)
+            return owner
+
+        registry._root_owner = gated  # type: ignore[method-assign]
+        registrant = _in_thread(lambda: registry.register(project))
+        assert looked_up.wait(1)
+        assert registry.unregister(project)
+        release.set()
+
+        assert registrant.result(timeout=1) is project
+        assert registry.find_by_root(tmp_path) is project
+        assert registry._root_owners[str(project.project_root)] is not ending
+        with pytest.raises(SerialExecutor.Ended):
+            ending.run(lambda: None)
+
+
 class TestProjectRegistryUnregister:
     def test_a_project_no_registry_elected_is_not_unregistered(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
@@ -435,24 +586,28 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         assert persisted.is_set()
         assert second.find_by_name(tmp_path.name) == []
 
-    def test_a_project_registered_again_before_its_removal_runs_stays_registered_under_its_owner(self, tmp_path: Path) -> None:
+    def test_a_project_registered_again_before_its_removals_end_runs_is_registered_under_a_fresh_owner(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
         end_with_test(registry.close)
         project = _project(tmp_path)
         registry.register(project)
-        owner = project.owner
-        assert owner is not None
-        owner_taken(owner)
-        freed = _occupy(owner)
+        removed = project.ownership
+        assert removed is not None
+        owner_taken(removed.owner)
+        freed = _occupy(removed.owner)
 
         assert registry.unregister(project)
-        assert registry.register(project) is project
-
+        # the election leaves the removed pair's held instances on its owner, after the removal's end there
+        registrant = _in_thread(lambda: registry.register(project))
         freed.set()
-        owner_taken(owner)
-        assert project.owner is owner
+
+        assert registrant.result(timeout=1) is project
+        assert project.ownership is not removed
         assert project.holds is not None and not project.holds.removed
+        assert removed.holds.removed
         assert registry.find_by_name(tmp_path.name) == [project]
+        with pytest.raises(SerialExecutor.Ended):
+            removed.owner.run(lambda: None)
 
     def test_a_close_returns_while_an_owner_is_occupied_and_completes_once_the_owner_ran_its_end(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
@@ -468,6 +623,34 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         assert not closed.done()
         freed.set()
         assert closed.result(timeout=1) is None
+        assert project.holds is not None and project.holds.closed
+
+
+class TestProjectRegistryCloseAndAwait:
+    def test_a_close_awaited_returns_once_every_owner_took_its_end(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        registry = ProjectRegistry()
+        project = registry.register(_project(tmp_path))
+
+        with caplog.at_level(logging.WARNING, logger="serena.config.serena_config"):
+            registry.close_and_await(timeout=1)
+
+        assert project.holds is not None and project.holds.closed
+        assert caplog.records == []
+
+    def test_a_close_awaited_past_its_timeout_returns_and_says_so(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        registry = ProjectRegistry()
+        project = registry.register(_project(tmp_path))
+        assert project.owner is not None
+        freed = _occupy(project.owner)
+
+        with caplog.at_level(logging.WARNING, logger="serena.config.serena_config"):
+            registry.close_and_await(timeout=0.05)
+
+        assert [record.getMessage() for record in caplog.records] == [
+            "The registrations of the closed Serena configuration did not all end within 0.05 s"
+        ]
+        freed.set()
+        owner_taken(project.owner)
         assert project.holds is not None and project.holds.closed
 
 
@@ -583,10 +766,7 @@ class TestRegisteredProjectReplaceSlot:
             if not reregistered:
                 reregistered.append(True)
                 registry.register(project)
-                fresh = project.owner
                 registry.remove(project)
-                assert fresh is not None
-                owner_taken(fresh)
             return run(work)
 
         owner.run = run_once_registered_anew_and_removed  # type: ignore[method-assign]

@@ -70,7 +70,7 @@ def test_shutdown_ends_each_loaded_project_skips_a_failed_load_and_ends_the_agen
     project.shutdown.assert_called_once_with(timeout=0.5)
     assert server._project_loads_by_root == {}
     server._agent.on_shutdown.assert_called_once_with(timeout=0.5)
-    server._agent.serena_config.projects.close.assert_called_once_with()
+    server._agent.serena_config.projects.close_and_await.assert_called_once_with()
 
 
 def _registered(server: ProjectServer, project: MagicMock) -> None:
@@ -106,4 +106,4 @@ def test_shutdown_of_a_constructed_server_ends_the_agent_it_built(constructed: N
 def test_shutdown_with_no_project_loaded_ends_only_the_agent(server: ProjectServer) -> None:
     server.shutdown()
     server._agent.on_shutdown.assert_called_once_with(timeout=2.0)
-    server._agent.serena_config.projects.close.assert_called_once_with()
+    server._agent.serena_config.projects.close_and_await.assert_called_once_with()

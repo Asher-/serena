@@ -395,9 +395,7 @@ class _OwnerThatEndsFirst:
 
     def run(self, work: Callable[[], object]) -> object:
         self._reloaded.registered._ownership = self._ownership
-        # the removal's end of the holds is posted to the registration's owner, and has happened before the registration anew
         self._reloaded.registry.unregister(self._reloaded.registered)
-        owner_taken(self._ownership.owner)
         self._reloaded.registry.register(self._reloaded.registered)
         return self._ownership.owner.run(work)
 

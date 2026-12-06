@@ -52,6 +52,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
+
+_ROOT_OWNER_ENDED = object()
+"""the outcome of a change of a root that reached the root's owner after it ended (see ProjectRegistry._run_on_root)"""
+
 DEFAULT_TOOL_TIMEOUT: float = 240
 DictType = dict | CommentedMap
 TDict = TypeVar("TDict", bound=DictType)
@@ -712,7 +716,9 @@ def _project_yml_state(project_yml_path: str) -> tuple:
             states.append(None)
         else:
             states.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
-            if now - stat.st_mtime_ns <= FILE_TIMESTAMP_GRANULARITY_NS:
+            # modified within the granularity before now; a time ahead of the clock (a clock behind the volume's) is settled,
+            # since a change made by this clock leaves a time unlike it
+            if 0 <= now - stat.st_mtime_ns <= FILE_TIMESTAMP_GRANULARITY_NS:
                 states.append(object())
     return tuple(states)
 
@@ -818,13 +824,18 @@ class ProjectHolds:
     """
     The holds on the instances of one registration, counted per instance (decision://serena/lock_removal/e_registration_owns_per_instance_holds):
     an instance nothing holds is released though another instance of the registration is held. Changed on the
-    registration's owner alone.
+    registration's owner alone, but for :attr:`unregistered`, set on its root's owner.
     """
 
     def __init__(self) -> None:
         self._counts: dict[int, int] = {}
         self.removed = False
         """whether the registration was removed: it takes no new hold, and its owner ends once nothing holds it"""
+        self.unregistered = False
+        """whether a removal of the registration from its last registry was applied, which the removal sets on its root's
+        owner before its caller is answered and before it marks the registration :attr:`removed` on its owner: a
+        registration of the project after it takes a fresh owner and fresh holds
+        (decision://serena/lock_removal/reregistration_fresh_owner_and_holds)"""
         self.closed = False
         """whether the registry holding the registration was closed: it takes no new hold, and its owner ends once nothing
         holds it (see :meth:`ProjectRegistry.close`)"""
@@ -989,6 +1000,14 @@ class RegisteredProject(ToStringMixin):
             """
             return self._ownership.owner
 
+        @property
+        def is_stale(self) -> bool:
+            """
+            :return: whether the elected pair was removed since the election, by a removal of the root applied before the
+                publication, so that the registration is to be elected anew
+            """
+            return self._ownership.holds.unregistered
+
         def withdraw(self) -> None:
             """
             Gives the registration back the pair it had before, as its publication lost to another's; an owner made for the
@@ -1007,7 +1026,7 @@ class RegisteredProject(ToStringMixin):
         """
         previous = self._ownership
         ownership = previous
-        if previous is None or previous.holds.removed:
+        if previous is None or previous.holds.unregistered:
             # registered for the first time, or anew after a removal, held or not: a fresh owner with fresh holds, while the
             # holders of the removed pair keep it (ruling A of decision://serena/lock_removal/owner_lifecycle_and_config_rulings_premises,
             # decision://serena/lock_removal/reregistration_fresh_owner_and_holds)
@@ -1395,19 +1414,71 @@ class ProjectRegistry(Collection[RegisteredProject]):
         :param persist: the persistence of the registration, applied if the project is elected
         :return: the project registered at the project's root: the given one, unless another was registered there before
         """
-        # the election waits on a removed pair's owner (see RegisteredProject._leave_held_instances), so it is made before
-        # the root's owner is reached, which then never waits on a registration's owner
-        election = project._elect_owner()
-        return self._root_owner(project).run(functools.partial(self._register_on_root, project, election, persist))
+        while True:
+            # the election waits on a removed pair's owner (see RegisteredProject._leave_held_instances), so it is made
+            # before the root's owner is reached, which then never waits on a registration's owner
+            election = project._elect_owner()
+            registered = self._run_on_root(project, functools.partial(self._register_on_root, project, election, persist))
+            # a stale election was overtaken by a removal of the root, applied on its owner after the election: each removal
+            # completed meanwhile makes one more election, which sees the pair removed and takes a fresh one
+            if registered is not None:
+                return registered
+
+    def _run_on_root(self, project: RegisteredProject, change: Callable[[], T]) -> T:
+        """
+        Runs a change on the owner of the project's root, after every change of that root made before, and waits for it.
+        A change that reaches an owner which has ended, or ends before the change's turn, is made again on the root's next
+        owner: each owner ends once, so each end makes one more attempt.
+
+        :param project: the project whose root the change changes
+        :param change: the change; runs on the root's owner
+        :return: the change's result
+        """
+        root = str(project.project_root)
+        while True:
+            owner = self._root_owner(project)
+            try:
+                outcome = owner.run(functools.partial(self._change_on_root, root, owner, change))
+            except SerialExecutor.Ended:
+                continue
+            if outcome is not _ROOT_OWNER_ENDED:
+                return outcome
+
+    def _change_on_root(self, root: str, owner: IdleEndingExecutor, change: Callable[[], T]) -> "T | object":
+        """
+        Makes a change on the owner of its root, unless that owner has ended, and ends the owner if the root is then
+        registered no longer; runs on the owner.
+
+        :return: the change's result; :data:`_ROOT_OWNER_ENDED` if the owner ended before the change's turn
+        """
+        if self._root_owners.get(root) is not owner:
+            return _ROOT_OWNER_ENDED
+        try:
+            return change()
+        finally:
+            self._end_root_owner_if_unregistered(root, owner)
+
+    def _end_root_owner_if_unregistered(self, root: str, owner: IdleEndingExecutor) -> None:
+        """
+        Ends the owner of a root registered no longer and takes it out of the registry, so that the next change of the root
+        elects a new owner; runs on the owner, which is the root's.
+        """
+        if root not in self._root_keys:
+            del self._root_owners[root]
+            owner.retire()
 
     def _register_on_root(
         self, project: RegisteredProject, election: "RegisteredProject._OwnerElection", persist: Callable[[], None] | None
-    ) -> RegisteredProject:
+    ) -> RegisteredProject | None:
         """
         Publishes the elected project at its root, indexes it and persists its registration, or withdraws the election if
         another project is registered there; runs on the owner of its root, or before the registry is reachable by any
         other thread.
+
+        :return: the project registered at the root; None if the election is stale (see :meth:`register`)
         """
+        if election.is_stale:
+            return None
         key = self._root_key(project.project_root)
         registered = self._by_root.setdefault(key, project)
         if registered is not project:
@@ -1421,13 +1492,14 @@ class ProjectRegistry(Collection[RegisteredProject]):
     def unregister(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> bool:
         """
         Takes an indexed project out of the registry and persists its removal on the owner of its root, after every change
-        of that root made before, and posts the end of its holds to its registration's owner.
+        of that root made before, marking its registration removed there if it left its last registry, and posts the end
+        of its holds to its registration's owner.
 
         :param project: the project to unregister
         :param persist: the persistence of the removal, applied if the project was registered
         :return: whether the project was registered, and is unregistered by this call
         """
-        return self._root_owner(project).run(functools.partial(self._unregister_on_root, project, persist))
+        return self._run_on_root(project, functools.partial(self._unregister_on_root, project, persist))
 
     def _unregister_on_root(self, project: RegisteredProject, persist: Callable[[], None] | None) -> bool:
         """
@@ -1441,7 +1513,12 @@ class ProjectRegistry(Collection[RegisteredProject]):
         self._unindex(project)
         if persist is not None:
             persist()
-        end = functools.partial(self._end_removed_holds, project, ownership)
+        if project._registries:
+            return True
+        # marked here, before the caller is answered, so that a registration of the root after this removal is elected
+        # with a fresh owner and fresh holds (decision://serena/lock_removal/reregistration_fresh_owner_and_holds)
+        ownership.holds.unregistered = True
+        end = functools.partial(self._end_removed_holds, ownership)
         # an owner that has ended was ended by the close of a registry: nothing else changes the holds any longer
         ownership.owner.post(end, on_ended=lambda _: end())
         return True
@@ -1449,8 +1526,9 @@ class ProjectRegistry(Collection[RegisteredProject]):
     def _root_owner(self, project: RegisteredProject) -> IdleEndingExecutor:
         """
         :return: the owner of the changes of the project's root, one per root path
-            (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled); it is elected by one setdefault
-            and kept for the life of the registry, holding no thread while it has no change to apply
+            (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled); it is elected by one setdefault,
+            holds no thread while it has no change to apply, and ends once a change leaves the root registered no longer
+            (see :meth:`_end_root_owner_if_unregistered`)
         """
         root = str(project.project_root)
         owner = self._root_owners.get(root)
@@ -1458,13 +1536,12 @@ class ProjectRegistry(Collection[RegisteredProject]):
             owner = self._root_owners.setdefault(root, IdleEndingExecutor(f"serena-project-root[{root}]"))
         return owner
 
-    def _end_removed_holds(self, project: RegisteredProject, ownership: RegistrationOwnership) -> None:
+    @staticmethod
+    def _end_removed_holds(ownership: RegistrationOwnership) -> None:
         """
-        Marks the registration of a project that left its last registry removed and ends its owner if nothing holds it,
-        unless the project was registered again meanwhile. Runs on the registration's owner.
+        Marks a registration that left its last registry removed and ends its owner if nothing holds it; runs on the
+        registration's owner, after every change of its holds made before the removal.
         """
-        if project._registries or project.ownership is not ownership:
-            return
         # with holders, the last unhold releases the project and ends the owner (see SerenaAgent._unhold)
         ownership.holds.removed = True
         if ownership.holds.is_empty():
@@ -1489,10 +1566,22 @@ class ProjectRegistry(Collection[RegisteredProject]):
             # a project is published only once it has been given an owner
             ownership = project.ownership
             assert ownership is not None
-            # an owner that has ended was ended by its removal
+            # an owner that has ended needs no end: a removal, or an earlier close of a registry of the project, ended it
             ownership.owner.post(functools.partial(self._end_registration, ownership, arrive), on_ended=arrive)
         arrive()
         return closed
+
+    def close_and_await(self, timeout: float = 5.0) -> None:
+        """
+        Closes the registry (see :meth:`close`) and waits for every registration's owner to take its end, at most the given
+        time, after which it says so and returns, so that a registration's busy owner cannot hold up a shutdown.
+
+        :param timeout: the seconds to wait
+        """
+        try:
+            self.close().result(timeout=timeout)
+        except TimeoutError:
+            log.warning(f"The registrations of the closed Serena configuration did not all end within {timeout} s")
 
     @staticmethod
     def _end_registration(ownership: RegistrationOwnership, arrive: Callable[[], None]) -> None:
@@ -1593,11 +1682,15 @@ class ProjectRegistry(Collection[RegisteredProject]):
         of its root, without waiting for it (decision://serena/lock_removal/reindex_posted_to_root_owner_coordinator_ruled);
         it applies if the project is still indexed here once that owner reaches it.
         """
-        self._root_owner(project).post(functools.partial(self._reindex_name_on_root, project))
+        root = str(project.project_root)
+        owner = self._root_owner(project)
+        owner.post(functools.partial(self._change_on_root, root, owner, functools.partial(self._reindex_name_on_root, project)))
 
     def _reindex_name_on_root(self, project: RegisteredProject) -> None:
         """
-        Reindexes the project's name if it is still indexed here; runs on the owner of its root.
+        Reindexes the project's name if it is still indexed here; runs on the owner of its root. A reindex that reaches an
+        owner which has ended changes nothing: the root was then registered no longer, and a registration since indexes the
+        project under its name as it is, which this reindex's rename precedes.
         """
         root = str(project.project_root)
         name = self._names.get(root)

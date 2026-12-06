@@ -3,6 +3,7 @@ Context and Mode configuration loader
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import functools
 import os
 import time
 from dataclasses import dataclass, field
@@ -22,6 +23,8 @@ from serena.constants import (
     SERENAS_OWN_CONTEXT_YAMLS_DIR,
     SERENAS_OWN_MODE_YAMLS_DIR,
 )
+from solidlsp.util.elected_slot import ElectedSlot
+from solidlsp.util.serial_executor import IdleEndingExecutor
 
 if TYPE_CHECKING:
     pass
@@ -35,8 +38,10 @@ def looks_like_yaml_path(s: str) -> bool:
 
 class _YamlFileStems:
     """
-    The stems of the ``*.yml`` files of a directory, read anew only once the directory's modification time has changed, which
-    the addition, removal or renaming of a file in it changes, or while a reading may have missed such a change.
+    The stems of the ``*.yml`` files of a directory, read anew once the directory's modification time has changed, which the
+    addition, removal or renaming of a file in it changes. While a reading may have missed such a change, made within the
+    timestamp granularity of its modification time, a call answers from it and posts the directory's rescan to an owner of
+    its own, so that no call reads the directory then.
     """
 
     @dataclass(frozen=True)
@@ -50,8 +55,10 @@ class _YamlFileStems:
         stems: tuple[str, ...]
         """the stems of its ``*.yml`` files"""
         settled: bool
-        """whether it was read later than the timestamp granularity after that modification time, so that any later change
-        of the directory changes its modification time"""
+        """whether it was read later than the timestamp granularity after that modification time, or before that time (a
+        clock behind the volume's), so that any later change of the directory changes its modification time"""
+        rescan: ElectedSlot[object] = field(default_factory=ElectedSlot, compare=False)
+        """elects the call that posts the rescan of an unsettled reading, so that one rescan is posted per reading"""
 
     _of_directory: "dict[str, _YamlFileStems]" = {}
 
@@ -61,6 +68,8 @@ class _YamlFileStems:
         """
         self._directory = directory
         self._reading: _YamlFileStems._Reading | None = None
+        self._rescans = IdleEndingExecutor(f"serena-yaml-stems[{directory}]")
+        """the owner of the rescans of the directory, holding no thread while it has none to make"""
 
     @classmethod
     def of(cls, directory: str) -> list[str]:
@@ -79,11 +88,32 @@ class _YamlFileStems:
         except FileNotFoundError:
             return ()
         reading = self._reading
-        if reading is None or reading.mtime_ns != mtime_ns or not reading.settled:
-            settled = time.time_ns() - mtime_ns > FILE_TIMESTAMP_GRANULARITY_NS
-            reading = self._Reading(mtime_ns, tuple(f.stem for f in Path(self._directory).glob("*.yml")), settled)
-            self._reading = reading
+        if reading is None or reading.mtime_ns != mtime_ns:
+            reading = self._read(mtime_ns)
+        elif not reading.settled and (claim := object()) is reading.rescan.claim(claim):
+            self._rescans.post(functools.partial(self._rescan, reading))
         return reading.stems
+
+    def _read(self, mtime_ns: int) -> "_YamlFileStems._Reading":
+        """
+        Reads the directory, whose modification time was the given one, and makes the reading the current one.
+        """
+        elapsed = time.time_ns() - mtime_ns
+        settled = not 0 <= elapsed <= FILE_TIMESTAMP_GRANULARITY_NS
+        reading = self._Reading(mtime_ns, tuple(f.stem for f in Path(self._directory).glob("*.yml")), settled)
+        self._reading = reading
+        return reading
+
+    def _rescan(self, unsettled: "_YamlFileStems._Reading") -> None:
+        """
+        Reads the directory anew, unless a reading replaced the unsettled one meanwhile; runs on the owner of the rescans.
+        """
+        if self._reading is not unsettled:
+            return
+        try:
+            self._read(os.stat(self._directory).st_mtime_ns)
+        except FileNotFoundError:
+            return
 
 
 @dataclass(kw_only=True)

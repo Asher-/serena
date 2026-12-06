@@ -204,8 +204,7 @@ class ProjectServer:
             project.shutdown(timeout=timeout)
         self._project_loads_by_root.clear()
         self._agent.on_shutdown(timeout=timeout)
-        # at shutdown, off every tool call: the registrations' owners take their ends before the server is gone
-        self._agent.serena_config.projects.close().result()
+        self._agent.serena_config.projects.close_and_await()
 
 
 class ProjectServerClient:
