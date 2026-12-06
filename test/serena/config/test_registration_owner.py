@@ -46,11 +46,10 @@ class _HeldPublication(dict):
         self.published = threading.Event()
         self.released = threading.Event()
 
-    def setdefault(self, key, default=None):  # type: ignore[no-untyped-def]
-        value = super().setdefault(key, default)
+    def __setitem__(self, key, value):  # type: ignore[no-untyped-def]
+        super().__setitem__(key, value)
         self.published.set()
         assert self.released.wait(_GATE_TIMEOUT)
-        return value
 
 
 def test_a_project_found_as_its_registration_is_under_way_has_an_owner(tmp_path: Path) -> None:

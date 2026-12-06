@@ -1372,7 +1372,8 @@ class ProjectRegistry(Collection[RegisteredProject]):
         """
         :param projects: the projects to register initially
         """
-        self._by_root: dict[tuple[int, int] | str, RegisteredProject] = {}
+        # None marks a root reserved for an initial project, in the given order, whose registration has not yet applied
+        self._by_root: dict[tuple[int, int] | str, RegisteredProject | None] = {}
         # the key under which each resolved root was registered
         self._root_keys: dict[str, tuple[int, int] | str] = {}
         self._by_name: dict[str, dict[str, RegisteredProject]] = {}
@@ -1383,27 +1384,15 @@ class ProjectRegistry(Collection[RegisteredProject]):
         # every project is elected and submitted to its root's owner before any is awaited, so that the registrations of
         # different roots do not wait on each other; the projects whose elections a removal of their root overtook are
         # elected anew together (see register), as many times as removals overtake them
-        ordered = list(projects)
-        pending = ordered
+        pending = list(projects)
+        for project in pending:
+            self._by_root.setdefault(self._root_key(project.project_root), None)
         while pending:
             submitted = [
                 (project, self._root_owner(project).submit(functools.partial(self._register_on_root, project, project._elect_owner(), None)))
                 for project in pending
             ]
             pending = [project for project, registered in submitted if registered.result() is None]
-        self._keep_order_of(ordered)
-
-    def _keep_order_of(self, projects: Iterable[RegisteredProject]) -> None:
-        """
-        Puts the registered projects in the order given, which their registrations, applied on different roots' owners,
-        may not have kept. Runs before the registry is reachable by any other thread, once every registration has applied.
-
-        :param projects: the projects in their order of registration
-        """
-        for project in projects:
-            key = self._root_keys.get(str(project.project_root))
-            if key is not None and self._by_root.get(key) is project:
-                self._by_root[key] = self._by_root.pop(key)
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
         """
@@ -1493,7 +1482,10 @@ class ProjectRegistry(Collection[RegisteredProject]):
         if election.is_stale:
             return None
         key = self._root_key(project.project_root)
-        registered = self._by_root.setdefault(key, project)
+        registered = self._by_root.get(key)
+        if registered is None:
+            # the root is unregistered, or reserved for this project
+            self._by_root[key] = registered = project
         if registered is not project:
             election.withdraw()
             return registered
@@ -1562,7 +1554,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
         :return: the close, completed once every registration's owner has taken its end
         """
-        published = list(self._by_root.values())
+        published = [project for project in self._by_root.values() if project is not None]
         closed: Future[None] = Future()
         arrivals = itertools.count(1)
 
@@ -1629,7 +1621,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         return isinstance(project, RegisteredProject) and self._by_root.get(self._root_key(project.project_root)) is project
 
     def __iter__(self) -> Iterator[RegisteredProject]:
-        return iter(list(self._by_root.values()))
+        return iter([project for project in self._by_root.values() if project is not None])
 
     def __len__(self) -> int:
         return len(self._by_root)
