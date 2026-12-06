@@ -125,7 +125,7 @@ def _project(agent: SerenaAgent, root: Path) -> Project:
     # registered in a registry of its own, which persists nothing: an instance of no registration may not be held
     registry = ProjectRegistry()
     registry.register(RegisteredProject.from_project_instance(project))
-    _test_ends.append(registry.close)
+    _test_ends.append(lambda: registry.close().result(timeout=5))
     _test_ends.append(lambda: project.shutdown(timeout=0.1))
     manager = MagicMock(spec=LanguageServerManager)
     manager.stopped = threading.Event()

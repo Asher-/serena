@@ -129,7 +129,15 @@ def test_a_replaced_instances_memory_watch_ends_when_its_replacement_drops_it_an
     replacement = _project(tmp_path / "p", replaced_project=replaced)
     replacement.memory_manager.version()
     changed = threading.Event()
-    replacement.memory_manager.on_version_change(changed.set)
+    version = replacement.memory_manager._project_version
+    advance = version.advance
+
+    def advance_and_signal() -> None:
+        advance()
+        changed.set()
+
+    # the watch's advances are observed by wrapping the version's advance: production code has no hook for it
+    version.advance = advance_and_signal  # type: ignore[method-assign]
     replaced.mark_language_servers_stopped()
 
     replacement.wait_for_replaced_project()

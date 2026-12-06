@@ -127,7 +127,8 @@ def _command_serena_config(headless: bool = False, generate_if_missing: bool = T
     try:
         yield serena_config
     finally:
-        serena_config.projects.close()
+        # the registrations' owners take their ends before the process exits, since their threads do not keep it alive
+        serena_config.projects.close().result()
 
 
 @contextmanager

@@ -78,7 +78,7 @@ def agent() -> Iterator[SerenaAgent]:
     yield a
     a.on_shutdown(timeout=0.1)
     # the agent was given its configuration, so its registry closes after the agent's shutdown
-    serena_config.projects.close()
+    serena_config.projects.close().result(timeout=5)
 
 
 @pytest.fixture

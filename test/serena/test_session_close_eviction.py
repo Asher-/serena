@@ -43,7 +43,7 @@ def agent() -> Iterator[SerenaAgent]:
     yield agent
     # the agent was given its configuration, so the registry closes after the agent's shutdown
     agent.on_shutdown(timeout=0.1)
-    config.projects.close()
+    config.projects.close().result(timeout=5)
 
 
 def _project_stub(name: str) -> Project:

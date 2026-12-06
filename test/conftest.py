@@ -557,7 +557,7 @@ def shut_down_agent(agent: SerenaAgent, timeout: float = 2.0) -> None:
     registry to whoever made the configuration.
     """
     agent.on_shutdown(timeout=timeout)
-    agent.serena_config.projects.close()
+    agent.serena_config.projects.close().result(timeout=5)
 
 
 is_macos = platform.system() == "Darwin"

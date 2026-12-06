@@ -4433,7 +4433,8 @@ class SerenaAgent:
         self._tool_usage_stats.close()
         PluginServerLaunchers.end()
         if self._owns_serena_config:
-            self.serena_config.projects.close()
+            # at shutdown, off every tool call: the registrations' owners take their ends before the agent is gone
+            self.serena_config.projects.close().result()
 
     def shutdown(self) -> None:
         """

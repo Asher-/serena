@@ -72,7 +72,7 @@ def test_an_agent_already_shut_down_is_finalized_without_a_second_teardown(monke
     config = SerenaConfig(gui_log_window=False, web_dashboard=False)
     agent = SerenaAgent(serena_config=config)
     agent.on_shutdown(timeout=0.1)
-    config.projects.close()
+    config.projects.close().result(timeout=5)
     started: list[str] = []
     monkeypatch.setattr(threading.Thread, "start", lambda thread: started.append(thread.name))
 

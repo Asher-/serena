@@ -1841,7 +1841,7 @@ def isolation_agent() -> Iterator[SerenaAgent]:
     agent = SerenaAgent(serena_config=config)
     yield agent
     agent.on_shutdown(timeout=0.1)
-    config.projects.close()
+    config.projects.close().result(timeout=5)
 
 
 def _pipe_project_stub(name: str) -> Project:

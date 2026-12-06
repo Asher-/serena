@@ -250,12 +250,60 @@ class TestProjectRegistryUnregister:
         assert project.owner.run(lambda: "running") == "running"
 
 
+def _occupy(owner: SerialExecutor) -> threading.Event:
+    """
+    Occupies the owner with work that runs until the returned event is set, which the test sets at its end at the latest.
+    """
+    occupied, freed = threading.Event(), threading.Event()
+
+    def occupy() -> None:
+        occupied.set()
+        freed.wait(5)
+
+    owner.post(occupy)
+    assert occupied.wait(1)
+    end_with_test(freed.set)
+    return freed
+
+
+def _taken(owner: SerialExecutor) -> None:
+    """
+    Returns once the owner has taken every piece of work submitted before, by running it or by ending.
+    """
+    taken = threading.Event()
+    owner.post(taken.set, on_ended=lambda _: taken.set())
+    assert taken.wait(1)
+
+
+class TestProjectRegistryChangesWaitOnNoOwner:
+    """
+    A close of a registry posts each registration's end to the registration's owner and returns without waiting for it,
+    since that owner is shared with every session holding the project (task://lock_removal.15).
+    """
+
+    def test_a_close_returns_while_an_owner_is_occupied_and_completes_once_the_owner_ran_its_end(self, tmp_path: Path) -> None:
+        registry = ProjectRegistry()
+        project = _project(tmp_path)
+        registry.register(project)
+        owner = project.owner
+        assert owner is not None
+        _taken(owner)
+        freed = _occupy(owner)
+
+        closed = _in_thread(registry.close).result(timeout=1)
+
+        assert not closed.done()
+        freed.set()
+        assert closed.result(timeout=1) is None
+        assert project.holds is not None and project.holds.closed
+
+
 class TestProjectRegistryCloseRoutes:
     def test_a_second_close_ends_nothing_more(self, tmp_path: Path) -> None:
         registry = ProjectRegistry([_project(tmp_path)])
-        registry.close()
+        registry.close().result(timeout=5)
 
-        registry.close()
+        registry.close().result(timeout=5)
 
         with pytest.raises(SerialExecutor.Ended):
             next(iter(registry)).owner.run(lambda: None)
@@ -287,7 +335,7 @@ class TestProjectRegistryCloseRoutes:
         ownership.owner.run(lambda: ownership.holds.hold(project))
         self._remove_once_listed(registry, project)
 
-        registry.close()
+        registry.close().result(timeout=5)
 
         assert ownership.holds.removed and not ownership.holds.closed
         assert ownership.owner.run(lambda: ownership.holds.unhold(project)) is False

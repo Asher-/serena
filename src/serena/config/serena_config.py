@@ -13,6 +13,7 @@ import shutil
 import stat
 import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -1443,13 +1444,25 @@ class ProjectRegistry(Collection[RegisteredProject]):
                 ownership.owner.retire()
         return unregistered
 
-    def close(self) -> None:
+    def close(self) -> "Future[None]":
         """
         Ends the registry, for an owner that discards it: the owner of each registration not removed ends at once if nothing
         holds the registration, and otherwise as its last holder leaves (see :meth:`SerenaAgent._unhold`); a removed
-        registration's owner ends at its removal's own event. A closed registration takes no new hold.
+        registration's owner ends at its removal's own event. A closed registration takes no new hold. The end of each
+        registration is posted to its owner, without waiting for it.
+
+        :return: the close, completed once every registration's owner has taken its end, after every change of the
+            registry posted to it before
         """
-        for project in list(self._by_root.values()):
+        projects = list(self._by_root.values())
+        closed: Future[None] = Future()
+        arrivals = itertools.count(1)
+
+        def arrive(_: object = None) -> None:
+            if next(arrivals) == len(projects) + 1:
+                closed.set_result(None)
+
+        for project in projects:
             # a project is published only once it has been given an owner
             ownership = project.ownership
             assert ownership is not None
@@ -1462,11 +1475,16 @@ class ProjectRegistry(Collection[RegisteredProject]):
                 if holds.is_empty():
                     ownership.owner.retire()
 
-            try:
-                ownership.owner.run(end)
-            except SerialExecutor.Ended:
-                # its removal ended it
-                continue
+            def end_and_arrive(end: Callable[[], None] = end) -> None:
+                try:
+                    end()
+                finally:
+                    arrive()
+
+            # an owner that has ended was ended by its removal
+            ownership.owner.post(end_and_arrive, on_ended=arrive)
+        arrive()
+        return closed
 
     def find_by_root(self, root: str | Path) -> RegisteredProject | None:
         """

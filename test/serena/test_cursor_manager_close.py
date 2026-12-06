@@ -767,6 +767,11 @@ def test_a_cursor_manager_taken_up_on_a_removed_registration_whose_instance_is_h
     assert project.holders_owner.run(lambda: project.holds.holds(project))
     agent._drop_cursor_manager(cursor_manager)
     assert cursor_manager.closed.wait(_BOUND)
+    # the close completes on a thread of its own, before the owner's release of the hold may have run: read once the owner
+    # took what was posted after that release, which it runs, or fails once the release ended the removed pair's owner
+    released = threading.Event()
+    project.holders_owner.post(released.set, on_ended=lambda _: released.set())
+    assert released.wait(_BOUND)
     assert project.holds._counts == {}
 
 

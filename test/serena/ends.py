@@ -5,6 +5,7 @@ conftest), before the owner-leak guard reads which owner threads are still unret
 
 import contextlib
 from collections.abc import Callable
+from concurrent.futures import Future
 from typing import TYPE_CHECKING
 
 from serena.ls_manager import LanguageServerManager
@@ -14,19 +15,22 @@ if TYPE_CHECKING:
     from serena.config.serena_config import SerenaConfig
     from serena.project import Project
 
-_ends: list[Callable[[], None]] = []
+_ends: list[Callable[[], object]] = []
 """the ends the running test registered, run in reverse order of registration"""
 
 
-def end_with_test(end: Callable[[], None]) -> None:
-    """:param end: the public end of something the running test built, run as the test ends"""
+def end_with_test(end: Callable[[], object]) -> None:
+    """:param end: the public end of something the running test built, run as the test ends; a future it returns is awaited"""
     _ends.append(end)
 
 
 def run_test_ends() -> None:
     """Runs the ends the test registered, latest first."""
     while _ends:
-        _ends.pop()()
+        ended = _ends.pop()()
+        if isinstance(ended, Future):
+            # an end posted to an owner, such as a registry's close: the test ends once it is taken
+            ended.result(timeout=5)
 
 
 def manager_closed_with_test(manager: LanguageServerManager) -> LanguageServerManager:

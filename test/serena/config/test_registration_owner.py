@@ -67,7 +67,7 @@ def test_a_project_found_as_its_registration_is_under_way_has_an_owner(tmp_path:
     finally:
         publication.released.set()
         registering.join(_GATE_TIMEOUT)
-        registry.close()
+        registry.close().result(timeout=5)
     assert owner is not None
 
 
@@ -83,7 +83,7 @@ def test_a_registration_whose_publication_loses_has_no_owner_and_leaves_no_threa
         assert second.owner is None
         assert SerialExecutor.unretired() == unretired
     finally:
-        registry.close()
+        registry.close().result(timeout=5)
 
 
 class _ReloadedProject:
@@ -108,8 +108,8 @@ class _ReloadedProject:
         self._yml.write_text(renamed, encoding="utf-8")
 
     def close(self) -> None:
-        self.registry.close()
-        self.config.projects.close()
+        self.registry.close().result(timeout=5)
+        self.config.projects.close().result(timeout=5)
 
 
 @pytest.fixture

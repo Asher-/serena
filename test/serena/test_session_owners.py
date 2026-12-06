@@ -25,7 +25,7 @@ def agent() -> Iterator[SerenaAgent]:
     made = SerenaAgent(serena_config=config)
     yield made
     made.on_shutdown(timeout=0.1)
-    config.projects.close()
+    config.projects.close().result(timeout=5)
 
 
 class _Listed(dict):

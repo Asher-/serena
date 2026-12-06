@@ -244,7 +244,7 @@ def agent(managers: _ManagerFactory) -> Iterator[SerenaAgent]:
             instance._replaced_project.mark_language_servers_stopped()
     serena_agent.on_shutdown(timeout=0.1)
     # the agent was given its configuration, so the registry its activations registered in closes after its shutdown
-    serena_agent.serena_config.projects.close()
+    serena_agent.serena_config.projects.close().result(timeout=5)
 
 
 @pytest.fixture
@@ -691,11 +691,17 @@ class TestARemovalIsTheRegistrationsLastOperation:
         held = sessions.held(_SESSION_1)
         assert held is not None
 
+        owner = held.holders_owner.run(threading.current_thread)
         agent.serena_config.remove_project(held.project_name)
 
         # a new hold of the removed instance, which every slot takes, is refused
         with pytest.raises(RuntimeError, match="removed from Serena's configuration"):
             agent._post_slot_hold(_SESSION_2, held)
+
+        # the last holder leaves, so the removed registration's owner ends within the test rather than after its end
+        sessions.activate(_SESSION_1, _write_project(tmp_path / "P"))
+        owner.join(_GATE_TIMEOUT)
+        assert not owner.is_alive(), "the owner of a removed project outlived its last holder"
 
     @pytest.fixture
     def registered_anew(self, agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path) -> _RegisteredAnew:

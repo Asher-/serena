@@ -104,7 +104,7 @@ def new_registry() -> Iterator[Callable[[Iterable[RegisteredProject]], ProjectRe
 
     yield make
     for registry in made:
-        registry.close()
+        registry.close().result(timeout=5)
 
 
 @pytest.fixture

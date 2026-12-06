@@ -60,7 +60,7 @@ def test_close_ends_the_owner_of_a_registration_nothing_holds(tmp_path: Path) ->
     registry = ProjectRegistry()
     owner = _registered(registry, _project(tmp_path / "p", _config()))
 
-    registry.close()
+    registry.close().result(timeout=5)
 
     owner.join(_BOUND)
     assert not owner.is_alive()
@@ -75,7 +75,7 @@ def test_close_ends_a_held_registrations_owner_only_as_its_last_holder_leaves(tm
         agent._post_slot_hold("holder", project)
         project.holders_owner.run(lambda: None)
 
-        registry.close()
+        registry.close().result(timeout=5)
         project.holders_owner.run(lambda: None)
         assert owner.is_alive()
 
@@ -224,4 +224,4 @@ def test_the_shutdown_of_an_agent_given_its_configuration_leaves_the_registry_to
     agent.on_shutdown(timeout=0.1)
 
     assert owner.is_alive()
-    serena_config.projects.close()
+    serena_config.projects.close().result(timeout=5)
