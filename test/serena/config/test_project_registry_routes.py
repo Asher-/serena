@@ -1,3 +1,4 @@
+import itertools
 import logging
 import threading
 from collections.abc import Callable
@@ -934,3 +935,102 @@ class TestProjectRegistryInitialProjects:
         assert remover.result(timeout=1) is True and other.find_by_root(tmp_path) is None
         assert registry.find_by_root(tmp_path) is project and project.ownership is not removed
         assert project.holds is not None and not project.holds.removed
+
+
+def _queued_removal(project: RegisteredProject) -> _HeldPersistence:
+    """
+    Registers the project in a registry of its own and starts its removal from it, held at its persistence on the owner of
+    the project's root until released.
+    """
+    other = ProjectRegistry()
+    end_with_test(other.close)
+    other.register(project)
+    held = _HeldPersistence("removed", [])
+    _in_thread(lambda: other.unregister(project, held))
+    assert held.entered.wait(1)
+    return held
+
+
+def _observed_election(project: RegisteredProject) -> threading.Event:
+    """
+    :return: an event set once the project has been elected: a private hook, since no public operation ends between a
+        registry construction's election of its projects and their submission to their roots' owners
+    """
+    elected, elect = threading.Event(), project._elect_owner
+    project._elect_owner = lambda: (elect(), elected.set())[0]  # type: ignore[method-assign]
+    return elected
+
+
+def _held_from_reelection(project: RegisteredProject) -> _HeldPersistence:
+    """
+    Holds the owner of the project's root, by the held registration of another project there, from the project's second
+    election on, before that election's registration is submitted: a private hook, since no public operation ends between
+    a stale registration's return and the project's election anew.
+    """
+    holding, held, elect, elections = ProjectRegistry(), _HeldPersistence("held", []), project._elect_owner, itertools.count()
+    end_with_test(holding.close)
+
+    def elect_then_hold() -> Any:
+        election = elect()
+        if next(elections) == 1:
+            _in_thread(lambda: holding.register(_project(project.project_root), held))
+            assert held.entered.wait(1)
+        return election
+
+    project._elect_owner = elect_then_hold  # type: ignore[method-assign]
+    return held
+
+
+class TestProjectRegistryInitialProjectsOrder:
+    def test_the_initial_projects_keep_their_order_when_a_later_one_is_registered_first(self, tmp_path: Path) -> None:
+        (first_root := tmp_path / "first").mkdir()
+        (second_root := tmp_path / "second").mkdir()
+        holding, held = ProjectRegistry(), _HeldPersistence("held", [])
+        end_with_test(holding.close)
+        _in_thread(lambda: holding.register(_project(first_root), held))
+        assert held.entered.wait(1)
+        second_config = _IndexedOnRootOwner(second_root.name)
+        first, second = _project(first_root), RegisteredProject(str(second_root), second_config)  # type: ignore[arg-type]
+
+        constructed = _in_thread(lambda: ProjectRegistry([first, second]))
+        assert second_config.indexed.wait(1)
+        held.release.set()
+
+        registry = constructed.result(timeout=1)
+        end_with_test(registry.close)
+        assert list(registry) == [first, second]
+
+    def test_of_two_initial_projects_at_one_root_the_first_is_registered(self, tmp_path: Path) -> None:
+        first, second = _project(tmp_path), _project(tmp_path)
+
+        registry = ProjectRegistry([first, second])
+        end_with_test(registry.close)
+
+        assert list(registry) == [first]
+
+
+class TestProjectRegistryInitialProjectsElectedAnew:
+    """
+    Initial projects whose elections went stale are elected anew and registered without different roots waiting on each
+    other (task://lock_removal.22).
+    """
+
+    def test_a_stale_project_at_a_second_root_is_registered_anew_while_the_first_roots_owner_is_held(self, tmp_path: Path) -> None:
+        (first_root := tmp_path / "first").mkdir()
+        (second_root := tmp_path / "second").mkdir()
+        second_config = _IndexedOnRootOwner(second_root.name)
+        first, second = _project(first_root), RegisteredProject(str(second_root), second_config)  # type: ignore[arg-type]
+        removals = [_queued_removal(first), _queued_removal(second)]
+        held, second_elected = _held_from_reelection(first), _observed_election(second)
+        second_config.indexed.clear()
+
+        constructed = _in_thread(lambda: ProjectRegistry([first, second]))
+        assert second_elected.wait(1)
+        for removal in removals:
+            removal.release.set()
+
+        assert second_config.indexed.wait(1)
+        held.release.set()
+        registry = constructed.result(timeout=1)
+        end_with_test(registry.close)
+        assert registry.find_by_root(first_root) is first and registry.find_by_root(second_root) is second

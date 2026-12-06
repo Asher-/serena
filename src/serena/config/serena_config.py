@@ -1381,15 +1381,29 @@ class ProjectRegistry(Collection[RegisteredProject]):
         # the registrations under way, by the key of their root
         self._claims: dict[tuple[int, int] | str, _RegistrationClaim] = {}
         # every project is elected and submitted to its root's owner before any is awaited, so that the registrations of
-        # different roots do not wait on each other
-        submitted = [
-            (project, self._root_owner(project).submit(functools.partial(self._register_on_root, project, project._elect_owner(), None)))
-            for project in projects
-        ]
-        for project, registered in submitted:
-            if registered.result() is None:
-                # an election overtaken by a removal of the project's root is made anew (see register)
-                self.register(project)
+        # different roots do not wait on each other; the projects whose elections a removal of their root overtook are
+        # elected anew together (see register), as many times as removals overtake them
+        ordered = list(projects)
+        pending = ordered
+        while pending:
+            submitted = [
+                (project, self._root_owner(project).submit(functools.partial(self._register_on_root, project, project._elect_owner(), None)))
+                for project in pending
+            ]
+            pending = [project for project, registered in submitted if registered.result() is None]
+        self._keep_order_of(ordered)
+
+    def _keep_order_of(self, projects: Iterable[RegisteredProject]) -> None:
+        """
+        Puts the registered projects in the order given, which their registrations, applied on different roots' owners,
+        may not have kept. Runs before the registry is reachable by any other thread, once every registration has applied.
+
+        :param projects: the projects in their order of registration
+        """
+        for project in projects:
+            key = self._root_keys.get(str(project.project_root))
+            if key is not None and self._by_root.get(key) is project:
+                self._by_root[key] = self._by_root.pop(key)
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
         """
