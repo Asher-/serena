@@ -1385,6 +1385,8 @@ class ProjectRegistry(Collection[RegisteredProject]):
         # different roots do not wait on each other; the projects whose elections a removal of their root overtook are
         # elected anew together (see register), as many times as removals overtake them
         pending = list(projects)
+        # each root is reserved in the given order before any registration is submitted, while no other thread can reach
+        # this registry, so that the registrations, applied on different roots' owners, keep that order
         for project in pending:
             self._by_root.setdefault(self._root_key(project.project_root), None)
         while pending:
