@@ -443,6 +443,18 @@ def _manager_process(port: int) -> psutil.Process:
     return psutil.Process(health["pid"])
 
 
+def _unregister(port: int, instance_port: int = 25000) -> None:
+    """Unregisters the instance on the instance port from the manager serving on the port, sparing this process's own."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/unregister",
+        data=json.dumps({"port": instance_port}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=2):
+        pass
+
+
 def _register(port: int, agent_pid: int, start: str | None = None, instance_port: int = 25000) -> int:
     """
     Registers an instance on the instance port whose agent is the given process with the manager serving on the port.
@@ -558,23 +570,25 @@ class TestRealTrayManager:
 
     def test_a_manager_whose_last_instance_unregisters_frees_its_port_before_it_answers(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _started_manager(monkeypatch) as (port, manager, _agent):
-            SerenaDashboardTrayManager.unregister_instance(25000)
+            _unregister(port)
 
             # a manager started next can listen on the port at once
             socket.create_server(("127.0.0.1", port)).close()
             assert _exits(manager, 0.5)
 
-    def test_a_registration_no_manager_answers_is_made_once_more_with_a_manager_made_to_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_registration_no_manager_answers_is_made_once_more_with_a_manager_made_to_run(
+        self, monkeypatch: pytest.MonkeyPatch, instance_port: int
+    ) -> None:
         port = _free_port()
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
         monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
 
-        SerenaDashboardTrayManager.register_instance(port=25000, dashboard_url="u", project=None, started_at="t")
+        SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
 
         manager = _manager_process(port)
         try:
             # the registration is held: its removal, as the last instance, ends the manager
-            SerenaDashboardTrayManager.unregister_instance(25000)
+            SerenaDashboardTrayManager.unregister_instance(instance_port)
             assert _exits(manager, 0.5)
         finally:
             with contextlib.suppress(psutil.NoSuchProcess):
@@ -596,7 +610,7 @@ class TestRealTrayManager:
             )
 
             # accepted after the two, so it ends the manager while their handlers wait for the rest
-            SerenaDashboardTrayManager.unregister_instance(25000)
+            _unregister(port)
 
             assert _status(_complete(health, "\r\n")) == 503
             assert _status(_complete(register, "\r\n" + registration)) == 503
@@ -605,7 +619,7 @@ class TestRealTrayManager:
     def test_an_idle_connection_holds_an_ended_manager_no_longer_than_its_clients_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _started_manager(monkeypatch) as (port, manager, _agent):
             with socket.create_connection(("127.0.0.1", port)):
-                SerenaDashboardTrayManager.unregister_instance(25000)
+                _unregister(port)
 
                 # its handler gives the connection up after the 2 s every client of the manager waits for an answer
                 assert _exits(manager, 2.5)
@@ -615,7 +629,7 @@ class TestRealTrayManager:
     ) -> None:
         with _started_manager(monkeypatch) as (port, manager, _agent):
             with _partial_request(port, f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"):
-                SerenaDashboardTrayManager.unregister_instance(25000)
+                _unregister(port)
 
                 # its handler gives the request up after the 2 s every client of the manager waits for an answer
                 assert _exits(manager, 2.5)
@@ -633,6 +647,12 @@ class _AnsweringHealth(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def _serve_until(server: http.server.HTTPServer, ended: threading.Event) -> None:
+    """Answers the server's requests one accept at a time until the event is set and a connection wakes the server."""
+    while not ended.is_set():
+        server.handle_request()
+
+
 @contextlib.contextmanager
 def _stand_in_manager(handler: type[http.server.BaseHTTPRequestHandler], **state: Any) -> Iterator[http.server.HTTPServer]:
     """
@@ -643,12 +663,7 @@ def _stand_in_manager(handler: type[http.server.BaseHTTPRequestHandler], **state
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.__dict__.update(state)
     ended = threading.Event()
-
-    def serve() -> None:
-        while not ended.is_set():
-            server.handle_request()
-
-    thread = threading.Thread(target=serve, daemon=True)
+    thread = threading.Thread(target=_serve_until, args=(server, ended), daemon=True)
     thread.start()
     try:
         yield server
@@ -897,14 +912,14 @@ class _HoldingAs(_RefusingOnce):
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
-def test_a_registration_whose_manager_exits_is_made_again_as_last_stated(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_registration_whose_manager_exits_is_made_again_as_last_stated(monkeypatch: pytest.MonkeyPatch, instance_port: int) -> None:
     managers = [os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ) for _ in range(2)]
     state = {"requests": [], "projects": [], "registered": threading.Semaphore(0)}
     with _stand_in_manager(_HoldingAs, **state, managers=managers) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
         try:
-            SerenaDashboardTrayManager.register_instance(port=24283, dashboard_url="u", project=None, started_at="t")
-            SerenaDashboardTrayManager.update_project(24283, "p")
+            SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
+            SerenaDashboardTrayManager.update_project(instance_port, "p")
             os.kill(managers[0], signal.SIGKILL)
 
             # the second registration is held by the second manager
@@ -913,7 +928,7 @@ def test_a_registration_whose_manager_exits_is_made_again_as_last_stated(monkeyp
             assert server.requests == ["POST /register", "POST /update_project", "POST /register"]  # type: ignore[attr-defined]
             assert server.projects == [None, "p"]  # type: ignore[attr-defined]
         finally:
-            SerenaDashboardTrayManager.unregister_instance(24283)
+            SerenaDashboardTrayManager.unregister_instance(instance_port)
             for manager in managers:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(manager, signal.SIGKILL)
@@ -921,14 +936,14 @@ def test_a_registration_whose_manager_exits_is_made_again_as_last_stated(monkeyp
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="the test starts its child with os.posix_spawn")
-def test_an_unregistered_instance_whose_manager_exits_is_not_registered_again(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unregistered_instance_whose_manager_exits_is_not_registered_again(monkeypatch: pytest.MonkeyPatch, instance_port: int) -> None:
     manager = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
     state = {"requests": [], "projects": [], "registered": threading.Semaphore(0)}
     with _stand_in_manager(_HoldingAs, **state, managers=[manager]) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
         try:
-            SerenaDashboardTrayManager.register_instance(port=24284, dashboard_url="u", project=None, started_at="t")
-            SerenaDashboardTrayManager.unregister_instance(24284)
+            SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
+            SerenaDashboardTrayManager.unregister_instance(instance_port)
         finally:
             os.kill(manager, signal.SIGKILL)
             os.waitpid(manager, 0)
@@ -947,16 +962,16 @@ class _RefusingAlways(_RefusingOnce):
 
 
 def test_a_registration_refused_once_more_is_warned_of_and_not_made_again(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, instance_port: int
 ) -> None:
     with _stand_in_manager(_RefusingAlways, requests=[]) as server:
         monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", server.server_port)
 
-        SerenaDashboardTrayManager.register_instance(port=24285, dashboard_url="u", project=None, started_at="t")
-        SerenaDashboardTrayManager.unregister_instance(24285)
+        SerenaDashboardTrayManager.register_instance(port=instance_port, dashboard_url="u", project=None, started_at="t")
+        SerenaDashboardTrayManager.unregister_instance(instance_port)
 
         assert server.requests == ["POST /register", "GET /health", "POST /register", "POST /unregister"]  # type: ignore[attr-defined]
-        assert "refused the instance on port 24285 once more" in caplog.text
+        assert f"refused the instance on port {instance_port} once more" in caplog.text
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="a status item image is an AppKit NSImage")
