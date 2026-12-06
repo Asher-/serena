@@ -478,18 +478,30 @@ class IdleEndingExecutor:
         :raises SerialExecutor.Ended: if the executor was retired before the work was submitted
         :raises BaseException: whatever the work raised
         """
+        return self.submit(work).result()
+
+    def submit(self, work: Callable[[], T]) -> "Future[T]":
+        """
+        Submits the work to run on an owner thread, after every piece submitted before it, in the context variables of the
+        caller, and returns without waiting for it. Work submitted from the owner thread itself runs at once.
+
+        :param work: the work to run
+        :return: the work's outcome: the value it returned, or what it raised
+        :raises SerialExecutor.Ended: if the executor was retired before the work was submitted
+        """
+        future: Future[T] = Future()
         if threading.current_thread() is self._owner:
-            return work()
+            IdleEndingExecutor._outcome_of(contextvars.copy_context(), work, future)()
+            return future
 
         # the piece of work, handing its outcome to the caller
-        future: Future[T] = Future()
         submitted = IdleEndingExecutor._Work(functools.partial(IdleEndingExecutor._outcome_of, contextvars.copy_context(), work, future))
         before = self._append(submitted)
         if isinstance(before, IdleEndingExecutor._Retirement):
             raise SerialExecutor.Ended(f"{self._name} has ended, so the work submitted to it is not run")
         if isinstance(before, IdleEndingExecutor._End):
             self._start_owner(submitted)
-        return future.result()
+        return future
 
     def _start_owner(self, first: "IdleEndingExecutor._Work") -> None:
         """

@@ -1380,8 +1380,16 @@ class ProjectRegistry(Collection[RegisteredProject]):
         self._names: dict[str, str] = {}
         # the registrations under way, by the key of their root
         self._claims: dict[tuple[int, int] | str, _RegistrationClaim] = {}
-        for project in projects:
-            self.register(project)
+        # every project is elected and submitted to its root's owner before any is awaited, so that the registrations of
+        # different roots do not wait on each other
+        submitted = [
+            (project, self._root_owner(project).submit(functools.partial(self._register_on_root, project, project._elect_owner(), None)))
+            for project in projects
+        ]
+        for project, registered in submitted:
+            if registered.result() is None:
+                # an election overtaken by a removal of the project's root is made anew (see register)
+                self.register(project)
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
         """

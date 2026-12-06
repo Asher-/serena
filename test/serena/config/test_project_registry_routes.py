@@ -866,3 +866,81 @@ class TestProjectInstanceSlotGet:
         release.set()
         assert builder.exception(timeout=1) is error
         assert waiter.exception(timeout=1) is error
+
+
+class _IndexedOnRootOwner:
+    """
+    The configuration of a project whose name, once read on a root owner's thread, which its index in a registry does,
+    sets an event: no public operation ends with one project of a registry's initial projects indexed and not another.
+    """
+
+    def __init__(self, project_name: str) -> None:
+        self._project_name = project_name
+        self.indexed = threading.Event()
+
+    @property
+    def project_name(self) -> str:
+        if threading.current_thread().name.startswith("serena-project-root["):
+            self.indexed.set()
+        return self._project_name
+
+
+class TestProjectRegistryInitialProjects:
+    """
+    The initial projects of a registry at different roots are registered without waiting on each other
+    (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled: "Different roots do not wait on each
+    other").
+    """
+
+    def test_a_project_at_a_second_root_is_registered_while_the_first_roots_owner_is_held(self, tmp_path: Path) -> None:
+        first_root, second_root = tmp_path / "first", tmp_path / "second"
+        first_root.mkdir()
+        second_root.mkdir()
+        holding = ProjectRegistry()
+        end_with_test(holding.close)
+        held = _HeldPersistence("held", [])
+        holder = _in_thread(lambda: holding.register(_project(first_root), held))
+        assert held.entered.wait(1)
+        second_config = _IndexedOnRootOwner(second_root.name)
+        first, second = _project(first_root), RegisteredProject(str(second_root), second_config)  # type: ignore[arg-type]
+
+        constructed = _in_thread(lambda: ProjectRegistry([first, second]))
+        assert second_config.indexed.wait(1)
+
+        held.release.set()
+        registry = constructed.result(timeout=1)
+        end_with_test(registry.close)
+        holder.result(timeout=1)
+        assert registry.find_by_root(first_root) is first
+        assert registry.find_by_root(second_root) is second
+
+    def test_an_initial_project_whose_removal_from_another_registry_was_queued_first_is_registered_under_a_fresh_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        The root owner lookup is observed, a private hook, since no public operation ends between the construction's
+        election of its projects and their submission to their roots' owners.
+        """
+        other = ProjectRegistry()
+        end_with_test(other.close)
+        project = _project(tmp_path)
+        other.register(project)
+        removed = project.ownership
+        held = _HeldPersistence("removed", [])
+        remover = _in_thread(lambda: other.unregister(project, held))
+        assert held.entered.wait(1)
+        submitting = threading.Event()
+        root_owner = ProjectRegistry._root_owner
+        monkeypatch.setattr(ProjectRegistry, "_root_owner", staticmethod(lambda p: submitting.set() or root_owner(p)))
+
+        constructed = _in_thread(lambda: ProjectRegistry([project]))
+        assert submitting.wait(1)
+        held.release.set()
+
+        registry = constructed.result(timeout=1)
+        end_with_test(registry.close)
+        assert remover.result(timeout=1) is True
+        assert other.find_by_root(tmp_path) is None
+        assert registry.find_by_root(tmp_path) is project
+        assert project.ownership is not removed
+        assert project.holds is not None and not project.holds.removed
