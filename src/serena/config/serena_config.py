@@ -1940,7 +1940,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
             raise SerenaConfigError("`projects` key not found in Serena configuration. Please update your `serena_config.yml` file.")
         registrations = ProjectRegistrations(home)
         instance._project_registrations = registrations
-        instance.projects = []
+        # the file's projects are registered together once read, so that registrations at different roots run concurrently
+        projects: list[RegisteredProject] = []
         for path in registrations.load(loaded_commented_yaml["projects"] or []):
             try:
                 path_exists = path.exists()
@@ -1955,7 +1956,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                 if legacy is None:
                     continue
                 path, legacy_project_config = legacy
-                instance.projects.append(RegisteredProject(project_root=str(path), project_config=legacy_project_config))
+                projects.append(RegisteredProject(project_root=str(path), project_config=legacy_project_config))
                 continue
             try:
                 project_config = ProjectConfig.load(path, serena_config=instance)  # instance is sufficiently populated
@@ -1973,7 +1974,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                 project_root=str(path),
                 project_config=project_config,
             )
-            instance.projects.append(project)
+            projects.append(project)
+        instance.projects = projects
 
 
         # determine language backend
