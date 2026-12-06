@@ -1172,29 +1172,39 @@ class DashboardManager:
     def _tray_manager_register(self, open_on_launch: bool) -> None:
         """
         Ensure the tray manager is running and register this dashboard instance with it, showing the project active at
-        registration. A shutdown sets the stop before it unregisters, and the stop is read again before and after the
-        registration, so a shutdown that lands while this registers leaves the dashboard unregistered, and one that lands
-        while the tray is made sure to run opens no viewer.
+        registration, on the owner of the exchanges with the tray manager. A shutdown sets the stop before it unregisters,
+        and the stop is read again before and after the registration, so a shutdown that lands while this registers leaves
+        the dashboard unregistered, and one that lands while the tray is made sure to run opens no viewer.
 
         :param open_on_launch: whether the dashboard should be opened immediately
         """
         assert self._tray_manager_work is not None
         with LogTime("Dashboard tray manager initialisation"):
-            with self._tray_manager_lock:
-                if self._stopped.is_set():
-                    return
-                SerenaDashboardTrayManager.ensure_running()
-                if self._stopped.is_set():
-                    return
-                SerenaDashboardTrayManager.register_instance(
-                    port=self.served_port,
-                    dashboard_url=self.served_url,
-                    project=self._active_project_name(),
-                    started_at=datetime.now().isoformat(timespec="seconds"),
-                    open_viewer=open_on_launch,
-                )
-                if self._stopped.is_set():
-                    SerenaDashboardTrayManager.unregister_instance(port=self.served_port)
+            # a shutdown that came first has ended the owner
+            with suppress(SerialExecutor.Ended):
+                self._tray_manager_work.run(functools.partial(self._register_with_tray_manager, open_on_launch))
+
+    def _register_with_tray_manager(self, open_on_launch: bool) -> None:
+        """
+        Registers this dashboard instance with the tray manager unless the manager has been shut down (see
+        :meth:`_tray_manager_register`); runs on the owner of the exchanges with the tray manager.
+
+        :param open_on_launch: whether the dashboard should be opened immediately
+        """
+        if self._stopped.is_set():
+            return
+        SerenaDashboardTrayManager.ensure_running()
+        if self._stopped.is_set():
+            return
+        SerenaDashboardTrayManager.register_instance(
+            port=self.served_port,
+            dashboard_url=self.served_url,
+            project=self._active_project_name(),
+            started_at=datetime.now().isoformat(timespec="seconds"),
+            open_viewer=open_on_launch,
+        )
+        if self._stopped.is_set():
+            SerenaDashboardTrayManager.unregister_instance(port=self.served_port)
 
     def shutdown(self) -> None:
         """
