@@ -9,6 +9,7 @@ import itertools
 import json
 import operator
 import os
+import queue
 import selectors
 import socket
 import subprocess
@@ -592,11 +593,11 @@ class SerenaDashboardTrayManager:
         self._wake: tuple[socket.socket, socket.socket] | None = None
         """the reading and writing ends of the connection whose writing wakes the HTTP thread to see the end, held open
         here for the life of the manager process, so the end's write never meets a closed end"""
+        self._opens: queue.SimpleQueue[TrayManagedInstance] = queue.SimpleQueue()
+        """the instances whose dashboards the menu asked to open, which the opener thread takes in turn"""
         self._use_pywebview = False
-        """
-        whether to use pywebview-based viewer applications (separate child processes)
-        for opening dashboards; if False, open them directly in the user's default web browser.
-        """
+        """whether to use pywebview-based viewer applications (separate child processes) for opening dashboards; if False,
+        open them directly in the user's default web browser."""
 
     def _make_app(self) -> Flask:
         """:return: the HTTP service's application, which answers the agents' requests."""
@@ -718,13 +719,20 @@ class SerenaDashboardTrayManager:
     def _opener(self, instance: TrayManagedInstance) -> Callable[[Any, Any], None]:
         """
         :param instance: the instance whose menu item the callback serves.
-        :return: the menu item's callback, which opens the instance's dashboard on a thread of its own, off the UI thread.
+        :return: the menu item's callback, which hands the instance to the opener thread without waiting, so its dashboard
+            opens off the UI thread.
         """
 
         def _callback(_icon: Any, _item: Any) -> None:
-            threading.Thread(target=self._open_dashboard, args=(instance,), name="tray-open-dashboard", daemon=True).start()
+            self._opens.put(instance)
 
         return _callback
+
+    def _open_each(self) -> None:
+        """Opens the dashboard of each instance the menu hands over, each on a thread of its own, as each arrives (blocking)."""
+        while True:
+            instance = self._opens.get()
+            threading.Thread(target=self._open_dashboard, args=(instance,), name="tray-open-dashboard", daemon=True).start()
 
     def _open_dashboard(self, instance: TrayManagedInstance) -> None:
         """Opens the dashboard of the given instance."""
@@ -787,7 +795,7 @@ class SerenaDashboardTrayManager:
 
     def start(self, ready_port: int | None = None, spawner: tuple[int, str] | None = None) -> None:
         """
-        Starts serving HTTP on a thread of its own, loads the modules the tray icon needs, makes the tray icon and begins
+        Starts serving HTTP and opening the dashboards the menu asks for, each on a thread of its own, loads the modules the tray icon needs, makes the tray icon and begins
         its setup, so that :meth:`run`, on the main thread, does only the work AppKit requires there. Called off the main
         thread.
 
@@ -797,6 +805,7 @@ class SerenaDashboardTrayManager:
             while no instance is held, or None.
         """
         threading.Thread(target=self._serve, args=(ready_port, spawner), name="tray-manager-http", daemon=True).start()
+        threading.Thread(target=self._open_each, name="tray-opener", daemon=True).start()
         if sys.platform == "darwin":
             importlib.import_module("PyObjCTools.AppHelper")
             _status_item_menu_class()
