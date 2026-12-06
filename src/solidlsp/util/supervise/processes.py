@@ -4,7 +4,6 @@ holds it, the start times that tell a process from a later one given its pid, an
 names as the kernel's event queue reports them.
 """
 
-import contextlib
 import contextvars
 import ctypes
 import errno
@@ -536,15 +535,15 @@ def _pidfd_open(pid: int) -> int:
 def await_exit(process: psutil.Process) -> None:
     """
     Waits, in the kernel and without a timeout, until a process exits: on its NOTE_EXIT where the kernel has kqueue, on
-    its pidfd under epoll, and on its process handle on Windows. The exit is registered before the process's identity
-    is checked, so a registration that outlives a check of the process's start time is of that process.
+    its pidfd under epoll, and on its process handle on Windows. The exit is registered, or the handle opened, before
+    the process's identity is checked, so a registration or handle that outlives a check of the process's start time is
+    of that process.
 
     :param process: the process waited on; one already gone returns at once.
     :raises OSError: ENOSYS where the kernel has neither kqueue, epoll with pidfds, nor Windows process handles.
     """
     if sys.platform == "win32":
-        with contextlib.suppress(psutil.NoSuchProcess):
-            process.wait()
+        _await_exit_on_handle(process)
         return
     if not EVENT_QUEUES:
         raise OSError(errno.ENOSYS, f"no kqueue, or epoll with pidfds, to wait on a process's exit on {sys.platform}")
@@ -557,6 +556,45 @@ def await_exit(process: psutil.Process) -> None:
         exits.await_exit(process.pid)
     finally:
         exits.close()
+
+
+if sys.platform == "win32":
+    _SYNCHRONIZE = 0x00100000
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _INFINITE = 0xFFFFFFFF
+    _UNIX_EPOCH_AS_FILETIME = 116444736000000000
+    """the Unix epoch in FILETIME units: 100 ns intervals since 1601-01-01"""
+
+    def _await_exit_on_handle(process: psutil.Process) -> None:
+        """
+        Waits on the process's handle, in the kernel and without a timeout, until the process exits. The handle is opened
+        before the process's identity is checked: one whose creation time is not the process's own is of a later process
+        the kernel gave the pid, so the process has exited, as it has when no handle can be opened.
+
+        :param process: the process waited on.
+        """
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, process.pid))
+        if not handle.value:
+            return
+        try:
+            if _creation_time(kernel32, handle) == process.create_time():
+                kernel32.WaitForSingleObject(handle, _INFINITE)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def _creation_time(kernel32: Any, handle: ctypes.c_void_p) -> float | None:
+        """
+        :param kernel32: the kernel32 library.
+        :param handle: a process handle opened with PROCESS_QUERY_LIMITED_INFORMATION.
+        :return: the process's creation time in seconds since the Unix epoch, as psutil's create_time gives it, or None
+            when it cannot be read.
+        """
+        created, exited, kernel, user = (ctypes.c_ulonglong() for _ in range(4))
+        if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        return (created.value - _UNIX_EPOCH_AS_FILETIME) / 10_000_000
 
 
 def _fields(record: Path) -> dict[str, Any]:
