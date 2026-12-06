@@ -12,6 +12,7 @@ import signal
 import stat
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ from serena.config.serena_config import (
 from serena.language_backend import BuiltinLanguageBackend
 from serena.util import file_lifecycle
 from serena.util.yaml import load_yaml, save_yaml
-from test.serena.ends import config_closed_with_test
+from test.serena.ends import config_closed_with_test, registry_settled
 
 
 @pytest.fixture(autouse=True)
@@ -39,9 +40,31 @@ def home(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return directory
 
 
+_configurations: list[SerenaConfig] = []
+"""the configurations the running test loaded, whose posted registry work a later load follows"""
+
+
+@pytest.fixture(autouse=True)
+def _forget_configurations() -> Iterator[None]:
+    yield
+    _configurations.clear()
+
+
+def _settled() -> None:
+    """Returns once the registry work of every configuration the running test loaded has ended, as before a new process."""
+    for configuration in _configurations:
+        registry_settled(configuration.projects)
+
+
 def _loaded() -> SerenaConfig:
-    """:return: the configuration loaded from the configuration file, whose registry closes with the test"""
-    return config_closed_with_test(SerenaConfig.from_config_file())
+    """
+    :return: the configuration loaded from the configuration file, as a process started after every change made so far
+        loads it, whose registry closes with the test
+    """
+    _settled()
+    configuration = config_closed_with_test(SerenaConfig.from_config_file())
+    _configurations.append(configuration)
+    return configuration
 
 
 def _project(work_dir: Path, name: str) -> Path:
@@ -430,6 +453,7 @@ def test_a_load_that_a_removal_overtakes_reads_the_project_as_removed(
         names = listdir(path)
         monkeypatch.setattr(config_records.os, "listdir", listdir)
         remover.remove_registered_project(remover.projects.find_by_root(gone))
+        registry_settled(remover.projects)
         return names
 
     monkeypatch.setattr(config_records.os, "listdir", overtaken)
@@ -451,6 +475,7 @@ def test_a_register_that_comes_as_a_removal_is_recorded_leaves_the_project_regis
         if str(destination).endswith(".removed"):
             monkeypatch.setattr(config_records.os, "link", link)
             registrar.add_project_from_path(root)
+            registry_settled(registrar.projects)
 
     monkeypatch.setattr(config_records.os, "link", overtaken)
     remover.remove_project(next(iter(remover.projects)).project_name)
@@ -468,7 +493,10 @@ def killed(self):
     os.kill(os.getpid(), signal.SIGKILL)
 
 config_records.RecordFile.remove = killed
-SerenaConfig.from_config_file().add_project_from_path(sys.argv[1])
+config = SerenaConfig.from_config_file()
+config.add_project_from_path(sys.argv[1])
+# the register is posted to the registration's owner: the close waits for it, as every command of the process does
+config.projects.close().result()
 """
 """
 a process killed as its register of a project removes the project's removal record, the second of the register's two
@@ -485,6 +513,7 @@ def test_a_removed_project_keeps_its_registration_file_and_is_not_loaded(home: P
     name = hashlib.sha256(str(root).encode()).hexdigest()
 
     config.remove_project(next(iter(config.projects)).project_name)
+    _settled()
 
     assert (home / "projects" / name).exists()
     assert (home / "projects" / f"{name}.removed").exists()
@@ -498,6 +527,7 @@ def test_a_register_killed_between_its_two_steps_leaves_the_project_removed_and_
     config = _loaded()
     config.add_project_from_path(root)
     config.remove_project(next(iter(config.projects)).project_name)
+    _settled()
     name = hashlib.sha256(str(root).encode()).hexdigest()
 
     killed = subprocess.run([sys.executable, "-c", _KILLED_REGISTER, str(root)], env=_in_home(home), timeout=60, check=False)

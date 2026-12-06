@@ -12,7 +12,7 @@ from serena.ls_manager import LanguageServerManager
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
-    from serena.config.serena_config import SerenaConfig
+    from serena.config.serena_config import ProjectRegistry, SerenaConfig
     from serena.project import Project
 
 _ends: list[Callable[[], object]] = []
@@ -81,3 +81,14 @@ def registered_with_test(project: "Project") -> "Project":
     end_with_test(registry.close)
     end_with_test(lambda: project.shutdown(timeout=0.1))
     return project
+
+
+def registry_settled(registry: "ProjectRegistry") -> None:
+    """
+    Returns once the work of every change of the registry made so far has ended: its registrations' and removals' indexes
+    and persistence, which a change posts to a registration's owner without waiting for it.
+
+    :param registry: a registry the running test changed
+    """
+    for work in list(registry._root_work.values()):
+        work.result(timeout=5)

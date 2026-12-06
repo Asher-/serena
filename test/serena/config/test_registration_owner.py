@@ -25,6 +25,7 @@ from serena.config.serena_config import (
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.project import Project
 from solidlsp.util.serial_executor import SerialExecutor
+from test.serena.ends import registry_settled
 
 _GATE_TIMEOUT = 5.0
 """the seconds a test waits on a gate or a thread before failing; a bound on a hang, never the ordering under test"""
@@ -362,6 +363,7 @@ def test_an_activation_between_a_registrations_election_and_its_publication_wins
 def test_replacing_the_configuration_of_a_removed_project_says_that_it_is_gone(reloaded: _ReloadedProject) -> None:
     reloaded.registry.register(reloaded.registered)
     reloaded.registry.unregister(reloaded.registered)
+    registry_settled(reloaded.registry)
     reloaded.rename("second")
 
     with pytest.raises(ProjectGoneError):
@@ -390,8 +392,11 @@ class _OwnerThatEndsFirst:
 
     def run(self, work: Callable[[], object]) -> object:
         self._reloaded.registered._ownership = self._ownership
+        # each change is posted to a registration's owner, and the removal and the registration anew have both happened
         self._reloaded.registry.unregister(self._reloaded.registered)
+        registry_settled(self._reloaded.registry)
         self._reloaded.registry.register(self._reloaded.registered)
+        registry_settled(self._reloaded.registry)
         return self._ownership.owner.run(work)
 
 
