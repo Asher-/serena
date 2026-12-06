@@ -617,7 +617,7 @@ class SerenaDashboardTrayManager:
     def _serve_register(self) -> tuple[dict[str, str | int], int]:
         data = request.get_json()
         try:
-            agent = _process(data["pid"], data["start"])
+            agent = _process(data["pid"], data.get("start", ""))
         except psutil.NoSuchProcess:
             log.info("Refused the instance on port %d: its agent has exited", data["port"])
             return {"status": "gone"}, 410

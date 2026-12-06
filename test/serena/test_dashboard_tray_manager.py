@@ -569,6 +569,19 @@ class TestRealTrayManager:
                 os.kill(other, signal.SIGKILL)
                 os.waitpid(other, 0)
 
+    def test_a_registration_that_names_no_start_time_is_answered_as_gone(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with _started_manager(monkeypatch) as (port, manager, agent):
+            # an agent of an earlier release names its pid without its start time
+            payload = {"port": 25001, "pid": agent, "dashboard_url": "u", "project": None, "started_at": "t"}
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{port}/register", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+            )
+            with pytest.raises(urllib.error.HTTPError) as answer:
+                urllib.request.urlopen(request, timeout=2)
+
+            assert answer.value.code == 410
+            assert not _exits(manager, 0.1)
+
     def test_a_manager_whose_last_instance_unregisters_frees_its_port_before_it_answers(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _started_manager(monkeypatch) as (port, manager, _agent):
             _unregister(port)
