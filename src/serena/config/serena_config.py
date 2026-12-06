@@ -1395,8 +1395,8 @@ class ProjectRegistry(Collection[RegisteredProject]):
         :param persist: the persistence of the registration, applied if the project is elected
         :return: the project registered at the project's root: the given one, unless another was registered there before
         """
-        # the election waits on a removed pair's owner (see RegisteredProject._leave_held_instances), and a registration's
-        # owner waits on the root's (see _reindex_name), so the election is made before the root's owner is reached
+        # the election waits on a removed pair's owner (see RegisteredProject._leave_held_instances), so it is made before
+        # the root's owner is reached, which then never waits on a registration's owner
         election = project._elect_owner()
         return self._root_owner(project).run(functools.partial(self._register_on_root, project, election, persist))
 
@@ -1448,9 +1448,9 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
     def _root_owner(self, project: RegisteredProject) -> IdleEndingExecutor:
         """
-        :return: the owner of the changes of the project's root: one per root path, elected by one setdefault and kept for
-            the life of the registry (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled), holding
-            no thread while it has no change to apply
+        :return: the owner of the changes of the project's root, one per root path
+            (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled); it is elected by one setdefault
+            and kept for the life of the registry, holding no thread while it has no change to apply
         """
         root = str(project.project_root)
         owner = self._root_owners.get(root)
@@ -1589,10 +1589,11 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
     def _reindex_name(self, project: RegisteredProject) -> None:
         """
-        Indexes the given project under its current name in place of the one it was indexed under, on the owner of its
-        root, if it is still indexed here once that owner reaches the change.
+        Posts the index of the given project under its current name, in place of the one it was indexed under, to the owner
+        of its root, without waiting for it (decision://serena/lock_removal/reindex_posted_to_root_owner_coordinator_ruled);
+        it applies if the project is still indexed here once that owner reaches it.
         """
-        self._root_owner(project).run(functools.partial(self._reindex_name_on_root, project))
+        self._root_owner(project).post(functools.partial(self._reindex_name_on_root, project))
 
     def _reindex_name_on_root(self, project: RegisteredProject) -> None:
         """

@@ -508,6 +508,31 @@ class IdleEndingExecutor:
             return functools.partial(future.set_exception, e)
         return functools.partial(future.set_result, result)
 
+    def post(self, work: Callable[[], None]) -> None:
+        """
+        Queues the work to run on an owner thread, after every piece submitted before it, in the context variables of the
+        caller, and returns without waiting for it. An exception the work raises is logged on the owner thread. Work posted
+        once the executor is retired is not run, which is logged.
+
+        :param work: the work to run
+        """
+        submitted = IdleEndingExecutor._Work(functools.partial(IdleEndingExecutor._posted, contextvars.copy_context(), work, self._name))
+        before = self._append(submitted)
+        if isinstance(before, IdleEndingExecutor._Retirement):
+            log.warning(f"Work posted to {self._name} is not run: it has ended")
+        elif isinstance(before, IdleEndingExecutor._End):
+            self._start_owner(submitted)
+
+    @staticmethod
+    def _posted(context: contextvars.Context, work: Callable[[], None], name: str) -> Callable[[], None]:
+        """
+        Runs a piece of posted work in the given context variables, logging what it raises.
+
+        :return: what hands its outcome on, which for posted work is nothing
+        """
+        SerialExecutor._run_posted(context, work, name)
+        return lambda: None
+
     def retire(self) -> None:
         """
         Ends the executor once it has run every piece of work submitted before this call; work submitted after it fails.

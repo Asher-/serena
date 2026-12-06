@@ -470,7 +470,7 @@ def killed(self):
 config_records.RecordFile.remove = killed
 config = SerenaConfig.from_config_file()
 config.add_project_from_path(sys.argv[1])
-# the register is posted to the registration's owner: the close waits for it, as every command of the process does
+# the close's ends are posted to the registrations' owners: the process waits for them, as every command of the process does
 config.projects.close().result()
 """
 """

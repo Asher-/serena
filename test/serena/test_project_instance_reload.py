@@ -36,6 +36,7 @@ from serena.lsp.lsp_backend import LSPLanguageBackend
 from serena.project import Project
 from serena.tools.tools_base import Tool
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.ends import owner_taken
 from test.serena.session_owners import run_on_session_owners
 from test.serena.test_session_project_binding import _HANG_GUARD_SECONDS, _Gate
@@ -218,6 +219,21 @@ def _write_project(root: Path) -> Path:
     return root.resolve()
 
 
+def _ended_owner(name: str) -> SerialExecutor:
+    """:return: an owner that has started, been retired and whose thread has ended"""
+    ended = SerialExecutor(name)
+    ended_thread = ended.run(threading.current_thread)
+    ended.retire()
+    ended_thread.join(_HANG_GUARD_SECONDS)
+    return ended
+
+
+def _remove_project(agent: SerenaAgent, held: Project) -> None:
+    """Removes the held project from the agent's configuration, returning once its holders' owner has taken the removal's end."""
+    agent.serena_config.remove_project(held.project_name)
+    owner_taken(held.holders_owner)
+
+
 def _change_project_yml(agent: SerenaAgent, root: Path, **changes: object) -> None:
     """
     Changes the project.yml at ``root`` on disk, as a user editing it does.
@@ -359,16 +375,11 @@ class TestReloadStopsAnInstanceOnlyWhenNothingHoldsIt:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        from solidlsp.util.serial_executor import SerialExecutor
-
         root = _write_project(tmp_path / "R")
         sessions = _Sessions(agent)
         sessions.activate(_SESSION_1, root)
         (old_manager,) = managers.await_managers(root, 1)
-        ended = SerialExecutor("SerenaAgentSessionState[None]")
-        ended_thread = ended.run(threading.current_thread)
-        ended.retire()
-        ended_thread.join(_HANG_GUARD_SECONDS)
+        ended = _ended_owner("SerenaAgentSessionState[None]")
         session_owner = agent._session_owner
         _change_project_yml(agent, root, initial_prompt="changed")
 
@@ -674,15 +685,13 @@ class TestARemovalIsTheRegistrationsLastOperation:
         owner = held.holders_owner.run(threading.current_thread)
 
         if removal_first:
-            agent.serena_config.remove_project(held.project_name)
-            owner_taken(held.holders_owner)
+            _remove_project(agent, held)
             assert owner.is_alive(), "the owner of a removed project ended while a session still held it"
             assert not manager.stopped.is_set(), "a removal stopped the servers of a project a session still held"
             sessions.activate(_SESSION_1, root_p)
         else:
             sessions.activate(_SESSION_1, root_p)
-            agent.serena_config.remove_project(held.project_name)
-            owner_taken(held.holders_owner)
+            _remove_project(agent, held)
 
         assert manager.stopped.wait(_GATE_TIMEOUT), "the removed project was not released once its last holder left"
         owner.join(_GATE_TIMEOUT)

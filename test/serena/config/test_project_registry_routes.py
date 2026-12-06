@@ -152,9 +152,10 @@ class _HeldPersistence:
 
 class TestProjectRegistryChangesOfOneRoot:
     """
-    The changes of one root (registration, removal, and the reindex of a renamed project) apply one at a time, in the order
-    they were made, each persisted before its caller is answered; changes of different roots do not wait on each other
-    (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled).
+    The registration and removal of one root apply one at a time, in the order they were made, each persisted before its
+    caller is answered, and changes of different roots do not wait on each other
+    (decision://serena/lock_removal/registry_per_root_owner_ordering_user_ruled); the reindex of a renamed project applies
+    on the same root's owner.
     """
 
     def test_a_registration_overlapping_the_removal_of_its_root_waits_for_it_and_its_project_stays_registered(
@@ -239,6 +240,26 @@ class TestProjectRegistryChangesOfOneRoot:
         assert registry.find_by_name("renamed") == []
         assert project.owner is not None
         owner_taken(project.owner)
+
+    def test_a_rename_returns_while_its_root_is_busy_and_the_new_name_is_indexed_once_the_root_has_run(self, tmp_path: Path) -> None:
+        """decision://serena/lock_removal/reindex_posted_to_root_owner_coordinator_ruled: the old name may show until then."""
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        project = _project(tmp_path)
+        held = _HeldPersistence("registered", [])
+        registrant = _in_thread(lambda: registry.register(project, held))
+        assert held.entered.wait(1)
+        slot = project._slot
+        renamed = _ProjectInstanceSlot(SimpleNamespace(project_name="renamed"))  # type: ignore[arg-type]
+
+        assert _in_thread(lambda: project._replace_slot(slot, renamed)).result(timeout=1) is True
+
+        held.release.set()
+        assert registrant.result(timeout=1) is project
+        # a later change of the same root is applied after the reindex
+        assert not registry.unregister(_project(tmp_path))
+        assert registry.find_by_name("renamed") == [project]
+        assert registry.find_by_name(tmp_path.name) == []
 
     def test_a_change_of_one_root_does_not_wait_for_a_change_of_another(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
