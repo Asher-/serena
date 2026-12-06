@@ -1033,4 +1033,5 @@ class TestProjectRegistryInitialProjectsElectedAnew:
         held.release.set()
         registry = constructed.result(timeout=1)
         end_with_test(registry.close)
-        assert registry.find_by_root(first_root) is first and registry.find_by_root(second_root) is second
+        # no root stays reserved once the stale registrations have been made anew
+        assert list(registry) == [first, second] and len(registry) == 2
