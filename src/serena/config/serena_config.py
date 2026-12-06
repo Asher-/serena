@@ -40,6 +40,7 @@ from serena.constants import (
 from serena.util.text_utils import GlobMatcher
 from serena.util.yaml import YamlCommentNormalisation, load_yaml, save_yaml, transfer_yaml_comments
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
+from solidlsp.util.elected_slot import ElectedSlot
 from solidlsp.util.serial_executor import IdleEndingExecutor, SerialExecutor
 
 from ..analytics import RegisteredTokenCountEstimator
@@ -792,7 +793,7 @@ class _ProjectInstanceSlot:
     @property
     def instance(self) -> Optional["Project"]:
         """
-        the instance built here, None while none has been built
+        The instance built here, None while none has been built
         """
         return self._instance if self._settled.is_set() else None
 
@@ -1325,33 +1326,6 @@ class RegisteredProject(ToStringMixin):
         return ProjectGoneError(f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed")
 
 
-class _RootSlot:
-    """
-    The entry of one root directory in a :class:`ProjectRegistry`: made for the directory before a project is registered
-    there, and filled by the project elected for it. The election is one setdefault, so of the projects elected for one
-    directory on different threads, exactly one fills the slot.
-    """
-
-    def __init__(self) -> None:
-        # the elected project, under the single key "project"
-        self._elected: dict[str, RegisteredProject] = {}
-
-    @property
-    def project(self) -> "RegisteredProject | None":
-        """
-        The project elected for the directory, None while the slot is unfilled.
-        """
-        return self._elected.get("project")
-
-    def elect(self, project: "RegisteredProject") -> "RegisteredProject":
-        """
-        Fills the slot with the given project unless another project has filled it.
-
-        :return: the project the slot holds: the given one, unless another was elected before
-        """
-        return self._elected.setdefault("project", project)
-
-
 class _RegistrationClaim:
     """
     The claim of one caller to register the project of a root, on which every other caller registering that root
@@ -1403,7 +1377,9 @@ class ProjectRegistry(Collection[RegisteredProject]):
             registration has ended and the registry is closed
         """
         # the slot of each root directory, by the identity of the directory (see _root_key), in the order of their making
-        self._by_root: dict[tuple[int, int] | str, _RootSlot] = {}
+        self._by_root: dict[tuple[int, int] | str, ElectedSlot[RegisteredProject]] = {}
+        # the keys of the slots a project fills
+        self._filled: set[tuple[int, int] | str] = set()
         # the key under which each resolved root was registered
         self._root_keys: dict[str, tuple[int, int] | str] = {}
         self._by_name: dict[str, dict[str, RegisteredProject]] = {}
@@ -1423,7 +1399,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         # each root's slot made in the given order before any registration is submitted, while no other thread can reach
         # this registry, so that the registrations, applied on different roots' owners, keep that order
         for _, key in initial:
-            self._by_root.setdefault(key, _RootSlot())
+            self._by_root.setdefault(key, ElectedSlot())
 
         failed, failure = self._await_initial({self._submit_initial(project, key): (project, key) for project, key in initial})
         if failure is not None:
@@ -1487,7 +1463,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         has ended, when nothing else changes the registry's slots.
         """
         slot = self._by_root.get(key)
-        if slot is not None and slot.project is None:
+        if slot is not None and slot.held() is None:
             del self._by_root[key]
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
@@ -1576,16 +1552,16 @@ class ProjectRegistry(Collection[RegisteredProject]):
         """
         Elects the project for the slot under its root's key (taken here if not given), indexes it and persists its
         registration, or withdraws the election if another project fills the slot; runs on the owner of its root.
-
         :return: the project registered at the root; None if the election is stale (see :meth:`register`)
         """
         if election.is_stale:
             return None
         key = self._root_key(project.project_root) if key is None else key
-        registered = self._by_root.setdefault(key, _RootSlot()).elect(project)
+        registered = self._by_root.setdefault(key, ElectedSlot()).claim(project)
         if registered is not project:
             election.withdraw()
             return registered
+        self._filled.add(key)
         self._index(project, key)
         if persist is not None:
             persist()
@@ -1612,6 +1588,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         if ownership is None or key is None or self._project_at(key) is not project:
             return False
         del self._by_root[key]
+        self._filled.discard(key)
         self._unindex(project)
         if persist is not None:
             persist()
@@ -1718,18 +1695,17 @@ class ProjectRegistry(Collection[RegisteredProject]):
         return isinstance(project, RegisteredProject) and self._project_at(self._root_key(project.project_root)) is project
 
     def __iter__(self) -> Iterator[RegisteredProject]:
-        return iter([project for slot in list(self._by_root.values()) if (project := slot.project) is not None])
+        return iter([project for slot in list(self._by_root.values()) if (project := slot.held()) is not None])
 
     def __len__(self) -> int:
-        # one root key is recorded per indexed project, that is, per filled slot
-        return len(self._root_keys)
+        return len(self._filled)
 
     def _project_at(self, key: tuple[int, int] | str) -> RegisteredProject | None:
         """
         :return: the project filling the slot under the given root key, None if there is none or it is unfilled
         """
         slot = self._by_root.get(key)
-        return None if slot is None else slot.project
+        return None if slot is None else slot.held()
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Sequence | ProjectRegistry):
@@ -1990,77 +1966,112 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         Static constructor to create SerenaConfig from the configuration file
         """
         config_file_path = cls._determine_config_file_path()
+        cls._ensure_config_file(config_file_path, generate_if_missing)
+        cls._restrict_config_file_permissions(config_file_path)
+        loaded_commented_yaml = cls._load_config_file(config_file_path)
 
-        # create the configuration file from the template if necessary
+        # create the configuration instance
+        instance = cls(_config_file_path=config_file_path)
+        home = Path(config_file_path).parent
+        settings = cls._settings_of(config_file_path, loaded_commented_yaml, SavedSettings(home))
+        instance._apply_untyped_settings(settings)
+        instance._read_projects(loaded_commented_yaml, home)
+        instance._apply_typed_settings(settings)
+        return instance
+
+    @classmethod
+    def _ensure_config_file(cls, config_file_path: str, generate_if_missing: bool) -> None:
+        """
+        Creates the configuration file from the template if it does not exist.
+
+        :raises FileNotFoundError: if the file does not exist and generate_if_missing is False
+        """
         if not os.path.exists(config_file_path):
             if not generate_if_missing:
                 raise FileNotFoundError(f"Serena configuration file not found: {config_file_path}")
             log.info(f"Serena configuration file not found at {config_file_path}, autogenerating...")
             cls._generate_config_file(config_file_path)
 
-        # restrict access to the owner's read/write permissions (as the config file contains secrets)
-        if os.name == "posix":
-            current_mode = stat.S_IMODE(os.stat(config_file_path).st_mode)
-            if current_mode != 0o600:
-                try:
-                    os.chmod(config_file_path, 0o600)
-                except Exception as e:
-                    log.error("Failed to restrict permissions of Serena configuration %s to 0600: %s", config_file_path, e)
-                else:
-                    log.info("Changed permissions of Serena configuration %s from %04o to 0600", config_file_path, current_mode)
+    @staticmethod
+    def _restrict_config_file_permissions(config_file_path: str) -> None:
+        """
+        Restricts access to the configuration file to its owner's reading and writing, as the file contains secrets.
+        """
+        if os.name != "posix":
+            return
+        current_mode = stat.S_IMODE(os.stat(config_file_path).st_mode)
+        if current_mode == 0o600:
+            return
+        try:
+            os.chmod(config_file_path, 0o600)
+        except Exception as e:
+            log.error("Failed to restrict permissions of Serena configuration %s to 0600: %s", config_file_path, e)
+        else:
+            log.info("Changed permissions of Serena configuration %s from %04o to 0600", config_file_path, current_mode)
 
-        # load the configuration
+    @staticmethod
+    def _load_config_file(config_file_path: str) -> CommentedMap:
+        """
+        :return: the contents of the configuration file
+        :raises ValueError: if the file cannot be read
+        """
         log.info(f"Loading Serena configuration from {config_file_path}")
         try:
-            loaded_commented_yaml = load_yaml(config_file_path)
+            return load_yaml(config_file_path)
         except Exception as e:
             raise ValueError(f"Error loading Serena configuration from {config_file_path}: {e}") from e
 
-        # create the configuration instance
-        instance = cls(_config_file_path=config_file_path)
-        home = Path(config_file_path).parent
-        saved = SavedSettings(home)
+    @classmethod
+    def _settings_of(cls, config_file_path: str, loaded_commented_yaml: CommentedMap, saved: SavedSettings) -> dict[str, Any]:
+        """
+        :return: the configuration file's settings merged with the saved settings, with the settings its legacy keys stand
+            for saved, and a persistent authentication secret generated if the setting is explicitly unset
+        """
         settings = saved.merged_into(loaded_commented_yaml)
         cls._migrate_legacy_settings(config_file_path, loaded_commented_yaml, settings, saved)
-
-        # generate a persistent authentication secret for explicitly unset settings
         if not settings.get(SavedSetting.AUTH_SECRET.value):
             settings[SavedSetting.AUTH_SECRET.value] = saved.save_if_unsaved(SavedSetting.AUTH_SECRET, str(uuid4()))
+        return settings
 
-        # transfer regular fields that do not require type conversion
-        for field_name in instance._iter_config_file_mapped_fields_without_type_conversion():
-            assert hasattr(instance, field_name)
-            setattr(instance, field_name, settings.get(field_name, get_dataclass_default(SerenaConfig, field_name)))
+    def _apply_untyped_settings(self, settings: dict[str, Any]) -> None:
+        """
+        Transfers the settings of the fields that require no type conversion, each field's default if it is unset.
+        """
+        for field_name in self._iter_config_file_mapped_fields_without_type_conversion():
+            assert hasattr(self, field_name)
+            setattr(self, field_name, settings.get(field_name, get_dataclass_default(SerenaConfig, field_name)))
 
-        # read projects
+    def _read_projects(self, loaded_commented_yaml: CommentedMap, home: Path) -> None:
+        """
+        Reads the projects the configuration file lists and the registrations in the given home hold.
+
+        :raises SerenaConfigError: if the configuration file has no projects key
+        """
         if "projects" not in loaded_commented_yaml:
             raise SerenaConfigError("`projects` key not found in Serena configuration. Please update your `serena_config.yml` file.")
         registrations = ProjectRegistrations(home)
-        instance._project_registrations = registrations
+        self._project_registrations = registrations
         # the file's projects are registered together once read, so that registrations at different roots run concurrently
-        instance.projects = instance._load_registered_projects(registrations, loaded_commented_yaml["projects"] or [])
+        self.projects = self._load_registered_projects(registrations, loaded_commented_yaml["projects"] or [])
 
-
-        # determine language backend
+    def _apply_typed_settings(self, settings: dict[str, Any]) -> None:
+        """
+        Transfers the settings of the language backend, the agent interface and the line ending, each its default if unset.
+        """
         language_backend = get_dataclass_default(SerenaConfig, "language_backend")
         if SavedSetting.LANGUAGE_BACKEND.value in settings:
             language_backend = LanguageBackendRegistry.get_instance().resolve(settings[SavedSetting.LANGUAGE_BACKEND.value])
-        instance.language_backend = language_backend
+        self.language_backend = language_backend
 
-        # determine agent interface
         agent_interface: AgentInterface | None = get_dataclass_default(SerenaConfig, "agent_interface")
         if SavedSetting.AGENT_INTERFACE.value in settings:
             agent_interface = AgentInterface.from_str(settings[SavedSetting.AGENT_INTERFACE.value])
-        instance.agent_interface = agent_interface
+        self.agent_interface = agent_interface
 
-        # determine line ending
         line_ending_value = settings.get("line_ending")
-        if line_ending_value:
-            instance.line_ending = LineEnding.from_str(line_ending_value)
-        else:
-            instance.line_ending = get_dataclass_default(SerenaConfig, "line_ending")
-
-        return instance
+        self.line_ending = (
+            LineEnding.from_str(line_ending_value) if line_ending_value else get_dataclass_default(SerenaConfig, "line_ending")
+        )
 
     @classmethod
     def _migrate_legacy_settings(cls, path: str, configured: CommentedMap, settings: dict[str, Any], saved: SavedSettings) -> None:
@@ -2290,7 +2301,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :return: the project registered at the project's root: the given one, unless another was registered there before,
             in which case nothing is added
         """
-
         registrations = self._registrations()
         persist = None if registrations is None else lambda: registrations.register(registered_project.project_root)
         return self.projects.register(registered_project, persist)
@@ -2307,7 +2317,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
-
         registrations = self._registrations()
 
         def persist() -> None:

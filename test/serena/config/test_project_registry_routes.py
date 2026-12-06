@@ -938,6 +938,21 @@ class TestProjectRegistryInitialProjects:
         assert project.holds is not None and not project.holds.removed
 
 
+class TestProjectRegistryLen:
+    def test_len_counts_each_filled_slot_when_a_root_is_made_anew_at_its_path(self, tmp_path: Path) -> None:
+        registry = ProjectRegistry()
+        end_with_test(registry.close)
+        (root := tmp_path / "root").mkdir()
+        registry.register(_project(root))
+        root.rename(tmp_path / "moved")
+        root.mkdir()
+        newer = registry.register(_project(root))
+
+        assert len(registry) == len(list(registry)) == 2
+        assert registry.unregister(newer)
+        assert len(registry) == len(list(registry)) == 1
+
+
 def _held_root(root: Path) -> _HeldPersistence:
     """
     Holds the owner of the root, by the registration of another project there in a registry of its own, held at its

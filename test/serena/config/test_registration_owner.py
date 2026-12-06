@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 
-from serena.config import serena_config
 from serena.config.serena_config import (
     ProjectConfig,
     ProjectGoneError,
@@ -26,6 +25,7 @@ from serena.config.serena_config import (
 )
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.project import Project
+from solidlsp.util.elected_slot import ElectedSlot
 from solidlsp.util.serial_executor import IdleEndingExecutor, SerialExecutor
 from test.serena.ends import owner_taken
 
@@ -46,15 +46,16 @@ class _HeldPublication:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.published = threading.Event()
         self.released = threading.Event()
-        elect = serena_config._RootSlot.elect
+        claim = ElectedSlot.claim
 
-        def held_elect(slot: Any, project: RegisteredProject) -> RegisteredProject:
-            elected = elect(slot, project)
-            self.published.set()
-            assert self.released.wait(_GATE_TIMEOUT)
+        def held_claim(slot: Any, value: Any) -> Any:
+            elected = claim(slot, value)
+            if isinstance(value, RegisteredProject):
+                self.published.set()
+                assert self.released.wait(_GATE_TIMEOUT)
             return elected
 
-        monkeypatch.setattr(serena_config._RootSlot, "elect", held_elect)
+        monkeypatch.setattr(ElectedSlot, "claim", held_claim)
 
 
 def test_a_project_found_as_its_registration_is_under_way_has_an_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
