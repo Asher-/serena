@@ -4,6 +4,7 @@ conftest), before the owner-leak guard reads which owner threads are still unret
 """
 
 import contextlib
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from typing import TYPE_CHECKING
@@ -12,8 +13,9 @@ from serena.ls_manager import LanguageServerManager
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
-    from serena.config.serena_config import ProjectRegistry, SerenaConfig
+    from serena.config.serena_config import SerenaConfig
     from serena.project import Project
+    from solidlsp.util.serial_executor import SerialExecutor
 
 _ends: list[Callable[[], object]] = []
 """the ends the running test registered, run in reverse order of registration"""
@@ -83,12 +85,13 @@ def registered_with_test(project: "Project") -> "Project":
     return project
 
 
-def registry_settled(registry: "ProjectRegistry") -> None:
-    """
-    Returns once the work of every change of the registry made so far has ended: its registrations' and removals' indexes
-    and persistence, which a change posts to a registration's owner without waiting for it.
 
-    :param registry: a registry the running test changed
+def owner_taken(owner: "SerialExecutor") -> None:
     """
-    for work in list(registry._root_work.values()):
-        work.result(timeout=5)
+    Returns once the owner has taken every piece of work posted to it before, by running it or by ending.
+
+    :param owner: an owner the running test's changes posted work to
+    """
+    taken = threading.Event()
+    owner.post(taken.set, on_ended=lambda _: taken.set())
+    assert taken.wait(5), f"{owner.name} took no posted work"

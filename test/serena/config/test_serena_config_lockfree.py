@@ -23,7 +23,7 @@ from serena.ls_manager import LanguageServerManager
 from serena.project import Project
 from serena.util.yaml import load_yaml
 from solidlsp.ls_config import LanguageServerId
-from test.serena.ends import agent_shut_down_with_test, config_closed_with_test, registry_settled
+from test.serena.ends import agent_shut_down_with_test, config_closed_with_test
 from test.serena.test_project_instance_reload import _ManagerFactory, _Sessions
 
 _LOOKUPS = 100
@@ -236,7 +236,6 @@ def test_registrations_of_one_new_root_made_at_the_same_time_register_it_once(wo
     assert errors == []
     assert len(registered) == _REGISTERING_THREADS
     assert all(project is registered[0] for project in registered)
-    registry_settled(config.projects)
     assert [str(project.project_root) for project in config.projects] == [str(root)]
     assert config_closed_with_test(SerenaConfig.from_config_file()).project_paths == [str(root)]
 
@@ -309,13 +308,12 @@ def test_a_root_registered_twice_elects_the_first_project_and_persists_once(
 
     assert registry.register(first, lambda: persisted.append(first)) is first
     assert registry.register(second, lambda: persisted.append(second)) is first
-    registry_settled(registry)
 
     assert persisted == [first]
     assert second.owner is None
 
 
-def test_a_removal_persists_on_the_registration_owner_and_a_second_removal_finds_nothing(
+def test_a_removal_persists_before_it_returns_and_a_second_removal_finds_nothing(
     work_dir: Path, new_registry: Callable[[], ProjectRegistry]
 ) -> None:
     registry = new_registry()
@@ -325,7 +323,7 @@ def test_a_removal_persists_on_the_registration_owner_and_a_second_removal_finds
 
     assert registry.unregister(project, lambda: persisted_on.append(threading.current_thread().name))
     assert not registry.unregister(project, lambda: persisted_on.append("again"))
-    registry_settled(registry)
 
-    assert persisted_on == ["Registration[root]"]
+    # persisted by the caller before it returns, so that no crash loses a removal already reported
+    assert persisted_on == [threading.current_thread().name]
     assert registry.find_by_name("root") == []

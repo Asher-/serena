@@ -36,7 +36,7 @@ from serena.lsp.lsp_backend import LSPLanguageBackend
 from serena.project import Project
 from serena.tools.tools_base import Tool
 from solidlsp.ls_config import LanguageServerId
-from test.serena.ends import registry_settled
+from test.serena.ends import owner_taken
 from test.serena.session_owners import run_on_session_owners
 from test.serena.test_session_project_binding import _HANG_GUARD_SECONDS, _Gate
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
@@ -675,14 +675,14 @@ class TestARemovalIsTheRegistrationsLastOperation:
 
         if removal_first:
             agent.serena_config.remove_project(held.project_name)
-            registry_settled(agent.serena_config.projects)
+            owner_taken(held.holders_owner)
             assert owner.is_alive(), "the owner of a removed project ended while a session still held it"
             assert not manager.stopped.is_set(), "a removal stopped the servers of a project a session still held"
             sessions.activate(_SESSION_1, root_p)
         else:
             sessions.activate(_SESSION_1, root_p)
             agent.serena_config.remove_project(held.project_name)
-            registry_settled(agent.serena_config.projects)
+            owner_taken(held.holders_owner)
 
         assert manager.stopped.wait(_GATE_TIMEOUT), "the removed project was not released once its last holder left"
         owner.join(_GATE_TIMEOUT)
@@ -698,7 +698,7 @@ class TestARemovalIsTheRegistrationsLastOperation:
 
         owner = held.holders_owner.run(threading.current_thread)
         agent.serena_config.remove_project(held.project_name)
-        registry_settled(agent.serena_config.projects)
+        owner_taken(held.holders_owner)
 
         # a new hold of the removed instance, which every slot takes, is refused
         with pytest.raises(RuntimeError, match="removed from Serena's configuration"):
@@ -723,7 +723,7 @@ class TestARemovalIsTheRegistrationsLastOperation:
         removed_owner = held.holders_owner.run(threading.current_thread)
 
         agent.serena_config.remove_registered_project(registered)
-        registry_settled(agent.serena_config.projects)
+        owner_taken(held.holders_owner)
         agent.serena_config.add_registered_project(registered)
         sessions.activate(_SESSION_2, root)
         arrived = sessions.held(_SESSION_2)
@@ -766,7 +766,8 @@ class TestARemovalIsTheRegistrationsLastOperation:
 
         # the new registration's last holder leaves after its removal
         agent.serena_config.remove_registered_project(r.registered)
-        registry_settled(agent.serena_config.projects)
+        assert r.registered.owner is not None
+        owner_taken(r.registered.owner)
         r.sessions.activate(_SESSION_2, root_p)
 
         assert new_manager.stopped.wait(_GATE_TIMEOUT), "the new instance was not released once its last holder left"
@@ -825,7 +826,7 @@ class TestARegistrationHasOneOwnerOfItsHolders:
         sessions, root, first, replacement = reloaded
 
         agent.serena_config.remove_project(replacement.project_name)
-        registry_settled(agent.serena_config.projects)
+        owner_taken(replacement.holders_owner)
         sessions.activate(_SESSION_2, root)
         managers.await_managers(root, 3)
 

@@ -1340,10 +1340,6 @@ class ProjectRegistry(Collection[RegisteredProject]):
         # the unregistrations being elected, each by the identity of its project, elected by a single setdefault
         # (decision://serena/lock_removal/setdefault_elections_rely_on_the_gil)
         self._unregistrations: dict[int, object] = {}
-        # the end of the work last posted for each root a change was made at, which the next change's work follows, so that
-        # the work of one root runs in the order its changes were made though it runs on the owners of different
-        # registrations (decision://serena/lock_removal/registry_posts_ba934_user_ruled)
-        self._root_work: dict[tuple[int, int] | str, Future[None]] = {}
         for project in projects:
             self._register(project)
 
@@ -1395,13 +1391,11 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
     def register(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> RegisteredProject:
         """
-        Elects the project at its root, then posts its index and the persistence of its registration to the owner of the
-        registration, after the work of every change made at the root before, without waiting for them: that owner is
-        shared with every session holding the project (task://lock_removal.15).
+        Elects the project at its root, then indexes it and persists its registration before returning, waiting on no
+        owner (decision://serena/lock_removal/registry_posts_ba934_user_ruled).
 
         :param project: the project to register
-        :param persist: the persistence of the registration, applied on the registration's owner together with the indexing
-            if the project is elected
+        :param persist: the persistence of the registration, applied if the project is elected
         :return: the project registered at the project's root: the given one, unless another was registered there before
         """
         key = self._root_key(project.project_root)
@@ -1410,165 +1404,98 @@ class ProjectRegistry(Collection[RegisteredProject]):
         if registered is not project:
             election.withdraw()
             return registered
-
-        # an owner that has ended was ended by a removal after the publication, which took the project out of its last
-        # registry: there is nothing to index
-        index = functools.partial(self._index_published, project, key, persist)
-        self._post_root_work(*self._follow_root_work(key), election.owner, index, lambda: None)
-        return project
-
-    def _follow_root_work(self, key: tuple[int, int] | str) -> "tuple[Future[None] | None, Future[None]]":
-        """
-        Makes the next work of a root follow the work posted for it before.
-
-        :param key: the key of the root
-        :return: the end of the work posted for the root before, if any, and the end of the work to be posted now
-        """
-        done: Future[None] = Future()
-        before = self._root_work.get(key)
-        self._root_work[key] = done
-        return before, done
-
-    @staticmethod
-    def _post_root_work(
-        before: "Future[None] | None", done: "Future[None]", owner: SerialExecutor, work: Callable[[], None], instead: Callable[[], None]
-    ) -> None:
-        """
-        Posts the work of a root to a registration's owner once the work posted for the root before has ended, without
-        waiting for it.
-
-        :param before: the end of the work posted for the root before, None if there is none
-        :param done: the end of this work, completed once it ran, or once ``instead`` ran
-        :param owner: the owner of the registration the work changes
-        :param work: the work
-        :param instead: run in place of the work when the owner has ended
-        """
-
-        def run_then_complete(run: Callable[[], None]) -> None:
-            try:
-                run()
-            finally:
-                done.set_result(None)
-
-        def post(_: object = None) -> None:
-            owner.post(functools.partial(run_then_complete, work), on_ended=lambda _: run_then_complete(instead))
-
-        if before is None:
-            post()
-        else:
-            before.add_done_callback(post)
-
-    def _index_published(self, project: RegisteredProject, key: tuple[int, int] | str, persist: Callable[[], None] | None) -> None:
-        """
-        Indexes a published project and persists its registration, unless an unregistration after the publication took
-        the project out of the root index again, whose work follows this; applied on the registration's owner.
-        """
-        if self._by_root.get(key) is not project:
-            return
         self._index(project, key)
         if persist is not None:
             persist()
+        return project
 
     def unregister(self, project: RegisteredProject, persist: Callable[[], None] | None = None) -> bool:
         """
-        Takes the project out of the root index at once, and posts the rest of its unregistration to its registration's
-        owner, after the work of every change made at the root before, without waiting for it: that owner is shared with
-        every session holding the project (task://lock_removal.15). Of concurrent calls for one project, one elects the
-        unregistration; every other one finds the project unregistered.
+        Takes an indexed project out of the registry and persists its removal before returning, and posts the end of its
+        holds to its registration's owner, waiting on no owner (decision://serena/lock_removal/registry_posts_ba934_user_ruled).
 
         :param project: the project to unregister
-        :param persist: the persistence of the removal, applied on the registration's owner together with the unregistration
-            if the project was registered
-            The removal from the last registry the project belongs to ends its registration's owner once nothing holds it.
+        :param persist: the persistence of the removal, applied if the project was registered
         :return: whether the project was registered, and is unregistered by this call
         """
         ownership = project.ownership
-        if ownership is None:
+        if ownership is None or not self._claim_unregistration(project):
             return False
-        root = str(project.project_root)
-        key = self._root_keys.get(root) or self._root_key(project.project_root)
+        self._unindex(project)
+        if persist is not None:
+            persist()
+        end = functools.partial(self._end_removed_holds, project, ownership)
+        # an owner that has ended was ended by the close of a registry: nothing else changes the holds any longer
+        ownership.owner.post(end, on_ended=lambda _: end())
+        return True
+
+    def _claim_unregistration(self, project: RegisteredProject) -> bool:
+        """
+        Elects one unregistration of the indexed project among concurrent calls, by a single setdefault
+        (decision://serena/lock_removal/setdefault_elections_rely_on_the_gil), and takes it out of the root index.
+
+        :return: whether this call was elected; False if another was, or the project is not indexed here
+        """
         claim = object()
         if self._unregistrations.setdefault(id(project), claim) is not claim:
             return False
         try:
-            if self._by_root.get(key) is not project:
+            key = self._root_keys.get(str(project.project_root))
+            if key is None or self._by_root.get(key) is not project:
                 return False
-            # followed before the root is free, so that a registration at the root follows this unregistration's work
-            following = self._follow_root_work(key)
             del self._by_root[key]
+            return True
         finally:
             del self._unregistrations[id(project)]
-        unregister = functools.partial(self._unregister_on_owner, project, ownership, persist, key)
-        # an owner that has ended was ended by the close of a registry: nothing else changes the registration any longer,
-        # so the unregistration is applied here
-        self._post_root_work(*following, ownership.owner, unregister, unregister)
-        return True
 
-    def _unregister_on_owner(
-        self,
-        project: RegisteredProject,
-        ownership: RegistrationOwnership,
-        persist: Callable[[], None] | None,
-        key: tuple[int, int] | str,
-    ) -> None:
+    def _end_removed_holds(self, project: RegisteredProject, ownership: RegistrationOwnership) -> None:
         """
-        Unindexes a project taken out of the root index and persists the removal; the removal from its last registry marks
-        the registration removed and ends its owner if nothing holds it, unless the project was registered at its root again
-        meanwhile, under the same owner, whose index follows. Runs on the registration's owner.
+        Marks the registration of a project that left its last registry removed and ends its owner if nothing holds it,
+        unless the project was registered again meanwhile. Runs on the registration's owner.
         """
-        self._unindex(project)
-        if persist is not None:
-            persist()
-        if not project._registries and self._by_root.get(key) is not project:
-            # with holders, the last unhold releases the project and ends the owner (see SerenaAgent._unhold)
-            ownership.holds.removed = True
-            if ownership.holds.is_empty():
-                ownership.owner.retire()
+        if project._registries or project.ownership is not ownership:
+            return
+        # with holders, the last unhold releases the project and ends the owner (see SerenaAgent._unhold)
+        ownership.holds.removed = True
+        if ownership.holds.is_empty():
+            ownership.owner.retire()
 
     def close(self) -> "Future[None]":
         """
-        Ends the registry, for an owner that discards it: the owner of each registration not removed ends at once if nothing
-        holds the registration, and otherwise as its last holder leaves (see :meth:`SerenaAgent._unhold`); a removed
-        registration's owner ends at its removal's own event. A closed registration takes no new hold. The end of each
-        registration is posted to its owner, without waiting for it.
+        Ends the registry, for an owner that discards it: posts the end of each registration (see
+        :meth:`_end_registration`) to its owner, without waiting for it.
 
-        :return: the close, completed once every registration's owner has taken its end and the work of every change of
-            the registry made before has ended
+        :return: the close, completed once every registration's owner has taken its end
         """
-        published = list(self._by_root.items())
-        # the work of a root no registration is published at, such as a removal's, which the close waits for
-        left = [work for key, work in list(self._root_work.items()) if key not in dict(published)]
+        published = list(self._by_root.values())
         closed: Future[None] = Future()
         arrivals = itertools.count(1)
 
         def arrive(_: object = None) -> None:
-            if next(arrivals) == len(published) + len(left) + 1:
+            if next(arrivals) == len(published) + 1:
                 closed.set_result(None)
 
-        for work in left:
-            work.add_done_callback(arrive)
-        for key, project in published:
+        for project in published:
             # a project is published only once it has been given an owner
             ownership = project.ownership
             assert ownership is not None
-            before, done = self._follow_root_work(key)
-            done.add_done_callback(arrive)
-            # after the work of the changes made at the root before; an owner that has ended was ended by its removal
-            self._post_root_work(before, done, ownership.owner, functools.partial(self._end_registration, ownership), lambda: None)
+            # an owner that has ended was ended by its removal
+            ownership.owner.post(functools.partial(self._end_registration, ownership, arrive), on_ended=arrive)
         arrive()
         return closed
 
     @staticmethod
-    def _end_registration(ownership: RegistrationOwnership) -> None:
+    def _end_registration(ownership: RegistrationOwnership, arrive: Callable[[], None]) -> None:
         """
-        Closes a registration not removed, ending its owner if nothing holds it. Runs on the registration's owner.
+        Closes a registration not removed, ending its owner if nothing holds it, then arrives at the registry's close.
+        Runs on the registration's owner.
         """
         holds = ownership.holds
-        if holds.removed:
-            return
-        holds.closed = True
-        if holds.is_empty():
-            ownership.owner.retire()
+        if not holds.removed:
+            holds.closed = True
+            if holds.is_empty():
+                ownership.owner.retire()
+        arrive()
 
     def find_by_root(self, root: str | Path) -> RegisteredProject | None:
         """

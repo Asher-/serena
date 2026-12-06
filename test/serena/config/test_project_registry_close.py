@@ -11,6 +11,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -114,6 +115,20 @@ class _Race:
         self.threads: list[threading.Thread] = []
         self._count_retirements(executor, monkeypatch)
         self._gate_the_unhold(monkeypatch)
+        self._gate_the_removal(monkeypatch)
+
+    def _gate_the_removal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """
+        Gates the removal at its end of the holds on the registration's owner, a private hook, since no public operation
+        ends between its posting and its run there.
+        """
+        end = self.registry._end_removed_holds
+
+        def gated_end(project: RegisteredProject, ownership: Any) -> None:
+            self._gate("removal")
+            end(project, ownership)
+
+        monkeypatch.setattr(self.registry, "_end_removed_holds", gated_end)
 
     def _count_retirements(self, executor: SerialExecutor, monkeypatch: pytest.MonkeyPatch) -> None:
         """Notes each retirement of the registration's owner in the retirements."""
@@ -153,10 +168,10 @@ class _Race:
         self.outcomes[operation] = run()
 
     def run(self) -> None:
-        """Runs the removal, gated at its persistence, and the last unhold on threads of their own until both have ended."""
+        """Runs the removal, gated at its end of the holds, and the last unhold on threads of their own until both have ended."""
         self.threads = [
             threading.Thread(
-                target=self._call, args=("removal", lambda: self.registry.unregister(self.registered, lambda: self._gate("removal")))
+                target=self._call, args=("removal", lambda: self.registry.unregister(self.registered))
             ),
             threading.Thread(target=self._call, args=("unhold", lambda: self.agent._unhold(self.project))),
         ]

@@ -12,7 +12,7 @@ from serena.config.serena_config import (
     SerenaPaths,
 )
 from serena.project import Project
-from test.serena.ends import config_closed_with_test, registry_settled
+from test.serena.ends import config_closed_with_test
 
 _THREAD_COUNT = 8
 
@@ -108,5 +108,4 @@ def test_concurrent_additions_and_removals_of_distinct_projects_leave_the_regist
 
     assert errors == []
     assert config.projects == []
-    registry_settled(config.projects)
     assert config_closed_with_test(SerenaConfig.from_config_file()).projects == []

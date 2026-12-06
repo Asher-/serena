@@ -10,7 +10,7 @@ import pytest
 from serena.config import serena_config
 from serena.config.serena_config import ProjectRegistry, RegisteredProject, _ProjectInstanceSlot
 from solidlsp.util.serial_executor import SerialExecutor
-from test.serena.ends import end_with_test, registry_settled
+from test.serena.ends import end_with_test, owner_taken
 
 
 def _project(root: Path) -> RegisteredProject:
@@ -133,83 +133,40 @@ class TestProjectRegistryGetOrRegister:
 
 class TestProjectRegistryRemoveRacingRegister:
     @staticmethod
-    def _hold_registration_once_published(
-        project: RegisteredProject, registrant_thread: list[threading.Thread], published: threading.Event, removed: threading.Event
-    ) -> None:
+    def _remove_between_publication_and_index(registry: ProjectRegistry, project: RegisteredProject) -> None:
         """
-        Patches the project's owner election so that the registering thread, once the project is published, sets
-        ``published`` and waits for ``removed`` before its index is submitted.
+        Registers the project on another thread and tries to remove it once it is published and before it is indexed.
+        The registry's index is patched to hold the registering thread at that instant: it is reached only there, and a
+        parameter for it would be production surface that nothing but these tests uses.
         """
-        elect_owner = project._elect_owner
+        published, tried = threading.Event(), threading.Event()
+        index = registry._index
 
-        def elect_held_owner() -> Any:
-            election = elect_owner()
-            post = election.owner.post
+        def index_once_tried(indexed: RegisteredProject, key: Any) -> None:
+            published.set()
+            assert tried.wait(1)
+            index(indexed, key)
 
-            def post_once_removed(work: Callable[[], None], **kwargs: Any) -> None:
-                if threading.current_thread() in registrant_thread and not published.is_set():
-                    published.set()
-                    assert removed.wait(1)
-                post(work, **kwargs)
-
-            election.owner.post = post_once_removed  # type: ignore[method-assign]
-            return election
-
-        project._elect_owner = elect_held_owner  # type: ignore[method-assign]
-
-    @classmethod
-    def _remove_between_publication_and_index(cls, registry: ProjectRegistry, project: RegisteredProject) -> None:
-        """
-        Registers the project on another thread and removes it once it is published and before its index is submitted.
-        The registration's owner is patched to hold the registering thread at that instant: it is reached only there, and
-        a parameter for it would be production surface that nothing but these tests uses.
-        """
-        published, removed = threading.Event(), threading.Event()
-        registrant_thread: list[threading.Thread] = []
-        cls._hold_registration_once_published(project, registrant_thread, published, removed)
-
-        def register() -> RegisteredProject:
-            registrant_thread.append(threading.current_thread())
-            return registry.register(project)
-
-        registrant = _in_thread(register)
+        registry._index = index_once_tried  # type: ignore[method-assign]
+        registrant = _in_thread(lambda: registry.register(project))
         assert published.wait(1)
-        assert registry.find_by_root(project.project_root) is project
         try:
-            registry.remove(project)
+            with pytest.raises(ValueError):
+                registry.remove(project)
         finally:
-            removed.set()
+            tried.set()
         assert registrant.result(timeout=1) is project
-        registry_settled(registry)
 
-    def test_a_project_removed_after_its_publication_and_before_its_index_stays_removed(self, tmp_path: Path) -> None:
+    def test_a_removal_between_a_projects_publication_and_its_index_is_refused_and_leaves_it_registered(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
         end_with_test(registry.close)
         project = _project(tmp_path)
 
         self._remove_between_publication_and_index(registry, project)
 
-        assert registry.find_by_root(tmp_path) is None
-        assert registry.find_by_name(tmp_path.name) == []
-        assert len(registry) == 0
-        assert project._registries == []
-
-    def test_a_project_registered_elsewhere_and_removed_before_its_index_here_stays_registered_elsewhere_alone(
-        self, tmp_path: Path
-    ) -> None:
-        other, registry = ProjectRegistry(), ProjectRegistry()
-        end_with_test(other.close)
-        end_with_test(registry.close)
-        project = _project(tmp_path)
-        other.register(project)
-
-        self._remove_between_publication_and_index(registry, project)
-
-        assert registry.find_by_root(tmp_path) is None
-        assert registry.find_by_name(tmp_path.name) == []
-        assert other.find_by_root(tmp_path) is project
-        assert other.find_by_name(tmp_path.name) == [project]
-        assert project._registries == [other]
+        assert registry.find_by_root(tmp_path) is project
+        assert registry.find_by_name(tmp_path.name) == [project]
+        assert project._registries == [registry]
 
 
 class TestProjectRegistryUnregister:
@@ -245,7 +202,7 @@ class TestProjectRegistryUnregister:
         assert second.register(project) is project
         assert project.owner is owner
         assert second.unregister(project)
-        registry_settled(second)
+        owner_taken(owner)
 
         assert project._registries == [first]
         assert not project.holds.removed
@@ -268,15 +225,6 @@ def _occupy(owner: SerialExecutor) -> threading.Event:
     return freed
 
 
-def _taken(owner: SerialExecutor) -> None:
-    """
-    Returns once the owner has taken every piece of work submitted before, by running it or by ending.
-    """
-    taken = threading.Event()
-    owner.post(taken.set, on_ended=lambda _: taken.set())
-    assert taken.wait(1)
-
-
 class TestProjectRegistryChangesWaitOnNoOwner:
     """
     A change of a registry posts its registration's work to the registration's owner and returns without waiting for it,
@@ -284,9 +232,7 @@ class TestProjectRegistryChangesWaitOnNoOwner:
     in the order its changes were made (decision://serena/lock_removal/registry_posts_ba934_user_ruled).
     """
 
-    def test_a_registration_returns_while_its_owner_is_occupied_and_is_indexed_and_persisted_once_the_owner_runs(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_registration_returns_while_its_owner_is_occupied_indexed_and_persisted(self, tmp_path: Path) -> None:
         first, second = ProjectRegistry(), ProjectRegistry()
         end_with_test(first.close)
         end_with_test(second.close)
@@ -294,19 +240,16 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         first.register(project)
         owner = project.owner
         assert owner is not None
-        _taken(owner)
-        freed = _occupy(owner)
+        owner_taken(owner)
+        _occupy(owner)
         persisted = threading.Event()
 
         assert _in_thread(lambda: second.register(project, persisted.set)).result(timeout=1) is project
 
-        assert not persisted.is_set()
-        freed.set()
-        assert persisted.wait(1)
-        _taken(owner)
+        assert persisted.is_set()
         assert second.find_by_name(tmp_path.name) == [project]
 
-    def test_an_unregistration_returns_while_its_owner_is_occupied_leaves_the_root_at_once_and_is_applied_once_the_owner_runs(
+    def test_an_unregistration_returns_while_its_owner_is_occupied_unindexed_and_persisted_and_ends_the_holds_once_it_runs(
         self, tmp_path: Path
     ) -> None:
         registry = ProjectRegistry()
@@ -315,18 +258,17 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         registry.register(project)
         owner = project.owner
         assert owner is not None
-        _taken(owner)
+        owner_taken(owner)
         freed = _occupy(owner)
         persisted = threading.Event()
 
         assert _in_thread(lambda: registry.unregister(project, persisted.set)).result(timeout=1) is True
 
+        assert persisted.is_set()
         assert registry.find_by_root(tmp_path) is None
-        assert not persisted.is_set()
-        freed.set()
-        assert persisted.wait(1)
-        _taken(owner)
         assert registry.find_by_name(tmp_path.name) == []
+        freed.set()
+        owner_taken(owner)
         assert project.holds is not None and project.holds.removed
 
     def test_an_unregistration_under_way_makes_a_second_one_report_the_project_unregistered(self, tmp_path: Path) -> None:
@@ -336,14 +278,14 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         registry.register(project)
         owner = project.owner
         assert owner is not None
-        _taken(owner)
+        owner_taken(owner)
         freed = _occupy(owner)
 
         assert registry.unregister(project)
         assert not registry.unregister(project)
 
         freed.set()
-        _taken(owner)
+        owner_taken(owner)
 
     def test_a_root_removed_and_registered_again_by_one_caller_is_registered_and_persisted_in_that_order(
         self, tmp_path: Path
@@ -354,7 +296,7 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         registry.register(removed)
         owner = removed.owner
         assert owner is not None
-        _taken(owner)
+        owner_taken(owner)
         freed = _occupy(owner)
         persisted: list[str] = []
         again = _project(tmp_path)
@@ -367,24 +309,6 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         assert closed.result(timeout=1) is None
         assert persisted == ["removed", "registered"]
         assert registry.find_by_name(tmp_path.name) == [again]
-
-    def test_a_close_completes_only_once_a_removal_posted_before_it_is_persisted(self, tmp_path: Path) -> None:
-        registry = ProjectRegistry()
-        project = _project(tmp_path)
-        registry.register(project)
-        owner = project.owner
-        assert owner is not None
-        _taken(owner)
-        freed = _occupy(owner)
-        persisted = threading.Event()
-        assert registry.unregister(project, persisted.set)
-
-        closed = registry.close()
-
-        assert not closed.done()
-        freed.set()
-        assert closed.result(timeout=1) is None
-        assert persisted.is_set()
 
     def test_an_unregistration_whose_claim_another_holds_reports_the_project_unregistered(self, tmp_path: Path) -> None:
         """
@@ -407,7 +331,6 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         project = _project(tmp_path)
         first.register(project)
         second.register(project)
-        registry_settled(second)
         owner = project.owner
         assert owner is not None
         first.close().result(timeout=1)
@@ -419,20 +342,6 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         assert persisted.is_set()
         assert second.find_by_name(tmp_path.name) == []
 
-    def test_a_registration_whose_owner_has_ended_indexes_nothing(self, tmp_path: Path) -> None:
-        first, second = ProjectRegistry(), ProjectRegistry()
-        end_with_test(second.close)
-        project = _project(tmp_path)
-        first.register(project)
-        first.close().result(timeout=1)
-        persisted = threading.Event()
-
-        assert second.register(project, persisted.set) is project
-        registry_settled(second)
-
-        assert not persisted.is_set()
-        assert second.find_by_name(tmp_path.name) == []
-
     def test_a_project_registered_again_before_its_removal_runs_stays_registered_under_its_owner(self, tmp_path: Path) -> None:
         registry = ProjectRegistry()
         end_with_test(registry.close)
@@ -440,14 +349,14 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         registry.register(project)
         owner = project.owner
         assert owner is not None
-        _taken(owner)
+        owner_taken(owner)
         freed = _occupy(owner)
 
         assert registry.unregister(project)
         assert registry.register(project) is project
 
         freed.set()
-        registry_settled(registry)
+        owner_taken(owner)
         assert project.owner is owner
         assert project.holds is not None and not project.holds.removed
         assert registry.find_by_name(tmp_path.name) == [project]
@@ -458,7 +367,7 @@ class TestProjectRegistryChangesWaitOnNoOwner:
         registry.register(project)
         owner = project.owner
         assert owner is not None
-        _taken(owner)
+        owner_taken(owner)
         freed = _occupy(owner)
 
         closed = _in_thread(registry.close).result(timeout=1)
@@ -485,8 +394,8 @@ class TestProjectRegistryCloseRoutes:
         by_root = registry._by_root
 
         class RemovedOnceListed(dict):
-            def items(self) -> Any:
-                listed = list(super().items())
+            def values(self) -> Any:
+                listed = list(super().values())
                 registry._by_root = by_root
                 registry.remove(project)
                 return listed
@@ -581,8 +490,10 @@ class TestRegisteredProjectReplaceSlot:
             if not reregistered:
                 reregistered.append(True)
                 registry.register(project)
+                fresh = project.owner
                 registry.remove(project)
-                registry_settled(registry)
+                assert fresh is not None
+                owner_taken(fresh)
             return run(work)
 
         owner.run = run_once_registered_anew_and_removed  # type: ignore[method-assign]
@@ -598,7 +509,8 @@ class TestRegisteredProjectReplaceSlot:
         project = _project(tmp_path)
         registry.register(project)
         registry.remove(project)
-        registry_settled(registry)
+        assert project.owner is not None
+        owner_taken(project.owner)
         ended = project.owner
         assert ended is not None
         reregistered = self._register_anew_and_remove_on_first_run(registry, project, ended)

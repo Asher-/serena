@@ -6,7 +6,6 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -30,7 +29,7 @@ from serena.project import MemoryManager, Project
 from serena.util.dataclass import get_dataclass_default
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import create_default_serena_config, get_repos_dir
-from test.serena.ends import config_closed_with_test, registry_settled
+from test.serena.ends import config_closed_with_test
 
 
 class TestProjectConfigAutogenerate:
@@ -290,26 +289,9 @@ def _new_config(*args: Any, **kwargs: Any) -> SerenaConfig:
     return config_closed_with_test(SerenaConfig(*args, **kwargs))
 
 
-_loaded_configs: list[SerenaConfig] = []
-"""the configurations the running test loaded, whose posted registry work a later load follows"""
-
-
-@pytest.fixture(autouse=True)
-def _forget_loaded_configs() -> Iterator[None]:
-    yield
-    _loaded_configs.clear()
-
-
 def _loaded_config(*args: Any, **kwargs: Any) -> SerenaConfig:
-    """
-    :return: the configuration loaded from the configuration file, as a process started after every change made so far
-        loads it, whose registry closes with the test
-    """
-    for loaded in _loaded_configs:
-        registry_settled(loaded.projects)
-    config = config_closed_with_test(SerenaConfig.from_config_file(*args, **kwargs))
-    _loaded_configs.append(config)
-    return config
+    """:return: the configuration loaded from the configuration file, whose registry closes with the test"""
+    return config_closed_with_test(SerenaConfig.from_config_file(*args, **kwargs))
 
 
 def _initialised_config(*args: Any, **kwargs: Any) -> SerenaConfig:

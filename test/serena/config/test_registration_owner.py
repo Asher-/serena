@@ -25,7 +25,7 @@ from serena.config.serena_config import (
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.project import Project
 from solidlsp.util.serial_executor import SerialExecutor
-from test.serena.ends import registry_settled
+from test.serena.ends import owner_taken
 
 _GATE_TIMEOUT = 5.0
 """the seconds a test waits on a gate or a thread before failing; a bound on a hang, never the ordering under test"""
@@ -352,7 +352,8 @@ def test_an_activation_between_a_registrations_election_and_its_publication_wins
     assert gated.owner is None
     with pytest.raises(SerialExecutor.Ended):
         election_window.elected_owner.run(lambda: None)
-    assert SerialExecutor.unretired() - election_window.unretired == {activated_owner.run(threading.current_thread)}
+    activated_thread = activated_owner.run(threading.current_thread)
+    assert SerialExecutor.unretired() - election_window.unretired == {activated_thread}
 
     reloaded.rename("second")
     with pytest.raises(UnelectedRegistrationError):
@@ -363,7 +364,8 @@ def test_an_activation_between_a_registrations_election_and_its_publication_wins
 def test_replacing_the_configuration_of_a_removed_project_says_that_it_is_gone(reloaded: _ReloadedProject) -> None:
     reloaded.registry.register(reloaded.registered)
     reloaded.registry.unregister(reloaded.registered)
-    registry_settled(reloaded.registry)
+    assert reloaded.registered.owner is not None
+    owner_taken(reloaded.registered.owner)
     reloaded.rename("second")
 
     with pytest.raises(ProjectGoneError):
@@ -392,11 +394,10 @@ class _OwnerThatEndsFirst:
 
     def run(self, work: Callable[[], object]) -> object:
         self._reloaded.registered._ownership = self._ownership
-        # each change is posted to a registration's owner, and the removal and the registration anew have both happened
+        # the removal's end of the holds is posted to the registration's owner, and has happened before the registration anew
         self._reloaded.registry.unregister(self._reloaded.registered)
-        registry_settled(self._reloaded.registry)
+        owner_taken(self._ownership.owner)
         self._reloaded.registry.register(self._reloaded.registered)
-        registry_settled(self._reloaded.registry)
         return self._ownership.owner.run(work)
 
 
