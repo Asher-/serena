@@ -436,7 +436,18 @@ class IdleEndingExecutor:
             :param run: runs the work and returns what hands its outcome to its submitter
             """
             super().__init__()
-            self.run = run
+            self._run: Callable[[], Callable[[], None]] | None = run
+
+        def run(self) -> Callable[[], None]:
+            """
+            Runs the work once and lets go of it, so that nothing the work refers to stays reachable through this node, which
+            the executor keeps as the end of its list.
+
+            :return: what hands the work's outcome to its submitter
+            """
+            run, self._run = self._run, None
+            assert run is not None
+            return run()
 
     class _End(_Node):
         """

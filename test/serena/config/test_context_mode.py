@@ -254,3 +254,52 @@ def test_a_rescan_of_a_directory_removed_meanwhile_reads_nothing(tmp_path, monke
     _rescanned(modes)
 
     assert SerenaAgentMode.list_custom_mode_names() == []
+
+
+def _fork_a_listing_child() -> int:
+    """
+    Forks a child that lists the custom mode names and exits 0 only if they are first and second.
+
+    :return: the child's pid
+    """
+    import os
+    import warnings
+
+    from serena.config.context_mode import SerenaAgentMode
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        listed = False
+        try:
+            listed = sorted(SerenaAgentMode.list_custom_mode_names()) == ["first", "second"]
+        finally:
+            os._exit(0 if listed else 1)
+    return pid
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="needs os.fork")
+def test_a_forked_child_lists_the_mode_files_of_a_directory_whose_rescan_the_parent_has_under_way(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from serena.config.context_mode import SerenaAgentMode
+    from serena.config.serena_paths import SerenaPaths
+    from test.serena.config.test_routes_g2_serena_config import FORKED_SAVE_HANG_THRESHOLD, _exit_code_within
+
+    monkeypatch.setattr(SerenaPaths(), "user_modes_dir", str(tmp_path))
+    (tmp_path / "first.yml").write_text("name: first\n")
+    listed_at = os.stat(tmp_path).st_mtime_ns
+    assert SerenaAgentMode.list_custom_mode_names() == ["first"]
+    release = _held_rescans(tmp_path)
+    try:
+        # as on a volume whose timestamps have a granularity of a second: the addition leaves the directory's mtime as it was
+        (tmp_path / "second.yml").write_text("name: second\n")
+        os.utime(tmp_path, ns=(listed_at, listed_at))
+
+        assert _exit_code_within(_fork_a_listing_child(), FORKED_SAVE_HANG_THRESHOLD) == 0
+    finally:
+        release.set()
+        _rescanned(tmp_path)

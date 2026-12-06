@@ -41,7 +41,8 @@ class _YamlFileStems:
     The stems of the ``*.yml`` files of a directory, read anew once the directory's modification time has changed, which the
     addition, removal or renaming of a file in it changes. While a reading may have missed such a change, made within the
     timestamp granularity of its modification time, a call answers from it and posts the directory's rescan to an owner of
-    its own, so that no call reads the directory then.
+    its own, so that no call reads the directory then. The stems of each directory are kept for the life of the process; a
+    process forked from this one gets stems of its own (see :meth:`_renew`), since it holds none of this process's threads.
     """
 
     @dataclass(frozen=True)
@@ -60,7 +61,7 @@ class _YamlFileStems:
         rescan: ElectedSlot[object] = field(default_factory=ElectedSlot, compare=False)
         """elects the call that posts the rescan of an unsettled reading, so that one rescan is posted per reading"""
 
-    _of_directory: "dict[str, _YamlFileStems]" = {}
+    _of_directory: "dict[str, _YamlFileStems]"
 
     def __init__(self, directory: str) -> None:
         """
@@ -114,6 +115,16 @@ class _YamlFileStems:
             self._read(os.stat(self._directory).st_mtime_ns)
         except FileNotFoundError:
             return
+
+    @classmethod
+    def _renew(cls) -> None:
+        cls._of_directory = {}
+
+
+_YamlFileStems._renew()
+if hasattr(os, "register_at_fork"):
+    # a forked child holds no owner thread of the rescans, so it reads its directories anew
+    os.register_at_fork(after_in_child=_YamlFileStems._renew)
 
 
 @dataclass(kw_only=True)

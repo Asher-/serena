@@ -6,6 +6,7 @@ other, whenever the work meets an owner that is ending.
 import functools
 import logging
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from typing import Any
@@ -244,3 +245,30 @@ def test_work_posted_to_a_retired_executor_is_not_run_and_is_logged(executor: Id
     assert ran == []
     assert _owners() == []
     assert [record.getMessage() for record in caplog.records] == ["Work posted to test-owner is not run: it has ended"]
+
+
+class _Captured:
+    """An object a piece of work refers to, whose reachability the test observes through a weak reference."""
+
+
+def test_an_executor_whose_work_has_returned_keeps_nothing_the_work_referred_to(executor: IdleEndingExecutor) -> None:
+    captured = _Captured()
+    reference = weakref.ref(captured)
+
+    executor.run(functools.partial(lambda _: None, captured))
+    del captured
+
+    assert reference() is None
+
+
+def test_an_executor_whose_posted_work_has_run_keeps_nothing_the_work_referred_to(executor: IdleEndingExecutor) -> None:
+    captured = _Captured()
+    reference = weakref.ref(captured)
+    owner: Future[threading.Thread] = Future()
+
+    executor.post(functools.partial(lambda _: owner.set_result(threading.current_thread()), captured))
+    del captured
+    # the owner thread ends once the posted work has run and nothing follows it
+    owner.result(timeout=_BOUND).join(_BOUND)
+
+    assert reference() is None
