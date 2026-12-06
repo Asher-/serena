@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -999,6 +1001,10 @@ def test_an_unchanged_malformed_project_yml_is_read_once_over_repeated_activatio
     sessions = _Sessions(agent)
     sessions.activate(_SESSION_1, root)
     (root / SERENA_MANAGED_DIR_NAME / ProjectConfig.SERENA_PROJECT_FILE).write_text("project_name: [unclosed\n")
+    # settled past the timestamp granularity: a file modified within it is read again, since an edit meanwhile may not show
+    aged = time.time_ns() - 10 * 1_000_000_000
+    for path in (root / SERENA_MANAGED_DIR_NAME).iterdir():
+        os.utime(path, ns=(aged, aged))
     loads: list[Path] = []
     load = ProjectConfig.load
     monkeypatch.setattr(ProjectConfig, "load", staticmethod(lambda *args, **kwargs: (loads.append(args[0]), load(*args, **kwargs))[1]))
