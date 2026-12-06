@@ -319,11 +319,12 @@ def test_a_removal_persists_before_it_returns_and_a_second_removal_finds_nothing
     registry = new_registry()
     project = _registered_project(work_dir / "root")
     registry.register(project)
-    persisted_on: list[str] = []
+    persisted: list[str] = []
 
-    assert registry.unregister(project, lambda: persisted_on.append(threading.current_thread().name))
-    assert not registry.unregister(project, lambda: persisted_on.append("again"))
+    assert registry.unregister(project, lambda: persisted.append("removed"))
+    # persisted before it returns, so that no crash loses a removal already reported
+    assert persisted == ["removed"]
+    assert not registry.unregister(project, lambda: persisted.append("again"))
 
-    # persisted by the caller before it returns, so that no crash loses a removal already reported
-    assert persisted_on == [threading.current_thread().name]
+    assert persisted == ["removed"]
     assert registry.find_by_name("root") == []

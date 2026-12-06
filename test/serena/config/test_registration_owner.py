@@ -24,7 +24,7 @@ from serena.config.serena_config import (
 )
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.project import Project
-from solidlsp.util.serial_executor import SerialExecutor
+from solidlsp.util.serial_executor import IdleEndingExecutor, SerialExecutor
 from test.serena.ends import owner_taken
 
 _GATE_TIMEOUT = 5.0
@@ -227,24 +227,24 @@ def test_replacing_the_configuration_of_a_project_no_registry_elected_is_refused
     assert reloaded.registered.project_name == "first"
 
 
-class _HeldElection(dict):
+class _HeldElection:
     """
-    The registrations of a registry by root, where the publication of one registration, elected and not yet published, goes
-    on only once released. The window is gated at this dictionary because no public operation ends between the election and
-    the publication.
+    The lookup of a registry's root owners, where the registration of one project, elected and not yet published, goes on
+    to its root's owner only once released. The window is gated at this lookup because no public operation ends between the
+    election and the publication.
     """
 
-    def __init__(self, held: RegisteredProject) -> None:
-        super().__init__()
+    def __init__(self, registry: ProjectRegistry, held: RegisteredProject) -> None:
+        self._root_owner = registry._root_owner
         self._held = held
         self.elected = threading.Event()
         self.released = threading.Event()
 
-    def setdefault(self, key, default=None):  # type: ignore[no-untyped-def]
-        if default is self._held:
+    def __call__(self, project: RegisteredProject) -> IdleEndingExecutor:
+        if project is self._held and not self.elected.is_set():
             self.elected.set()
             assert self.released.wait(_GATE_TIMEOUT)
-        return super().setdefault(key, default)
+        return self._root_owner(project)
 
 
 def _outcome_thread(work: Callable[[], RegisteredProject]) -> tuple[threading.Thread, Future[RegisteredProject]]:
@@ -264,13 +264,14 @@ def _outcome_thread(work: Callable[[], RegisteredProject]) -> tuple[threading.Th
 def _held_at_its_election(reloaded: _ReloadedProject) -> Iterator[Future[RegisteredProject]]:
     """
     Registers the reloaded project on a thread of its own, held between its election and its publication until the block
-    ends. The window is held by replacing the registry's root index, a private hook, since no public operation ends between
-    a registration's election and its publication.
+    ends. The window is held by replacing the registry's lookup of its root owners, a private hook, since no public
+    operation ends between a registration's election and its publication.
 
     :return: the registration's outcome, set once the block has ended
     """
-    election = _HeldElection(reloaded.registered)
-    reloaded.config.projects._by_root = election
+    registry = reloaded.config.projects
+    election = _HeldElection(registry, reloaded.registered)
+    registry._root_owner = election  # type: ignore[method-assign]
     registering, registered = _outcome_thread(lambda: reloaded.config.add_registered_project(reloaded.registered))
     registering.start()
     try:

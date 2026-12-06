@@ -533,15 +533,12 @@ class TopLevelCommands(AutoRegisteringGroup):
         operator_log_dir.mkdir(parents=True, exist_ok=True)
         operator_log_path = operator_log_dir / "serena.log"
         log_path = str(operator_log_path)
+        ceiling = OPERATOR_LOG_ROTATION.max_bytes
         # one-time idempotent legacy rename so the rotating handler does not inherit a
         # pre-rotation file that already exceeds the ceiling. Subsequent starts skip the
         # rename because the .legacy sentinel is present.
         legacy_log_path = operator_log_dir / "serena.log.legacy"
-        if (
-            operator_log_path.exists()
-            and not legacy_log_path.exists()
-            and operator_log_path.stat().st_size > OPERATOR_LOG_ROTATION.max_bytes
-        ):
+        if operator_log_path.exists() and not legacy_log_path.exists() and operator_log_path.stat().st_size > ceiling:
             operator_log_path.rename(legacy_log_path)
         _deliver_root_logging(formatter, memory_log_handler, operator_log_path)
         # preserve the contract that ``SerenaPaths().last_returned_log_file_path`` points
