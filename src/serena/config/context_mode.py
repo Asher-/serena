@@ -16,6 +16,7 @@ from sensai.util.string import ToStringMixin
 from serena.config.serena_config import ApiInclusionDefinition, SerenaPaths, ToolInclusionDefinition
 from serena.constants import (
     DEFAULT_CONTEXT,
+    FILE_TIMESTAMP_GRANULARITY_NS,
     INTERNAL_MODE_YAMLS_DIR,
     SERENA_FILE_ENCODING,
     SERENAS_OWN_CONTEXT_YAMLS_DIR,
@@ -37,10 +38,6 @@ class _YamlFileStems:
     The stems of the ``*.yml`` files of a directory, read anew only once the directory's modification time has changed, which
     the addition, removal or renaming of a file in it changes, or while a reading may have missed such a change.
     """
-
-    _TIMESTAMP_GRANULARITY_NS = 2_000_000_000
-    """the coarsest granularity of a file system's modification times (FAT's two seconds): a change made within it of a
-    reading may leave the directory's modification time as the reading found it"""
 
     @dataclass(frozen=True)
     class _Reading:
@@ -83,7 +80,7 @@ class _YamlFileStems:
             return ()
         reading = self._reading
         if reading is None or reading.mtime_ns != mtime_ns or not reading.settled:
-            settled = time.time_ns() - mtime_ns > self._TIMESTAMP_GRANULARITY_NS
+            settled = time.time_ns() - mtime_ns > FILE_TIMESTAMP_GRANULARITY_NS
             reading = self._Reading(mtime_ns, tuple(f.stem for f in Path(self._directory).glob("*.yml")), settled)
             self._reading = reading
         return reading.stems

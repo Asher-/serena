@@ -5,6 +5,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -922,6 +923,34 @@ class TestRegisteredProjectReloadIfChanged:
 
     def teardown_method(self):
         shutil.rmtree(self.test_dir)
+
+    def test_a_same_size_edit_within_the_timestamp_granularity_is_picked_up(self):
+        assert self.registered.reload_if_changed(self.serena_config) is False
+        stat = os.stat(self.yml_path)
+        text = self.yml_path.read_text(encoding="utf-8")
+        assert "reload_test_project" in text
+
+        # as on a volume whose timestamps have a granularity of a second: an edit in place of the same size leaves the
+        # file's inode, size and modification time as they were
+        with open(self.yml_path, "r+", encoding="utf-8") as file:
+            file.write(text.replace("reload_test_project", "reload_test_projecX"))
+        os.utime(self.yml_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        assert self.registered.reload_if_changed(self.serena_config) is True
+        assert self.registered.project_config.project_name == "reload_test_projecX"
+
+    def test_settled_files_unchanged_since_the_last_comparison_are_not_parsed_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        aged = time.time_ns() - 10 * 1_000_000_000
+        for path in self.yml_path.parent.iterdir():
+            os.utime(path, ns=(aged, aged))
+        assert self.registered.reload_if_changed(self.serena_config) is False
+        loads: list[object] = []
+        load = ProjectConfig.load
+        monkeypatch.setattr(ProjectConfig, "load", lambda *args, **kwargs: loads.append(args) or load(*args, **kwargs))
+
+        assert self.registered.reload_if_changed(self.serena_config) is False
+
+        assert loads == []
 
     def test_returns_false_when_yml_unchanged(self):
         """freshly-loaded config already reflects disk; a no-op reload reports False and preserves state."""

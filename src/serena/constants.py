@@ -8,6 +8,10 @@ _resources_path = _serena_pkg_path / "resources"
 
 SERENA_MANAGED_DIR_NAME = ".serena"
 
+FILE_TIMESTAMP_GRANULARITY_NS = 2_000_000_000
+"""the coarsest granularity of a file system's modification times (FAT's two seconds): a change made within it of a reading
+may leave a file's or directory's modification time as the reading found it"""
+
 # TODO: Path-related constants should be moved to SerenaPaths; don't add further constants here.
 REPO_ROOT = str(_repo_root_path)
 RESOURCES_DIR = str(_resources_path)

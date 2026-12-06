@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import threading
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from sensai.util.string import ToStringMixin
 
 from serena.constants import (
     DEFAULT_SOURCE_FILE_ENCODING,
+    FILE_TIMESTAMP_GRANULARITY_NS,
     PROJECT_LOCAL_TEMPLATE_FILE,
     PROJECT_TEMPLATE_FILE,
     REPO_ROOT,
@@ -697,9 +699,12 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
 def _project_yml_state(project_yml_path: str) -> tuple:
     """
     :param project_yml_path: the path of a project.yml
-    :return: the inode, size and modification time of it and of its project.local.yml, None for a file that does not exist
+    :return: the inode, size and modification time of it and of its project.local.yml, None for a file that does not exist;
+        a state equal to no other while either file was modified within the timestamp granularity, since a change made
+        meanwhile may leave its inode, size and modification time as they are
     """
-    states: list[tuple[int, int, int] | None] = []
+    states: list[object] = []
+    now = time.time_ns()
     for path in (project_yml_path, ProjectConfig._project_local_yml_path(project_yml_path)):
         try:
             stat = os.stat(path)
@@ -707,6 +712,8 @@ def _project_yml_state(project_yml_path: str) -> tuple:
             states.append(None)
         else:
             states.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            if now - stat.st_mtime_ns <= FILE_TIMESTAMP_GRANULARITY_NS:
+                states.append(object())
     return tuple(states)
 
 
