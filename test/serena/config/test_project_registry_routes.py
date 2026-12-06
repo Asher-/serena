@@ -318,11 +318,9 @@ class TestProjectRegistryRemovalBetweenElectionAndIndex:
     def test_a_project_whose_removal_lands_between_its_registration_anew_and_its_index_is_registered_under_a_fresh_owner(
         self, tmp_path: Path
     ) -> None:
-        registry = ProjectRegistry()
+        registry, project = ProjectRegistry(), _project(tmp_path)
         end_with_test(registry.close)
-        project = _project(tmp_path)
-        registry.register(project)
-        removed = project.ownership
+        removed = registry.register(project).ownership
         assert removed is not None
         gate = _GatedRootOwner(registry)
 
@@ -915,32 +913,24 @@ class TestProjectRegistryInitialProjects:
         assert registry.find_by_root(second_root) is second
 
     def test_an_initial_project_whose_removal_from_another_registry_was_queued_first_is_registered_under_a_fresh_owner(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path
     ) -> None:
-        """
-        The root owner lookup is observed, a private hook, since no public operation ends between the construction's
-        election of its projects and their submission to their roots' owners.
-        """
-        other = ProjectRegistry()
+        """The election is observed, a private hook: no public operation ends between a construction's election and submission."""
+        other, project = ProjectRegistry(), _project(tmp_path)
         end_with_test(other.close)
-        project = _project(tmp_path)
-        other.register(project)
-        removed = project.ownership
+        removed = other.register(project).ownership
         held = _HeldPersistence("removed", [])
         remover = _in_thread(lambda: other.unregister(project, held))
         assert held.entered.wait(1)
-        submitting = threading.Event()
-        root_owner = ProjectRegistry._root_owner
-        monkeypatch.setattr(ProjectRegistry, "_root_owner", staticmethod(lambda p: submitting.set() or root_owner(p)))
+        elected, elect = threading.Event(), project._elect_owner
+        project._elect_owner = lambda: (elect(), elected.set())[0]  # type: ignore[method-assign]
 
         constructed = _in_thread(lambda: ProjectRegistry([project]))
-        assert submitting.wait(1)
+        assert elected.wait(1)
         held.release.set()
 
         registry = constructed.result(timeout=1)
         end_with_test(registry.close)
-        assert remover.result(timeout=1) is True
-        assert other.find_by_root(tmp_path) is None
-        assert registry.find_by_root(tmp_path) is project
-        assert project.ownership is not removed
+        assert remover.result(timeout=1) is True and other.find_by_root(tmp_path) is None
+        assert registry.find_by_root(tmp_path) is project and project.ownership is not removed
         assert project.holds is not None and not project.holds.removed

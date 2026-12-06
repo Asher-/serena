@@ -485,13 +485,15 @@ class IdleEndingExecutor:
         Submits the work to run on an owner thread, after every piece submitted before it, in the context variables of the
         caller, and returns without waiting for it. Work submitted from the owner thread itself runs at once.
 
-        :param work: the work to run
-        :return: the work's outcome: the value it returned, or what it raised
+        :return: the outcome of the work: the value it returned, or what it raised
         :raises SerialExecutor.Ended: if the executor was retired before the work was submitted
         """
         future: Future[T] = Future()
         if threading.current_thread() is self._owner:
-            IdleEndingExecutor._outcome_of(contextvars.copy_context(), work, future)()
+            try:
+                future.set_result(work())
+            except BaseException as e:
+                future.set_exception(e)
             return future
 
         # the piece of work, handing its outcome to the caller
