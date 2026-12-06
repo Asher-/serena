@@ -503,15 +503,16 @@ def _complete(connection: socket.socket, rest: str) -> bytes:
 
 
 @contextlib.contextmanager
-def _started_manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[int, psutil.Process, int]]:
+def _started_manager(monkeypatch: pytest.MonkeyPatch, ready_seconds: float = 60) -> Iterator[tuple[int, psutil.Process, int]]:
     """
+    :param ready_seconds: the longest the start waits for the manager's readiness report; by default far past the
+        production bound, for tests of the composition rather than of that bound.
     :return: the port a manager started for the test serves on, its process, and the pid of an agent registered with it;
         the agent is killed and reaped, and the manager killed unless it exited, when the block ends.
     """
     port = _free_port()
     monkeypatch.setattr(SerenaDashboardTrayManager, "PORT", port)
-    # the composition is under test here, not the readiness bound, which TestTrayManagerReadiness covers
-    monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", 60)
+    monkeypatch.setattr(SerenaDashboardTrayManager, "READY_SECONDS", ready_seconds)
     SerenaDashboardTrayManager.ensure_running()
     manager = _manager_process(port)
     agent = os.posix_spawn("/bin/sleep", ["/bin/sleep", "3600"], os.environ)
@@ -547,7 +548,7 @@ class TestRealTrayManager:
         # no manager answers a health check, so only the started manager's readiness report makes its start succeed
         monkeypatch.setattr(SerenaDashboardTrayManager, "is_running", classmethod(lambda cls: False))
 
-        with _started_manager(monkeypatch) as (_port, manager, agent):
+        with _started_manager(monkeypatch, ready_seconds=SerenaDashboardTrayManager.READY_SECONDS) as (_port, manager, agent):
             assert "started successfully" in caplog.text
             assert not _exits(manager, 0.1)
             os.kill(agent, signal.SIGKILL)

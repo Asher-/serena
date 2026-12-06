@@ -564,12 +564,17 @@ if sys.platform == "win32":
     _INFINITE = 0xFFFFFFFF
     _UNIX_EPOCH_AS_FILETIME = 116444736000000000
     """the Unix epoch in FILETIME units: 100 ns intervals since 1601-01-01"""
+    _CREATION_TICKS_TOLERANCE = 10
+    """the FILETIME ticks (1 µs) by which a creation time may differ from a float of it and still name the same process:
+    a float of seconds since the epoch holds the time to about 2 ticks, and a process the kernel gives a reused pid is
+    created after the earlier one has exited"""
 
     def _await_exit_on_handle(process: psutil.Process) -> None:
         """
         Waits on the process's handle, in the kernel and without a timeout, until the process exits. The handle is opened
-        before the process's identity is checked: one whose creation time is not the process's own is of a later process
-        the kernel gave the pid, so the process has exited, as it has when no handle can be opened.
+        before the process's identity is checked: one whose creation time is not the process's own, compared in FILETIME
+        ticks within :data:`_CREATION_TICKS_TOLERANCE`, is of a later process the kernel gave the pid, so the process has
+        exited, as it has when no handle can be opened or its creation time cannot be read.
 
         :param process: the process waited on.
         """
@@ -579,22 +584,23 @@ if sys.platform == "win32":
         if not handle.value:
             return
         try:
-            if _creation_time(kernel32, handle) == process.create_time():
+            created = _creation_time(kernel32, handle)
+            if created is not None and abs(created - round(process.create_time() * 10_000_000)) <= _CREATION_TICKS_TOLERANCE:
                 kernel32.WaitForSingleObject(handle, _INFINITE)
         finally:
             kernel32.CloseHandle(handle)
 
-    def _creation_time(kernel32: Any, handle: ctypes.c_void_p) -> float | None:
+    def _creation_time(kernel32: Any, handle: ctypes.c_void_p) -> int | None:
         """
         :param kernel32: the kernel32 library.
         :param handle: a process handle opened with PROCESS_QUERY_LIMITED_INFORMATION.
-        :return: the process's creation time in seconds since the Unix epoch, as psutil's create_time gives it, or None
-            when it cannot be read.
+        :return: the process's creation time in FILETIME ticks (100 ns) since the Unix epoch, or None when it cannot be
+            read.
         """
         created, exited, kernel, user = (ctypes.c_ulonglong() for _ in range(4))
         if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
             return None
-        return (created.value - _UNIX_EPOCH_AS_FILETIME) / 10_000_000
+        return created.value - _UNIX_EPOCH_AS_FILETIME
 
 
 def _fields(record: Path) -> dict[str, Any]:
