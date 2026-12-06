@@ -4,6 +4,7 @@ other, whenever the work meets an owner that is ending.
 """
 
 import functools
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -203,3 +204,43 @@ def test_work_whose_owner_thread_cannot_start_is_run_by_its_caller_and_so_is_lat
     assert executor.run(lambda: callers.append(threading.current_thread()) or 2) == 2
     assert callers == [threading.current_thread()] * 2
     assert _owners() == []
+
+
+def test_work_posted_to_an_executor_with_no_owner_starts_one_that_runs_it_and_ends(executor: IdleEndingExecutor) -> None:
+    ran: list[threading.Thread] = []
+    done = threading.Event()
+
+    executor.post(lambda: (ran.append(threading.current_thread()), done.set()))
+
+    assert done.wait(_BOUND)
+    assert ran[0] is not threading.current_thread()
+    assert ran[0].name == "test-owner"
+    ran[0].join(_BOUND)
+    assert _owners() == []
+
+
+def test_work_posted_while_the_owner_is_busy_returns_at_once_and_runs_after_the_work_before_it(executor: IdleEndingExecutor) -> None:
+    running, release, done = threading.Event(), threading.Event(), threading.Event()
+    ran: list[str] = []
+    first = _submit(executor.run, lambda: (running.set(), release.wait(_BOUND), ran.append("first")))
+    assert running.wait(_BOUND)
+
+    executor.post(lambda: (ran.append("posted"), done.set()))
+
+    assert ran == []
+    release.set()
+    first.result(_BOUND)
+    assert done.wait(_BOUND)
+    assert ran == ["first", "posted"]
+
+
+def test_work_posted_to_a_retired_executor_is_not_run_and_is_logged(executor: IdleEndingExecutor, caplog: pytest.LogCaptureFixture) -> None:
+    ran: list[str] = []
+    executor.retire()
+
+    with caplog.at_level(logging.WARNING, logger="solidlsp.util.serial_executor"):
+        executor.post(lambda: ran.append("posted"))
+
+    assert ran == []
+    assert _owners() == []
+    assert [record.getMessage() for record in caplog.records] == ["Work posted to test-owner is not run: it has ended"]
