@@ -101,6 +101,21 @@ class _MenuEntry:
     """called on the UI thread with the menu's delegate and the item when the item is chosen; None disables the item"""
 
 
+def _status_item_menu_item(appkit: Any, delegate: Any, entry: _MenuEntry, tag: int) -> Any:
+    """
+    :param appkit: the AppKit module.
+    :param delegate: the menu's delegate, whose ``open_`` runs the entry's action by the item's tag.
+    :param entry: the entry the item shows.
+    :param tag: the item's index among the menu's items.
+    :return: the NSMenuItem of the entry, disabled when the entry has no action.
+    """
+    item = appkit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(entry.title, "open:" if entry.action else None, "")
+    item.setEnabled_(entry.action is not None)
+    item.setTarget_(delegate)
+    item.setTag_(tag)
+    return item
+
+
 @functools.cache
 def _status_item_menu_class() -> Any:
     """
@@ -115,12 +130,8 @@ def _status_item_menu_class() -> Any:
             menu.removeAllItems()
             self.actions = []
             for entry in self.entries():
-                item = appkit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(entry.title, "open:" if entry.action else None, "")
-                item.setEnabled_(entry.action is not None)
-                item.setTarget_(self)
-                item.setTag_(len(self.actions))
+                menu.addItem_(_status_item_menu_item(appkit, self, entry, len(self.actions)))
                 self.actions.append(entry.action)
-                menu.addItem_(item)
 
         def open_(self, sender):
             self.actions[sender.tag()](self, sender)
