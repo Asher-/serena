@@ -27,6 +27,7 @@ from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, LanguageServerStates, _unlink_hold_names, release_path
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
+from test.solidlsp.util.supervise_routes.support import write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -243,7 +244,7 @@ def test_a_state_file_an_earlier_serena_named_is_renamed_taken_over_and_held_for
 
 def test_a_state_file_an_earlier_serena_named_is_taken_over_by_the_listing_that_reads_it(tmp_path: Path) -> None:
     states = LanguageServerStates(["listed"], str(tmp_path))
-    state = LanguageServerState(record=str(tmp_path / "a.json"), instance_pid=1, instance_start="1.000000")
+    state = LanguageServerState(record=str(tmp_path / "test" / "process" / "a.json"), instance_pid=1, instance_start="1.000000")
     states.save(state)
     # the name an earlier serena gave it: the record's stem alone
     states.path_of(state).rename(states.path_of(state).with_name("a.json"))
@@ -257,7 +258,7 @@ def test_a_state_file_an_earlier_serena_named_is_taken_over_by_the_listing_that_
 
 def test_a_state_file_an_earlier_serena_named_that_holds_no_whole_state_keeps_its_name(tmp_path: Path) -> None:
     states = LanguageServerStates(["torn"], str(tmp_path))
-    states.save(LanguageServerState(record=str(tmp_path / "a.json"), instance_pid=0))
+    states.save(LanguageServerState(record=str(tmp_path / "test" / "process" / "a.json"), instance_pid=0))
     torn = states.paths()[0].with_name("a.json")
     states.paths()[0].rename(torn)
     torn.write_text("{")
@@ -278,7 +279,7 @@ class _RenamedByARival(LanguageServerStates):
 
 def test_an_earlier_name_a_rival_renames_first_is_taken_over_from_the_name_the_rival_gave(tmp_path: Path) -> None:
     states = _RenamedByARival(["rival"], str(tmp_path))
-    state = LanguageServerState(record=str(tmp_path / "a.json"), instance_pid=0)
+    state = LanguageServerState(record=str(tmp_path / "test" / "process" / "a.json"), instance_pid=0)
     states.save(state)
     states.path_of(state).rename(states.path_of(state).with_name("a.json"))
 
@@ -291,8 +292,8 @@ def test_an_earlier_name_a_rival_renames_first_is_taken_over_from_the_name_the_r
 
 def test_a_claim_takes_the_first_state_whose_holder_ended_and_leaves_the_other_as_it_was(tmp_path: Path) -> None:
     states = LanguageServerStates(["two states"], str(tmp_path))
-    first = LanguageServerState(record=str(tmp_path / "a.json"), instance_pid=0)
-    second = LanguageServerState(record=str(tmp_path / "b.json"), instance_pid=0)
+    first = LanguageServerState(record=str(tmp_path / "test" / "process" / "a.json"), instance_pid=0)
+    second = LanguageServerState(record=str(tmp_path / "test" / "process" / "b.json"), instance_pid=0)
     states.save(first)
     states.save(second)
 
@@ -357,7 +358,7 @@ def test_three_live_callers_of_a_dead_instance_s_state_adopt_it_once(tmp_path: P
     # the holder's pid names a live process whose start time is not the one the state names, as a reused pid does
     ended = subprocess.Popen(["/bin/sleep", "60"])
     LanguageServerStates(["three"], str(tmp_path)).save(
-        LanguageServerState(record=str(tmp_path / "a.json"), instance_pid=ended.pid, instance_start="dead")
+        LanguageServerState(record=str(tmp_path / "test" / "process" / "a.json"), instance_pid=ended.pid, instance_start="dead")
     )
     arrived, go, adopted = _Gate(), _Gate(), {}
     every_states = {name: LanguageServerStates(["three"], str(tmp_path), _MetBeforeTheRename(arrived, go)) for name in "ABC"}
@@ -629,9 +630,9 @@ def _held_unrecorded_end(tmp_path: Path) -> tuple[LanguageServerStates, Language
         writing its end, so both are gone and none is recorded, with its record.
     """
     states = LanguageServerStates(["consumed"], str(tmp_path))
-    record = tmp_path / "ended.json"
+    record = tmp_path / "test" / "process" / "ended.json"
     pids = {"pid": _ended_pid(), "start": "1.000000", "supervisor_pid": _ended_pid(), "supervisor_start": "1.000000"}
-    record.write_text(json.dumps({"owner": supervise.OWNER, "id": "ended", **pids}))
+    write_record(record, {"owner": supervise.OWNER, "id": "ended", **pids})
     state = LanguageServerState(record=str(record), instance_pid=0)
     state.hold()
     states.save(state)
@@ -728,7 +729,7 @@ def test_a_hold_whose_fifo_a_first_use_takes_before_the_hold_opens_it_leaves_the
 
 def test_a_first_use_leaves_a_held_state_an_ended_instance_names(tmp_path: Path) -> None:
     states = LanguageServerStates(["foreign"], str(tmp_path))
-    state = LanguageServerState(record=str(tmp_path / "foreign.json"), instance_pid=1, instance_start="1.000000")
+    state = LanguageServerState(record=str(tmp_path / "test" / "process" / "foreign.json"), instance_pid=1, instance_start="1.000000")
     states.save(state)
     os.mkfifo(release_path(states.path_of(state)))
 
@@ -825,7 +826,7 @@ def test_a_held_record_rewritten_torn_leaves_its_watcher_waiting_and_its_end_is_
 ) -> None:
     # a silent forked child named as the process and its own supervisor, by a record the test alone writes: no
     # brain-supervise owns it, so the test can tear it
-    record = tmp_path / "held.json"
+    record = tmp_path / "test" / "process" / "held.json"
     fields = _naming_itself(silent_child)
     whole = json.dumps(fields).encode()
     record.write_bytes(whole)
@@ -939,8 +940,8 @@ def test_a_state_file_that_is_gone_or_holds_no_whole_state_loads_as_no_state(tmp
     states = LanguageServerStates(["unreadable"], str(tmp_path))
     torn = tmp_path / "torn.json"
     torn.write_text('{"record": ')
-    unknown = tmp_path / "unknown.json"
-    unknown.write_text(json.dumps({"unknown": 1}))
+    unknown = tmp_path / "test" / "process" / "unknown.json"
+    write_record(unknown, {"unknown": 1})
 
     assert states.load(tmp_path / "gone.json") is None
     assert states.load(torn) is None

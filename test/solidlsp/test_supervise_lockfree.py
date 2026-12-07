@@ -3,7 +3,6 @@ Supervised processes stay tracked while many threads start and end them at once:
 exactly the processes still unconsumed, and each kept process this instance holds is taken by exactly one first use.
 """
 
-import json
 import os
 import threading
 from collections.abc import Callable
@@ -13,6 +12,7 @@ import pytest
 
 from solidlsp.ls_survival import Holdings, LanguageServerState, LanguageServerStates
 from solidlsp.util import supervise
+from test.solidlsp.util.supervise_routes.support import write_record
 
 _THREADS = 4
 
@@ -65,7 +65,7 @@ def test_the_records_held_after_concurrent_starts_and_ends_are_exactly_those_of_
 def _live_record(directory: Path, index: int, start: str) -> Path:
     """:return: a record of a live process, which is this test's own, whose kernel start time is the one given."""
     path = directory / f"20261120T000000-{index:04d}.json"
-    path.write_text(json.dumps({"pid": os.getpid(), "start": start}))
+    write_record(path, {"pid": os.getpid(), "start": start})
     return path
 
 

@@ -326,7 +326,7 @@ def test_ending_a_hold_leaves_a_name_another_ender_won_to_that_ender(tmp_path: P
     """
     from solidlsp.ls_survival import _unlink_hold_names, release_path
 
-    state_file = tmp_path / "state.json"
+    state_file = tmp_path / "test" / "process" / "state.json"
     release = release_path(state_file)
     release.touch()
     left = release.with_name(f"{release.name}.take.0123456789abcdef")

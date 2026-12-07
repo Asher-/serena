@@ -1022,7 +1022,9 @@ def _gone(pid: int, signal_number: int) -> None:
     ("content", "first_read", "registered", "exited", "kill", "sent", "asked"),
     [
         pytest.param(None, {}, True, False, None, [], [], id="unreadable: the record is gone"),
-        pytest.param({"pid": 7, "start": "s", "ended_at": "2026-12-07T00:00:00Z", "exit_code": 0}, {7: "s"}, True, False, None, [], [], id="ended"),
+        pytest.param(
+            {"pid": 7, "start": "s", "ended_at": "2026-12-07T00:00:00Z", "exit_code": 0}, {7: "s"}, True, False, None, [], [], id="ended"
+        ),
         pytest.param({"pid": 0, "start": ""}, {}, False, False, None, [], ["SIGTERM"], id="starting: no pid"),
         pytest.param({"start": ""}, {}, False, False, None, [], ["SIGTERM"], id="starting: no pid field"),
         pytest.param({"pid": 7, "start": "s"}, {}, False, False, None, [], ["SIGTERM"], id="unchecked: pid 0 at first read"),
