@@ -8,7 +8,6 @@ import contextlib
 import ctypes
 import dataclasses
 import errno
-import json
 import logging
 import os
 import select
@@ -39,11 +38,9 @@ from test.solidlsp.util.supervise_routes.support import (
     _readable,
     _Signalling,
     _SilentChild,
-    _supervised_by,
     _Trace,
     _TracedStarts,
     _waited,
-    _Wakeups,
     has_row,
     write_record,
 )
@@ -1217,9 +1214,36 @@ class _StandInSupervisor:
 
         :return: the child's wait status.
         """
+        # read before the pid is written, since a write replaces the whole row and the stop with it
+        left = self._left_stop()
         self._write(pid=self.child, start=supervise.start_time(self.child))
-        os.kill(self.child, int(self.record.with_name(f"{self.record.name}.stop").read_text()))
+        os.kill(self.child, left)
         return self._reap(self.child)
+
+    def _left_stop(self) -> int:
+        """:return: the signal a stop left in the record's row for its supervisor, read as brain-supervise reads it."""
+        root, owner, identifier = self.record.parent.parent.parent, self.record.parent.parent.name, self.record.stem
+        query = "select state->>'stop' from supervise_records where root = :'root' and owner = :'owner' and id = :'id'"
+        done = subprocess.run(
+            [
+                "psql",
+                "-X",
+                "-At",
+                "-d",
+                os.environ["STRONGAI_DATABASE_URL"],
+                "-v",
+                f"root={root}",
+                "-v",
+                f"owner={owner}",
+                "-v",
+                f"id={identifier}",
+            ],
+            input=query,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return int(done.stdout.strip())
 
     def end(self) -> None:
         """Writes the process's end by its terminate signal, then exits, as a supervisor does once its process has ended."""
@@ -1321,7 +1345,7 @@ def test_a_stop_of_a_record_naming_no_supervisor_ends_once_its_pid_names_another
     silent_child: _SilentChild, tmp_path: Path
 ) -> None:
     path = _unsupervised(silent_child, tmp_path)
-    record = supervise.Record.load(path, processes=_Reused(silent_child.pid, json.loads(path.read_text())["start"]))
+    record = supervise.Record.load(path, processes=_Reused(silent_child.pid, SERVICE.show(path)["start"]))
 
     outcome = _stopped_within(record, 10)
 
@@ -1387,77 +1411,3 @@ def test_a_wait_on_a_record_that_holds_its_end_returns_that_end_at_once(tmp_path
 
     assert outcome == supervise.Outcome(True, 3)
     assert time.monotonic() - started <= 0.5, f"the wait did not return within 0.5 s: {trace}"
-
-
-def test_a_wait_returns_the_end_a_record_replaced_by_a_rename_holds(silent_child: _SilentChild, tmp_path: Path, wakeups: _Wakeups) -> None:
-    # the process lives and this test process stands in for its live supervisor, so only the record's replacement wakes the wait
-    record = tmp_path / "renamed.json"
-    fields = _supervised_by(silent_child.pid, os.getpid())
-    write_record(record, fields)
-    outcomes: list[supervise.Outcome] = []
-    waiter = threading.Thread(
-        target=lambda: outcomes.append(_closing(supervise.Record.load(record, wakeups.watching), supervise.Record.wait)), daemon=True
-    )
-    waiter.start()
-    wakeups.next().await_blocked()
-
-    replacement = tmp_path / ".renamed.json"
-    replacement.write_text(json.dumps({**fields, "ended_at": "2026-12-07T00:00:00Z", "exit_code": 9}))
-    os.replace(replacement, record)
-    renamed = time.monotonic()
-    waiter.join(5)
-
-    assert outcomes == [supervise.Outcome(True, 9)]
-    assert time.monotonic() - renamed <= 0.5
-
-
-def test_a_wait_on_a_record_read_torn_returns_the_end_the_write_that_completes_it_holds(tmp_path: Path, wakeups: _Wakeups) -> None:
-    path = tmp_path / "torn.json"
-    path.write_text("{")
-    outcomes: list[supervise.Outcome] = []
-    waiter = threading.Thread(
-        target=lambda: outcomes.append(
-            _closing(supervise.Record(path, "", supervise.Waiting(), "", "", watching=wakeups.watching), supervise.Record.wait)
-        ),
-        daemon=True,
-    )
-    waiter.start()
-    wakeups.next().await_blocked()
-
-    write_record(path, {"pid": 0, "start": "", "ended_at": "2026-12-07T00:00:00Z", "exit_code": 4})
-    written = time.monotonic()
-    waiter.join(5)
-
-    assert outcomes == [supervise.Outcome(True, 4)]
-    assert time.monotonic() - written <= 0.5
-
-
-def test_a_stop_whose_record_is_not_an_object_returns_the_end_the_record_comes_to_hold(tmp_path: Path, wakeups: _Wakeups) -> None:
-    path = tmp_path / "torn.json"
-    path.write_text("[]")
-    record = supervise.Record(path, "", supervise.Waiting(), "", "", watching=wakeups.watching)
-    outcomes: list[supervise.Outcome] = []
-    thread = threading.Thread(target=lambda: outcomes.append(_closing(record, supervise.Record.stop)), daemon=True)
-    thread.start()
-    wakeups.next().await_blocked()
-
-    # written in place, so the stop may read it torn before it reads it whole
-    write_record(path, {"pid": 0, "start": "", "ended_at": "2026-12-07T00:00:00Z", "exit_code": 7})
-    thread.join(5)
-
-    assert outcomes == [supervise.Outcome(True, 7)]
-
-
-def test_a_stop_whose_record_is_removed_returns_an_end_no_one_recorded(tmp_path: Path, wakeups: _Wakeups) -> None:
-    path = tmp_path / "removed.json"
-    path.write_text("[]")
-    record = supervise.Record(path, "", supervise.Waiting(), "", "", watching=wakeups.watching)
-    outcomes: list[supervise.Outcome] = []
-    thread = threading.Thread(target=lambda: outcomes.append(_closing(record, supervise.Record.stop)), daemon=True)
-    thread.start()
-    wakeups.next().await_blocked()
-
-    path.unlink()
-    thread.join(5)
-
-    assert outcomes == [supervise.Outcome(True, -1)]

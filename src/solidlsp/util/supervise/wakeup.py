@@ -486,7 +486,6 @@ class _Inotify:
         """
         return self._checked(self._libc.inotify_add_watch(self.fd, os.fsencode(path), mask))
 
-
     def changed_watches(self) -> set[int]:
         """:return: the watches of every event pending on the instance, which this reads out."""
         watches: set[int] = set()
