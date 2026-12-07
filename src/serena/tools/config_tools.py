@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 from sensai.util.helper import mark_used
 
 from serena.tools import Tool, ToolMarkerDoesNotRequireActiveProject, ToolMarkerOptional
+from serena.tools.tools_base import record_call_root
 
 if TYPE_CHECKING:
     from serena.repl.api.cfg_api import ConfigApi
@@ -81,6 +82,9 @@ class ActivateProjectTool(Tool, ToolMarkerDoesNotRequireActiveProject):
         is_new_activation = self.agent.activate_project_from_path_or_name(project)
         mark_used(is_new_activation)
         result = self.agent.get_project_activation_message(self.agent.get_calling_session_id())
+        activated = self.agent.get_active_project()
+        if activated is not None:
+            record_call_root(activated.project_root)
         return result
 
 

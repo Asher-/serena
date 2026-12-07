@@ -47,6 +47,38 @@ AGENT_ID_ARGUMENT = "_serena_agent_id"
 SESSION_ID_ARGUMENT = "_serena_session_id"
 """the reserved tool-call argument carrying the calling Claude Code session's session id, which a PreToolUse hook adds"""
 
+_CALL_RECORD_VAR: "contextvars.ContextVar[dict[str, Any] | None]" = contextvars.ContextVar("serena_call_record", default=None)
+"""
+the structured facts one MCP call reports beside its text result: ``root``, the absolute root of the project the call
+resolved against, and ``cursors``, each cursor id the call opened or moved mapped to the path of the file that cursor is on.
+The MCP handler sets a fresh dict per call; the call's task runs in a copy of the handler's context, which holds the same
+dict, so what the task records reaches the handler (task://issue_bin_closure_gate_cursor_path.2)
+"""
+
+
+def record_call_root(root: str) -> None:
+    """
+    Records the absolute project root the current MCP call resolved against; a call outside an MCP call records nothing.
+
+    :param root: the project's absolute root
+    """
+    call_record = _CALL_RECORD_VAR.get()
+    if call_record is not None:
+        call_record["root"] = root
+
+
+def record_call_cursor(cursor_id: str, path: str | None) -> None:
+    """
+    Records that the current MCP call opened or moved a cursor, and the file it is on; a call outside an MCP call, or a
+    cursor on no file, records nothing.
+
+    :param cursor_id: the cursor's id
+    :param path: the path of the file the cursor is on, as its anchor names it
+    """
+    call_record = _CALL_RECORD_VAR.get()
+    if call_record is not None and path:
+        call_record.setdefault("cursors", {})[cursor_id] = path
+
 
 class Component(ABC):
     def __init__(self, agent: "SerenaAgent"):
@@ -743,7 +775,10 @@ class Tool(Component):
             ``hooks/track-serena-cursor-path.sh`` in brain records the first line of that form in a result (``head -n1`` over
             its ``VIEW_ROOT`` match), and a file body the result goes on to render can hold a line of the same form.
         """
-        return result if project is None else f"root: {project.project_root}\n{result}"
+        if project is None:
+            return result
+        record_call_root(project.project_root)
+        return f"root: {project.project_root}\n{result}"
 
     @staticmethod
     def _to_json(x: Any) -> str:
