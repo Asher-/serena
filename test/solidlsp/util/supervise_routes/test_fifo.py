@@ -1142,7 +1142,7 @@ def test_a_reader_whose_first_wait_comes_after_the_record_is_removed_reads_end_o
     fields = supervise._fields(process.record)
     # the supervisor ends before it can write the end and the record goes before the reader first waits, the process running on
     os.kill(fields["supervisor_pid"], signal.SIGKILL)
-    process.record.unlink()
+    SERVICE.forget(process.record)
     read: list[bytes] = []
     [reader] = _started_daemons(lambda: read.append(process.stdout.read()))  # type: ignore[union-attr]
     outputs[0].await_blocked()

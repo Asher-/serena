@@ -581,5 +581,5 @@ def _record_gone_while_it_runs(watching: Callable[..., Any]) -> tuple[supervise.
     process = supervise.Popen(["/bin/sleep", "300"], stdout=subprocess.PIPE, keep=True, seams=supervise.Seams(watching=watching))
     fields = supervise._fields(process.record)
     os.kill(fields["supervisor_pid"], signal.SIGKILL)
-    process.record.unlink()
+    SERVICE.forget(process.record)
     return process, fields

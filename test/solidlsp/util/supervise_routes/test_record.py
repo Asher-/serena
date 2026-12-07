@@ -466,7 +466,7 @@ def test_a_release_whose_record_is_already_gone_removes_its_streams() -> None:
     process = supervise.Popen(["/bin/sh", "-c", "exit 0"], stdout=subprocess.PIPE, keep=True)
     assert process.wait() == 0
     stdout = process.record.with_suffix(".out")
-    process.record.unlink()
+    SERVICE.forget(process.record)
 
     process.release()
     process.close_streams()
@@ -1002,14 +1002,14 @@ class _Answered:
 
 def _scripted(path: Path, content: Any, starts: dict[int, str], registered: bool, exited: bool, **seams: Any) -> supervise.Record:
     """
-    :param path: where the record is, holding the content: none for None, a string as it is, and anything else as JSON.
+    :param path: the path naming the record, whose row holds the content: none for None.
     :param starts, registered, exited: the start times its first read finds, and whether each exit registered then and
         anew is held and reported.
     :param seams: the record's other fields.
     :return: the record, not yet read.
     """
     if content is not None:
-        path.write_text(content if isinstance(content, str) else json.dumps(content))
+        write_record(path, content)
     registering = lambda: _GivenExits(registered, exited)
     return supervise.Record(path, "", supervise.Waiting(), "", "", processes=_GivenStarts(starts), registering=registering, **seams)
 
@@ -1022,9 +1022,7 @@ def _gone(pid: int, signal_number: int) -> None:
     ("content", "first_read", "registered", "exited", "kill", "sent", "asked"),
     [
         pytest.param(None, {}, True, False, None, [], [], id="unreadable: the record is gone"),
-        pytest.param("{", {}, True, False, None, [], [], id="unreadable: the record is torn"),
-        pytest.param("[]", {}, True, False, None, [], [], id="unreadable: the record is no object"),
-        pytest.param({"pid": 7, "start": "s", "ended_at": "t", "exit_code": 0}, {7: "s"}, True, False, None, [], [], id="ended"),
+        pytest.param({"pid": 7, "start": "s", "ended_at": "2026-12-07T00:00:00Z", "exit_code": 0}, {7: "s"}, True, False, None, [], [], id="ended"),
         pytest.param({"pid": 0, "start": ""}, {}, False, False, None, [], ["SIGTERM"], id="starting: no pid"),
         pytest.param({"start": ""}, {}, False, False, None, [], ["SIGTERM"], id="starting: no pid field"),
         pytest.param({"pid": 7, "start": "s"}, {}, False, False, None, [], ["SIGTERM"], id="unchecked: pid 0 at first read"),
@@ -1080,7 +1078,7 @@ def test_a_stop_whose_signal_is_refused_as_its_process_starts_exiting_returns_on
         attempts.append((pid, signal_number))
         raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
 
-    (tmp_path / "test" / "process" / "record.json").write_text(json.dumps({"pid": 7, "start": "s"}))
+    write_record(tmp_path / "test" / "process" / "record.json", {"pid": 7, "start": "s"})
     seams = {"watching": lambda *_: _EndedExits(), "kill": refuse, "registering": lambda: _ScriptedExits(holds, reports)}
     with supervise.Record(
         tmp_path / "test" / "process" / "record.json", "", supervise.Waiting(), "", "", processes=_GivenStarts({7: "s"}), **seams

@@ -255,7 +255,7 @@ def test_a_wait_on_a_process_whose_record_is_removed_returns_minus_one_once_its_
     thread.start()
     wakeups.next().await_blocked()
 
-    process.record.unlink()
+    SERVICE.forget(process.record)
     silent_child.end(signal.SIGKILL)
     killed = time.monotonic()
     thread.join(5)
@@ -269,7 +269,7 @@ def test_a_wait_on_a_process_whose_record_is_removed_while_it_runs_reads_no_end_
 ) -> None:
     process = _adopted(wakeups, tmp_path, silent_child)
     # the process and its supervisor still run, so the record's removal by another is no end
-    process.record.unlink()
+    SERVICE.forget(process.record)
 
     with pytest.raises(subprocess.TimeoutExpired):
         process.wait(timeout=0.2)
@@ -287,7 +287,7 @@ def test_a_process_whose_start_was_unknown_when_first_read_has_no_end_once_its_r
     process = supervise.Popen(["/bin/sleep", "300"], stdout=subprocess.PIPE, keep=True, seams=supervise.Seams(processes=_OthersUnread()))
     fields = supervise._fields(process.record)
     # the processes run on, unknown to every read: an unknown start is never an end
-    process.record.unlink()
+    SERVICE.forget(process.record)
 
     polled = process.poll()
     os.kill(fields["pid"], signal.SIGKILL)
@@ -317,7 +317,7 @@ def test_a_wait_on_a_process_with_no_pipes_whose_record_was_removed_before_it_re
     process = supervise.Popen(["/bin/sleep", "300"], keep=True, seams=supervise.Seams(watching=wakeups.watching))
     fields = supervise._fields(process.record)
     os.kill(fields["supervisor_pid"], signal.SIGKILL)
-    process.record.unlink()
+    SERVICE.forget(process.record)
     returned: list[int] = []
     [waiter] = _started_daemons(lambda: returned.append(process.wait(timeout=10)))
     wakeups.next().await_blocked()
