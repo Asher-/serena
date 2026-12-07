@@ -1226,3 +1226,12 @@ def test_an_adopted_server_that_ends_before_its_fifo_is_read_is_reported_as_ende
     assert raised or not running
     assert returncode == 3
     assert raised == [] or (len(raised) == 1 and "terminated immediately with code 3" in str(raised[0]))
+
+
+def test_a_hold_of_a_state_whose_record_has_no_row_names_this_instance_and_records_no_holder(tmp_path: Path) -> None:
+    state = LanguageServerState(record=str(tmp_path / "test" / "process" / "gone.json"), instance_pid=0)
+
+    state.hold()
+
+    assert state.instance_pid == os.getpid() and state.instance_start == supervise.own_start_time()
+    assert not has_row(Path(state.record))

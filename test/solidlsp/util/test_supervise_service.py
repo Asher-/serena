@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from solidlsp.util import supervise
 from solidlsp.util.supervise.processes import program
 from solidlsp.util.supervise.service import RecordService
 
@@ -92,3 +93,20 @@ def test_a_reply_cut_short_by_the_programs_end_is_an_os_error() -> None:
 
     with pytest.raises(OSError):
         service.show("/nowhere/test/process/a.json")
+
+
+@pytest.mark.parametrize(("returncode", "raised"), [(0, None), (3, FileNotFoundError), (1, OSError)])
+def test_name_holder_answers_each_way_the_program_exits(returncode: int, raised: type[BaseException] | None) -> None:
+    calls: list[list[str]] = []
+
+    def run(args: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, returncode, b"", b"told")
+
+    if raised is None:
+        supervise.name_holder("/r/o/process/x.json", 7, "1.000000", run=run)
+    else:
+        with pytest.raises(raised):
+            supervise.name_holder("/r/o/process/x.json", 7, "1.000000", run=run)
+
+    assert calls[0][1:] == ["hold", "-pid", "7", "-start", "1.000000", "/r/o/process/x.json"]

@@ -301,10 +301,12 @@ def test_a_wait_on_a_process_with_no_pipes_whose_record_was_removed_before_it_re
     assert returned == [-1]
 
 
-def test_a_poll_of_a_record_read_torn_answers_running_until_the_record_is_whole(silent_child: _SilentChild, tmp_path: Path) -> None:
+def test_a_poll_of_a_record_holding_no_end_answers_running_until_the_record_holds_one(
+    silent_child: _SilentChild, tmp_path: Path
+) -> None:
     process = _adopted(_Wakeups(), tmp_path, silent_child)
 
-    process.record.write_text("{")
+    write_record(process.record, _naming(silent_child.pid))
     torn = process.poll()
     write_record(process.record, {**_naming(silent_child.pid), "ended_at": "2026-12-07T00:00:00Z", "exit_code": 6})
 
