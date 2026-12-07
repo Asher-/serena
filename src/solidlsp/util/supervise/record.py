@@ -6,6 +6,7 @@ file's consumed blocks.
 
 import contextlib
 import ctypes
+import errno
 import fcntl
 import json
 import logging
@@ -474,6 +475,33 @@ def reclaim(path: str | os.PathLike, consumed: int, platform: str = sys.platform
         log.debug("Could not free the consumed prefix of %s: %s", path, e)
     finally:
         os.close(fd)
+
+
+def name_holder(record: Path | str, pid: int, start: str, run: Callable[..., Any] | None = None) -> None:
+    """
+    Names the process ``pid``, started at ``start``, as the holder of the process ``record`` names, so its supervisor
+    does not end it while that holder lives (bug://serena/supervise/language/server/orphan).
+
+    :param record: a process record.
+    :param pid: the holder's pid.
+    :param start: the holder's kernel start time, as :func:`own_start_time` gives it.
+    :param run: runs the program, as :func:`subprocess.run` does; None runs it through :func:`subprocess.run`.
+    :raises FileNotFoundError: when no record has the path, so there is no process to hold.
+    :raises OSError: when the program did not record the holder.
+    """
+    done = (run or subprocess.run)(
+        [program(), "hold", "-pid", str(pid), "-start", start, str(record)], check=False, stderr=subprocess.PIPE
+    )
+    if done.returncode == 0:
+        return
+    message = (done.stderr or b"").decode(errors="replace").strip()
+    if done.returncode == _HOLD_NO_RECORD:
+        raise FileNotFoundError(errno.ENOENT, message, str(record))
+    raise OSError(errno.EIO, f"brain-supervise hold of {record} exited {done.returncode}: {message}")
+
+
+_HOLD_NO_RECORD = 3
+"""The exit code of ``brain-supervise hold`` when no record has the path it names."""
 
 
 def _signal(record: Path, signal_number: int, run: Callable[..., Any] | None = None) -> None:

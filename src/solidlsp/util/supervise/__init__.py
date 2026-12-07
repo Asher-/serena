@@ -65,6 +65,7 @@ from solidlsp.util.supervise.record import (
     _Gate,
     _punch_hole,
     _signal,
+    name_holder,
     reclaim,
     records,
 )
@@ -135,6 +136,7 @@ __all__ = [
     "_recorded_end",
     "_refusing_writer",
     "_signal",
+    "name_holder",
     "alive",
     "await_end",
     "await_exit",

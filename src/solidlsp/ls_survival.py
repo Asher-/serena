@@ -53,12 +53,16 @@ class KeptState:
 
     def hold(self, processes: supervise.Processes = supervise.PROCESSES) -> None:
         """
-        Names this instance as the one holding the process.
+        Names this instance as the one holding the process, in the state and as the holder its supervisor reads, so
+        the supervisor does not end the process while this instance lives.
 
         :param processes: the reader of this instance's start time.
-        :raises OSError: when this instance's start time could not be read; the state then names no new holder.
+        :raises OSError: when this instance's start time could not be read or the holder could not be recorded; the
+            state then names no new holder. A record no longer stored names no process, so there is no holder to record.
         """
         start = supervise.own_start_time(processes)
+        with contextlib.suppress(FileNotFoundError):
+            supervise.name_holder(self.record, os.getpid(), start)
         self.instance_pid = os.getpid()
         self.instance_start = start
 

@@ -33,6 +33,7 @@ from solidlsp.util.supervise.processes import (
     _fields,
     _Opener,
     _recorded_end,
+    own_start_time,
     program,
     read_outcome,
     restart_root,
@@ -97,6 +98,7 @@ class Popen:
         call_id: str | None = None,
         waiting: Waiting | None = None,
         keep: bool = False,
+        held: bool = False,
         input_bytes: bytes | None = None,
         read_only_stdin: bool = False,
         seams: "Seams | None" = None,
@@ -123,6 +125,9 @@ class Popen:
             process a call waits on, and nothing otherwise.
         :param keep: whether the record and its streams stay once the process's outcome has been read, for a process
             serena's next instance takes over: :meth:`release` removes them.
+        :param held: whether this instance holds the process: its supervisor ends it once no holder of it has been
+            alive for brain-supervise's holder grace, and a next instance that takes it over names itself its holder
+            (:func:`name_holder`).
         :param input_bytes: the bytes the process reads as its standard input, to their end.
         :param read_only_stdin: whether the process's descriptor 0 is its FIFO opened read-only, for a
             program that sizes its reads with FIONREAD: see :data:`_READ_ONLY_STDIN`.
@@ -172,6 +177,9 @@ class Popen:
             "dir": os.fspath(cwd) if cwd is not None else "",
             "env": None if env is None else [f"{key}={value}" for key, value in env.items()],
         }
+        if held:
+            spec["holder_pid"] = os.getpid()
+            spec["holder_start"] = own_start_time(self._processes)
 
         self.pid: int = self._start_supervised(spec, stdin, input_bytes, stdout, stderr)
         self._open_ends(spec, stdin, stdout, stderr)

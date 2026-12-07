@@ -190,6 +190,7 @@ class StructuralBridge:
             call_id="",
             waiting=supervise.Waiting.of(BRIDGE_KIND),
             keep=True,
+            held=True,
         )
         self._state = BridgeState(record=str(process.record), instance_pid=0)
         self._state.hold()

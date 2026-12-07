@@ -727,6 +727,7 @@ class StdioLanguageServer(LanguageServerInterface):
                 call_id="",
                 waiting=supervise.Waiting.of(LANGUAGE_SERVER_KIND),
                 keep=True,
+                held=True,
                 read_only_stdin=self._process_launch_info.read_only_stdin,
                 **kwargs,
             )
