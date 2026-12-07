@@ -13,7 +13,7 @@ import pytest
 
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import RecordService, program
-from test.solidlsp.util.supervise_routes.support import ROW_STATES
+from test.solidlsp.util.supervise_routes.support import ROW_STATES, write_record
 
 _DSN = os.environ.get("STRONGAI_DATABASE_URL", "")
 
@@ -29,7 +29,9 @@ def _run(root: Path, args: list[str]) -> tuple[Path, subprocess.Popen[bytes]]:
         report line the supervisor writes once the process runs: it holds its output open while it supervises; and
         the supervisor, which exits once it has written the process's end.
     """
-    spec = {"owner": "test", "root": str(root), "path": args[0], "args": args, "env": None, "dsn": _DSN}
+    # held by this process, so that a hold may name another holder of it
+    holder = {"holder_pid": os.getpid(), "holder_start": supervise.own_start_time()}
+    spec = {"owner": "test", "root": str(root), "path": args[0], "args": args, "env": None, "dsn": _DSN, **holder}
     supervisor = subprocess.Popen([program(), "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert supervisor.stdin is not None and supervisor.stdout is not None
     supervisor.stdin.write(json.dumps(spec).encode())
@@ -74,6 +76,18 @@ def test_a_record_no_row_holds_is_not_found(tmp_path: Path) -> None:
     for ask in (service.show, service.consume, service.forget):
         with pytest.raises(FileNotFoundError):
             ask(missing)
+
+
+def test_a_hold_of_a_process_whose_spec_names_no_holder_is_refused_as_not_held(tmp_path: Path) -> None:
+    # no supervisor watches a holder of a process its spec names none for, so naming one would hold nothing
+    record = tmp_path / "test" / "process" / "unheld.json"
+    write_record(record, {"pid": 0, "start": ""})
+
+    with pytest.raises(supervise.NotHeld):
+        supervise.name_holder(record, os.getpid(), supervise.own_start_time())
+
+    state = ROW_STATES.of(record)
+    assert state is not None and "holder_pid" not in state
 
 
 def test_a_request_the_program_refuses_is_an_os_error_and_no_missing_record(tmp_path: Path) -> None:
@@ -176,7 +190,7 @@ def test_a_reply_cut_short_by_the_programs_end_is_an_os_error() -> None:
         service.show("/nowhere/test/process/a.json")
 
 
-@pytest.mark.parametrize(("returncode", "raised"), [(0, None), (3, FileNotFoundError), (1, OSError)])
+@pytest.mark.parametrize(("returncode", "raised"), [(0, None), (3, FileNotFoundError), (4, supervise.NotHeld), (1, OSError)])
 def test_name_holder_answers_each_way_the_program_exits(returncode: int, raised: type[BaseException] | None) -> None:
     calls: list[list[str]] = []
 

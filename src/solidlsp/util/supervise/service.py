@@ -28,6 +28,12 @@ def program() -> str:
     return found
 
 
+class NotHeld(OSError):
+    """A hold refused because the process's spec names no holder: its supervisor watches none, so a holder named for it
+    would hold nothing.
+    """
+
+
 class RecordService:
     """
     A ``brain-supervise serve`` for each thread that asks, started at the thread's first request and held until the
@@ -86,6 +92,7 @@ class RecordService:
         Names the process pid, started at start, as the holder of the record's process.
 
         :raises FileNotFoundError: when no record has the path.
+        :raises NotHeld: when the process's spec names no holder, so its supervisor watches none.
         :raises OSError: when the holder could not be recorded.
         """
         self._ask({"op": "hold", "record": str(record), "pid": pid, "start": start}, record)
@@ -113,6 +120,7 @@ class RecordService:
         :param subject: what the request acts on, named by an error.
         :return: the reply to a request that was done.
         :raises FileNotFoundError: when no record has the path the request names.
+        :raises NotHeld: when a hold names a process whose spec names no holder.
         :raises OSError: when the request was not done, or the program could not be asked.
         """
         reply = self._served().exchange(json.dumps(request).encode() + b"\n")
@@ -121,6 +129,8 @@ class RecordService:
         message = str(reply.get("error", "no reply"))
         if reply.get("missing"):
             raise FileNotFoundError(errno.ENOENT, message, str(subject))
+        if reply.get("unheld"):
+            raise NotHeld(errno.EPERM, message, str(subject))
         raise OSError(errno.EIO, message)
 
     def _served(self) -> "_Served":

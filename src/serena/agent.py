@@ -1169,8 +1169,7 @@ class DashboardManager:
                 if not record.outcome().ended:
                     adopted = supervise.Popen.adopt(record.path)
                     # this instance holds it now, so its supervisor does not end it while this instance lives
-                    with suppress(FileNotFoundError):
-                        supervise.name_holder(record.path, os.getpid(), supervise.own_start_time())
+                    supervise.name_holder_where_watched(record.path, os.getpid(), supervise.own_start_time())
                     return adopted
             return None
         finally:

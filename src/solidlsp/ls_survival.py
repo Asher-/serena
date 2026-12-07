@@ -58,10 +58,12 @@ class KeptState:
 
         :param processes: the reader of this instance's start time.
         :raises OSError: when this instance's start time could not be read or the holder could not be recorded; the
-            state then names no new holder. A record no longer stored names no process, so there is no holder to record.
+            state then names no new holder. A record no longer stored names no process, and a process started by code
+            that names no holder is watched by no supervisor, so neither has a holder to record (see
+            :func:`name_holder_where_watched`).
         """
         start = supervise.own_start_time(processes)
-        self._name_holder(os.getpid(), start)
+        supervise.name_holder_where_watched(self.record, os.getpid(), start)
         self.instance_pid = os.getpid()
         self.instance_start = start
 
@@ -80,14 +82,10 @@ class KeptState:
         """
         Names the instance the state names as the holder its supervisor reads.
 
-        :raises OSError: when the holder could not be recorded. A record no longer stored names no process, so there is
-            no holder to record.
+        :raises OSError: when the holder of a process its supervisor watches could not be recorded (see
+            :func:`name_holder_where_watched`).
         """
-        self._name_holder(self.instance_pid, self.instance_start)
-
-    def _name_holder(self, pid: int, start: str) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            supervise.name_holder(self.record, pid, start)
+        supervise.name_holder_where_watched(self.record, self.instance_pid, self.instance_start)
 
     def adoptable(self) -> bool:
         """

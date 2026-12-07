@@ -42,7 +42,7 @@ from solidlsp.util.supervise.processes import (
     read_outcome,
     restart_root,
 )
-from solidlsp.util.supervise.service import SERVICE, program
+from solidlsp.util.supervise.service import SERVICE, NotHeld, program
 from solidlsp.util.supervise.wakeup import Wakeup, _await_on, _Watching, await_end
 
 log = logging.getLogger(__name__)
@@ -485,22 +485,47 @@ def name_holder(record: Path | str, pid: int, start: str, run: Callable[..., Any
     :param start: the holder's kernel start time, as :func:`own_start_time` gives it.
     :param run: runs the program, as :func:`subprocess.run` does; None runs it through :func:`subprocess.run`.
     :raises FileNotFoundError: when no record has the path, so there is no process to hold.
+    :raises NotHeld: when the process's spec names no holder, so its supervisor watches none.
     :raises OSError: when the program did not record the holder.
     """
     if run is None:
         SERVICE.hold(record, pid, start)
         return
     done = run([program(), "hold", "-pid", str(pid), "-start", start, str(record)], check=False, stderr=subprocess.PIPE)
-    if done.returncode == 0:
-        return
-    message = (done.stderr or b"").decode(errors="replace").strip()
-    if done.returncode == _HOLD_NO_RECORD:
-        raise FileNotFoundError(errno.ENOENT, message, str(record))
-    raise OSError(errno.EIO, f"brain-supervise hold of {record} exited {done.returncode}: {message}")
+    if done.returncode != 0:
+        raise _hold_refusal(record, done.returncode, (done.stderr or b"").decode(errors="replace").strip())
+
+
+def _hold_refusal(record: Path | str, returncode: int, message: str) -> OSError:
+    """:return: the error a ``brain-supervise hold`` of the record that exited with the code, writing the message, is."""
+    if returncode == _HOLD_NO_RECORD:
+        return FileNotFoundError(errno.ENOENT, message, str(record))
+    if returncode == _HOLD_UNHELD:
+        return NotHeld(errno.EPERM, message, str(record))
+    return OSError(errno.EIO, f"brain-supervise hold of {record} exited {returncode}: {message}")
 
 
 _HOLD_NO_RECORD = 3
 """The exit code of ``brain-supervise hold`` when no record has the path it names."""
+
+_HOLD_UNHELD = 4
+"""The exit code of ``brain-supervise hold`` when the process's spec names no holder, so its supervisor watches none."""
+
+
+def name_holder_where_watched(record: Path | str, pid: int, start: str) -> None:
+    """
+    Names the holder as :func:`name_holder` does, of a process its supervisor watches: a record no longer stored names
+    no process, and a process started by code that names no holder in its spec, as older serena and brain-supervise
+    did, is watched by no supervisor, so neither has a holder to name.
+
+    :raises OSError: when the program did not record the holder of a watched process.
+    """
+    try:
+        name_holder(record, pid, start)
+    except FileNotFoundError:
+        log.debug("No record has %s, so there is no process to hold", record)
+    except NotHeld:
+        log.info("The process of %s was started by code that names no holder, so no supervisor watches it", record)
 
 
 def _signal(record: Path, signal_number: int, run: Callable[..., Any] | None = None) -> None:

@@ -74,10 +74,11 @@ from solidlsp.util.supervise.record import (
     _punch_hole,
     _signal,
     name_holder,
+    name_holder_where_watched,
     reclaim,
     records,
 )
-from solidlsp.util.supervise.service import PROGRAM_ENV, program
+from solidlsp.util.supervise.service import PROGRAM_ENV, NotHeld, program
 from solidlsp.util.supervise.wakeup import Wakeup, _await_on, _EpollWakeup, _Inotify, _KqueueWakeup, _refusing_writer, _Watching, await_end
 
 OWNER = "serena"
@@ -107,6 +108,7 @@ __all__ = [
     "Calls",
     "Continuation",
     "Continuations",
+    "NotHeld",
     "Outcome",
     "Popen",
     "PopenOptions",
@@ -150,6 +152,7 @@ __all__ = [
     "await_exit",
     "check_output",
     "name_holder",
+    "name_holder_where_watched",
     "own_start_time",
     "program",
     "read_outcome",

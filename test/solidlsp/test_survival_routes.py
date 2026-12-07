@@ -1246,9 +1246,30 @@ def test_a_hold_of_a_state_whose_record_has_no_row_names_this_instance_and_recor
     assert not has_row(Path(state.record))
 
 
+_HELD_BY_ANOTHER = {"holder_pid": 1, "holder_start": "1.000000"}
+"""Spec fields naming a holder other than this instance, so the supervisor watches a holder a hold may name in its place."""
+
+
+def test_a_hold_of_a_state_whose_process_names_no_holder_names_this_instance_and_records_no_holder(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # a process started by code that named no holder is watched by no supervisor, so it is taken over with none named
+    record = tmp_path / "test" / "process" / "unheld.json"
+    write_record(record, {"pid": 0, "start": ""})
+    state = LanguageServerState(record=str(record), instance_pid=0)
+
+    with caplog.at_level(logging.INFO, logger="solidlsp.util.supervise.record"):
+        state.hold()
+
+    assert (state.instance_pid, state.instance_start) == (os.getpid(), supervise.own_start_time())
+    row = ROW_STATES.of(record)
+    assert row is not None and "holder_pid" not in row
+    assert any("names no holder" in message for message in caplog.messages)
+
+
 def test_a_hold_of_a_state_names_this_instance_the_holder_its_row_holds(tmp_path: Path) -> None:
     record = tmp_path / "test" / "process" / "held.json"
-    write_record(record, {"pid": 0, "start": ""})
+    write_record(record, {"pid": 0, "start": "", **_HELD_BY_ANOTHER})
     state = LanguageServerState(record=str(record), instance_pid=0)
 
     state.hold()
@@ -1281,7 +1302,7 @@ def test_after_a_contested_take_over_the_row_names_the_instance_whose_claim_won(
     # two instances, told apart by the start each reads for itself, claim a dead instance's state: the second has loaded
     # the state before the first renames its file, and goes on only once the first has taken the process over
     record = tmp_path / "test" / "process" / "contested.json"
-    write_record(record, {"pid": 0, "start": ""})
+    write_record(record, {"pid": 0, "start": "", **_HELD_BY_ANOTHER})
     ended = subprocess.Popen(["/bin/sleep", "60"])
     LanguageServerStates(["contested"], str(tmp_path)).save(
         LanguageServerState(record=str(record), instance_pid=ended.pid, instance_start="dead")
