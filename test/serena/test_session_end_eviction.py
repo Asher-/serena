@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -548,8 +549,9 @@ def _end(child: subprocess.Popen[bytes]) -> None:
 
 
 def _process_start(pid: int) -> str:
-    """:return: the start time of the live process of the pid, as ``ps -o lstart`` prints it and Claude Code records it"""
-    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=True).stdout.strip()
+    """:return: the start time of the live process of the pid as Claude Code records it: in UTC, as ``ps -o lstart`` prints it"""
+    utc = {**os.environ, "TZ": "UTC"}
+    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=True, env=utc).stdout.strip()
 
 
 def _start_body(session_id: str, child: subprocess.Popen[bytes], process_start: str | None = None) -> dict[str, object]:

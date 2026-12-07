@@ -42,7 +42,7 @@ class ClaudeProcess:
     pid: int
     """the process's id"""
     process_start: str
-    """the process's start time, as ``ps -o lstart`` prints it and Claude Code records it in its session file"""
+    """the process's start time in UTC, as Claude Code records it in its session file: ``ps -o lstart`` run under ``TZ=UTC``"""
 
     @classmethod
     def of_fields(cls, fields: Any) -> "ClaudeProcess | None":
@@ -59,14 +59,14 @@ class ClaudeProcess:
 
     def runs(self) -> bool:
         """
-        :return: whether the process of the pid is running, no zombie, and started at :attr:`process_start`; a process
-            whose start time cannot be read does not run
+        :return: whether the process of the pid is running, no zombie, and started at :attr:`process_start`, read in UTC; a
+            process whose start time cannot be read does not run
         """
         try:
             process = psutil.Process(self.pid)
             if process.status() == psutil.STATUS_ZOMBIE:
                 return False
-            started = time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(process.create_time()))
+            started = time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(process.create_time()))
         except psutil.Error:
             return False
         return started.split() == self.process_start.split()

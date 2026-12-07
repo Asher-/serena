@@ -3270,7 +3270,7 @@ class SerenaAgent:
 
         :param claude_session_id: the Claude Code session id the brain SessionStart hook reports started
         :param pid: the id of the session's Claude Code process
-        :param process_start: the start time of that process, as ``ps -o lstart`` prints it
+        :param process_start: the start time of that process in UTC, as ``ps -o lstart`` prints it under ``TZ=UTC``
         """
         self._claude_session_processes.register(ClaudeProcess(claude_session_id, pid, process_start))
 
