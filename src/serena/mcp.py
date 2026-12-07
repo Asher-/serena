@@ -695,13 +695,21 @@ class SerenaMCPFactory:
         if self._call_journal is not None:
             self._call_journal.close()
 
+    _SWITCH_INTERVAL = 0.0005
+    """
+    the seconds after which the interpreter asks the thread holding the global interpreter lock to release it, in place of
+    the default 5 ms: a thread a call hands over to waits for the lock at most this long while the event loop holds it
+    """
+
     async def serve(self, serving: Awaitable[None]) -> None:
         """
-        Awaits a serving of the server this factory created until it ends, then closes the timing file on a worker of the
-        running event loop's default executor, before that loop and executor end.
+        Sets the interpreter's switch interval to :attr:`_SWITCH_INTERVAL`, awaits a serving of the server this factory
+        created until it ends, then closes the timing file on a worker of the running event loop's default executor, before
+        that loop and executor end.
 
         :param serving: the serving of the server
         """
+        sys.setswitchinterval(self._SWITCH_INTERVAL)
         try:
             await serving
         finally:

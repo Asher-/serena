@@ -2,7 +2,9 @@
 
 import asyncio
 import dataclasses
+import sys
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
@@ -22,6 +24,14 @@ from serena.util.logging import AppendingLogHandler
 from solidlsp.util.elected_slot import ElectedSlot
 
 make_tool = SerenaMCPFactory.make_mcp_tool
+
+
+@pytest.fixture(autouse=True)
+def restored_switch_interval() -> Iterator[None]:
+    """Restores the interpreter's switch interval, which a factory's serving sets, once each test has ended."""
+    interval = sys.getswitchinterval()
+    yield
+    sys.setswitchinterval(interval)
 
 
 # Create a mock agent for tool initialization
@@ -351,6 +361,18 @@ def test_a_factory_with_no_server_to_publish_to_runs_its_serving_to_its_end(tmp_
     asyncio.run(factory.serve(serving()))
 
     assert served == ["served"]
+
+
+def test_a_factory_serves_with_a_switch_interval_of_half_a_millisecond() -> None:
+    factory = SerenaMCPFactory("stdio")
+    intervals: list[float] = []
+
+    async def serving() -> None:
+        intervals.append(sys.getswitchinterval())
+
+    asyncio.run(factory.serve(serving()))
+
+    assert intervals == [0.0005]
 
 
 def test_make_tool_no_params() -> None:
