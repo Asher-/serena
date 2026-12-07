@@ -197,7 +197,9 @@ class ClaudeSessionProcesses:
         self._exits = _ExitQueue.of_kernel()
         self._waiting: dict[int, set[ClaudeProcess]] = {}
         """the registered processes whose exits are awaited, by pid"""
-        self._unstarted: list[threading.Thread] = [threading.Thread(target=self._await_exits, name="claude-session-exits", daemon=True)]
+        self._unstarted: list[threading.Thread] = [threading.Thread(target=self._run, name="claude-session-exits", daemon=True)]
+        self._rearming: list[bool] = []
+        """holds a token from :meth:`rearm` until the exits thread, which reads the registrations, takes it"""
         """the thread awaiting the exits, until its start: whoever pops it starts it, so it is started once"""
         self._open: list[bool] = [True]
         """holds a token until the registrations are closed: whoever pops it closes them, so they are closed once"""
@@ -217,8 +219,14 @@ class ClaudeSessionProcesses:
 
     def rearm(self) -> None:
         """
-        Awaits the exit of each process the directory records, as at the start of a daemon, which waits on none yet.
+        Awaits the exit of each process the directory records, as at the start of a daemon, which waits on none yet. The
+        registrations are read on the thread awaiting the exits, not on the calling thread.
         """
+        self._rearming.append(True)
+        self._start()
+
+    def _rearm_recorded(self) -> None:
+        """Awaits the exit of each process the directory records."""
         try:
             names = os.listdir(self._directory)
         except FileNotFoundError:
@@ -274,6 +282,13 @@ class ClaudeSessionProcesses:
         except IndexError:
             return
         thread.start()
+
+    def _run(self) -> None:
+        """Awaits the recorded registrations, if a rearm asked for them, then the exits, until the queue is closed."""
+        while self._rearming:
+            self._rearming.pop()
+            self._rearm_recorded()
+        self._await_exits()
 
     def _await_exits(self) -> None:
         """Ends the session of each registered process whose exit the kernel reports, until the queue is closed."""

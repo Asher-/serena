@@ -644,6 +644,27 @@ class TestSessionStartRoute:
         finally:
             restarted.on_shutdown(timeout=0.1)
 
+    def test_a_restarted_daemon_ends_a_session_whose_process_exited_while_it_was_down(
+        self,
+        agent: SerenaAgent,
+        listener: FastMCP,
+        children: Callable[[], subprocess.Popen[bytes]],
+        tmp_path: Path,
+    ) -> None:
+        session = _session_id()
+        agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
+        child = children()
+        response = _client(listener).post(_SESSION_START_PATH, json=_start_body(session, child))
+        assert response.status_code == 200, response.text
+        agent.on_shutdown(timeout=0.1)
+        _end(child)
+
+        restarted = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+        try:
+            assert _removed_within(f"session/{session}", _RECORD_END_SECONDS), "the restarted daemon kept an exited process's session"
+        finally:
+            restarted.on_shutdown(timeout=0.1)
+
     @pytest.mark.parametrize("registered", ["exited_process", "other_start_time"])
     def test_registering_a_process_that_is_not_the_sessions_removes_the_sessions_record(
         self,

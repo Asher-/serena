@@ -242,6 +242,29 @@ class TestFlatLayout:
         assert _store(tmp_path).get("session/S1/agent/A1") is None
 
 
+class TestFlatLayoutEnds:
+    """A record of the flat layout ends with the discard of its key, or of its owner, even before any read adopted it."""
+
+    def _write_flat(self, tmp_path: Path, key: str) -> None:
+        flat = _directory(tmp_path) / f"{_sha256(key)}.json"
+        flat.parent.mkdir(parents=True, exist_ok=True)
+        flat.write_text(json.dumps({"key": key, "root": _root(tmp_path, "project-a"), "updated_at": time.time()}), encoding="utf-8")
+
+    def test_discarding_a_key_ends_its_unread_flat_record(self, tmp_path: Path) -> None:
+        self._write_flat(tmp_path, "cc-session-a")
+
+        _store(tmp_path).discard("cc-session-a")
+
+        assert _store(tmp_path).get("cc-session-a") is None
+
+    def test_discarding_an_owner_ends_its_unread_flat_record(self, tmp_path: Path) -> None:
+        self._write_flat(tmp_path, "session/S1")
+
+        _store(tmp_path).discard_owner("session/S1")
+
+        assert _store(tmp_path).get("session/S1") is None
+
+
 class TestDiscardOwner:
     """The end of an owner's session removes every record the owner holds, and no other owner's."""
 

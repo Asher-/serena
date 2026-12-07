@@ -127,6 +127,7 @@ class ExplicitProjectRootStore:
         for key in dict.fromkeys((self._record_key(session_key), session_key)):
             try:
                 RecordFile(self._file_path(key)).remove()
+                RecordFile(self._flat_path(key)).remove()
             except OSError as e:
                 log.warning(f"Could not remove the explicit-activation record of {key!r} in {str(self._directory)!r}: {e}")
             # an owner directory that still holds a record, or is already gone, is left as it is
@@ -141,6 +142,7 @@ class ExplicitProjectRootStore:
         :param owner: the owner of the records being ended, as :meth:`owner` gives it
         """
         try:
+            RecordFile(self._flat_path(owner)).remove()
             shutil.rmtree(self._owner_directory(owner))
         except FileNotFoundError:
             pass
@@ -191,6 +193,13 @@ class ExplicitProjectRootStore:
         """
         return self._owner_directory(self.owner(key)) / f"{self._hashed(key)}.json"
 
+    def _flat_path(self, key: str) -> Path:
+        """
+        :param key: a record key
+        :return: the path a store of the flat layout gave the record's file, in the store's directory itself
+        """
+        return self._directory / f"{self._hashed(key)}.json"
+
     def _adopt(self, key: str) -> dict[str, Any] | None:
         """
         Moves the record of the given key that a store of the flat layout wrote into the store's directory itself into
@@ -199,7 +208,7 @@ class ExplicitProjectRootStore:
         :param key: a record key
         :return: the record moved, or None when the flat layout holds no well-formed record of the key
         """
-        flat = self._directory / f"{self._hashed(key)}.json"
+        flat = self._flat_path(key)
         entry = self._read(flat)
         if entry is None or entry["key"] != key:
             return None

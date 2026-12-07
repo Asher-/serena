@@ -1483,7 +1483,6 @@ class SerenaAgent:
         self._claude_session_processes = ClaudeSessionProcesses(
             Path(SerenaPaths().explicit_project_roots_dir) / "processes", self.evict_claude_session
         )
-        self._claude_session_processes.rearm()
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
@@ -1665,6 +1664,9 @@ class SerenaAgent:
         self._start_dashboard_serving()
 
         DescriptorExhaustion.install(self._descriptor_exhaustion_responder)
+
+        # the registrations made before this process started are awaited again, once the agent can end their sessions
+        self._claude_session_processes.rearm()
 
         self._send_usage_info()
 
