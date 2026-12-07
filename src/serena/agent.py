@@ -61,7 +61,7 @@ from serena.repl.api.ext_api import ExternalProjectsApi
 from serena.repl.api.fs_api import FsApi
 from serena.repl.api.mem_api import MemoryApi
 from serena.repl.api.shell_api import ShellApi
-from serena.repl.facade import ApiScope, Facade
+from serena.repl.facade import ApiScope, Facade, FacadeMethod
 from serena.repl.repl import SerenaRepl
 from serena.session import SerenaSession, SessionRegistry
 from serena.task_executor import TaskExecutor
@@ -3362,54 +3362,77 @@ class SerenaAgent:
             return self._prompt_params
 
         if self._agent_interface == AgentInterface.TOOLS:
-            # available tool names are simply the exposed tools
-            available_tool_names = set(self._exposed_tools.tool_names)
-            available_tool_marker_names = set(self._exposed_tools.tool_marker_names)
-
-            tool_name_mapping = dict(ToolSet.LEGACY_TOOL_NAME_MAPPING)
-            class_replacements = self._language_backend.get_lsp_tool_class_replacements()
-            for tool_class in ToolRegistry().get_all_tool_classes():
-                new_tool_class: type[Tool] = class_replacements.get(tool_class, tool_class)
-                tool_name_mapping[tool_class.get_name_from_cls()] = new_tool_class.get_name_from_cls()
-
+            self._prompt_params = self._tools_interface_prompt_params()
         elif self._agent_interface == AgentInterface.REPL:
-            # available tool names include both the names of the facade methods and the names of the corresponding tools
-            repl = self.get_repl()
-            enabled_methods = repl.entrypoint.get_enabled_methods()
-            corresponding_tool_classes = [m.info.corresponding_tool for m in enabled_methods if m.info.corresponding_tool is not None]
-            available_tools = AvailableTools(
-                self._exposed_tools.tools + [self._all_tools[tool_class] for tool_class in corresponding_tool_classes]
-            )
-            available_tool_names = set(available_tools.tool_names).union({m.info.name for m in enabled_methods})
-            available_tool_marker_names = set(available_tools.tool_marker_names)
-
-            tool_class_replacements = self._language_backend.get_lsp_tool_class_replacements()
-            methods_by_tool_class = {m.info.corresponding_tool: m for m in enabled_methods if m.info.corresponding_tool is not None}
-
-            def get_name(tool_class: type[Tool]) -> str:
-                # if there is a corresponding method in the API, return its qualified name (as used in REPL code)
-                method = methods_by_tool_class.get(tool_class)
-                if method is not None:
-                    return method.qualified_name
-                # if there is a corresponding method for the replacement class, return its qualified name
-                replacement_class = tool_class_replacements.get(tool_class)
-                if replacement_class is not None:
-                    replacement_method = methods_by_tool_class.get(replacement_class)
-                    if replacement_method is not None:
-                        return replacement_method.qualified_name
-                # otherwise, keep the tool's name
-                return tool_class.get_name_from_cls()
-
-            tool_name_mapping = {}
-            for legacy_name, new_name in ToolSet.LEGACY_TOOL_NAME_MAPPING.items():
-                tool_name_mapping[legacy_name] = get_name(ToolRegistry().get_tool_class_by_name(new_name))
-            for tool_class in ToolRegistry().get_all_tool_classes():
-                tool_name_mapping[tool_class.get_name_from_cls()] = get_name(tool_class)
+            self._prompt_params = self._repl_interface_prompt_params()
         else:
             raise ValueError()
-
-        self._prompt_params = self.PromptParams(available_tool_names, available_tool_marker_names, tool_name_mapping)
         return self._prompt_params
+
+    def _tools_interface_prompt_params(self) -> PromptParams:
+        """
+        :return: parameters for prompt rendering under the tools interface, whose available tools are the exposed tools
+        """
+        tool_name_mapping = dict(ToolSet.LEGACY_TOOL_NAME_MAPPING)
+        class_replacements = self._language_backend.get_lsp_tool_class_replacements()
+        for tool_class in ToolRegistry().get_all_tool_classes():
+            new_tool_class: type[Tool] = class_replacements.get(tool_class, tool_class)
+            tool_name_mapping[tool_class.get_name_from_cls()] = new_tool_class.get_name_from_cls()
+        return self.PromptParams(set(self._exposed_tools.tool_names), set(self._exposed_tools.tool_marker_names), tool_name_mapping)
+
+    def _repl_interface_prompt_params(self) -> PromptParams:
+        """
+        :return: parameters for prompt rendering under the REPL interface, whose available tools are the exposed tools, the
+            tools corresponding to the enabled facade methods and the names of those methods
+        """
+        enabled_methods = self.get_repl().entrypoint.get_enabled_methods()
+        corresponding_tool_classes = [m.info.corresponding_tool for m in enabled_methods if m.info.corresponding_tool is not None]
+        available_tools = AvailableTools(
+            self._exposed_tools.tools + [self._all_tools[tool_class] for tool_class in corresponding_tool_classes]
+        )
+        available_tool_names = set(available_tools.tool_names).union({m.info.name for m in enabled_methods})
+        return self.PromptParams(
+            available_tool_names, set(available_tools.tool_marker_names), self._repl_tool_name_mapping(enabled_methods)
+        )
+
+    def _repl_tool_name_mapping(self, enabled_methods: list[FacadeMethod]) -> dict[str, str]:
+        """
+        :param enabled_methods: the facade methods enabled in the REPL
+        :return: the name by which prompts refer to each tool, keyed by the tool's name and by each legacy tool name
+        """
+        methods_by_tool_class = {m.info.corresponding_tool: m for m in enabled_methods if m.info.corresponding_tool is not None}
+        reference_name = functools.partial(
+            self._repl_reference_name,
+            methods_by_tool_class=methods_by_tool_class,
+            tool_class_replacements=self._language_backend.get_lsp_tool_class_replacements(),
+        )
+        tool_name_mapping = {}
+        for legacy_name, new_name in ToolSet.LEGACY_TOOL_NAME_MAPPING.items():
+            tool_name_mapping[legacy_name] = reference_name(ToolRegistry().get_tool_class_by_name(new_name))
+        for tool_class in ToolRegistry().get_all_tool_classes():
+            tool_name_mapping[tool_class.get_name_from_cls()] = reference_name(tool_class)
+        return tool_name_mapping
+
+    @staticmethod
+    def _repl_reference_name(
+        tool_class: type[Tool], methods_by_tool_class: dict[type[Tool], FacadeMethod], tool_class_replacements: dict[type[Tool], type[Tool]]
+    ) -> str:
+        """
+        :param tool_class: the tool to name
+        :param methods_by_tool_class: the enabled facade methods, keyed by the tool each corresponds to
+        :param tool_class_replacements: the tools the language backend replaces, each mapped to its replacement
+        :return: the qualified name of the facade method corresponding to the tool, else of the one corresponding to the
+            tool's replacement, else the tool's own name
+        """
+        method = methods_by_tool_class.get(tool_class)
+        if method is not None:
+            return method.qualified_name
+        replacement_class = tool_class_replacements.get(tool_class)
+        if replacement_class is not None:
+            replacement_method = methods_by_tool_class.get(replacement_class)
+            if replacement_method is not None:
+                return replacement_method.qualified_name
+        return tool_class.get_name_from_cls()
 
     @staticmethod
     def _format_prompt_tag(text: str, tag: str, tag_name_attr: str | None = None) -> str:
