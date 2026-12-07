@@ -1376,7 +1376,7 @@ class TestSerenaConfigLoadSave:
 
         assert [p.project_config.ignored_paths for p in config.projects] == [["build"]]
 
-    def test_a_settled_project_yml_unchanged_since_the_registry_loaded_is_not_parsed_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_registered_project_keeps_its_configuration_while_its_project_yml_keeps_the_state_it_was_loaded_in(self) -> None:
         project = self._make_project_dir("settled_project", 'project_name: "settled_project"\nlanguages: ["python"]\n')
         self._write_master_config([project])
         # completed on disk by a first load, then settled past the timestamp granularity
@@ -1386,13 +1386,16 @@ class TestSerenaConfigLoadSave:
             os.utime(path, ns=(aged, aged))
         config = _loaded_config(generate_if_missing=False)
         (registered,) = config.projects
-        loads: list[object] = []
-        load = ProjectConfig.load
-        monkeypatch.setattr(ProjectConfig, "load", lambda *args, **kwargs: loads.append(args) or load(*args, **kwargs))
+
+        # an edit in place of the same size, its modification time restored, leaves the state the registry loaded it in
+        yml_path = project / SERENA_MANAGED_DIR_NAME / ProjectConfig.SERENA_PROJECT_FILE
+        text = yml_path.read_text(encoding="utf-8")
+        with open(yml_path, "r+", encoding="utf-8") as file:
+            file.write(text.replace("settled_project", "settled_projecX"))
+        os.utime(yml_path, ns=(aged, aged))
 
         assert registered.reload_if_changed(config) is False
-
-        assert loads == []
+        assert registered.project_name == "settled_project"
 
     def test_a_file_needing_no_migration_is_not_rewritten(self) -> None:
         _loaded_config()
