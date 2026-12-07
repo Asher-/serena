@@ -9,6 +9,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import threading
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -36,6 +37,9 @@ PACKAGE_FILE = "node_modules/@types/x/package.json"
 
 SERVICES_FILE = "test_repo/services.py"
 """a file of the Python test repo, whose symbols its language server resolves"""
+
+HOLD_BOUND_SECONDS = 30.0
+"""how long a test waits for a held call to start or end before it fails"""
 
 
 @pytest.fixture
@@ -234,3 +238,48 @@ class TestPipeTransport:
         )
         assert start["structuredContent"]["root"] == str(root)
         assert start["structuredContent"]["cursors"] == {"p1": PACKAGE_FILE}
+
+
+class _HeldReadTool(Tool):
+    """A read whose call holds until the test releases it, so the next call of its session waits in the session's queue."""
+
+    def __init__(self, agent: SerenaAgent) -> None:
+        super().__init__(agent)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def apply(self) -> str:
+        """:return: a fixed text, once the test releases the call"""
+        self.entered.set()
+        self.release.wait()
+        return "read"
+
+
+class TestAbandonedCall:
+    """a call abandoned at its deadline, before its task ever ran, still reports the root of its session's project"""
+
+    def test_a_call_abandoned_before_its_task_starts_reports_root(
+        self, agent: SerenaAgent, root: Path, pipe_session: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _call(agent, pipe_session, ActivateProjectTool, project=str(root))
+        holder, queued = _HeldReadTool(agent), _HeldReadTool(agent)
+        for tool in (holder, queued):
+            monkeypatch.setattr(tool, "is_active", lambda: True)
+
+        def abandon_queued_call() -> tuple[str, dict[str, Any]]:
+            _PIPE_SESSION_ID_VAR.set(pipe_session)
+            held = holder._issue_call(False, True, None)
+            try:
+                assert holder.entered.wait(HOLD_BOUND_SECONDS), "the holding call never started"
+                with CallRecord.opened() as record:
+                    answer = queued._timeout_result(queued._issue_call(False, True, None), 1.0)
+            finally:
+                holder.release.set()
+                queued.release.set()
+            held.future.result(timeout=HOLD_BOUND_SECONDS)
+            return answer, record.fields()
+
+        answer, fields = contextvars.copy_context().run(abandon_queued_call)
+        assert "timed out" in answer, answer
+        assert not queued.entered.is_set(), "the abandoned call's task ran"
+        assert fields == {"root": str(root)}

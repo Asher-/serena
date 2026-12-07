@@ -696,27 +696,25 @@ class Tool(Component):
 
     def _timeout_result(self, task_exec: "TaskExecutor.Task[str]", deadline: float) -> str:
         """
-        Abandons a call at its deadline.
-
-        The task's future is cancelled, which frees the session's queue for its next task; the task's thread cannot be
-        stopped and runs on, but its result is discarded. A task that completed in the meantime cannot be cancelled,
-        and its outcome stands. A write whose thread runs on can still land, so the answer to it names the root of the call's
-        project, as the result of a completed write does.
+        Abandons a call at its deadline: its future is cancelled, freeing the session's queue; a running thread runs on with
+        its result discarded, and a task that completed in the meantime keeps its outcome. A write whose thread runs on can
+        still land, so the answer to it names the root of the call's project, as a completed write's does; every abandoned
+        call records that root for its structured content (task://issue_bin_closure_gate_cursor_path.2).
 
         :param task_exec: the call's task
         :param deadline: the deadline, in seconds, the call was allowed
-        :return: the typed timeout state, opened by the root line for a write, or the outcome of a task that completed at the
-            deadline
+        :return: the typed timeout state, opened by the root line for a write, or the outcome of a task completed at the deadline
         """
         if not task_exec.future.cancel():
             exception = task_exec.future.exception()
             return task_exec.future.result() if exception is None else self._error_result(exception)
         timeout = ToolCallTimeout(tool_name=self.get_name_from_cls(), deadline_seconds=deadline)
         log.error(timeout.render())
-        if isinstance(self, ToolMarkerCanEdit):
-            # read in the task's context: this thread holds none of the call's bindings, so it could name another project
-            return self._with_project_root(timeout.render(), task_exec.run_in_context(self.agent.get_active_project))
-        return timeout.render()
+        # read in the task's context: this thread holds none of the call's bindings, so it could name another project
+        project = task_exec.run_in_context(self.agent.get_active_project)
+        if project is not None:
+            CallRecord.record_root(project.project_root)
+        return self._with_project_root(timeout.render(), project) if isinstance(self, ToolMarkerCanEdit) else timeout.render()
 
     def _refuse_relative_path_outside_root(self, arguments: dict[str, Any]) -> None:
         """
