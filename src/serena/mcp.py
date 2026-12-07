@@ -28,7 +28,7 @@ from mcp.server.mcpserver.server import Context
 from mcp.server.mcpserver.server import MCPServer as FastMCP
 from mcp.server.mcpserver.tools.base import Tool as FastMCPTool
 from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
-from mcp.types import CallToolRequestParams, CallToolResult, TextContent, ToolAnnotations
+from mcp.types import CallToolRequestParams, CallToolResult, ToolAnnotations
 from mcp.types import Tool as WireTool
 from sensai.util import logging
 from starlette.requests import Request
@@ -236,17 +236,15 @@ class SerenaFastMCPTool(FastMCPTool):
         self._param_aliases = tool.get_param_aliases()
 
     @staticmethod
-    def _execute_fn(tool: Tool, func_name: str, time_file: _ToolTimeFile | None) -> Callable[..., Awaitable[str | CallToolResult]]:
+    def _execute_fn(tool: Tool, func_name: str, time_file: _ToolTimeFile | None) -> Callable[..., Awaitable[str]]:
         """
         :param tool: the Serena tool
         :param func_name: the name of the tool
         :param time_file: the file the server-side time of each call is appended to, if any
-        :return: the call handler, awaited on the server's event loop while the call's task runs on its session's queue. A call
-            that records a project root or cursors answers with its text and, beside the text in the structured content, the
-            fields ``root`` and ``cursors`` (task://issue_bin_closure_gate_cursor_path.2); any other call answers with its text
+        :return: the call handler, awaited on the server's event loop while the call's task runs on its session's queue
         """
 
-        async def execute_fn(**kwargs) -> str | CallToolResult:
+        async def execute_fn(**kwargs) -> str:
             # the session id and agent id the published tool took out of the raw arguments before validating them
             session_id = _CALL_SESSION_ID_VAR.get()
             if session_id is not None:
@@ -255,18 +253,11 @@ class SerenaFastMCPTool(FastMCPTool):
             if agent_id is not None:
                 kwargs[AGENT_ID_ARGUMENT] = agent_id
             started = time.perf_counter()
-            # the call's task runs in a copy of this context, which holds this same dict, so what the task records reaches here
-            call_record: dict[str, Any] = {}
-            record_token = _CALL_RECORD_VAR.set(call_record)
             try:
-                text = await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
+                return await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
             finally:
-                _CALL_RECORD_VAR.reset(record_token)
                 if time_file is not None:
                     await time_file.record(func_name, started, time.perf_counter())
-            if not call_record:
-                return text
-            return CallToolResult(content=[TextContent(type="text", text=text)], structured_content={"result": text, **call_record})
 
         return execute_fn
 
@@ -343,11 +334,29 @@ class SerenaFastMCPTool(FastMCPTool):
 
         session_token = _CALL_SESSION_ID_VAR.set(session_id)
         agent_token = _CALL_AGENT_ID_VAR.set(agent_id)
+        # the call's task runs in a copy of this context, which holds this same dict, so what the task records reaches here
+        call_record: dict[str, Any] = {}
+        record_token = _CALL_RECORD_VAR.set(call_record)
         try:
-            return await super().run(arguments, context, convert_result)
+            result = await super().run(arguments, context, convert_result)
         finally:
+            _CALL_RECORD_VAR.reset(record_token)
             _CALL_AGENT_ID_VAR.reset(agent_token)
             _CALL_SESSION_ID_VAR.reset(session_token)
+        return self._with_call_record(result, call_record)
+
+    @staticmethod
+    def _with_call_record(result: Any, call_record: dict[str, Any]) -> Any:
+        """
+        :param result: the call's result: its text, or the CallToolResult converted from it for the wire
+        :param call_record: the project root and cursors the call recorded
+        :return: the result, a CallToolResult among them carrying ``root`` and ``cursors`` beside ``result`` in its
+            structured content (task://issue_bin_closure_gate_cursor_path.2)
+        """
+        if not call_record or not isinstance(result, CallToolResult):
+            return result
+        text = "".join(getattr(block, "text", "") for block in result.content)
+        return result.model_copy(update={"structured_content": {**(result.structured_content or {"result": text}), **call_record}})
 
 
 class _JournaledFastMCP(FastMCP):
