@@ -721,6 +721,19 @@ class TestGetLanguageServerManagerOrRaiseBlocksOnReadiness:
             project.get_language_server_manager_or_raise()
         assert not signal.waiting.is_set()
 
+    def test_a_read_after_a_failed_construction_raises_its_error_and_tells_the_caller_to_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _ScriptedManagerConstruction(error=RuntimeError("synthetic config failure")).install(monkeypatch)
+        project = self._build_project()
+        with pytest.raises(RuntimeError):
+            project.create_language_server_manager()
+
+        with pytest.raises(
+            Exception, match=r"(?s)could not be constructed at all.*synthetic config failure.*IMPORTANT: Stop, do not attempt workarounds\."
+        ):
+            project.get_language_server_manager_or_raise()
+
 
 class TestLanguageServerStatus:
     """

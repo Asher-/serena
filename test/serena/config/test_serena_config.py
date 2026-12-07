@@ -23,7 +23,7 @@ from serena.config.serena_config import (
     SerenaConfigError,
     SerenaPaths,
 )
-from serena.constants import PROJECT_TEMPLATE_FILE, SERENA_MANAGED_DIR_NAME
+from serena.constants import PROJECT_LOCAL_TEMPLATE_FILE, PROJECT_TEMPLATE_FILE, SERENA_MANAGED_DIR_NAME
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
 from serena.project import MemoryManager, Project
 from serena.util.dataclass import get_dataclass_default
@@ -80,6 +80,13 @@ class TestProjectConfigAutogenerate:
 
         # Verify the content
         assert config.language_servers == [LanguageServerId.GO]
+
+    def test_autogenerate_saved_to_disk_writes_the_local_project_file_from_its_template(self):
+        ProjectConfig.autogenerate(self.project_path, self.serena_config, languages=[LanguageServerId.GO], save_to_disk=True)
+
+        assert (self.project_path / ".serena" / ProjectConfig.SERENA_LOCAL_PROJECT_FILE).read_text() == Path(
+            PROJECT_LOCAL_TEMPLATE_FILE
+        ).read_text()
 
     def test_autogenerate_nonexistent_path(self):
         """Test that autogenerate raises FileNotFoundError for non-existent path."""
