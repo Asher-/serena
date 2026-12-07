@@ -1446,24 +1446,16 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
     def _release_reservations(self, failed: "list[tuple[RegisteredProject, tuple[int, int] | str]]") -> None:
         """
-        Releases the slots of the roots of the given initial projects, whose registrations failed, unless another initial
-        project filled them, on the owners of the roots, and waits for every release.
+        Removes the slot under the root key of each given initial project unless another initial project fills it. Runs on
+        the constructing thread once every initial registration has ended, when no slot can be filled any longer; a key that
+        several failed projects share, as two spellings of one directory do, is removed by the first of them.
 
         :param failed: the initial projects whose registrations failed, each with the key of its root
         """
-        releases = [self._root_owner(project).submit(functools.partial(self._release_reservation, key)) for project, key in failed]
-        for release in releases:
-            release.result()
-
-    def _release_reservation(self, key: tuple[int, int] | str) -> None:
-        """
-        Removes the slot under the given key if no project fills it; runs on the owner of its root once every initial
-        registration has ended, when no slot is filled any longer. Two spellings of one directory share its key but not
-        their owners, so two releases of one slot may run at once: each removes it at most once, and neither raises.
-        """
-        slot = self._by_root.get(key)
-        if slot is not None and slot.held() is None:
-            self._by_root.pop(key, None)
+        for _, key in failed:
+            slot = self._by_root.get(key)
+            if slot is not None and slot.held() is None:
+                del self._by_root[key]
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
         """
