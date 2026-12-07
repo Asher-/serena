@@ -28,7 +28,7 @@ from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, Langua
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
-from test.solidlsp.util.supervise_routes.support import has_row, write_record
+from test.solidlsp.util.supervise_routes.support import has_row, kill_unended, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -74,9 +74,7 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     directory = tmp_path / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 def _readable(descriptor: int, seconds: float) -> bool:

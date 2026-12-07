@@ -16,7 +16,6 @@ import logging
 import os
 import queue
 import shutil
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -41,9 +40,11 @@ from solidlsp.ls_config import LanguageServerId
 from solidlsp.structural.bridge_process import BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.serial_executor import SerialExecutor
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
 from test.serena.session_owners import await_release_decisions, run_on_session_owners
 from test.serena.test_restart_survival import _running, _Started
+from test.solidlsp.util.supervise_routes.support import kill_unended
 
 T = TypeVar("T")
 _SESSION_COUNT = 12
@@ -1115,9 +1116,7 @@ def supervised_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory.mkdir(parents=True)
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
     shutil.rmtree(directory, ignore_errors=True)
 
 
@@ -1131,7 +1130,7 @@ class TestEvictionWhileTheProcessEnds:
         assert bridge.call("ping") == {"op": "ping"}
         (state,) = BridgeStates.kind_directory().rglob("*.json")
         record = Path(json.loads(state.read_text())["record"])
-        fields = json.loads(record.read_text())
+        fields = SERVICE.show(record)
         started = _Started(record, fields["pid"], fields["start"])
         manager = _BridgeClosingCursorManager(_bare_project("p"), bridge)
         agent._session_owner("session-one").run(lambda: agent._set_session_cursor_manager("session-one", manager))  # type: ignore[arg-type]

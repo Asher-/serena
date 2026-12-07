@@ -24,6 +24,7 @@ from solidlsp.structural import bridge_process
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.structural.errors import ParseError
 from solidlsp.util import supervise
+from test.solidlsp.util.supervise_routes.support import kill_unended
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -151,10 +152,7 @@ def command(tmp_path: Path, marker: Path) -> Iterator[list[str]]:
     script = tmp_path / "stand_in.py"
     script.write_text(_STAND_IN)
     yield [sys.executable, str(script), str(marker)]
-    for path in (tmp_path / supervise.OWNER / "process").glob("*.json"):
-        fields = json.loads(path.read_text())
-        if "ended_at" not in fields and fields.get("pid"):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(tmp_path)
 
 
 def _running(pid: int) -> bool:

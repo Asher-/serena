@@ -27,6 +27,7 @@ from solidlsp.ls_survival import LanguageServerStates
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.util import supervise
+from test.solidlsp.util.supervise_routes.support import kill_unended
 
 Answer = Callable[[dict], list[dict]]
 """the messages a peer sends in answer to a request"""
@@ -164,9 +165,7 @@ def supervised_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
     root = tmp_path / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(root))
     yield root
-    for path in (root / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(root)
 
 
 @pytest.fixture

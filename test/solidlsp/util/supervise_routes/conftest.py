@@ -1,15 +1,13 @@
 """The fixtures of the routes of :mod:`solidlsp.util.supervise`."""
 
-import json
 import signal
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from solidlsp.util import supervise
-from test.solidlsp.util.supervise_routes.support import _Go, _SilentChild, _Wakeups
+from test.solidlsp.util.supervise_routes.support import _Go, _SilentChild, _Wakeups, kill_unended
 
 
 @pytest.fixture
@@ -32,9 +30,7 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     directory = tmp_path / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 @pytest.fixture

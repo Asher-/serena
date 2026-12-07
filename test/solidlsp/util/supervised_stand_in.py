@@ -30,20 +30,25 @@ from typing import Any
 import pytest
 
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import RecordService
 
 _SCRIPT = r"""#!/bin/sh
-records={records}
+root={root}
+owner={owner}
 witness={witness}
 grandparent=$(/bin/ps -o ppid= -p "$PPID" | /usr/bin/tr -d ' ')
 echo "$$ $PPID ${{grandparent:-0}}" >> "$witness/runs"
-for record in "$records"/*.json; do
-    if [ -e "$record" ] && /usr/bin/grep -Eq "\"supervisor_pid\": ($PPID|$grandparent),\$" "$record"; then
-        /bin/cp "$record" "$witness/$$.json"
-    fi
-done
+# the row naming the run's parent or grandparent as its supervisor, read through the program that keeps the rows
+"$BRAIN_SUPERVISE" list "$root" "$owner" 2>/dev/null \
+    | /usr/bin/grep -E "\"supervisor_pid\":($PPID|$grandparent)[,}}]" | /usr/bin/head -n 1 > "$witness/$$.json.part"
+if [ -s "$witness/$$.json.part" ]; then
+    /bin/mv "$witness/$$.json.part" "$witness/$$.json"
+else
+    /bin/rm -f "$witness/$$.json.part"
+fi
 {body}
 """
-"""The stand-in program: the log of its run and the copy of its record, then the body the test gave it."""
+"""The stand-in program: the log of its run and the copy of its record's row, then the body the test gave it."""
 
 
 @dataclass(frozen=True)
@@ -110,7 +115,6 @@ class StandIns:
         self.bin = directory / "bin"
         self.bin.mkdir(parents=True)
         self.root = directory / "restart"
-        self._records = self.root / supervise.OWNER / "process"
         self._witness = directory / "witness"
         self._witness.mkdir()
 
@@ -129,7 +133,8 @@ class StandIns:
         path = self.bin / name
         path.write_text(
             _SCRIPT.format(
-                records=shlex.quote(str(self._records)),
+                root=shlex.quote(str(self.root)),
+                owner=shlex.quote(supervise.OWNER),
                 witness=shlex.quote(str(witness)),
                 body=body,
             )
@@ -221,7 +226,9 @@ class RecordWatcher:
         """
         :param root: the restart root.
         """
-        self._records = root / supervise.OWNER / "process"
+        self._root = root
+        # a service of the watcher's own, so its reads wait on no request of the code it watches
+        self._service = RecordService()
         self._seen: dict[str, dict[str, Any]] = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._watch, name="record-watcher", daemon=True)
@@ -233,6 +240,7 @@ class RecordWatcher:
     def __exit__(self, *exc: object) -> None:
         self._stop.set()
         self._thread.join()
+        self._service._end()
 
     def records(self) -> list[dict[str, Any]]:
         """
@@ -242,9 +250,6 @@ class RecordWatcher:
 
     def _watch(self) -> None:
         while not self._stop.is_set():
-            for path in self._records.glob("*.json"):
-                try:
-                    self._seen[path.name] = json.loads(path.read_text())
-                except (FileNotFoundError, json.JSONDecodeError):
-                    pass
+            for fields in self._service.list(self._root, supervise.OWNER):
+                self._seen[str(fields.get("id"))] = fields
             time.sleep(self._INTERVAL_SECONDS)

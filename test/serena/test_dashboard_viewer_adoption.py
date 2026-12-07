@@ -27,6 +27,7 @@ from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
 from test.serena.ends import end_with_test
+from test.solidlsp.util.supervise_routes.support import kill_unended, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -70,9 +71,7 @@ def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 @pytest.fixture
@@ -182,7 +181,7 @@ def test_the_browser_is_opened_on_the_url_by_a_process_the_supervisor_started(
     open_url_in_browser(_URL, use_subprocess=True)
 
     assert _received(listener) == [_URL]
-    assert any("webbrowser.open" in path.read_text() for path in (root / supervise.OWNER / "process").glob("*.json"))
+    assert any("webbrowser.open" in json.dumps(fields) for _, fields in rows(root))
 
 
 def _viewer_of_an_ended_instance(viewer: Path, root: Path) -> int:
