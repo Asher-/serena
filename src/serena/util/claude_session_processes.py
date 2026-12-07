@@ -43,7 +43,11 @@ class ClaudeProcess:
     pid: int
     """the process's id"""
     process_start: str
-    """the process's start time in UTC, as Claude Code records it in its session file: ``ps -o lstart`` run under ``TZ=UTC``"""
+    """
+    the process's start time in UTC, as Claude Code records it as ``procStart`` in ``~/.claude/sessions/<pid>.json``: the
+    text ``ps -o lstart`` prints under ``TZ=UTC`` (the brain's platform/claude/server/inbox.go formats the same field with
+    ``start.UTC()``)
+    """
 
     @classmethod
     def of_fields(cls, fields: Any) -> "ClaudeProcess | None":
