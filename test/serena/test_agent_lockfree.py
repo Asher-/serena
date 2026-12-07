@@ -1425,6 +1425,20 @@ class TestActivationRoutes:
         callback.assert_called_once_with()
         dashboard_manager.update_active_project.assert_called_once_with(project)
 
+    def test_activating_the_active_project_returns_false_and_changes_nothing(self, agent: SerenaAgent, work_dir: Path) -> None:
+        project = _project(agent, work_dir / "held")
+
+        def activate() -> object:
+            return agent._activate_project(project, update_active_modes=False, update_active_tools=False)
+
+        first = _in_session("session-held", activate)
+        again = _in_session("session-held", activate)
+
+        assert first is True
+        assert again is False
+        assert _in_session("session-held", agent.get_active_project) is project
+        assert agent._explicit_project_root_store.set.call_count == 1  # type: ignore[attr-defined]
+
 
 @pytest.mark.parametrize(("interface", "kept"), [(AgentInterface.TOOLS, True), (AgentInterface.REPL, False)])
 def test_an_update_of_the_active_tools_keeps_the_prompt_parameters_only_under_the_tool_interface(
