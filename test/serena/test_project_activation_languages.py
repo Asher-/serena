@@ -74,6 +74,19 @@ def _register(config: SerenaConfig, root: Path, language_servers: list[LanguageS
     config.projects.append(RegisteredProject.from_project_instance(project))
 
 
+def _worktree_with_a_memory(git_layout: Path, tmp_path: Path, config: SerenaConfig) -> Path:
+    """
+    :return: a linked worktree (:func:`_main_checkout_with_worktree`) holding one memory, whose main checkout is
+        registered in ``config`` with the Python language server
+    """
+    main, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
+    _register(config, main, [LanguageServerId.PYTHON])
+    memories = worktree / ".serena" / "memories"
+    memories.mkdir(parents=True)
+    (memories / "notes.md").write_text("notes\n")
+    return worktree
+
+
 @pytest.fixture
 def no_tree_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """
@@ -203,11 +216,7 @@ class TestActivationOfANewWorktree:
         self, git_layout: Path, tmp_path: Path, no_tree_scan: None, no_server_start: None
     ) -> None:
         config = _serena_config()
-        main, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
-        _register(config, main, [LanguageServerId.PYTHON])
-        memories = worktree / ".serena" / "memories"
-        memories.mkdir(parents=True)
-        (memories / "notes.md").write_text("notes\n")
+        worktree = _worktree_with_a_memory(git_layout, tmp_path, config)
         agent = SerenaAgent(project=None, serena_config=config)
 
         try:

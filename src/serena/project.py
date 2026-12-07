@@ -1128,38 +1128,37 @@ class Project(ToStringMixin):
         return unavailable
 
     def get_language_server_manager_or_raise(self) -> LanguageServerManager:
-        # block on the in-flight construction signalled by :meth:`create_language_server_manager`.
-        # The ready event is set in that method's ``finally`` so we wake regardless of success
-        # or failure; the post-wait check below then either returns the now-ready manager or
-        # raises with the captured init error. Bounding the wait by ``tool_timeout`` ensures a
-        # genuinely stuck construction surfaces as the caller's normal tool timeout rather than
-        # an indefinite block; a ``None`` / negative ``tool_timeout`` means "wait indefinitely",
-        # matching the same convention used inside :meth:`create_language_server_manager`.
+        # wait on the in-flight construction, whose end :meth:`create_language_server_manager` signals whether it
+        # succeeded or failed; the wait is bounded by the tool timeout, and a None or negative tool timeout means no bound
         if self.language_server_manager is None:
             tool_timeout = self.serena_config.tool_timeout
             wait_timeout = None if (tool_timeout is None or tool_timeout < 0) else tool_timeout
             self._lsm_readiness.await_construction(self, wait_timeout)
 
-        # this error path fires only when the entire manager could not be constructed, which is distinct from
-        # the (now expected) case where the manager came up with partial coverage. Per-language startup failures
-        # no longer surface here: the manager is still constructed with the healthy languages, and calls into
-        # the manager for an unavailable language raise a :class:`LanguageUnavailableError` at the call site.
-        # Reaching this branch means construction itself raised, typically a project-wide configuration problem.
+        # no manager after the wait means its construction itself raised, a project-wide problem: a single language that
+        # fails to start still yields a manager, whose calls for that language raise a LanguageUnavailableError
         if self.language_server_manager is None:
-            msg = TextBuilder(
-                "The language server manager could not be constructed at all, indicating a project-wide "
-                "initialisation problem (as opposed to a single language failing to start, which is handled "
-                "by the manager itself)."
-            )
-            if self._language_server_manager_init_error is not None:
-                msg.with_text(str(self._language_server_manager_init_error))
-            if self._agent is not None:
-                msg.with_text("For details, please check the logs. " + self._agent.get_log_inspection_instructions())
-            msg.with_text(
-                "IMPORTANT: Stop, do not attempt workarounds. Inform the user and wait for further instructions before you continue!"
-            )
-            raise Exception(msg.build())
+            raise Exception(self._construction_failure_message())
         return self.language_server_manager
+
+    def _construction_failure_message(self) -> str:
+        """
+        :return: the message of the exception raised when the project's language server manager could not be
+            constructed at all, with the construction's error, where to find the logs and the instruction to stop
+        """
+        msg = TextBuilder(
+            "The language server manager could not be constructed at all, indicating a project-wide "
+            "initialisation problem (as opposed to a single language failing to start, which is handled "
+            "by the manager itself)."
+        )
+        if self._language_server_manager_init_error is not None:
+            msg.with_text(str(self._language_server_manager_init_error))
+        if self._agent is not None:
+            msg.with_text("For details, please check the logs. " + self._agent.get_log_inspection_instructions())
+        msg.with_text(
+            "IMPORTANT: Stop, do not attempt workarounds. Inform the user and wait for further instructions before you continue!"
+        )
+        return msg.build()
 
     def add_readiness_wait_listener(self, listener: ReadinessWaitListener) -> None:
         """

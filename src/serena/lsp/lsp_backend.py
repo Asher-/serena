@@ -11,6 +11,7 @@ from serena.util.file_proxy import FileProxy, LocalProjectFileProxy
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
     from serena.code_editor import LanguageServerCodeEditor
+    from serena.ls_manager import LanguageServerManager
     from serena.project import Project
     from serena.repl.facade import ApiScope, Facade
     from serena.tools import Tool
@@ -57,20 +58,38 @@ class LSPLanguageBackend(LanguageBackend):
         # that needs a server waits on the project's manager readiness (:meth:`Project.get_language_server_manager_or_raise`)
         ls_manager = project.language_server_manager
         if ls_manager is None:
-            # a manager whose construction failed is reported with that failure for each configured language
-            construction_failures = project.get_unavailable_languages()
-            if construction_failures:
-                failures = "; ".join(f"{ls_id.get_key()}: {exc}" for ls_id, exc in construction_failures.items())
-                return statement + (
-                    f"Language servers could not be started: {failures}. Tools that target these languages will raise a "
-                    "LanguageUnavailableError until the servers are restarted (use restart_language_server).\n"
-                )
-            return statement + (
-                f"Language servers ({language_servers_str}) are starting. A tool call that needs one waits until it is "
-                "up; query get_current_config or check logs for the latest status.\n"
-            )
+            return statement + self._statement_before_construction(project, language_servers_str)
+        return statement + self._statement_of_manager(ls_manager)
 
-        # the servers that are up and those that failed
+    @staticmethod
+    def _statement_before_construction(project: "Project", language_servers_str: str) -> str:
+        """
+        :param project: a project whose language server manager is not constructed
+        :param language_servers_str: the project's configured language servers, comma-separated
+        :return: the activation statement's part on the configured languages: their failure, when the manager's
+            construction failed, or else their start-up
+        """
+        # a manager whose construction failed is reported with that failure for each configured language
+        construction_failures = project.get_unavailable_languages()
+        if construction_failures:
+            failures = "; ".join(f"{ls_id.get_key()}: {exc}" for ls_id, exc in construction_failures.items())
+            return (
+                f"Language servers could not be started: {failures}. Tools that target these languages will raise a "
+                "LanguageUnavailableError until the servers are restarted (use restart_language_server).\n"
+            )
+        return (
+            f"Language servers ({language_servers_str}) are starting. A tool call that needs one waits until it is "
+            "up; query get_current_config or check logs for the latest status.\n"
+        )
+
+    @staticmethod
+    def _statement_of_manager(ls_manager: "LanguageServerManager") -> str:
+        """
+        :param ls_manager: a project's constructed language server manager
+        :return: the activation statement's part naming the manager's active language servers and those that failed
+            to start
+        """
+        statement = ""
         active = ls_manager.get_active_language_server_ids()
         if active:
             statement += f"Active language servers: {', '.join(ls_id.get_key() for ls_id in active)}.\n"

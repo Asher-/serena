@@ -360,44 +360,58 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         save_to_disk: bool = True,
     ) -> Self:
         """
-        Autogenerate a project configuration for a given project root.
-
         :param project_root: the path to the project root
         :param serena_config: the global Serena configuration
-        :param project_name: the name of the project; if None, the name of the project will be the name of the directory
-            containing the project
-        :param languages: the languages of the project; if None, those of the registered main checkout of the git
-            repository whose linked worktree the project root is (see :meth:`_languages_of_main_checkout`)
+        :param project_name: the project's name; if None, the name of the directory containing the project
+        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`)
         :param save_to_disk: whether to save the project configuration to disk
-        :return: the project configuration
         """
-        project_root = Path(project_root).resolve()
-        if not project_root.exists():
+        if not (project_root := Path(project_root).resolve()).exists():
             raise FileNotFoundError(f"Project root not found: {project_root}")
         with LogTime("Project configuration auto-generation", logger=log):
-            log.info("Project root: %s", project_root)
-            project_folder_name = project_root.name
-            project_name = project_name or project_folder_name
-            if languages is None:
-                # the languages a checkout of the same repository is registered with; the tree itself is never scanned
-                languages_to_use = cls._languages_of_main_checkout(project_root, serena_config)
-            else:
-                languages_to_use = [lang.get_key() for lang in languages]
-            config_with_comments, _ = cls._load_yaml_dict(PROJECT_TEMPLATE_FILE)
-            config_with_comments["project_name"] = project_name
-            config_with_comments["language_servers"] = languages_to_use
-
+            config_with_comments = cls._new_config_dict(project_root, serena_config, project_name, languages)
             project_yml_path = serena_config.get_project_yml_location(str(project_root))
             if save_to_disk:
-                log.info("Saving project configuration to %s", project_yml_path)
-                _ProjectFileOwners.run(project_yml_path, lambda: save_yaml(project_yml_path, config_with_comments))
-                project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
-                shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
-
+                cls._save_new_project_files(project_yml_path, config_with_comments)
             return cls._from_dict(config_with_comments, local_override_keys=[])
 
-    @staticmethod
-    def _languages_of_main_checkout(project_root: Path, serena_config: "SerenaConfig") -> list[str]:
+    @classmethod
+    def _new_config_dict(
+        cls, project_root: Path, serena_config: "SerenaConfig", project_name: str | None, languages: list[LanguageServerIdLike] | None
+    ) -> CommentedMap:
+        """
+        :param project_root: the resolved root of the project being configured
+        :param serena_config: the global Serena configuration
+        :param project_name: the project's name; if None, the name of ``project_root``
+        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`)
+        :return: the project template, with the project's name and languages filled in
+        """
+        log.info("Project root: %s", project_root)
+        if languages is None:
+            # the languages a checkout of the same repository is registered with; the tree itself is never scanned
+            languages_to_use = cls._languages_of_main_checkout(project_root, serena_config)
+        else:
+            languages_to_use = [lang.get_key() for lang in languages]
+        config_with_comments, _ = cls._load_yaml_dict(PROJECT_TEMPLATE_FILE)
+        config_with_comments["project_name"] = project_name or project_root.name
+        config_with_comments["language_servers"] = languages_to_use
+        return config_with_comments
+
+    @classmethod
+    def _save_new_project_files(cls, project_yml_path: str, config_with_comments: CommentedMap) -> None:
+        """
+        Writes a new project's configuration file and, beside it, the local project file copied from its template.
+
+        :param project_yml_path: the path of the project's configuration file
+        :param config_with_comments: the project's configuration
+        """
+        log.info("Saving project configuration to %s", project_yml_path)
+        _ProjectFileOwners.run(project_yml_path, lambda: save_yaml(project_yml_path, config_with_comments))
+        project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
+        shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
+
+    @classmethod
+    def _languages_of_main_checkout(cls, project_root: Path, serena_config: "SerenaConfig") -> list[str]:
         """
         :param project_root: the resolved root of a project being configured for the first time
         :param serena_config: the global Serena configuration, whose registered projects are consulted
@@ -405,29 +419,49 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             linked worktree ``project_root`` is, read through the worktree's ``.git`` file and ``commondir``; empty when
             ``project_root`` is no linked worktree or its main checkout is not registered
         """
-        git_file = project_root / ".git"
-        if not git_file.is_file():
-            return []
-        try:
-            pointer = git_file.read_text().strip()
-        except (OSError, UnicodeDecodeError):
-            return []
-        if not pointer.startswith("gitdir:"):
-            return []
-        worktree_git_dir = (project_root / pointer[len("gitdir:") :].strip()).resolve()
-        commondir_file = worktree_git_dir / "commondir"
-        if not commondir_file.is_file():
-            return []
-        try:
-            common_dir = (worktree_git_dir / commondir_file.read_text().strip()).resolve()
-        except (OSError, UnicodeDecodeError):
-            return []
-        if common_dir.name != ".git":
-            return []
-        main_checkout = serena_config.get_registered_project(str(common_dir.parent))
+        worktree_git_dir = cls._git_dir_of_worktree(project_root)
+        main_checkout_root = None if worktree_git_dir is None else cls._main_checkout_of_git_dir(worktree_git_dir)
+        main_checkout = None if main_checkout_root is None else serena_config.get_registered_project(str(main_checkout_root))
         if main_checkout is None:
             return []
         return [ls_id.get_key() for ls_id in main_checkout.project_config.language_servers]
+
+    @staticmethod
+    def _git_dir_of_worktree(project_root: Path) -> Path | None:
+        """
+        :param project_root: the resolved root of a project
+        :return: the git directory named by the ``gitdir:`` pointer of ``project_root``'s ``.git`` file; None when ``.git``
+            is no file, cannot be read or decoded, or holds no such pointer
+        """
+        git_file = project_root / ".git"
+        if not git_file.is_file():
+            return None
+        try:
+            pointer = git_file.read_text().strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if not pointer.startswith("gitdir:"):
+            return None
+        return (project_root / pointer[len("gitdir:") :].strip()).resolve()
+
+    @staticmethod
+    def _main_checkout_of_git_dir(worktree_git_dir: Path) -> Path | None:
+        """
+        :param worktree_git_dir: the git directory of a linked worktree
+        :return: the root of the main checkout, the parent of the common directory named by ``worktree_git_dir``'s
+            ``commondir`` file; None when that file is absent, cannot be read or decoded, or names a directory not
+            called ``.git``
+        """
+        commondir_file = worktree_git_dir / "commondir"
+        if not commondir_file.is_file():
+            return None
+        try:
+            common_dir = (worktree_git_dir / commondir_file.read_text().strip()).resolve()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if common_dir.name != ".git":
+            return None
+        return common_dir.parent
 
     @classmethod
     def default_project_yml_path(cls, project_root: str | Path) -> str:
