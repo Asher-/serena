@@ -19,7 +19,7 @@ from mcp.server.mcpserver.server import MCPServer
 from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.call_record import CallRecord
 from serena.config.serena_config import SerenaConfig
-from serena.mcp import SerenaFastMCPTool
+from serena.mcp import SerenaFastMCPTool, SerenaPipeFrameHandler
 from serena.tools import ActivateProjectTool, CursorGrepTool, CursorMoveTool, CursorStartTool, GetCurrentConfigTool, Tool
 
 PACKAGE_FILE = "node_modules/@types/x/package.json"
@@ -170,3 +170,30 @@ class TestCallRecord:
             snapshot = record.fields()
             CallRecord.record_cursor("c2", "b.py")
         assert snapshot == {"cursors": {"c1": "a.py"}}
+
+
+class TestPipeTransport:
+    """the pipe transport Claude Code's serena connection uses answers with the same structured content"""
+
+    @staticmethod
+    def _pipe_call(agent: SerenaAgent, session_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        handler = SerenaPipeFrameHandler(agent)
+
+        def run() -> dict[str, Any]:
+            _PIPE_SESSION_ID_VAR.set(session_id)
+            return handler._handle_tools_call({"name": name, "arguments": arguments})
+
+        return contextvars.copy_context().run(run)
+
+    def test_pipe_activation_and_cursor_report_root_and_cursors(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
+        activation = self._pipe_call(agent, pipe_session, "activate_project", {"project": str(root)})
+        assert activation["structuredContent"]["root"] == str(root)
+        assert activation["structuredContent"]["result"] == activation["content"][0]["text"]
+        start = self._pipe_call(
+            agent,
+            pipe_session,
+            "cursor_start",
+            {"name_path": "version", "relative_path": PACKAGE_FILE, "because": "to test the pipe", "cursor_id": "p1"},
+        )
+        assert start["structuredContent"]["root"] == str(root)
+        assert start["structuredContent"]["cursors"] == {"p1": PACKAGE_FILE}

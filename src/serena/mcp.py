@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
@@ -39,9 +39,9 @@ from serena.agent import (
     SerenaAgent,
 )
 from serena.call_journal import CallJournal, CallJournalLayer, JournaledCallHandler, daemon_owner
+from serena.call_record import CallRecord
 from serena.config.context_mode import SerenaAgentContext
 from serena.config.serena_config import AgentInterface, ModeSelectionDefinition, SerenaConfig
-from serena.call_record import CallRecord
 from serena.constants import DEFAULT_CONTEXT, SERENA_LOG_FORMAT
 from serena.daemon_pipe import CatalogProvider, FrameHandler, PipeListener
 from serena.language_backend import LanguageBackend
@@ -333,15 +333,21 @@ class SerenaFastMCPTool(FastMCPTool):
             if param_alias in arguments and param_name not in arguments:
                 arguments[param_name] = arguments.pop(param_alias)
 
+        with self._call_identity(session_id, agent_id), CallRecord.opened() as call_record:
+            result = await super().run(arguments, context, convert_result)
+        return self._with_call_record(result, call_record.fields())
+
+    @staticmethod
+    @contextmanager
+    def _call_identity(session_id: str | None, agent_id: str | None) -> Iterator[None]:
+        """Hands the call's session id and agent id to the call through ``_CALL_SESSION_ID_VAR`` and ``_CALL_AGENT_ID_VAR``."""
         session_token = _CALL_SESSION_ID_VAR.set(session_id)
         agent_token = _CALL_AGENT_ID_VAR.set(agent_id)
         try:
-            with CallRecord.opened() as call_record:
-                result = await super().run(arguments, context, convert_result)
+            yield
         finally:
             _CALL_AGENT_ID_VAR.reset(agent_token)
             _CALL_SESSION_ID_VAR.reset(session_token)
-        return self._with_call_record(result, call_record.fields())
 
     @staticmethod
     def _with_call_record(result: Any, fields: dict[str, Any]) -> Any:
