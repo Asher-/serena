@@ -3925,7 +3925,6 @@ class SerenaAgent:
         log.info(f"Activating {project.project_name} at {project.project_root}")
         self._adopt_project_language_backend(project)
         self._bind_project_to_calling_context(project, record_explicit)
-        self._clear_startup_activation_failure()
         project.set_agent(self)
         self._report_activation_to_prompt_status(self._update_modes_on_activation(update_active_modes))
         self._update_tools_on_activation(update_active_tools)
@@ -3986,6 +3985,7 @@ class SerenaAgent:
         session_key = _SESSION_KEY_VAR.get(None)
         previous_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
         self._active_project = project
+        self._clear_startup_activation_failure()
         self._reset_cursor_manager_of_calling_context(session_key)
         if session_key is not None and record_explicit:
             self._record_explicit_project_root(session_key, project)
