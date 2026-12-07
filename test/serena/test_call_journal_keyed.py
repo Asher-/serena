@@ -202,6 +202,7 @@ def test_the_daemons_exit_closes_its_call_journal() -> None:
     factory.agent = None
     journal = MagicMock(spec=CallJournal)
     factory._call_journal = journal
+    factory._tool_time_file = None
 
     factory._on_process_exit()
 

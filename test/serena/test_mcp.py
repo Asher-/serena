@@ -3,9 +3,12 @@
 import asyncio
 import dataclasses
 from pathlib import Path
+from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.server import MCPServer as FastMCP
 from mcp.server.mcpserver.tools.base import Tool as MCPTool
 
 from serena.agent import Tool, ToolRegistry
@@ -128,9 +131,8 @@ class BlockedTool(BasicTool):
 
 def read_timing_records(timing_file: Path) -> list[list[str]]:
     """
-    :return: the records of the timing file, read once every line recorded before this call has been written
+    :return: the records of the timing file, one list of tab-separated fields per line
     """
-    _ToolTimeFile._WRITER.run(lambda: None)
     return [line.split("\t") for line in timing_file.read_text().splitlines()]
 
 
@@ -139,13 +141,17 @@ def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_
 ) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    mcp_tool = make_tool(SlowTool())
+    time_file = _ToolTimeFile.named()
+    mcp_tool = make_tool(SlowTool(), time_file=time_file)
 
     async def call_twice() -> None:
         await mcp_tool.fn(name="Alice", age=30)
         await mcp_tool.fn(name="Bob", age=40)
 
+    # asyncio.run returns once the default executor, which appends the lines, has shut down
     asyncio.run(call_twice())
+    assert time_file is not None
+    time_file.close()
 
     records = read_timing_records(timing_file)
     assert [name for name, _ in records] == [mcp_tool.name, mcp_tool.name]
@@ -155,7 +161,8 @@ def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_
 def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    mcp_tool = make_tool(BlockedTool())
+    time_file = _ToolTimeFile.named()
+    mcp_tool = make_tool(BlockedTool(), time_file=time_file)
 
     async def call_and_cancel() -> None:
         call = asyncio.create_task(mcp_tool.fn(name="Alice", age=30))
@@ -166,6 +173,8 @@ def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tm
             await call
 
     asyncio.run(call_and_cancel())
+    assert time_file is not None
+    time_file.close()
 
     assert [name for name, _ in read_timing_records(timing_file)] == [mcp_tool.name]
 
@@ -174,9 +183,36 @@ def test_a_tool_call_writes_no_timing_file_while_no_file_is_named(tmp_path: Path
     monkeypatch.delenv("SERENA_TOOL_TIME_FILE", raising=False)
     monkeypatch.chdir(tmp_path)
 
-    asyncio.run(make_tool(BasicTool()).fn(name="Alice", age=30))
+    asyncio.run(make_tool(BasicTool(), time_file=_ToolTimeFile.named()).fn(name="Alice", age=30))
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_the_tools_a_factory_publishes_append_to_the_named_timing_file_until_the_process_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    factory = SerenaMCPFactory("stdio")
+    monkeypatch.setattr(factory, "_iter_tools", lambda: iter([SlowTool()]))
+    server = MagicMock()
+
+    factory._set_mcp_tools(server, openai_tool_compatible=True, structured_output=None)
+    asyncio.run(server._tool_manager._tools["slow"].fn(name="Alice", age=30))
+    factory._on_process_exit()
+
+    assert [name for name, _ in read_timing_records(timing_file)] == ["slow"]
+
+
+def test_a_factory_without_a_server_opens_no_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    factory = SerenaMCPFactory("stdio")
+
+    factory._set_mcp_tools(cast(FastMCP, None), openai_tool_compatible=True, structured_output=None)
+    factory._on_process_exit()
+
+    assert not timing_file.exists()
 
 
 def test_make_tool_no_params() -> None:
