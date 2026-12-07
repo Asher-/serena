@@ -20,6 +20,7 @@ import pytest
 
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
+from test.solidlsp.util.supervise_routes.support import write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -51,7 +52,7 @@ def _enter_live(root: Path, *identifiers: str) -> None:
     index = root / supervise.OWNER / "live" / "process.json"
     index.parent.mkdir(parents=True, exist_ok=True)
     ids = json.loads(index.read_text()) if index.exists() else []
-    index.write_text(json.dumps(ids + list(identifiers)))
+    write_record(index, ids + list(identifiers))
 
 
 def _live(root: Path) -> list[str]:
@@ -68,7 +69,7 @@ def _listed(records: list[supervise.Record]) -> list[Path]:
 
 def _write_record(path: Path, **fields: object) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"owner": supervise.OWNER, "id": path.stem, **fields}))
+    write_record(path, {"owner": supervise.OWNER, "id": path.stem, **fields})
     return path
 
 
@@ -86,25 +87,25 @@ class _SupervisorEndsNow(supervise.Processes):
     def start_time(self, pid: int) -> str | None:
         if pid == self._supervisor:
             fields = json.loads(self._record.read_text())
-            self._record.write_text(json.dumps({**fields, "ended_at": "2026-10-31T00:00:00Z", "exit_code": 0}))
+            write_record(self._record, {**fields, "ended_at": "2026-10-31T00:00:00Z", "exit_code": 0})
         return ""
 
 
 def test_the_outcome_is_read_again_when_the_supervisor_records_it_and_exits_between_the_read_and_the_checks(root: Path) -> None:
-    record = _write_record(root / "r.json", pid=11, start="1.000000", supervisor_pid=12, supervisor_start="2.000000")
+    record = _write_record(root / "test" / "process" / "r.json", pid=11, start="1.000000", supervisor_pid=12, supervisor_start="2.000000")
 
     assert supervise.read_outcome(record, _SupervisorEndsNow(record, 12)) == supervise.Outcome(True, 0)
 
 
 def test_a_loaded_record_reads_its_outcome_through_the_process_reader_it_was_loaded_with(root: Path) -> None:
-    path = _write_record(root / "r.json", pid=11, start="1.000000", supervisor_pid=12, supervisor_start="2.000000")
+    path = _write_record(root / "test" / "process" / "r.json", pid=11, start="1.000000", supervisor_pid=12, supervisor_start="2.000000")
     with supervise.Record.load(path, processes=_SupervisorEndsNow(path, 12)) as record:
         assert record.outcome() == supervise.Outcome(True, 0)
 
 
 def test_a_record_that_holds_its_end_is_read_as_that_end_whatever_its_processes_are(root: Path) -> None:
     record = _write_record(
-        root / "r.json",
+        root / "test" / "process" / "r.json",
         pid=11,
         start="1.000000",
         supervisor_pid=12,
@@ -118,7 +119,7 @@ def test_a_record_that_holds_its_end_is_read_as_that_end_whatever_its_processes_
 
 @pytest.mark.parametrize("reader", [supervise.read_outcome, supervise.Record.load, supervise.Popen.adopt])
 def test_a_record_that_is_not_an_object_is_refused_as_one_that_cannot_be_read_whole(root: Path, reader: object) -> None:
-    record = root / "r.json"
+    record = root / "test" / "process" / "r.json"
     record.parent.mkdir(parents=True)
     record.write_text("[1]")
 
@@ -140,7 +141,7 @@ def test_a_wait_on_a_record_that_is_gone_returns_an_end_no_one_recorded(root: Pa
 
 
 def test_a_wait_on_a_record_read_as_no_object_returns_the_end_the_write_replacing_it_holds(root: Path) -> None:
-    path = root / "r.json"
+    path = root / "test" / "process" / "r.json"
     path.parent.mkdir(parents=True)
     path.write_text("[1]")
     outcomes: list[supervise.Outcome] = []
@@ -221,7 +222,9 @@ def test_a_waiting_whose_starting_instance_has_another_start_time_names_no_live_
 
 def test_a_reused_pid_is_not_taken_for_the_process_or_its_supervisor(root: Path) -> None:
     # this test's own pid, which a process with another start time once had
-    record = _write_record(root / "r.json", pid=os.getpid(), start="1.000000", supervisor_pid=os.getpid(), supervisor_start="2.000000")
+    record = _write_record(
+        root / "test" / "process" / "r.json", pid=os.getpid(), start="1.000000", supervisor_pid=os.getpid(), supervisor_start="2.000000"
+    )
 
     assert supervise.read_outcome(record) == supervise.Outcome(True, -1)
 
