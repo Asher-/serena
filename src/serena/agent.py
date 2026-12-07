@@ -3919,34 +3919,45 @@ class SerenaAgent:
         record_explicit: bool = True,
     ) -> bool:
         """
-        :param record_explicit: when True (the default for user/startup activations) and a session is
-            in scope, record ``project.project_root`` in :attr:`_explicit_project_roots_by_session` so a
-            later self-heal restores exactly this project. The self-heal restore and the forwarded
-            fallback pass False so the map stays a record of genuine activations only.
+        :param record_explicit: whether, with a session in scope, to record the project's root as the one the session explicitly
+            activated; the self-heal restore and the forwarded fallback pass False, so the record holds genuine activations only
         :return: True if the project was newly activated, False if it was already active for the calling context
         """
-        # check if the project is already active for the calling context (per session if one is in scope,
-        # otherwise the legacy slot — see the _active_project property); an instance of the same root built from an
-        # older configuration is not the project (pg://serena/session/project/instance/currency)
-        # an in-flight pin is the instance the calling tool call runs on; otherwise the calling context's own slot, never
-        # the single slot that a session with an empty slot falls through to outside an in-flight call
-        in_flight = _ACTIVE_PROJECT_VAR.get(_UNSET)
-        if in_flight is not _UNSET:
-            current = in_flight
-        elif _SESSION_KEY_VAR.get(None) is not None:
-            current = self._active_projects_by_session.get(_SESSION_KEY_VAR.get(None))
-        else:
-            current = self._legacy_active_project
-        if current is project:
+        if self._project_of_calling_context() is project:
             return False
 
         log.info(f"Activating {project.project_name} at {project.project_root}")
+        self._adopt_project_language_backend(project)
+        self._bind_project_to_calling_context(project, record_explicit)
+        project.set_agent(self)
+        self._update_modes_and_tools_on_activation(update_active_modes, update_active_tools)
+        self._start_project_services(project)
+        self._announce_project_activation(project)
+        return True
 
-        # handle the case where the project requires a different language backend than the current one.
-        # With the tool interface, the backend cannot change, since the set of exposed tools depends on it and is fixed
-        # for the session. With the REPL interface, the backend can be switched, as all backend-dependent state
-        # (background modes, REPL facades, prompt parameters, the project's language backend initialisation) is
-        # recomputed upon activation.
+    def _project_of_calling_context(self) -> Project | None:
+        """
+        :return: the project the calling context runs on: the instance pinned for the calling tool call, else the calling
+            session's own slot, else the legacy slot when no session is in scope; never the single slot that a session with an
+            empty slot falls through to outside an in-flight call. An instance of the same root built from an older
+            configuration is a different project (pg://serena/session/project/instance/currency).
+        """
+        in_flight = _ACTIVE_PROJECT_VAR.get(_UNSET)
+        if in_flight is not _UNSET:
+            return cast("Project | None", in_flight)
+        if _SESSION_KEY_VAR.get(None) is not None:
+            return self._active_projects_by_session.get(_SESSION_KEY_VAR.get(None))
+        return self._legacy_active_project
+
+    def _adopt_project_language_backend(self, project: Project) -> None:
+        """
+        Switches to the language backend the project requires, if it requires one other than the current one. Under the REPL
+        interface, all backend-dependent state (background modes, REPL facades, prompt parameters, the project's language
+        backend initialisation) is recomputed upon activation; under the tools interface, the set of exposed tools depends on
+        the backend and is fixed for the session, so the switch is refused.
+
+        :param project: the project being activated
+        """
         project_backend = project.project_config.language_backend
         if project_backend is not None and project_backend != self._language_backend:
             if self._agent_interface.is_tools():
@@ -3959,43 +3970,64 @@ class SerenaAgent:
             log.info(f"Switching language backend from {self._language_backend} to {project_backend} for project '{project.project_name}'")
             self._language_backend = project_backend
 
-        # In a multi-session MCP daemon, "switching" is per-session: other concurrent sessions may
-        # still hold the previous project as their active one, and tearing down its language servers
-        # would break them (the same regression class addressed at process-exit-only teardown
-        # in SerenaMCPFactory; see mcp.py around create_mcp_server). So the project this session held
-        # is read from the session's own slot (not an in-flight override) and released below only if
-        # no session holds it once this session has switched.
+    def _bind_project_to_calling_context(self, project: Project, record_explicit: bool) -> None:
+        """
+        Makes the project the active project of the calling context and releases the project the context's own slot held
+        before. Other sessions may still hold that project, so its language servers are stopped only if no session holds it.
+
+        :param project: the project being activated
+        :param record_explicit: whether, with a session in scope, to record the project's root as the one the session explicitly activated
+        """
         session_key = _SESSION_KEY_VAR.get(None)
         previous_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
-
-        # update via the property setter, which routes to the per-session slot (or the legacy fallback)
         self._active_project = project
+
         # a successful activation invalidates any preserved startup-activation failure
         self._startup_activation_error = None
         self._startup_activation_target = None
-        # invalidate the cursor manager for *this* calling context only — per-session if a session is in scope,
-        # otherwise the legacy slot. A previous implementation cleared a single agent-wide attribute here, which
-        # under multi-session use wiped concurrent sessions' cursors whenever any session switched projects.
-        if session_key is not None:
-            self._session_owner_in_context(session_key).post(lambda: self._set_session_cursor_manager(session_key, None))
-            if record_explicit:
-                # remember the root THIS session explicitly activated so a later self-heal
-                # (Tool.apply_ex) restores exactly this project after a per-session slot loss,
-                # rather than silently rebinding to the multiplexer-forwarded origin cwd.
-                # and durably, so the restore also survives a daemon restart -- which wipes the map
-                # and is the failure the in-memory record alone never covered.
-                def record_root() -> None:
-                    self._explicit_project_roots_by_session[session_key] = project.project_root
-                    self._explicit_project_root_store.set(session_key, project.project_root)
 
-                self._session_owner_in_context(session_key).run(record_root)
-        else:
-            self._session_owner_in_context(None).post(lambda: self._set_legacy_cursor_manager(None))
-        # this session no longer holds the previous project; stop its language servers unless another session does
+        self._reset_cursor_manager_of_calling_context(session_key)
+        if session_key is not None and record_explicit:
+            self._record_explicit_project_root(session_key, project)
         if previous_project is not project:
             self._post_release_decision(previous_project)
-        project.set_agent(self)
 
+    def _reset_cursor_manager_of_calling_context(self, session_key: int | None) -> None:
+        """
+        Drops the cursor manager of the calling context only, leaving those of concurrent sessions in place.
+
+        :param session_key: the calling session's key, or None when no session is in scope, in which case the legacy cursor
+            manager is dropped
+        """
+        if session_key is not None:
+            self._session_owner_in_context(session_key).post(lambda: self._set_session_cursor_manager(session_key, None))
+        else:
+            self._session_owner_in_context(None).post(lambda: self._set_legacy_cursor_manager(None))
+
+    def _record_explicit_project_root(self, session_key: int, project: Project) -> None:
+        """
+        Records the project's root as the one the session explicitly activated, in memory and durably, so that a self-heal
+        (Tool.apply_ex) after the loss of the session's slot, a daemon restart included, restores exactly this project rather
+        than rebinding to the multiplexer-forwarded origin cwd.
+
+        :param session_key: the key of the activating session
+        :param project: the project being activated
+        """
+
+        def record_root() -> None:
+            self._explicit_project_roots_by_session[session_key] = project.project_root
+            self._explicit_project_root_store.set(session_key, project.project_root)
+
+        self._session_owner_in_context(session_key).run(record_root)
+
+    def _update_modes_and_tools_on_activation(self, update_active_modes: bool, update_active_tools: bool) -> None:
+        """
+        Updates the calling context's active modes and tools for the project just activated, and reports the activation, with
+        the modes it newly activated, to the project prompt status.
+
+        :param update_active_modes: whether to update the active modes
+        :param update_active_tools: whether to update the active tools
+        """
         if update_active_modes:
             active_mode_names_before = set(self._calling_active_modes().get_mode_names())
             self._update_active_modes()
@@ -4008,42 +4040,50 @@ class SerenaAgent:
         if update_active_tools:
             self._update_active_tools()
 
-        def init_project_services() -> None:
-            self._run_project_activation_command(project)
+    def _init_project_services(self, project: Project) -> None:
+        """
+        Runs the project's activation command, waits for the instance it replaces (if any), then has its language backend
+        started and waits for that start to end, or for either owner involved to be found ended. The wait for the replaced
+        instance precedes the start, so it never blocks a release of this instance (pg://serena/session/project/instance/uniqueness).
+        The start is decided on the owner thread of the project's holders and done on the project's own owner thread, neither
+        of which waits on the other.
 
-            # wait for the replaced instance (if any) before submitting the work, so the wait never blocks a release of
-            # this instance (pg://serena/session/project/instance/uniqueness)
-            project.wait_for_replaced_project()
+        :param project: the project being activated
+        """
+        self._run_project_activation_command(project)
+        project.wait_for_replaced_project()
+        initialised = threading.Event()
+        project.holders_owner.post(
+            lambda: self._start_language_backend_if_held(project, initialised), on_ended=lambda ended: initialised.set()
+        )
+        initialised.wait()
 
-            # the initialisation of the project's language backend, decided on the owner thread of its holders and done
-            # on the project's own owner thread, neither of which waits on the other; this task waits for it to end, or for
-            # either owner to be found ended
-            initialised = threading.Event()
-            project.holders_owner.post(
-                lambda: self._start_language_backend_if_held(project, initialised), on_ended=lambda ended: initialised.set()
-            )
-            initialised.wait()
+    def _start_project_services(self, project: Project) -> None:
+        """
+        Initialises the project's services in the background. The end of the language backend's construction is signaled
+        through the project's :attr:`Project._lsm_readiness`, which only tool-call read paths
+        (:meth:`Project.get_language_server_manager_or_raise`) wait on, and which concurrent activations in other sessions
+        cannot overwrite. With a session in scope, the activation runs inside a task of the session's own queue, whose read
+        path may wait for the signal, so the initialisation is posted to the project's own owner of its services instead.
 
-        # initialize the project's language backend in the background; the end of the construction is signaled
-        # through the project's :attr:`Project._lsm_readiness`, which only tool-call read paths
-        # (:meth:`Project.get_language_server_manager_or_raise`) wait on. The signal lives on the project rather than on a
-        # per-agent task handle so concurrent activations in other sessions cannot overwrite it. With a session in scope,
-        # this activation runs inside a task of the session's own queue, and that task's read path waits for the signal
-        # when the activation was the self-heal before a tool body, so the initialization is posted to the project's own
-        # owner of its services rather than queued behind that task.
+        :param project: the project being activated
+        """
+        init_project_services = functools.partial(self._init_project_services, project)
         if _SESSION_KEY_VAR.get(None) is None:
-            self.issue_task(init_project_services)
+            self.issue_task(init_project_services, name="init_project_services")
         else:
             project.post_services_work(init_project_services)
 
+    def _announce_project_activation(self, project: Project) -> None:
+        """
+        Calls the project activation callback (if any) and notifies the dashboard manager (if any) of the project change.
+
+        :param project: the project activated
+        """
         if self._project_activation_callback is not None:
             self._project_activation_callback()
-
-        # notify the dashboard manager of the project change (if applicable)
         if manager := self._dashboard_manager:
             manager.update_active_project(project)
-
-        return True
 
     @staticmethod
     def _run_project_activation_command(project: Project) -> None:
