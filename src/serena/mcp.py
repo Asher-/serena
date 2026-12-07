@@ -161,13 +161,15 @@ class _ToolTimeFile:
 
     def _handler(self) -> AppendingLogHandler | None:
         """
-        :return: the handler of the opened file, or None while no file can be written; the append that is elected opens the
-            file, and an append racing it waits for that open
+        :return: the handler of the opened file, or None while no file can be written; of the first appends, the one that
+            is elected opens the file and the others wait for that open; a later append takes the opening already held
         """
-        opening: Future[AppendingLogHandler | None] = Future()
-        elected = self._opened.claim(opening)
-        if elected is opening:
-            opening.set_result(self._open())
+        elected = self._opened.held()
+        if elected is None:
+            opening: Future[AppendingLogHandler | None] = Future()
+            elected = self._opened.claim(opening)
+            if elected is opening:
+                opening.set_result(self._open())
         return elected.result()
 
     def _open(self) -> AppendingLogHandler | None:
