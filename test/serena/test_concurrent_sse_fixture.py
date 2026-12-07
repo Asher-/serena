@@ -14,6 +14,7 @@ import pytest
 
 from serena.call_journal import daemon_owner
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.serena.test_concurrent_sse import (
     _find_free_port,
     _project_sourcekit_processes,
@@ -148,7 +149,7 @@ def test_the_count_skips_a_record_discarded_after_it_was_listed(
 
     def listed_then_discarded() -> list[supervise.Record]:
         records = listed()
-        records[0].path.unlink()  # the server discards the first record between the listing and the count's read
+        SERVICE.forget(records[0].path)  # the server discards the first record between the listing and the count's read
         return records
 
     monkeypatch.setattr(supervise, "records", listed_then_discarded)

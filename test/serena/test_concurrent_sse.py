@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import shlex
 import signal
@@ -47,8 +46,8 @@ from mcp.client.streamable_http import streamable_http_client
 from serena.call_journal import daemon_owner
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import _project_root_stating_its_language, language_tests_enabled
-
 
 pytestmark = pytest.mark.swift
 
@@ -92,7 +91,7 @@ def _project_sourcekit_processes(repository_path: Path, port: int) -> list[dict[
     found: list[dict[str, Any]] = []
     for record in records:
         with contextlib.suppress(FileNotFoundError):  # a record discarded once its outcome was consumed is no process
-            fields = json.loads(record.path.read_text())
+            fields = SERVICE.show(record.path)
             in_repository = _executable_name(fields) == "sourcekit-lsp" and Path(fields["dir"]).resolve() == target
             if in_repository and supervise.alive(fields["pid"], fields["start"]):
                 found.append(fields)
