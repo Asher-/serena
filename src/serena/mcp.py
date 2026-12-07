@@ -9,11 +9,13 @@ import contextvars
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
+from logging import makeLogRecord
+from pathlib import Path
 from types import FrameType
 from typing import Any, Literal, cast
 
@@ -24,6 +26,7 @@ from mcp.server.mcpserver.context import LifespanContextT, RequestT
 from mcp.server.mcpserver.server import Context
 from mcp.server.mcpserver.server import MCPServer as FastMCP
 from mcp.server.mcpserver.tools.base import Tool as FastMCPTool
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.types import CallToolRequestParams, ToolAnnotations
 from mcp.types import Tool as WireTool
 from sensai.util import logging
@@ -43,8 +46,9 @@ from serena.language_backend import LanguageBackend
 from serena.tools import Tool
 from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
 from serena.util.exception import show_fatal_exception_safe
-from serena.util.logging import MemoryLogHandler
+from serena.util.logging import AppendingLogHandler, MemoryLogHandler
 from solidlsp.util import supervise
+from solidlsp.util.serial_executor import SerialExecutor
 
 log = logging.getLogger(__name__)
 
@@ -108,47 +112,59 @@ class SerenaMCPRequestContext:
 
 
 _CALL_SESSION_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("serena_call_session_id", default=None)
+"""the session id of the tool call being run, taken out of its raw arguments by :class:`_AgentAwareMCPTool`"""
+
+_CALL_AGENT_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("serena_call_agent_id", default=None)
+"""the agent id of the tool call being run, taken out of its raw arguments by :class:`_AgentAwareMCPTool`"""
 
 
 class _ToolTimeFile:
     """
     The file the server-side time of each tool call is appended to, named by the environment variable
-    ``SERENA_TOOL_TIME_FILE``: one line per call, holding the tool's name and the milliseconds from the tool-call
-    handler's await of the call to its result, separated by a tab. Nothing is written while the variable is unset.
+    ``SERENA_TOOL_TIME_FILE`` as a tool is published: one line per call, holding the tool's name and the milliseconds from
+    the tool-call handler's await of the call to the call's end, separated by a tab. The lines are written by one owner
+    thread, in the order the calls ended, so the event loop ending a call only hands its readings over.
     """
 
-    VARIABLE = "SERENA_TOOL_TIME_FILE"
+    _VARIABLE = "SERENA_TOOL_TIME_FILE"
+
+    _WRITER = SerialExecutor("SerenaToolTimeWriter", process_lived=True, starts_on_first_work=True)
+    """the owner thread writing the lines of every timing file; it starts as the first call is recorded"""
+
+    def __init__(self, path: Path) -> None:
+        """
+        :param path: the file the lines are appended to
+        """
+        self._path = path
 
     @classmethod
-    def record(cls, tool_name: str, started: float) -> None:
+    def named(cls) -> "_ToolTimeFile | None":
         """
-        Appends the time of a call to the file, if one is named, on the event loop's default executor, so that the
-        event loop does not wait for the write.
+        :return: the timing file the environment names, or None while it names none
+        """
+        path = os.environ.get(cls._VARIABLE)
+        return cls(Path(path)) if path else None
+
+    def record(self, tool_name: str, started: float, ended: float) -> None:
+        """
+        Posts the time of a call to the writer thread and returns without waiting for its line to be written.
 
         :param tool_name: the name of the called tool
-        :param started: the :func:`time.perf_counter` reading taken when the handler began awaiting the call
+        :param started: the :func:`time.perf_counter` reading taken as the handler began awaiting the call
+        :param ended: the :func:`time.perf_counter` reading taken as the call ended
         """
-        path = os.environ.get(cls.VARIABLE)
-        if not path:
-            return
-        line = f"{tool_name}\t{(time.perf_counter() - started) * 1000:.3f}\n"
-        asyncio.get_running_loop().run_in_executor(None, cls._append, path, line)
+        self._WRITER.post(partial(self._append, tool_name, started, ended))
 
-    @staticmethod
-    def _append(path: str, line: str) -> None:
+    def _append(self, tool_name: str, started: float, ended: float) -> None:
         """
-        Appends one line to the file in a single write to a descriptor opened for appending, so that lines of calls
-        recorded at once are never interleaved.
+        Appends the line of a call to the file through a handler that is closed once the line is written; a failed write
+        is reported by the handler as it fails.
         """
-        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        handler = AppendingLogHandler.to_file(self._path)
         try:
-            os.write(descriptor, line.encode())
+            handler.emit(makeLogRecord({"msg": f"{tool_name}\t{(ended - started) * 1000:.3f}"}))
         finally:
-            os.close(descriptor)
-"""the session id of the tool call being run, taken out of its raw arguments by :class:`_AgentAwareMCPTool`"""
-
-_CALL_AGENT_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("serena_call_agent_id", default=None)
-"""the agent id of the tool call being run, taken out of its raw arguments by :class:`_AgentAwareMCPTool`"""
+            handler.close()
 
 
 class SerenaFastMCPTool(FastMCPTool):
@@ -167,19 +183,56 @@ class SerenaFastMCPTool(FastMCPTool):
         :param structured_output: whether to use structured output for the tool (None = auto)
         """
         func_name = tool.get_name()
-        func_doc = tool.get_apply_docstring() or ""
         func_arg_metadata = tool.get_apply_fn_metadata(structured_output=structured_output)
-        is_async = True
-        parameters = func_arg_metadata.arg_model.model_json_schema()
-        if openai_tool_compatible:
-            parameters = SerenaMCPFactory._sanitize_for_openai_tools(parameters)
+        docstring = docstring_parser.parse(tool.get_apply_docstring() or "")
+        tool_title = " ".join(word.capitalize() for word in func_name.split("_"))
+        super().__init__(
+            fn=self._execute_fn(tool, func_name, _ToolTimeFile.named()),
+            name=func_name,
+            description=self._description(tool, func_name, docstring),
+            parameters=self._parameters(func_arg_metadata, docstring, openai_tool_compatible),
+            fn_metadata=func_arg_metadata,
+            is_async=True,
+            # kept in sync with the kwarg name in Tool.apply_ex: the mcp sdk infers it by reflection in from_function
+            context_kwarg="mcp_ctx",
+            annotations=ToolAnnotations(title=tool_title, read_only_hint=not tool.can_edit(), destructive_hint=tool.can_edit()),
+            title=tool_title,
+        )
+        self._param_aliases = tool.get_param_aliases()
 
-        docstring = docstring_parser.parse(func_doc)
+    @staticmethod
+    def _execute_fn(tool: Tool, func_name: str, time_file: _ToolTimeFile | None) -> Callable[..., Awaitable[str]]:
+        """
+        :param tool: the Serena tool
+        :param func_name: the name of the tool
+        :param time_file: the file the server-side time of each call is appended to, if any
+        :return: the call handler, awaited on the server's event loop while the call's task runs on its session's queue
+        """
 
-        # Mount the tool description as a combination of the docstring description and
-        # the return value description, if it exists.
+        async def execute_fn(**kwargs) -> str:
+            # the session id and agent id the published tool took out of the raw arguments before validating them
+            session_id = _CALL_SESSION_ID_VAR.get()
+            if session_id is not None:
+                kwargs[SESSION_ID_ARGUMENT] = session_id
+            agent_id = _CALL_AGENT_ID_VAR.get()
+            if agent_id is not None:
+                kwargs[AGENT_ID_ARGUMENT] = agent_id
+            started = time.perf_counter()
+            try:
+                return await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
+            finally:
+                if time_file is not None:
+                    time_file.record(func_name, started, time.perf_counter())
+
+        return execute_fn
+
+    @staticmethod
+    def _description(tool: Tool, func_name: str, docstring: docstring_parser.Docstring) -> str:
+        """
+        :return: the tool's description: the description the context overrides it with, else its docstring's description,
+            followed by the docstring's description of the return value, if any
+        """
         overridden_description = tool.agent.get_context().tool_description_overrides.get(func_name, None)
-
         if overridden_description is not None:
             func_doc = overridden_description
         elif docstring.description:
@@ -193,15 +246,19 @@ class SerenaFastMCPTool(FastMCPTool):
             # Only add a space before "Returns" if func_doc is not empty
             prefix = " " if func_doc else ""
             func_doc = f"{func_doc}{prefix}Returns {docstring_returns_descr.strip().strip('.')}."
+        return func_doc
 
-        # Parse the parameter descriptions from the docstring and add pass its description
-        # to the parameter schema.
-        docstring_params = {param.arg_name: param for param in docstring.params}
+    @staticmethod
+    def _parameters(func_arg_metadata: FuncMetadata, docstring: docstring_parser.Docstring, openai_tool_compatible: bool) -> dict[str, Any]:
+        """
+        :return: the JSON schema of the tool's parameters, sanitized for OpenAI tools if requested, each parameter described
+            by its docstring, and the reserved session-id argument declared
+        """
+        parameters = func_arg_metadata.arg_model.model_json_schema()
+        if openai_tool_compatible:
+            parameters = SerenaMCPFactory._sanitize_for_openai_tools(parameters)
         parameters_properties: dict[str, dict[str, Any]] = parameters["properties"]
-        for parameter, properties in parameters_properties.items():
-            if (param_doc := docstring_params.get(parameter)) and param_doc.description:
-                param_desc = f"{param_doc.description.strip().strip('.') + '.'}"
-                properties["description"] = param_desc[0].upper() + param_desc[1:]
+        SerenaFastMCPTool._describe_parameters(parameters_properties, docstring)
 
         # the reserved session-id argument, declared so that a client which keeps only the arguments a schema declares
         # still sends it; the published tool takes it out before validation, so no apply receives it, and "" is no
@@ -211,48 +268,18 @@ class SerenaFastMCPTool(FastMCPTool):
             "default": "",
             "description": "Reserved: set by the client's hook to the calling session's id. Never set it yourself.",
         }
+        return parameters
 
-        # awaited on the server's event loop: the call's task runs on its session's queue while the loop goes on
-        # serving the requests of other sessions
-        async def execute_fn(**kwargs) -> str:
-            # the session id and agent id the published tool took out of the raw arguments before validating them
-            session_id = _CALL_SESSION_ID_VAR.get()
-            if session_id is not None:
-                kwargs[SESSION_ID_ARGUMENT] = session_id
-            agent_id = _CALL_AGENT_ID_VAR.get()
-            if agent_id is not None:
-                kwargs[AGENT_ID_ARGUMENT] = agent_id
-            started = time.perf_counter()
-            result = await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
-            _ToolTimeFile.record(func_name, started)
-            return result
-
-        # Generate human-readable title from snake_case tool name
-        tool_title = " ".join(word.capitalize() for word in func_name.split("_"))
-
-        # Create annotations with appropriate hints based on tool capabilities
-        can_edit = tool.can_edit()
-        annotations = ToolAnnotations(
-            title=tool_title,
-            read_only_hint=not can_edit,
-            destructive_hint=can_edit,
-        )
-
-        super().__init__(
-            fn=execute_fn,
-            name=func_name,
-            description=func_doc,
-            parameters=parameters,
-            fn_metadata=func_arg_metadata,
-            is_async=is_async,
-            # keep the value in sync with the kwarg name in Tool.apply_ex. The mcp sdk uses reflection to infer this
-            # when the tool is constructed via from_function (which is a bit crazy IMO, but well...)
-            context_kwarg="mcp_ctx",
-            annotations=annotations,
-            title=tool_title,
-        )
-
-        self._param_aliases = tool.get_param_aliases()
+    @staticmethod
+    def _describe_parameters(parameters_properties: dict[str, dict[str, Any]], docstring: docstring_parser.Docstring) -> None:
+        """
+        Adds to the schema of each parameter the description the docstring gives it, if any.
+        """
+        docstring_params = {param.arg_name: param for param in docstring.params}
+        for parameter, properties in parameters_properties.items():
+            if (param_doc := docstring_params.get(parameter)) and param_doc.description:
+                param_desc = f"{param_doc.description.strip().strip('.') + '.'}"
+                properties["description"] = param_desc[0].upper() + param_desc[1:]
 
     async def run(
         self,

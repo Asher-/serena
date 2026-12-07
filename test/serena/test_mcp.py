@@ -10,7 +10,7 @@ from mcp.server.mcpserver.tools.base import Tool as MCPTool
 
 from serena.agent import Tool, ToolRegistry
 from serena.config.context_mode import SerenaAgentContext
-from serena.mcp import SerenaMCPFactory
+from serena.mcp import SerenaMCPFactory, _ToolTimeFile
 from serena.repl.facade import ApiScope
 from serena.repl.repl import SerenaRepl
 
@@ -106,23 +106,68 @@ def test_make_tool_execution() -> None:
     assert result == "Hello Alice, you are 30 years old!"
 
 
+class SlowTool(BasicTool):
+    """A mock tool whose call takes a known time on the event loop."""
+
+    CALL_SECONDS = 0.05
+
+    async def apply_ex_async(self, log_call: bool = True, catch_exceptions: bool = True, **kwargs) -> str:
+        """Mock implementation of apply_ex_async, taking :attr:`CALL_SECONDS` before it returns."""
+        await asyncio.sleep(self.CALL_SECONDS)
+        return self.apply(**kwargs)
+
+
+class BlockedTool(BasicTool):
+    """A mock tool whose call ends only when it is cancelled."""
+
+    async def apply_ex_async(self, log_call: bool = True, catch_exceptions: bool = True, **kwargs) -> str:
+        """Mock implementation of apply_ex_async, awaiting an event that is never set."""
+        await asyncio.Event().wait()
+        return self.apply(**kwargs)
+
+
+def read_timing_records(timing_file: Path) -> list[list[str]]:
+    """
+    :return: the records of the timing file, read once every line recorded before this call has been written
+    """
+    _ToolTimeFile._WRITER.run(lambda: None)
+    return [line.split("\t") for line in timing_file.read_text().splitlines()]
+
+
 def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_timing_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    mcp_tool = make_tool(BasicTool())
+    mcp_tool = make_tool(SlowTool())
 
     async def call_twice() -> None:
         await mcp_tool.fn(name="Alice", age=30)
         await mcp_tool.fn(name="Bob", age=40)
 
-    # asyncio.run returns once the default executor, which appends the lines, has shut down
     asyncio.run(call_twice())
 
-    records = [line.split("\t") for line in timing_file.read_text().splitlines()]
+    records = read_timing_records(timing_file)
     assert [name for name, _ in records] == [mcp_tool.name, mcp_tool.name]
-    assert all(float(milliseconds) >= 0 for _, milliseconds in records)
+    assert all(float(milliseconds) >= SlowTool.CALL_SECONDS * 1000 for _, milliseconds in records)
+
+
+def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    mcp_tool = make_tool(BlockedTool())
+
+    async def call_and_cancel() -> None:
+        call = asyncio.create_task(mcp_tool.fn(name="Alice", age=30))
+        # the call begins and awaits the tool before it is cancelled
+        await asyncio.sleep(0)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(call_and_cancel())
+
+    assert [name for name, _ in read_timing_records(timing_file)] == [mcp_tool.name]
 
 
 def test_a_tool_call_writes_no_timing_file_while_no_file_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,7 +177,6 @@ def test_a_tool_call_writes_no_timing_file_while_no_file_is_named(tmp_path: Path
     asyncio.run(make_tool(BasicTool()).fn(name="Alice", age=30))
 
     assert list(tmp_path.iterdir()) == []
-
 
 
 def test_make_tool_no_params() -> None:
