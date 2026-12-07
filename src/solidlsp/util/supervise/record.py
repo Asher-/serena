@@ -44,6 +44,7 @@ from solidlsp.util.supervise.processes import (
     read_outcome,
     restart_root,
 )
+from solidlsp.util.supervise.service import SERVICE
 from solidlsp.util.supervise.wakeup import Wakeup, _await_on, _Watching, await_end
 
 log = logging.getLogger(__name__)
@@ -489,9 +490,10 @@ def name_holder(record: Path | str, pid: int, start: str, run: Callable[..., Any
     :raises FileNotFoundError: when no record has the path, so there is no process to hold.
     :raises OSError: when the program did not record the holder.
     """
-    done = (run or subprocess.run)(
-        [program(), "hold", "-pid", str(pid), "-start", start, str(record)], check=False, stderr=subprocess.PIPE
-    )
+    if run is None:
+        SERVICE.hold(record, pid, start)
+        return
+    done = run([program(), "hold", "-pid", str(pid), "-start", start, str(record)], check=False, stderr=subprocess.PIPE)
     if done.returncode == 0:
         return
     message = (done.stderr or b"").decode(errors="replace").strip()
@@ -510,8 +512,13 @@ def _signal(record: Path, signal_number: int, run: Callable[..., Any] | None = N
     :param signal_number: the signal to send to the process's whole group, once the program has checked the pid and start time.
     :param run: runs the program, as :func:`subprocess.run` does; None runs it through :func:`subprocess.run`.
     """
+    if run is None:
+        # a stop is best effort, as a stop through the program whose exit is not read is
+        with contextlib.suppress(OSError):
+            SERVICE.stop(record, signal_number)
+        return
     name = signal.Signals(signal_number).name
-    (run or subprocess.run)([program(), "stop", "-signal", name, str(record)], check=False, stderr=subprocess.DEVNULL)
+    run([program(), "stop", "-signal", name, str(record)], check=False, stderr=subprocess.DEVNULL)
 
 
 class LiveIndex:

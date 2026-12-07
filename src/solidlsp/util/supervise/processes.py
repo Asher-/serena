@@ -8,7 +8,6 @@ import contextvars
 import ctypes
 import errno
 import fcntl
-import json
 import os
 import select
 import shutil
@@ -605,15 +604,14 @@ if sys.platform == "win32":
 
 def _fields(record: Path) -> dict[str, Any]:
     """
-    :param record: a record.
-    :return: its fields.
-    :raises OSError: what its read raised.
-    :raises ValueError: when it cannot be read whole, or is not an object, which no whole record is.
+    :param record: a record, the path brain-supervise names its row by.
+    :return: its fields, as its row holds them (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+    :raises FileNotFoundError: when no record has the path.
+    :raises OSError: when it could not be read.
     """
-    fields = json.loads(record.read_text())
-    if not isinstance(fields, dict):
-        raise ValueError(f"the record {record} is not an object")
-    return fields
+    from solidlsp.util.supervise.service import SERVICE
+
+    return SERVICE.show(record)
 
 
 def _read_fields(record: Path) -> dict[str, Any] | None:
