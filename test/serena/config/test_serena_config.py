@@ -1376,6 +1376,26 @@ class TestSerenaConfigLoadSave:
 
         assert [p.project_config.ignored_paths for p in config.projects] == [["build"]]
 
+    def test_a_settled_project_yml_unchanged_since_the_registry_loaded_is_not_parsed_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = self._make_project_dir("settled_project", 'project_name: "settled_project"\nlanguages: ["python"]\n')
+        self._write_master_config([project])
+        # completed on disk by a first load, then settled past the timestamp granularity
+        _loaded_config(generate_if_missing=False).projects.close().result()
+        aged = time.time_ns() - 10 * 1_000_000_000
+        for path in (project / SERENA_MANAGED_DIR_NAME).iterdir():
+            os.utime(path, ns=(aged, aged))
+        config = _loaded_config(generate_if_missing=False)
+        (registered,) = config.projects
+        loads: list[object] = []
+        load = ProjectConfig.load
+        monkeypatch.setattr(ProjectConfig, "load", lambda *args, **kwargs: loads.append(args) or load(*args, **kwargs))
+
+        assert registered.reload_if_changed(config) is False
+
+        assert loads == []
+
     def test_a_file_needing_no_migration_is_not_rewritten(self) -> None:
         _loaded_config()
         _loaded_config(generate_if_missing=False)

@@ -958,18 +958,22 @@ class RegisteredProject(ToStringMixin):
         project_root: str,
         project_config: "ProjectConfig",
         project_instance: Optional["Project"] = None,
+        project_yml_state: tuple | None = None,
     ) -> None:
         """
         :param project_root: the root directory of the project
         :param project_config: the configuration of the project
         :param project_instance: an existing project instance (if already loaded)
+        :param project_yml_state: the state of project.yml (see :func:`_project_yml_state`) taken before
+            ``project_config`` was read from it; None if not known
         """
         self.project_root = Path(project_root).resolve()
         # the configuration in effect with the instance built from it, replaced as a whole by this registration's owner
         self._slot = _ProjectInstanceSlot(project_config, instance=project_instance)
         # the state of project.yml (and its local override) the configuration in effect was read from: set when registered
-        # from an instance and as a configuration read from disk is put in effect (see reload_if_changed); None before either
-        self._compared_project_yml_state: tuple | None = None
+        # with it or from an instance and as a configuration read from disk is put in effect (see reload_if_changed); None
+        # before any of these
+        self._compared_project_yml_state: tuple | None = project_yml_state
         # the registries holding this project, which index it by name
         self._registries: list["ProjectRegistry"] = []
         # the owner with the holds, set at the election at the root, replaced whole by a registration anew after a removal
@@ -2126,6 +2130,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         if path.is_file():
             legacy = self._read_legacy_project_config_file(path, registrations)
             return None if legacy is None else RegisteredProject(project_root=str(legacy[0]), project_config=legacy[1])
+
+        # the state taken before the read, so that a change made during the read differs from it
+        project_yml_state = _project_yml_state(self.get_project_yml_location(path))
         try:
             project_config = ProjectConfig.load(path, serena_config=self)
         except Exception as e:
@@ -2136,7 +2143,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                 e,
             )
             return None
-        return RegisteredProject(project_root=str(path), project_config=project_config)
+        return RegisteredProject(project_root=str(path), project_config=project_config, project_yml_state=project_yml_state)
 
     def _names_project(self, path: Path) -> bool:
         """

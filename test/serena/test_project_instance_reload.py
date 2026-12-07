@@ -1016,3 +1016,19 @@ def test_an_unchanged_malformed_project_yml_is_read_once_over_repeated_activatio
     sessions.activate(_SESSION_1, root)
 
     assert len(loads) == 1
+
+
+def test_a_project_yml_changed_after_unchanged_activations_is_in_effect_at_the_next_activation(
+    agent: SerenaAgent, managers: _ManagerFactory, tmp_path: Path
+) -> None:
+    root = _write_project(tmp_path / "R")
+    sessions = _Sessions(agent)
+    sessions.activate(_SESSION_1, root)
+    sessions.activate(_SESSION_1, root)
+
+    _change_project_yml(agent, root, read_only=True)
+    sessions.activate(_SESSION_1, root)
+
+    project = sessions.held(_SESSION_1)
+    assert project is not None
+    assert project.project_config.read_only

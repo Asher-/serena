@@ -605,3 +605,12 @@ def test_an_unlogged_task_cancelled_while_queued_is_skipped_without_running_its_
     assert executor.issue_task(lambda: "after", name="after").result(timeout=1) == "after"
     assert cancelled.has_body_ended()
     assert ran == []
+
+
+def test_twenty_no_op_tasks_executed_one_after_another_complete_within_half_a_second(executor) -> None:
+    started = time.perf_counter()
+
+    for i in range(20):
+        executor.execute_task(lambda: None, name=f"no-op-{i}", timeout=1)
+
+    assert time.perf_counter() - started < 0.5
