@@ -3373,12 +3373,14 @@ class SerenaAgent:
         """
         :return: parameters for prompt rendering under the tools interface, whose available tools are the exposed tools
         """
+        available_tool_names = set(self._exposed_tools.tool_names)
+        available_tool_marker_names = set(self._exposed_tools.tool_marker_names)
         tool_name_mapping = dict(ToolSet.LEGACY_TOOL_NAME_MAPPING)
         class_replacements = self._language_backend.get_lsp_tool_class_replacements()
         for tool_class in ToolRegistry().get_all_tool_classes():
             new_tool_class: type[Tool] = class_replacements.get(tool_class, tool_class)
             tool_name_mapping[tool_class.get_name_from_cls()] = new_tool_class.get_name_from_cls()
-        return self.PromptParams(set(self._exposed_tools.tool_names), set(self._exposed_tools.tool_marker_names), tool_name_mapping)
+        return self.PromptParams(available_tool_names, available_tool_marker_names, tool_name_mapping)
 
     def _repl_interface_prompt_params(self) -> PromptParams:
         """
@@ -3400,11 +3402,10 @@ class SerenaAgent:
         :param enabled_methods: the facade methods enabled in the REPL
         :return: the name by which prompts refer to each tool, keyed by the tool's name and by each legacy tool name
         """
+        tool_class_replacements = self._language_backend.get_lsp_tool_class_replacements()
         methods_by_tool_class = {m.info.corresponding_tool: m for m in enabled_methods if m.info.corresponding_tool is not None}
         reference_name = functools.partial(
-            self._repl_reference_name,
-            methods_by_tool_class=methods_by_tool_class,
-            tool_class_replacements=self._language_backend.get_lsp_tool_class_replacements(),
+            self._repl_reference_name, methods_by_tool_class=methods_by_tool_class, tool_class_replacements=tool_class_replacements
         )
         tool_name_mapping = {}
         for legacy_name, new_name in ToolSet.LEGACY_TOOL_NAME_MAPPING.items():
