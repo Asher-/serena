@@ -3976,8 +3976,9 @@ class SerenaAgent:
 
     def _bind_project_to_calling_context(self, project: Project, record_explicit: bool) -> None:
         """
-        Makes the project the active project of the calling context and releases the project the context's own slot held
-        before. Other sessions may still hold that project, so its language servers are stopped only if no session holds it.
+        Makes the project the active project of the calling context, clears the preserved failure of the startup activation,
+        which the binding invalidates, and releases the project the context's own slot held before. Other sessions may still
+        hold that project, so its language servers are stopped only if no session holds it.
 
         :param project: the project being activated
         :param record_explicit: whether, with a session in scope, to record the project's root as the one the session explicitly activated
