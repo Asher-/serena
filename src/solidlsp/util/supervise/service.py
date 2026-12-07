@@ -86,6 +86,14 @@ class RecordService:
         """
         self._ask({"op": "stop", "record": str(record), "signal": signal_number}, record)
 
+    def save(self, fields: dict[str, Any]) -> None:
+        """
+        Writes the record the fields state as its row, in place of any row its root, owner and id name.
+
+        :raises OSError: when it could not be written.
+        """
+        self._ask({"op": "save", "save": fields}, f"{fields.get('root')}/{fields.get('owner')}/process/{fields.get('id')}.json")
+
     def _ask(self, request: dict[str, Any], subject: Path | str) -> dict[str, Any]:
         """
         :param request: the request.
