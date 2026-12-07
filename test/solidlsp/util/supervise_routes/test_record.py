@@ -26,7 +26,8 @@ import pytest
 
 from solidlsp.ls_survival import KeptState
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import SERVICE
+from solidlsp.util.supervise import record as record_module
+from solidlsp.util.supervise.service import SERVICE, RecordService, RecordStops
 from test.solidlsp.util.supervise_routes.support import (
     ROW_STATES,
     _await_zombie,
@@ -610,22 +611,22 @@ def test_a_stop_whose_start_time_reads_block_kills_a_process_deaf_to_its_termina
     assert outcome.ended and outcome.returncode == -signal.SIGKILL
 
 
-def _blocking_run(trace: _Trace, held: int) -> Callable[..., Any]:
-    """:return: a run of the program that blocks until the held pipe is readable, marking on the trace its ask and return."""
+class _BlockingStops:
+    """Stops through the record service that block until the held pipe is readable, marking on the trace each ask and return."""
 
-    def blocking_run(args: list[str], check: bool, **kwargs: Any) -> Any:
-        trace.mark(f"program run asked: {args[1:4]}")
-        # a run of the program blocks until the test releases it, as a slow spawn of it does
-        os.read(held, 1)
-        result = subprocess.run(args, check=check, **kwargs)
-        trace.mark("program run returned")
-        return result
+    def __init__(self, trace: _Trace, held: int) -> None:
+        self._trace, self._held = trace, held
 
-    return blocking_run
+    def stop(self, record: Path | str, signal_number: int) -> None:
+        self._trace.mark(f"program stop asked: {signal.Signals(signal_number).name}")
+        # a stop through the program blocks until the test releases it, as a slow answer of it does
+        os.read(self._held, 1)
+        SERVICE.stop(record, signal_number)
+        self._trace.mark("program stop returned")
 
 
-def _traced_record(process: supervise.Popen, trace: _Trace, run: Callable[..., Any]) -> supervise.Record:
-    """:return: the process's record, its wakeups and signals marked on the trace and its program run by the run given."""
+def _traced_record(process: supervise.Popen, trace: _Trace, stopping: RecordStops) -> supervise.Record:
+    """:return: the process's record, its wakeups and signals marked on the trace and its stops through the program made by stopping."""
     return supervise.Record(
         process.record,
         "",
@@ -633,14 +634,14 @@ def _traced_record(process: supervise.Popen, trace: _Trace, run: Callable[..., A
         "",
         "",
         watching=trace.watching(supervise.Wakeup.watching),
-        run=run,
+        stopping=stopping,
         kill=trace.kill,
     )
 
 
 @pytest.mark.parametrize("deaf", [False, True], ids=["ended by SIGTERM", "killed by SIGKILL"])
 def test_a_stop_whose_signalling_program_blocks_meets_its_grace_bound(deaf: bool) -> None:
-    # the signal reaches the process however slow a run of the brain-supervise program is
+    # the signal reaches the process however slow a stop through the brain-supervise program is
     # (decision://serena/supervise_reader_wakeup/stop_signal_in_process_and_exit_bound_observer); the grace bound is of
     # a record whose pid was known at its first read, here the stop's own
     # (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle)
@@ -650,7 +651,7 @@ def test_a_stop_whose_signalling_program_blocks_meets_its_grace_bound(deaf: bool
     assert process.stdout.readline() == b"ready\n"
     trace = _Trace()
     held, releaser = os.pipe()
-    record = _traced_record(process, trace, _blocking_run(trace, held))
+    record = _traced_record(process, trace, _BlockingStops(trace, held))
     try:
         outcome = _graced_stop(process, lambda: record.stop(stop_seconds=_grace(deaf, 5.0)), trace)
     finally:
@@ -675,15 +676,15 @@ class _Signals:
             os.killpg(pid, signal_number)
 
 
-class _Runs:
-    """The runs of the brain-supervise program a stop asks for, each recorded, then made as :func:`subprocess.run` makes it."""
+class _Stops:
+    """The stops through the program a stop asks for, each recorded, then made through the record service."""
 
     def __init__(self) -> None:
-        self.asked: list[list[str]] = []
+        self.asked: list[tuple[Path | str, int]] = []
 
-    def run(self, args: list[str], *, check: bool, **kwargs: Any) -> Any:
-        self.asked.append(args)
-        return subprocess.run(args, check=check, **kwargs)
+    def stop(self, record: Path | str, signal_number: int) -> None:
+        self.asked.append((record, signal_number))
+        SERVICE.stop(record, signal_number)
 
 
 # Record.stop follows brain-supervise's Stop case by case (shared-core/supervise/supervise.go:448-480;
@@ -707,14 +708,14 @@ def test_a_stop_of_a_live_process_signals_its_whole_group_within_the_grace_bound
     # record whose pid was known at its first read (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle)
     process, grandchild = _leading_a_group(deaf)
     pid = SERVICE.show(process.record)["pid"]
-    signals, runs, trace = _Signals(), _Runs(), _Trace()
-    record = supervise.Record.load(process.record, *_traced_reads(trace), kill=signals.kill, run=runs.run)
+    signals, stops, trace = _Signals(), _Stops(), _Trace()
+    record = supervise.Record.load(process.record, *_traced_reads(trace), kill=signals.kill, stopping=stops)
     grandchild_exit = _ExitWatch(grandchild)
     try:
         outcome = _bounded_stop(process, lambda: record.stop(stop_seconds=_grace(deaf, 1.0)), trace)
 
         assert signals.sent == ([(pid, signal.SIGTERM), (pid, signal.SIGKILL)] if deaf else [(pid, signal.SIGTERM)]), str(trace)
-        assert runs.asked == []
+        assert stops.asked == []
         assert outcome.ended and outcome.returncode == (-signal.SIGKILL if deaf else -signal.SIGTERM)
         # the child in the group had the same signal, and its exit follows
         assert grandchild_exit.exited(1.0)
@@ -728,30 +729,30 @@ def test_a_stop_of_a_record_holding_its_end_sends_nothing(tmp_path: Path) -> Non
     record_path = tmp_path / "test" / "process" / "ended.json"
     # its process and supervisor are gone, so the stop has nothing to wait on once it sends nothing
     write_record(record_path, {"ended_at": "2026-11-24T00:00:00Z", "exit_code": 0})
-    signals, runs = _Signals(), _Runs()
+    signals, stops = _Signals(), _Stops()
 
-    with supervise.Record(record_path, "", supervise.Waiting(), "", "", kill=signals.kill, run=runs.run) as record:
+    with supervise.Record(record_path, "", supervise.Waiting(), "", "", kill=signals.kill, stopping=stops) as record:
         outcome = record.stop(stop_seconds=0.2)
 
-    assert (signals.sent, runs.asked) == ([], [])
+    assert (signals.sent, stops.asked) == ([], [])
     assert outcome.ended
 
 
 def test_a_stop_of_a_process_whose_start_time_at_first_read_is_not_the_records_sends_nothing(silent_child: "_SilentChild") -> None:
     write_record(silent_child.record, _naming(silent_child.pid, "not-its-start-time"))
-    signals, runs = _Signals(), _Runs()
+    signals, stops = _Signals(), _Stops()
 
-    with supervise.Record(silent_child.record, "", supervise.Waiting(), "", "", kill=signals.kill, run=runs.run) as record:
+    with supervise.Record(silent_child.record, "", supervise.Waiting(), "", "", kill=signals.kill, stopping=stops) as record:
         record.stop(stop_seconds=0.2)
 
-    assert (signals.sent, runs.asked) == ([], [])
+    assert (signals.sent, stops.asked) == ([], [])
     assert supervise.Processes().start_time(silent_child.pid) not in (None, "")
 
 
 def test_a_stop_of_a_process_that_exited_after_its_record_was_loaded_sends_no_signal(silent_child: "_SilentChild") -> None:
     # the record is loaded while the child lives, its exit registered before its start time was read
-    signals, runs = _Signals(send=False), _Runs()
-    record = supervise.Record.load(silent_child.record, kill=signals.kill, run=runs.run)
+    signals, stops = _Signals(send=False), _Stops()
+    record = supervise.Record.load(silent_child.record, kill=signals.kill, stopping=stops)
     try:
         # the child exits and is reaped, so its pid is free for reuse; its exit is held on the registration unread, and
         # the start time read at load still matches the record, so only that registration tells the stop it is gone
@@ -761,7 +762,7 @@ def test_a_stop_of_a_process_that_exited_after_its_record_was_loaded_sends_no_si
     finally:
         record.close()
 
-    assert (signals.sent, runs.asked) == ([], [])
+    assert (signals.sent, stops.asked) == ([], [])
     assert outcome == supervise.Outcome(True, -1)
 
 
@@ -914,15 +915,32 @@ def test_loads_stops_and_closes_of_many_records_leave_no_descriptor_open() -> No
     assert _open_descriptors() == baseline
 
 
+def test_a_listing_makes_each_record_from_its_listed_fields_with_no_read_of_its_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = supervise.Popen(["/bin/sleep", "300"], keep=True)
+    shown: list[object] = []
+    monkeypatch.setattr(RecordService, "show", lambda self, record: shown.append(record))
+    try:
+        listed = supervise.records()
+        for record in listed:
+            record.close()
+    finally:
+        monkeypatch.undo()
+        process.kill()
+        process.wait()
+
+    assert [record.path for record in listed] == [process.record]
+    assert shown == []
+
+
 def test_a_listing_of_records_whose_load_fails_closes_the_records_it_loaded() -> None:
     processes = [supervise.Popen(["/bin/sleep", "300"], keep=True) for _ in range(2)]
     baseline = _open_descriptors()
     loads: list[supervise.Record] = []
 
-    def failing_second(path: Path) -> supervise.Record:
+    def failing_second(path: Path, fields: dict[str, Any]) -> supervise.Record:
         if loads:
             raise OSError(errno.EMFILE, "no descriptor left")
-        loads.append(supervise.Record.load(path))
+        loads.append(supervise.Record.of_fields(path, fields))
         return loads[-1]
 
     try:
@@ -986,14 +1004,13 @@ class _EndedExits:
 
 
 class _Answered:
-    """Runs of the brain-supervise program, each recorded and answered as a success with nothing run."""
+    """Stops through the program, each recorded and answered as done with nothing sent."""
 
     def __init__(self) -> None:
-        self.asked: list[list[str]] = []
+        self.asked: list[tuple[Path | str, int]] = []
 
-    def run(self, args: list[str], **kwargs: Any) -> Any:
-        self.asked.append(args)
-        return subprocess.CompletedProcess(args, 0)
+    def stop(self, record: Path | str, signal_number: int) -> None:
+        self.asked.append((record, signal_number))
 
 
 def _scripted(path: Path, content: Any, starts: dict[int, str], registered: bool, exited: bool, **seams: Any) -> supervise.Record:
@@ -1039,13 +1056,13 @@ def test_a_stop_signal_follows_brain_supervise_stop_case_by_case(
     # decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle
     # the signal is recorded and not sent: pid 7 is no process of the test's; the wakeup's processes have ended, so the
     # stop sends its terminate signal alone
-    signals, runs = _Signals(send=False), _Answered()
-    seams = {"watching": lambda *_: _EndedExits(), "kill": kill or signals.kill, "run": runs.run}
+    signals, stops = _Signals(send=False), _Answered()
+    seams = {"watching": lambda *_: _EndedExits(), "kill": kill or signals.kill, "stopping": stops}
     with _scripted(tmp_path / "test" / "process" / "record.json", content, first_read, registered, exited, **seams) as record:
         record.stop(stop_seconds=0)
 
     assert signals.sent == sent
-    assert [args[3] for args in runs.asked] == asked
+    assert [signal.Signals(signal_number).name for _, signal_number in stops.asked] == asked
 
 
 class _ScriptedExits(supervise._FirstReadExits):
@@ -1113,9 +1130,9 @@ class _FailingReads(supervise.Processes):
 
 
 def test_first_read_starts_register_each_exit_before_reading_its_start_and_release_it_on_close(silent_child: "_SilentChild") -> None:
-    signals, runs = _Signals(send=False), _Answered()
+    signals, stops = _Signals(send=False), _Answered()
     baseline = _open_descriptors()
-    seams = {"processes": _EndingRead(silent_child), "kill": signals.kill, "run": runs.run}
+    seams = {"processes": _EndingRead(silent_child), "kill": signals.kill, "stopping": stops}
     # the child, the record's process and its stand-in supervisor, ends and is reaped as the record's first read reads
     # its start time
     with supervise.Record(silent_child.record, "", supervise.Waiting(), "", "", **seams) as record:
@@ -1123,7 +1140,7 @@ def test_first_read_starts_register_each_exit_before_reading_its_start_and_relea
 
     # its exit, registered before that read, is found: the stop signals nothing and asks nothing of the program
     assert signals.sent == []
-    assert runs.asked == []
+    assert stops.asked == []
     assert _open_descriptors() == baseline
 
 
@@ -1178,18 +1195,13 @@ def test_a_stop_of_a_record_naming_no_pid_leaves_its_signal_through_the_program(
     # bound is of it (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle)
     record_path = tmp_path / "test" / "process" / "starting.json"
     write_record(record_path, {"pid": 0, "start": ""})
-    signals = _Signals()
-    asked: list[list[str]] = []
+    signals, stops = _Signals(), _Answered()
 
-    def run(args: list[str], **kwargs: Any) -> Any:
-        asked.append(args)
-        return subprocess.CompletedProcess(args, 0)
-
-    with supervise.Record(record_path, "", supervise.Waiting(), "", "", kill=signals.kill, run=run) as record:
+    with supervise.Record(record_path, "", supervise.Waiting(), "", "", kill=signals.kill, stopping=stops) as record:
         record.stop(stop_seconds=0.2)
 
     assert signals.sent == []
-    assert asked == [[supervise.program(), "stop", "-signal", "SIGTERM", str(record_path)]]
+    assert stops.asked == [(record_path, signal.SIGTERM)]
 
 
 class _StandInSupervisor:
@@ -1247,18 +1259,17 @@ class _StandInSupervisor:
 
 
 class _ReturnsSignalled:
-    """Runs of the brain-supervise program, each made as :func:`subprocess.run` makes it, its return then written to a pipe."""
+    """Stops through the record service, each made, then its return written to a pipe."""
 
     def __init__(self) -> None:
         self._returned, self._returning = os.pipe()
 
-    def run(self, args: list[str], *, check: bool, **kwargs: Any) -> Any:
-        result = subprocess.run(args, check=check, **kwargs)
+    def stop(self, record: Path | str, signal_number: int) -> None:
+        SERVICE.stop(record, signal_number)
         os.write(self._returning, b".")
-        return result
 
     def returned(self, timeout: float) -> bool:
-        """:return: whether a run has returned, waited on for the timeout at most."""
+        """:return: whether a stop has returned, waited on for the timeout at most."""
         return bool(select.select([self._returned], [], [], timeout)[0])
 
     def close(self) -> None:
@@ -1270,20 +1281,20 @@ def test_a_stop_left_while_the_supervisor_starts_the_process_ends_it_once_its_pi
     # the real program leaves the stop of a record naming no pid for the supervisor, a stand-in here, which sends it once it
     # records the pid (decision://serena/supervise_reader_wakeup/stop_signal_pid_zero_keeps_program,
     # decision://serena/supervise_reader_wakeup/b3_stand_in_supervisor_and_reaped_kill_line)
-    stand_in, runs = _StandInSupervisor(tmp_path / "test" / "process" / "starting.json"), _ReturnsSignalled()
-    record = supervise.Record.load(stand_in.record, run=runs.run)
+    stand_in, stops = _StandInSupervisor(tmp_path / "test" / "process" / "starting.json"), _ReturnsSignalled()
+    record = supervise.Record.load(stand_in.record, stopping=stops)
     outcomes: list[tuple[supervise.Outcome, bool]] = []
     stopper = threading.Thread(target=lambda: outcomes.append((record.stop(stop_seconds=60), stand_in.ended)), daemon=True)
     try:
         stopper.start()
-        assert runs.returned(10), "the program's stop did not return"
+        assert stops.returned(10), "the program's stop did not return"
         status = stand_in.start()
         stand_in.end()
         stopper.join(10)
     finally:
         stand_in.close()
         record.close()
-        runs.close()
+        stops.close()
 
     assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM
     # the stop returned only once the supervisor had written the end and exited
@@ -1399,3 +1410,34 @@ def test_a_wait_on_a_record_that_holds_its_end_returns_that_end_at_once(tmp_path
 
     assert outcome == supervise.Outcome(True, 3)
     assert time.monotonic() - started <= 0.5, f"the wait did not return within 0.5 s: {trace}"
+
+
+class _RefusedStops:
+    """Stops through the program, each recorded and refused."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[Path | str, int]] = []
+
+    def stop(self, record: Path | str, signal_number: int) -> None:
+        self.asked.append((record, signal_number))
+        raise OSError(errno.EIO, "the program refused the stop")
+
+
+def test_a_stop_the_program_refuses_is_left_as_best_effort(tmp_path: Path) -> None:
+    stops = _RefusedStops()
+    record = tmp_path / "test" / "process" / "refused.json"
+
+    record_module._signal(record, signal.SIGTERM, stops)
+
+    assert stops.asked == [(record, signal.SIGTERM)]
+
+
+def test_a_discard_of_a_record_no_row_has_removes_its_streams_and_raises_nothing(tmp_path: Path) -> None:
+    directory = tmp_path / "test" / "process"
+    directory.mkdir(parents=True)
+    for suffix in (".in", ".out", ".err"):
+        (directory / f"gone{suffix}").write_text("")
+
+    record_module._discard(directory, "gone")
+
+    assert list(directory.iterdir()) == []

@@ -710,9 +710,10 @@ class StdioLanguageServer(LanguageServerInterface):
             self._state, self._adopted = adoptable, True
         else:
             process = self._new_process()
+            # its spec names this instance holder, as a take-over named the adopted one's, so the state names it alone
             self._state = LanguageServerState(record=str(process.record), instance_pid=0)
+            self._state.take()
         self._process = process
-        self._state.hold()
         self._save_state()
         self._raise_if_ended(process)
         self._start_readers()

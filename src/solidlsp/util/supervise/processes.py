@@ -293,20 +293,23 @@ class _CheckedStarts(Processes):
     :func:`alive` counts as alive, so its end too comes from its exit event.
     """
 
-    def __init__(self, processes: Processes, record: Path, exits: "_FirstReadExits | None" = None) -> None:
+    def __init__(
+        self, processes: Processes, record: Path, exits: "_FirstReadExits | None" = None, fields: dict[str, Any] | None = None
+    ) -> None:
         """
         :param processes: the reader of the start times, read here once for each process the record names.
-        :param record: the record, read now; one that cannot be read names no process, and one that holds its end names
-            none whose liveness any wait reads, so neither has a start time read.
+        :param record: the record, read now unless its fields are given; one that cannot be read names no process, and one
+            that holds its end names none whose liveness any wait reads, so neither has a start time read.
         :param exits: where each process's exit is registered before its start time is read, so a start time the record
             states proves the registration is of the record's process; None registers none. Its owner releases it
             (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle).
+        :param fields: the record's fields as a listing of the rows gave them, read in place of the record; None reads it.
         :raises OSError: what :meth:`Processes.start_time` raises, and what registering an exit raises but a process
             already gone.
         """
         super().__init__()
         self._starts: dict[int, str | None] = {}
-        self._fields = self._first_read(record)
+        self._fields = self._first_read(record) if fields is None else fields
         for pid, start in self._named(self._fields):
             if pid not in self._starts:
                 self._check(processes, pid, start, exits)

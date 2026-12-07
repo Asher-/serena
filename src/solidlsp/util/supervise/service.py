@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Protocol
 
 PROGRAM_ENV = "BRAIN_SUPERVISE"
 """The environment variable naming the brain-supervise program; PATH is searched without it."""
@@ -32,6 +32,18 @@ class NotHeld(OSError):
     """A hold refused because the process's spec names no holder: its supervisor watches none, so a holder named for it
     would hold nothing.
     """
+
+
+class RecordStops(Protocol):
+    """What a stop of a record's process goes through: the record service, or a test's stand-in for it."""
+
+    def stop(self, record: Path | str, signal_number: int) -> None: ...
+
+
+class RecordHolds(Protocol):
+    """What naming a holder goes through: the record service, or a test's stand-in for it."""
+
+    def hold(self, record: Path | str, pid: int, start: str) -> None: ...
 
 
 class RecordService:
@@ -207,14 +219,16 @@ class _Served:
         return self.process.stdin, self.process.stdout
 
     def end(self) -> None:
-        """Closes the program's input, so it ends, and waits for it, when this process started one."""
+        """
+        Closes the program's input, so it ends, when this process started one. Nothing waits for it here: its exit is
+        reaped as :mod:`subprocess` reaps a process whose :class:`subprocess.Popen` was dropped before it ended.
+        """
         process, self.process = self.process, None
         if process is None or self._pid != os.getpid():
             return
         for stream in (process.stdin, process.stdout):
             if stream is not None:
                 stream.close()
-        process.wait()
 
     def __del__(self) -> None:
         self.end()

@@ -6,13 +6,11 @@ file's consumed blocks.
 
 import contextlib
 import ctypes
-import errno
 import fcntl
 import logging
 import os
 import signal
 import struct
-import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -42,7 +40,7 @@ from solidlsp.util.supervise.processes import (
     read_outcome,
     restart_root,
 )
-from solidlsp.util.supervise.service import SERVICE, NotHeld, program
+from solidlsp.util.supervise.service import SERVICE, NotHeld, RecordHolds, RecordStops
 from solidlsp.util.supervise.wakeup import Wakeup, _await_on, _Watching, await_end
 
 log = logging.getLogger(__name__)
@@ -126,18 +124,21 @@ class _FirstRead:
         self.exits = _FirstReadExits(event_queues=())
         """the exits registered at the first read, before their start times were read; none before it."""
 
-    def starts(self, processes: Processes, record: Path, registering: Callable[[], _FirstReadExits]) -> "_CheckedStarts":
+    def starts(
+        self, processes: Processes, record: Path, registering: Callable[[], _FirstReadExits], fields: dict[str, Any] | None = None
+    ) -> "_CheckedStarts":
         """
         :param processes: the reader of the start times, read at the first call only.
-        :param record: the record, read at the first call only.
+        :param record: the record, read at the first call only unless its fields are given.
         :param registering: makes the registrations of the exits, at the first call only.
+        :param fields: the record's fields as listed, at the first call only; None reads them.
         :return: the start times of the processes the record named at the first call, whose exits :attr:`exits` holds.
         :raises OSError: what reading a start time or registering an exit raised, every registration released.
         """
         if self._checked is None:
             exits = registering()
             try:
-                self._checked = _CheckedStarts(processes, record, exits)
+                self._checked = _CheckedStarts(processes, record, exits, fields)
             except BaseException:
                 exits.close()
                 raise
@@ -172,8 +173,8 @@ class Record:
     """the factory of the wakeups the record's waits and stops wait on."""
     processes: Processes = field(default=PROCESSES, kw_only=True, compare=False, repr=False)
     """the reader of the processes the record names."""
-    run: Callable[..., Any] | None = field(default=None, kw_only=True, compare=False, repr=False)
-    """runs the brain-supervise program, as :func:`subprocess.run` does; None runs it through :func:`subprocess.run`."""
+    stopping: RecordStops = field(default=SERVICE, kw_only=True, compare=False, repr=False)
+    """what a stop the program sends goes through: this thread's record service."""
     kill: Callable[[int, int], None] = field(default=os.killpg, kw_only=True, compare=False, repr=False)
     """sends a signal to a process group, as :func:`os.killpg` does."""
     registering: Callable[[], _FirstReadExits] = field(default=_FirstReadExits, kw_only=True, compare=False, repr=False)
@@ -181,12 +182,13 @@ class Record:
     _first_read: _FirstRead = field(default_factory=_FirstRead, init=False, compare=False, repr=False)
     """this instance's first read of the record, made at its first use; a copy makes its own."""
 
-    def _checked_starts(self) -> "_CheckedStarts":
+    def _checked_starts(self, fields: dict[str, Any] | None = None) -> "_CheckedStarts":
         """
+        :param fields: the record's fields as listed, taken as its first read in place of reading it; None reads it.
         :return: the start times of the processes the record named when this instance first read it, which its waits
             read in place of the processes (decision://serena/supervise_reader_wakeup/deadline_wait_reads_no_liveness).
         """
-        return self._first_read.starts(self.processes, self.path, self.registering)
+        return self._first_read.starts(self.processes, self.path, self.registering, fields)
 
     def close(self) -> None:
         """Releases the registrations of the exits of the processes the record named when this instance first read it."""
@@ -218,7 +220,7 @@ class Record:
         watching: _Watching = Wakeup.watching,
         processes: Processes = PROCESSES,
         *,
-        run: Callable[..., Any] | None = None,
+        stopping: RecordStops = SERVICE,
         kill: Callable[[int, int], None] = os.killpg,
         registering: Callable[[], _FirstReadExits] = _FirstReadExits,
     ) -> "Record":
@@ -226,14 +228,32 @@ class Record:
         :param path: where the record is.
         :param watching: the factory of the wakeups the record's waits and stops wait on.
         :param processes: the reader of the processes the record names.
-        :param run, kill, registering: as the record's fields of those names take them.
+        :param stopping, kill, registering: as the record's fields of those names take them.
+        :return: the record, which the caller closes.
+        :raises FileNotFoundError: when no row has the path.
+        """
+        return cls.of_fields(path, _fields(path), watching, processes, stopping=stopping, kill=kill, registering=registering)
+
+    @classmethod
+    def of_fields(
+        cls,
+        path: Path,
+        fields: dict[str, Any],
+        watching: _Watching = Wakeup.watching,
+        processes: Processes = PROCESSES,
+        **seams: Any,
+    ) -> "Record":
+        """
+        :param path: the path that names the record's row.
+        :param fields: the row's fields, as read or listed.
+        :param watching, processes: as :meth:`load` takes them.
+        :param seams: ``stopping``, ``kill`` and ``registering``, as :meth:`load` takes them.
         :return: the record, which the caller closes.
         """
-        fields = _fields(path)
         stated = (fields.get("call_id", ""), Waiting.from_fields(fields.get("waiting")), fields.get("stdout", ""), fields.get("stderr", ""))
-        record = cls(path, *stated, watching=watching, processes=processes, run=run, kill=kill, registering=registering)
+        record = cls(path, *stated, watching=watching, processes=processes, **seams)
         # checked once, as first read, and never again by a wait; each exit registered before its start time is read
-        record._checked_starts()
+        record._checked_starts(fields)
         return record
 
     def outcome(self) -> Outcome:
@@ -320,7 +340,7 @@ class Record:
             return None
         pid, start = fields.get("pid"), fields.get("start")
         if pid in (None, 0) or (_names_a_process(pid, start) and checked.start_time(pid) is None):
-            _signal(self.path, signal_number, self.run)
+            _signal(self.path, signal_number, self.stopping)
             return None
         if not _names_a_process(pid, start) or checked.start_time(pid) != start:
             return None
@@ -342,7 +362,7 @@ class Record:
         :raises PermissionError: when the signal is refused and the process is neither exiting nor ended.
         """
         if not gate.exits.holds(pid):
-            _signal(self.path, signal_number, self.run)
+            _signal(self.path, signal_number, self.stopping)
             return None
         if gate.exits.exited(pid):
             gate.wakeup.exit_seen(pid)
@@ -409,24 +429,19 @@ class Record:
         _discard(self.path.parent, self.path.stem)
 
 
-def records(load: Callable[[Path], Record] = Record.load) -> list[Record]:
+def records(make: Callable[[Path, dict[str, Any]], Record] = Record.of_fields) -> list[Record]:
     """
-    :param load: loads the record at a path, as :meth:`Record.load` does.
+    :param make: makes the record of a path from its listed fields, as :meth:`Record.of_fields` does.
     :return: every record serena holds whose outcome no instance has consumed, oldest first. Serena discards a record
         once it has consumed the outcome, so this is every record but one another server marked consumed. The records are
-        the rows brain-supervise lists as unconsumed under serena's root, each read by the path that names it. The caller
-        closes each.
+        the rows brain-supervise lists as unconsumed under serena's root, each made from the fields the listing gave, with
+        no read of its row again. The caller closes each.
     """
     root = restart_root()
     found: list[Record] = []
     try:
         for fields in sorted(SERVICE.list(root, supervise.OWNER), key=lambda listed: str(listed.get("id", ""))):
-            path = root / supervise.OWNER / "process" / f"{fields.get('id')}.json"
-            try:
-                found.append(load(path))
-            except FileNotFoundError:
-                # a row forgotten since it was listed
-                continue
+            found.append(make(root / supervise.OWNER / "process" / f"{fields.get('id')}.json", fields))
     except BaseException:
         for record in found:
             record.close()
@@ -475,7 +490,7 @@ def reclaim(path: str | os.PathLike, consumed: int, platform: str = sys.platform
         os.close(fd)
 
 
-def name_holder(record: Path | str, pid: int, start: str, run: Callable[..., Any] | None = None) -> None:
+def name_holder(record: Path | str, pid: int, start: str, holding: RecordHolds = SERVICE) -> None:
     """
     Names the process ``pid``, started at ``start``, as the holder of the process ``record`` names, so its supervisor
     does not end it while that holder lives (bug://serena/supervise/language/server/orphan).
@@ -483,64 +498,41 @@ def name_holder(record: Path | str, pid: int, start: str, run: Callable[..., Any
     :param record: a process record.
     :param pid: the holder's pid.
     :param start: the holder's kernel start time, as :func:`own_start_time` gives it.
-    :param run: runs the program, as :func:`subprocess.run` does; None runs it through :func:`subprocess.run`.
+    :param holding: what the hold goes through: this thread's record service.
     :raises FileNotFoundError: when no record has the path, so there is no process to hold.
     :raises NotHeld: when the process's spec names no holder, so its supervisor watches none.
     :raises OSError: when the program did not record the holder.
     """
-    if run is None:
-        SERVICE.hold(record, pid, start)
-        return
-    done = run([program(), "hold", "-pid", str(pid), "-start", start, str(record)], check=False, stderr=subprocess.PIPE)
-    if done.returncode != 0:
-        raise _hold_refusal(record, done.returncode, (done.stderr or b"").decode(errors="replace").strip())
+    holding.hold(record, pid, start)
 
 
-def _hold_refusal(record: Path | str, returncode: int, message: str) -> OSError:
-    """:return: the error a ``brain-supervise hold`` of the record that exited with the code, writing the message, is."""
-    if returncode == _HOLD_NO_RECORD:
-        return FileNotFoundError(errno.ENOENT, message, str(record))
-    if returncode == _HOLD_UNHELD:
-        return NotHeld(errno.EPERM, message, str(record))
-    return OSError(errno.EIO, f"brain-supervise hold of {record} exited {returncode}: {message}")
-
-
-_HOLD_NO_RECORD = 3
-"""The exit code of ``brain-supervise hold`` when no record has the path it names."""
-
-_HOLD_UNHELD = 4
-"""The exit code of ``brain-supervise hold`` when the process's spec names no holder, so its supervisor watches none."""
-
-
-def name_holder_where_watched(record: Path | str, pid: int, start: str) -> None:
+def name_holder_where_watched(record: Path | str, pid: int, start: str, holding: RecordHolds = SERVICE) -> None:
     """
     Names the holder as :func:`name_holder` does, of a process its supervisor watches: a record no longer stored names
     no process, and a process started by code that names no holder in its spec, as older serena and brain-supervise
     did, is watched by no supervisor, so neither has a holder to name.
 
+    :param holding: what the hold goes through: this thread's record service.
     :raises OSError: when the program did not record the holder of a watched process.
     """
     try:
-        name_holder(record, pid, start)
+        name_holder(record, pid, start, holding)
     except FileNotFoundError:
         log.debug("No record has %s, so there is no process to hold", record)
     except NotHeld:
         log.info("The process of %s was started by code that names no holder, so no supervisor watches it", record)
 
 
-def _signal(record: Path, signal_number: int, run: Callable[..., Any] | None = None) -> None:
+def _signal(record: Path, signal_number: int, stopping: RecordStops = SERVICE) -> None:
     """
     :param record: a process record.
-    :param signal_number: the signal to send to the process's whole group, once the program has checked the pid and start time.
-    :param run: runs the program, as :func:`subprocess.run` does; None runs it through :func:`subprocess.run`.
+    :param signal_number: the signal to send to the process's whole group, once the program has checked the pid and start
+        time, or to leave in the record for its supervisor while it names no pid.
+    :param stopping: what the stop goes through: this thread's record service.
     """
-    if run is None:
-        # a stop is best effort, as a stop through the program whose exit is not read is
-        with contextlib.suppress(OSError):
-            SERVICE.stop(record, signal_number)
-        return
-    name = signal.Signals(signal_number).name
-    run([program(), "stop", "-signal", name, str(record)], check=False, stderr=subprocess.DEVNULL)
+    # a stop is best effort, as a stop through the program whose exit is not read is
+    with contextlib.suppress(OSError):
+        stopping.stop(record, signal_number)
 
 
 def _discard(directory: Path, identifier: str) -> None:

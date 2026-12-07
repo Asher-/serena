@@ -5,6 +5,7 @@ didOpen, for a document opened before the kill. The server here is a small stand
 what it received can be read from its journal.
 """
 
+import io
 import json
 import logging
 import os
@@ -26,8 +27,9 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import LanguageServerStates
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import SERVICE
+from solidlsp.util.supervise.service import SERVICE, RecordService
 from test.conftest import _create_ls, get_repo_path
+from test.solidlsp.util.supervise_routes.support import ROW_STATES
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -107,6 +109,46 @@ def _start_and_kill_the_first_instance(tmp_path: Path, command: list[str]) -> tu
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
     return int(pid), symbol
+
+
+def _stand_in_command(tmp_path: Path) -> list[str]:
+    """:return: the command of the stand-in server, journalling under the directory."""
+    server = tmp_path / "server.py"
+    server.write_text(SERVER)
+    return [sys.executable, str(server), str(tmp_path / "journal")]
+
+
+def test_a_started_server_is_held_by_this_instance_through_its_spec_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # the spec names the holder as the server starts, so no hold of its row follows
+    holds: list[tuple] = []
+    monkeypatch.setattr(RecordService, "hold", lambda self, *asked: holds.append(asked))
+    process = StdioLanguageServer(
+        ProcessLaunchInfo(cmd=_stand_in_command(tmp_path), cwd=str(tmp_path)), LanguageServerId.PYTHON, lambda _: logging.INFO
+    )
+    process.start()
+    try:
+        assert process.process is not None
+        named = SERVICE.show(process.process.record)
+    finally:
+        process.stop()
+
+    assert (named["holder_pid"], named["holder_start"]) == (os.getpid(), supervise.own_start_time())
+    assert holds == []
+
+
+def test_the_next_instance_names_itself_the_holder_of_the_server_it_adopts(tmp_path: Path) -> None:
+    command = _stand_in_command(tmp_path)
+    pid, _ = _start_and_kill_the_first_instance(tmp_path, command)
+
+    process = StdioLanguageServer(ProcessLaunchInfo(cmd=command, cwd=str(tmp_path)), LanguageServerId.PYTHON, lambda _: logging.INFO)
+    process.start()
+    try:
+        assert process.process is not None and process.process.pid == pid
+        held = ROW_STATES.of(process.process.record)
+    finally:
+        process.stop()
+
+    assert held is not None and (held["holder_pid"], held["holder_start"]) == (os.getpid(), supervise.own_start_time())
 
 
 def test_the_next_instance_adopts_the_server_with_no_second_initialize_or_did_open(tmp_path: Path) -> None:
@@ -337,3 +379,18 @@ def test_ending_a_hold_leaves_a_name_another_ender_won_to_that_ender(tmp_path: P
 
     assert not release.exists()
     assert left.exists(), "a name another ender won was removed by pattern"
+
+
+class _Ended:
+    """A started process that has already ended, with what it wrote to its stderr."""
+
+    def __init__(self, returncode: int | None, stderr: bytes) -> None:
+        self.returncode = returncode
+        self.stderr = io.BytesIO(stderr)
+
+
+def test_a_server_that_ended_as_it_started_raises_naming_its_code_and_stderr_and_a_running_one_raises_nothing() -> None:
+    StdioLanguageServer._raise_if_ended(cast(supervise.Popen, _Ended(None, b"")))
+
+    with pytest.raises(RuntimeError, match="terminated immediately with code 3. Error: no project"):
+        StdioLanguageServer._raise_if_ended(cast(supervise.Popen, _Ended(3, b"no project")))

@@ -192,8 +192,9 @@ class StructuralBridge:
             keep=True,
             held=True,
         )
+        # its spec names this instance holder, so the state names it alone
         self._state = BridgeState(record=str(process.record), instance_pid=0)
-        self._state.hold()
+        self._state.take()
         self._states.save(self._state)
         self._consumed = 0
         return process

@@ -407,8 +407,8 @@ class _EpollWakeup(Wakeup):
         self._epoll.register(descriptor, select.EPOLLOUT)
 
     def _poll(self, timeout: float | None) -> None:
-        # an event of a watch no longer held, such as the removal a released record watch reports, wakes no one: the
-        # wait goes on until an exit, a change to the record watched or the output's growth, or the timeout
+        # an inotify event that is not the output's growth wakes no one: the wait goes on until an exit, a release, the
+        # output's growth, or the timeout
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             events = self._epoll.poll(-1 if deadline is None else max(0.0, deadline - time.monotonic()))
@@ -420,8 +420,8 @@ class _EpollWakeup(Wakeup):
     def _woken_by(self, descriptor: int) -> bool:
         """
         :param descriptor: a descriptor the epoll reported ready: a pidfd, a release descriptor, or the inotify instance.
-        :return: whether what it reports wakes the waiter: an exit, a release, a change to the record watched, or the
-            output's growth; an exit's pidfd is closed and its exit noted, and a change to the record is noted.
+        :return: whether what it reports wakes the waiter: an exit, a release, or the output's growth; an exit's pidfd
+            is closed and its exit noted.
         """
         if descriptor in self._pidfds:
             self._exits_pending.discard(self._pidfds.pop(descriptor))

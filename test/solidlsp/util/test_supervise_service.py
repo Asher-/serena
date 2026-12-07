@@ -1,6 +1,7 @@
 """The record service: a ``brain-supervise serve`` per thread, through which serena reads and changes record rows."""
 
 import concurrent.futures
+import contextlib
 import fcntl
 import json
 import os
@@ -140,8 +141,8 @@ def test_each_thread_asks_through_a_program_of_its_own_that_ends_with_the_thread
     second = _served_in_a_thread(service, missing)
 
     assert len({own.pid, first.pid, second.pid}) == 3
-    # the ended thread's program was waited for as its locals were dropped
-    assert first.returncode == 0 and second.returncode == 0
+    # the ended thread's program, its input closed as the thread's locals were dropped, ends
+    assert first.wait(timeout=10) == 0 and second.wait(timeout=10) == 0
     assert own.poll() is None
 
 
@@ -190,18 +191,28 @@ def test_a_reply_cut_short_by_the_programs_end_is_an_os_error() -> None:
         service.show("/nowhere/test/process/a.json")
 
 
-@pytest.mark.parametrize(("returncode", "raised"), [(0, None), (3, FileNotFoundError), (4, supervise.NotHeld), (1, OSError)])
-def test_name_holder_answers_each_way_the_program_exits(returncode: int, raised: type[BaseException] | None) -> None:
-    calls: list[list[str]] = []
+class _Holds:
+    """Holds asked of a record service, each recorded, then refused with the error given, if any."""
 
-    def run(args: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
-        calls.append(args)
-        return subprocess.CompletedProcess(args, returncode, b"", b"told")
+    def __init__(self, refusal: OSError | None) -> None:
+        self.asked: list[tuple[Path | str, int, str]] = []
+        self._refusal = refusal
 
-    if raised is None:
-        supervise.name_holder("/r/o/process/x.json", 7, "1.000000", run=run)
-    else:
-        with pytest.raises(raised):
-            supervise.name_holder("/r/o/process/x.json", 7, "1.000000", run=run)
+    def hold(self, record: Path | str, pid: int, start: str) -> None:
+        self.asked.append((record, pid, start))
+        if self._refusal is not None:
+            raise self._refusal
 
-    assert calls[0][1:] == ["hold", "-pid", "7", "-start", "1.000000", "/r/o/process/x.json"]
+
+@pytest.mark.parametrize(
+    "refusal",
+    [None, FileNotFoundError(2, "no row"), supervise.NotHeld(1, "no holder in the spec"), OSError(5, "not recorded")],
+    ids=["named", "no record", "unheld", "not recorded"],
+)
+def test_name_holder_asks_the_hold_of_the_service_given_and_raises_its_refusal(refusal: OSError | None) -> None:
+    holds = _Holds(refusal)
+
+    with pytest.raises(type(refusal)) if refusal is not None else contextlib.nullcontext():
+        supervise.name_holder("/r/o/process/x.json", 7, "1.000000", holds)
+
+    assert holds.asked == [("/r/o/process/x.json", 7, "1.000000")]

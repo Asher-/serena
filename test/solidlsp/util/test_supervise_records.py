@@ -106,6 +106,16 @@ def test_a_wait_on_a_record_that_is_gone_returns_an_end_no_one_recorded(root: Pa
         assert record.wait() == supervise.Outcome(True, -1)
 
 
+class _RecordedStops:
+    """Stops through the program, each recorded and none made."""
+
+    def __init__(self, sent: list[object]) -> None:
+        self._sent = sent
+
+    def stop(self, record: Path | str, signal_number: int) -> None:
+        self._sent.append((record, signal_number))
+
+
 def test_a_stop_of_a_record_that_is_gone_signals_nothing_and_returns_an_end_no_one_recorded(scratch: Path) -> None:
     sent: list[object] = []
     record = supervise.Record(
@@ -114,7 +124,7 @@ def test_a_stop_of_a_record_that_is_gone_signals_nothing_and_returns_an_end_no_o
         supervise.Waiting(),
         "",
         "",
-        run=lambda *args, **kwargs: sent.append(args),
+        stopping=_RecordedStops(sent),
         kill=lambda *args: sent.append(args),
     )
 
