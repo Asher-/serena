@@ -9,7 +9,6 @@ import json
 import os
 import shutil
 import socket
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from secrets import token_hex
@@ -23,6 +22,7 @@ from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
 from test.serena.test_restart_survival import _language_servers, _python_project_copy, _running, _Serena, _Started
+from test.solidlsp.util.supervise_routes.support import kill_unended, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -57,9 +57,7 @@ def root(scratch: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     directory = scratch / "restart"
     directory.mkdir()
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 @pytest.fixture
@@ -86,8 +84,7 @@ def instances(root: Path, port: int, scratch: Path, monkeypatch: pytest.MonkeyPa
 
 def _bridges(root: Path) -> list[_Started]:
     started = []
-    for path in (root / supervise.OWNER / "process").glob("*.json"):
-        fields = json.loads(path.read_text())
+    for path, fields in rows(root):
         if (fields.get("waiting") or {}).get("kind") == BRIDGE_KIND and "ended_at" not in fields:
             started.append(_Started(path, fields["pid"], fields["start"]))
     return started

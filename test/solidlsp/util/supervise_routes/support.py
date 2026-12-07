@@ -487,6 +487,12 @@ def write_record(record: Path, fields: dict[str, Any]) -> None:
     SERVICE.save({**fields, "root": str(root), "owner": owner, "id": identifier})
 
 
+def rows(root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """:return: the path and fields of every record serena owns under the root whose outcome is unconsumed, by id."""
+    found = [(root / supervise.OWNER / "process" / f"{fields['id']}.json", fields) for fields in SERVICE.list(root, supervise.OWNER)]
+    return sorted(found, key=lambda row: row[0])
+
+
 def kill_unended(root: Path) -> None:
     """Kills the process of every record serena owns under the root whose row holds no end, whatever a test left running."""
     for fields in SERVICE.list(root, supervise.OWNER):

@@ -25,7 +25,9 @@ import pytest
 
 from serena.call_journal import CALL_ID_HEADER, RESUME_METHOD, daemon_owner
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import get_repos_dir
+from test.solidlsp.util.supervise_routes.support import kill_unended, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -199,8 +201,7 @@ def _symbols(overview: str) -> str:
 
 def _language_servers(root: Path) -> list[_Started]:
     started = []
-    for path in (root / supervise.OWNER / "process").glob("*.json"):
-        fields = json.loads(path.read_text())
+    for path, fields in rows(root):
         if (fields.get("waiting") or {}).get("kind") == _LANGUAGE_SERVER_KIND and "ended_at" not in fields:
             started.append(_Started(path, fields["pid"], fields["start"]))
     return started
@@ -216,7 +217,7 @@ def _running(started: _Started) -> bool:
 
 def _initialize_answers(started: _Started) -> int:
     """:return: how many answers to initialize the server has written, each the only message holding serverInfo or capabilities."""
-    stdout = Path(json.loads(started.record.read_text())["stdout"]).read_text(errors="replace")
+    stdout = Path(SERVICE.show(started.record)["stdout"]).read_text(errors="replace")
     return stdout.count('"capabilities"')
 
 
@@ -230,9 +231,7 @@ def root(tmp_path: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Iterator
     directory = tmp_path / "restart"
     directory.mkdir()
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 @pytest.fixture

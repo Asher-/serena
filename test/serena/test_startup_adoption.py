@@ -26,8 +26,10 @@ from serena.call_journal import CallJournal, CallResult
 from serena.util.shell import SHELL_COMMAND_KIND, execute_shell_command
 from solidlsp.ls_survival import LANGUAGE_SERVER_KIND
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
 from test.serena.ends import end_with_test
+from test.solidlsp.util.supervise_routes.support import kill_unended, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -71,9 +73,7 @@ def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 def _journal() -> CallJournal:
@@ -105,7 +105,7 @@ def _await_started(started: Path) -> None:
 
 def _await_ended(root: Path) -> None:
     """Waits until every process the records under the root name has ended, on each record's wait."""
-    for path in sorted((root / supervise.OWNER / "process").glob("*.json")):
+    for path, _ in rows(root):
         with supervise.Record.load(path) as record:
             record.wait()
 
@@ -113,7 +113,7 @@ def _await_ended(root: Path) -> None:
 def _records(root: Path) -> list[supervise.Record]:
     """:return: the records under the root, each read and closed, for what they state."""
     records = []
-    for path in sorted((root / supervise.OWNER / "process").glob("*.json")):
+    for path, _ in rows(root):
         with supervise.Record.load(path) as record:
             records.append(record)
     return records
@@ -276,7 +276,7 @@ def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root:
     assert instance.stdout is not None and instance.stdout.readline() == "started\n"
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
-    pid = json.loads(_records(root)[0].path.read_text())["pid"]
+    pid = SERVICE.show(_records(root)[0].path)["pid"]
 
     _adoption(_journal()).adopt()
 
