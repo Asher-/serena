@@ -27,7 +27,8 @@ from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, LanguageServerStates, _unlink_hold_names, release_path
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
-from test.solidlsp.util.supervise_routes.support import write_record
+from solidlsp.util.supervise.service import SERVICE
+from test.solidlsp.util.supervise_routes.support import has_row, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -542,11 +543,11 @@ def test_a_watcher_that_sees_an_end_after_a_first_use_took_the_state_leaves_the_
     holdings.hold(states, state)
     watcher = _watcher(state)
     assert watcher is not None
-    # the record moved aside reads as gone, which ends the watcher's wait; it is back before the first use takes
-    aside = process.record.with_name("aside.json")
-    process.record.rename(aside)
+    # the record's row forgotten reads as gone, which ends the watcher's wait; it is back before the first use takes
+    fields = SERVICE.show(process.record)
+    SERVICE.forget(process.record)
     hand_off.await_entered()
-    aside.rename(process.record)
+    write_record(process.record, fields)
     taken = holdings.take(states)
     hand_off.let_on()
     watcher.join(60)
@@ -554,7 +555,7 @@ def test_a_watcher_that_sees_an_end_after_a_first_use_took_the_state_leaves_the_
     # the first use's rename ended the hold and took the live process, so the watcher found its byte and left the state
     assert not watcher.is_alive()
     assert taken == state
-    assert process.poll() is None and process.record.exists()
+    assert process.poll() is None and has_row(process.record)
     assert _left(states) == [states.path_of(state).name]
     assert states.load(states.path_of(state)) == state
     process.kill()
@@ -592,7 +593,7 @@ def test_a_first_use_racing_the_watcher_of_an_ended_held_process_consumes_its_ou
     assert taken is None
     assert not watcher.is_alive()
     assert holdings.discarded == [process.record]
-    assert not process.record.exists()
+    assert not has_row(process.record)
     assert _left(states) == []
 
 
@@ -655,7 +656,7 @@ def test_a_first_use_while_the_watcher_consumes_an_ended_held_process_takes_noth
     # the first use's rename lost to the watcher's, which consumed the outcome
     assert not watcher.is_alive()
     assert taken is None
-    assert not record.exists()
+    assert not has_row(record)
     assert _left(states) == []
 
 
@@ -703,7 +704,7 @@ def test_a_watcher_whose_rename_comes_after_a_first_use_s_leaves_the_state_to_it
 
     assert taken == [None]
     assert not watcher.is_alive()
-    assert not process.record.exists()
+    assert not has_row(process.record)
     assert _left(states) == []
 
 
@@ -778,13 +779,6 @@ def test_a_release_whose_watcher_closes_its_fifo_after_the_open_ends_quietly(tmp
     assert len(os.listdir("/dev/fd")) == descriptors
 
 
-def _replace(record: Path, content: bytes) -> None:
-    """Replaces the record by a rename, which wakes a watcher of it whatever the processes it names do."""
-    replacement = record.with_name("replacement")
-    replacement.write_bytes(content)
-    replacement.rename(record)
-
-
 @pytest.fixture
 def silent_child() -> Iterator[int]:
     """A forked child that does nothing until it is killed, which it is, and reaped, after the test."""
@@ -821,28 +815,29 @@ def _watched_past_its_first_wait(
     return states, state, wait, watcher
 
 
-def test_a_held_record_rewritten_torn_leaves_its_watcher_waiting_and_its_end_is_consumed_once_whole(
+def test_a_held_record_whose_end_is_written_before_its_supervisor_exits_is_consumed_once_the_supervisor_exits(
     tmp_path: Path, silent_child: int
 ) -> None:
     # a silent forked child named as the process and its own supervisor, by a record the test alone writes: no
-    # brain-supervise owns it, so the test can tear it
+    # brain-supervise run owns it, so the test writes its end
     record = tmp_path / "test" / "process" / "held.json"
     fields = _naming_itself(silent_child)
-    whole = json.dumps(fields).encode()
-    record.write_bytes(whole)
+    write_record(record, fields)
     states, state, wait, watcher = _watched_past_its_first_wait(tmp_path, record)
 
-    # the record replaced by a torn one while its process lives: the watcher reads it as holding no end and waits again
-    _replace(record, whole[: len(whole) // 2])
-    wait.await_entered()
-    torn_waited = watcher.is_alive() and states.path_of(state).exists()
-    # the record made whole, holding the process's end
-    _replace(record, json.dumps({**fields, "ended_at": "2026-11-24T00:00:00Z", "exit_code": 0}).encode())
+    # the record rewritten holding the process's end while its supervisor lives: a row reports no change, so the
+    # watcher waits on until the supervisor's exit, which its end is written before
+    # (decision://macos/zero_leak_sources/t6_serena_reads_record_rows)
+    write_record(record, {**fields, "ended_at": "2026-11-24T00:00:00Z", "exit_code": 0})
+    watcher.join(0.5)
+    waited_for_the_supervisor = watcher.is_alive() and states.path_of(state).exists()
+    # the supervisor exits; the fixture reaps it
+    os.kill(silent_child, signal.SIGKILL)
     watcher.join(60)
 
-    assert torn_waited
+    assert waited_for_the_supervisor
     assert not watcher.is_alive()
-    assert not record.exists()
+    assert not has_row(record)
     assert _left(states) == []
 
 
@@ -862,7 +857,7 @@ def test_a_held_process_that_ends_unattached_has_its_outcome_consumed_by_its_wat
     watcher.join(60)
 
     assert not watcher.is_alive()
-    assert not process.record.exists()
+    assert not has_row(process.record)
     assert list(states.kind_directory().rglob("*.json")) == []
     assert holdings.take(states) is None
 
@@ -899,7 +894,7 @@ def test_a_held_process_that_ended_before_its_watcher_looked_again_is_taken_by_n
     process.wait()
 
     taken = holdings.take(states)
-    record_left = process.record.exists()
+    record_left = has_row(process.record)
     states_left = list(states.kind_directory().rglob("*.json"))
     wait.release()
 
@@ -964,7 +959,7 @@ def test_a_state_whose_process_ended_while_no_instance_held_it_has_its_outcome_c
 
     assert states.take_over() is None
 
-    assert not process.record.exists()
+    assert not has_row(process.record)
     assert _left(states) == []
 
 
@@ -1225,8 +1220,11 @@ def test_an_adopted_server_that_ends_before_its_fifo_is_read_is_reported_as_ende
     # the client reports the end once its stderr reader, which polls the process, has read the end of the server's stderr
     _join_stderr_readers_started_since(before)
     running = client.is_running()
+    returncode = supervise.read_outcome(server.record).returncode
+    # a start that returned leaves the client holding the ended server and its owner, which its stop releases and retires
+    client.stop()
 
     assert not starter.is_alive()
     assert raised or not running
-    assert supervise.read_outcome(server.record).returncode == 3
+    assert returncode == 3
     assert raised == [] or (len(raised) == 1 and "terminated immediately with code 3" in str(raised[0]))

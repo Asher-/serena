@@ -187,8 +187,10 @@ class KeptStates(Generic[S]):
             stopped.
         """
         while (state := self.claim()) is not None:
-            record = supervise.Record.load(Path(state.record)) if Path(state.record).exists() else None
-            if record is None:
+            try:
+                record = supervise.Record.load(Path(state.record))
+            except FileNotFoundError:
+                # no row has the path: the process's record was forgotten
                 self.remove(state)
                 continue
             with record:

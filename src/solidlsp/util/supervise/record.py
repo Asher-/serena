@@ -8,7 +8,6 @@ import contextlib
 import ctypes
 import errno
 import fcntl
-import json
 import logging
 import os
 import signal
@@ -520,71 +519,10 @@ def _signal(record: Path, signal_number: int, run: Callable[..., Any] | None = N
     run([program(), "stop", "-signal", name, str(record)], check=False, stderr=subprocess.DEVNULL)
 
 
-class LiveIndex:
-    """
-    The index of an owner's live records: the ids of its records whose outcome is unconsumed. Each id is an entry file of
-    its own, made empty by an exclusive create and removed by unlink, so concurrent writers never contend for one file.
-    brain-supervise also appends every id it starts to its legacy whole-file index, ``live/process.json``, and never
-    removes it: each read takes the legacy ids whose record exists into entries of their own and removes the legacy file,
-    so it holds only the ids appended since the last read. An id appended after a read is held by the entry serena made
-    before starting its process, so the removal loses none.
-    """
-
-    def __init__(self, owner: Path) -> None:
-        """
-        :param owner: an owner's directory under the restart root.
-        """
-        self._entries = owner / "live" / "process"
-        self._legacy = owner / "live" / "process.json"
-        self._records = owner / "process"
-
-    def enter(self, identifier: str) -> None:
-        """
-        :param identifier: the id of a record about to be written.
-        """
-        with DescriptorExhaustion.watched("the restart journal's index of live records"):
-            self._entries.mkdir(parents=True, exist_ok=True)
-            try:
-                os.close(os.open(self._entries / identifier, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
-            except FileExistsError:
-                pass
-
-    def forget(self, identifier: str) -> None:
-        """
-        :param identifier: the id of a removed record.
-        """
-        (self._entries / identifier).unlink(missing_ok=True)
-
-    def ids(self) -> list[str]:
-        """
-        Takes the ids of the legacy index whose record exists into entries of their own, removes the legacy index, and
-        reads the entries.
-
-        :return: every id held, in order.
-        """
-        for identifier in self._legacy_ids():
-            if (self._records / f"{identifier}.json").exists():
-                self.enter(identifier)
-        self._legacy.unlink(missing_ok=True)
-        try:
-            return sorted(os.listdir(self._entries))
-        except FileNotFoundError:
-            return []
-
-    def _legacy_ids(self) -> list[str]:
-        """
-        :return: the ids brain-supervise's legacy index holds; none when it has none.
-        """
-        try:
-            return list(json.loads(self._legacy.read_text()))
-        except FileNotFoundError:
-            return []
-
-
 def _discard(directory: Path, identifier: str) -> None:
     """
     :param directory: the directory of a process record.
-    :param identifier: the record's id, which leaves the index of live records once the record is removed. The second
+    :param identifier: the record's id. The second
         name a fresh start holds its FIFO by while its open waits goes too, which an instance that ended during that open
         left behind (decision://serena/supervise_reader_wakeup/audit_40ff44f8_rulings).
     """
@@ -592,4 +530,3 @@ def _discard(directory: Path, identifier: str) -> None:
         (directory / f"{identifier}{suffix}").unlink(missing_ok=True)
     with contextlib.suppress(FileNotFoundError):
         SERVICE.forget(directory / f"{identifier}.json")
-    LiveIndex(directory.parent).forget(identifier)

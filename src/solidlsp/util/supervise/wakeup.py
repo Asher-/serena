@@ -266,7 +266,6 @@ class Wakeup(ABC):
 
         :param writes: whether the record's writes matter to the wait.
         """
-        self._release_record_watches()
         self._record_armed = True
         self._writes_watched = writes
 
@@ -313,22 +312,6 @@ class Wakeup(ABC):
         """
 
     @abstractmethod
-    def _watch(self, path: Path, record: bool, writes: bool) -> None:
-        """
-        Watches a path on the kernel's event queue.
-
-        :param path: the record or the nearest existing directory on its path.
-        :param record: whether the path is the record, watched for its removal or rename and, when asked, its writes;
-            otherwise a directory, watched for an entry created or moved into it or its own removal.
-        :param writes: whether the record's writes are watched.
-        :raises FileNotFoundError: when nothing exists at the path.
-        """
-
-    @abstractmethod
-    def _release_record_watches(self) -> None:
-        """Stops watching the record or its directory, and marks the record unwatched."""
-
-    @abstractmethod
     def _poll(self, timeout: float | None) -> None:
         """
         Waits on the kernel's event queue for an exit, a change to what of the record is watched or the output's
@@ -345,15 +328,12 @@ class Wakeup(ABC):
 class _KqueueWakeup(Wakeup):
     """A wakeup on kqueue (macOS): a named process's NOTE_EXIT, and vnode events of the output file and the record."""
 
-    _RECORD_REMOVAL = (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME) if hasattr(select, "kqueue") else 0
-    """the record removed or replaced by a rename."""
     _WRITES = (select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND) if hasattr(select, "kqueue") else 0
     """a file written in place or extended; on a directory, an entry created, removed or moved into it."""
 
     def _open(self, descriptor: int | None) -> None:
         self._queue = select.kqueue()
         self._fd = descriptor
-        self._record_fds: list[int] = []
         if descriptor is not None:
             # registered before the first read, so a write after that read is an event pending at the wait
             self._queue.control([self._vnode(descriptor, self._WRITES)], 0)
@@ -376,18 +356,6 @@ class _KqueueWakeup(Wakeup):
         except FileNotFoundError:
             pass
 
-    def _watch(self, path: Path, record: bool, writes: bool) -> None:
-        fd = self._opener(str(path), os.O_RDONLY | getattr(os, "O_EVTONLY", 0))
-        self._record_fds.append(fd)
-        fflags = self._RECORD_REMOVAL | (self._WRITES if writes or not record else 0)
-        self._queue.control([self._vnode(fd, fflags)], 0)
-
-    def _release_record_watches(self) -> None:
-        for fd in self._record_fds:
-            os.close(fd)
-        self._record_fds = []
-        self._record_armed = False
-
     def release_on(self, descriptor: int) -> None:
         self._queue.control([select.kevent(descriptor, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)], 0)
 
@@ -398,12 +366,8 @@ class _KqueueWakeup(Wakeup):
         for event in self._queue.control(None, 4, timeout):
             if event.filter == select.KQ_FILTER_PROC:
                 self._exits_pending.discard(event.ident)
-            elif event.filter == select.KQ_FILTER_VNODE and event.ident != self._fd:
-                self._record_armed = False
-                self._record_unread = True
 
     def close(self) -> None:
-        self._release_record_watches()
         self._queue.close()
 
 
@@ -418,7 +382,6 @@ class _EpollWakeup(Wakeup):
         self._epoll = select.epoll()
         self._epoll.register(self._inotify.fd, select.EPOLLIN)
         self._pidfds: dict[int, int] = {}
-        self._record_watch: int | None = None
         self._output_watch: int | None = None
         self._releases: set[int] = set()
         if descriptor is not None:
@@ -451,19 +414,6 @@ class _EpollWakeup(Wakeup):
         self._releases.add(descriptor)
         self._epoll.register(descriptor, select.EPOLLOUT)
 
-    def _watch(self, path: Path, record: bool, writes: bool) -> None:
-        if record:
-            mask = _Inotify.RECORD_REMOVAL | (_Inotify.RECORD_WRITES if writes else 0)
-        else:
-            mask = _Inotify.DIRECTORY_CHANGE
-        self._record_watch = self._inotify.add(str(path), mask)
-
-    def _release_record_watches(self) -> None:
-        if self._record_watch is not None:
-            self._inotify.remove(self._record_watch)
-            self._record_watch = None
-        self._record_armed = False
-
     def _poll(self, timeout: float | None) -> None:
         # an event of a watch no longer held, such as the removal a released record watch reports, wakes no one: the
         # wait goes on until an exit, a change to the record watched or the output's growth, or the timeout
@@ -488,14 +438,9 @@ class _EpollWakeup(Wakeup):
             return True
         if descriptor in self._releases:
             return True
-        changed = self._inotify.changed_watches()
-        if self._record_watch in changed:
-            self._record_armed = False
-            self._record_unread = True
-        return self._record_watch in changed or self._output_watch in changed
+        return self._output_watch in self._inotify.changed_watches()
 
     def close(self) -> None:
-        self._release_record_watches()
         for pidfd in self._pidfds:
             os.close(pidfd)
         self._pidfds = {}
@@ -508,12 +453,6 @@ class _Inotify:
 
     IN_MODIFY = 0x2
     """The watched file was written."""
-    RECORD_REMOVAL = 0x4 | 0x400 | 0x800
-    """The record was unlinked or replaced (IN_ATTRIB), deleted or moved."""
-    RECORD_WRITES = 0x2 | 0x8
-    """The record was written, or closed after a write."""
-    DIRECTORY_CHANGE = 0x80 | 0x100 | 0x400 | 0x800
-    """An entry was moved into or created in the watched directory, or the directory was deleted or moved."""
     _EVENT = struct.Struct("iIII")
     """The fixed head of an inotify event: watch, mask, cookie and the length of the name that follows."""
 
@@ -547,12 +486,6 @@ class _Inotify:
         """
         return self._checked(self._libc.inotify_add_watch(self.fd, os.fsencode(path), mask))
 
-    def remove(self, watch: int) -> None:
-        """
-        :param watch: a watch to stop; one the kernel already dropped, for a path that is gone, is no error.
-        """
-        if self._libc.inotify_rm_watch(self.fd, watch) < 0 and ctypes.get_errno() != errno.EINVAL:
-            self._checked(-1)
 
     def changed_watches(self) -> set[int]:
         """:return: the watches of every event pending on the instance, which this reads out."""

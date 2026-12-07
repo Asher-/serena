@@ -4,13 +4,11 @@ BRAIN_SUPERVISE: the outcome, the liveness of the process a pid and start time n
 names, a timed-out run's record, and the freeing of a stream file's consumed prefix.
 """
 
-import json
 import os
 import shutil
 import subprocess
 import sys
 import textwrap
-import threading
 from collections.abc import Iterator
 from pathlib import Path
 from secrets import token_hex
@@ -19,8 +17,9 @@ import psutil
 import pytest
 
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
-from test.solidlsp.util.supervise_routes.support import write_record
+from test.solidlsp.util.supervise_routes.support import has_row, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -42,22 +41,10 @@ def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
+    for fields in SERVICE.list(directory, supervise.OWNER):
+        if "ended_at" not in fields:
+            path = directory / supervise.OWNER / "process" / f"{fields['id']}.json"
             subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
-
-
-def _enter_live(root: Path, *identifiers: str) -> None:
-    """Enters each id into the index of serena's live records, as brain-supervise does before it writes a record."""
-    index = root / supervise.OWNER / "live" / "process.json"
-    index.parent.mkdir(parents=True, exist_ok=True)
-    ids = json.loads(index.read_text()) if index.exists() else []
-    index.write_text(json.dumps(ids + list(identifiers)))
-
-
-def _live(root: Path) -> list[str]:
-    """:return: the ids the index of serena's live records holds."""
-    return json.loads((root / supervise.OWNER / "live" / "process.json").read_text())
 
 
 def _listed(records: list[supervise.Record]) -> list[Path]:
@@ -86,7 +73,7 @@ class _SupervisorEndsNow(supervise.Processes):
 
     def start_time(self, pid: int) -> str | None:
         if pid == self._supervisor:
-            fields = json.loads(self._record.read_text())
+            fields = SERVICE.show(self._record)
             write_record(self._record, {**fields, "ended_at": "2026-10-31T00:00:00Z", "exit_code": 0})
         return ""
 
@@ -117,72 +104,9 @@ def test_a_record_that_holds_its_end_is_read_as_that_end_whatever_its_processes_
     assert supervise.read_outcome(record) == supervise.Outcome(True, 3)
 
 
-@pytest.mark.parametrize("reader", [supervise.read_outcome, supervise.Record.load, supervise.Popen.adopt])
-def test_a_record_that_is_not_an_object_is_refused_as_one_that_cannot_be_read_whole(root: Path, reader: object) -> None:
-    record = root / "test" / "process" / "r.json"
-    record.parent.mkdir(parents=True)
-    record.write_text("[1]")
-
-    with pytest.raises(ValueError):
-        reader(record)  # type: ignore[operator]
-
-
-def test_the_records_leave_out_one_that_is_not_an_object(root: Path) -> None:
-    _enter_live(root, "listed")
-    (root / supervise.OWNER / "process").mkdir(parents=True)
-    (root / supervise.OWNER / "process" / "listed.json").write_text("[1]")
-
-    assert _listed(supervise.records()) == []
-
-
 def test_a_wait_on_a_record_that_is_gone_returns_an_end_no_one_recorded(root: Path) -> None:
     with supervise.Record(root / "gone.json", "", supervise.Waiting(), "", "") as record:
         assert record.wait() == supervise.Outcome(True, -1)
-
-
-def test_a_wait_on_a_record_read_as_no_object_returns_the_end_the_write_replacing_it_holds(root: Path) -> None:
-    path = root / "test" / "process" / "r.json"
-    path.parent.mkdir(parents=True)
-    path.write_text("[1]")
-    outcomes: list[supervise.Outcome] = []
-    with supervise.Record(path, "", supervise.Waiting(), "", "") as record:
-        waiter = threading.Thread(target=lambda: outcomes.append(record.wait()), daemon=True)
-        waiter.start()
-        waiter.join(0.2)
-        waited = waiter.is_alive()
-        _write_record(path, ended_at="2026-11-28T00:00:00Z", exit_code=4)
-        waiter.join(5)
-
-    # a record that is no object holds no end, so the wait goes on until the write that replaces it
-    assert waited
-    assert outcomes == [supervise.Outcome(True, 4)]
-
-
-def test_a_poll_of_a_live_process_whose_record_reads_as_no_object_reads_it_as_running(root: Path) -> None:
-    process = supervise.Popen(["/bin/sleep", "300"], keep=True)
-    fields = process.record.read_text()
-    process.record.write_text("[1]")
-    try:
-        running = process.poll() is None
-    finally:
-        process.record.write_text(fields)
-    process.kill()
-    process.wait()
-
-    assert running
-
-
-def test_a_wait_on_a_live_process_whose_record_reads_as_no_object_reads_no_end_and_times_out(root: Path) -> None:
-    process = supervise.Popen(["/bin/sleep", "300"], keep=True)
-    fields = process.record.read_text()
-    process.record.write_text("[1]")
-    try:
-        with pytest.raises(subprocess.TimeoutExpired):
-            process.wait(timeout=0)
-    finally:
-        process.record.write_text(fields)
-    process.kill()
-    process.wait()
 
 
 def test_a_stop_of_a_record_that_is_gone_signals_nothing_and_returns_an_end_no_one_recorded(scratch: Path) -> None:
@@ -231,7 +155,7 @@ def test_a_reused_pid_is_not_taken_for_the_process_or_its_supervisor(root: Path)
 
 def test_the_start_time_is_the_one_the_supervisor_records(root: Path) -> None:
     process = supervise.Popen(["/bin/sleep", "300"], keep=True)
-    fields = json.loads(process.record.read_text())
+    fields = SERVICE.show(process.record)
 
     assert supervise.start_time(fields["pid"]) == fields["start"]
     assert supervise.start_time(fields["supervisor_pid"]) == fields["supervisor_start"]
@@ -322,7 +246,6 @@ def test_the_consumed_prefix_of_a_stream_file_is_freed_and_every_offset_keeps_it
 
 def test_a_record_whose_waiting_holds_fields_serena_does_not_write_is_still_read(root: Path) -> None:
     path = _write_record(root / supervise.OWNER / "process" / "r.json", call_id="c", waiting={"kind": "k", "since": "then"})
-    _enter_live(root, "r")
 
     [record] = supervise.records()
     record.close()
@@ -330,35 +253,23 @@ def test_a_record_whose_waiting_holds_fields_serena_does_not_write_is_still_read
     assert (record.path, record.call_id, record.waiting) == (path, "c", supervise.Waiting("k"))
 
 
-def test_the_records_are_those_the_live_index_names_and_none_the_record_directory_holds_beside_them(root: Path) -> None:
-    named = _write_record(root / supervise.OWNER / "process" / "named.json")
-    _write_record(root / supervise.OWNER / "process" / "unnamed.json")
-    _enter_live(root, "named", "unwritten")
+def test_the_records_are_the_unconsumed_rows_serena_owns_under_its_root(root: Path) -> None:
+    unconsumed = _write_record(root / supervise.OWNER / "process" / "unconsumed.json")
+    _write_record(root / supervise.OWNER / "process" / "consumed.json", consumed=True)
+    _write_record(root / "another" / "process" / "another.json")
 
-    assert _listed(supervise.records()) == [named]
+    assert _listed(supervise.records()) == [unconsumed]
 
 
-def test_a_discarded_record_leaves_the_live_index_and_the_others_stay(root: Path) -> None:
+def test_a_discarded_record_leaves_the_records_and_the_others_stay(root: Path) -> None:
     for identifier in ("kept", "discarded"):
         _write_record(root / supervise.OWNER / "process" / f"{identifier}.json")
-    _enter_live(root, "kept", "discarded")
 
     with supervise.Record.load(root / supervise.OWNER / "process" / "discarded.json") as loaded:
         loaded.discard()
 
     assert [record.path.stem for record in supervise.records()] == ["kept"]
-    assert not (root / supervise.OWNER / "process" / "discarded.json").exists()
-
-
-def test_a_record_the_live_index_does_not_name_is_discarded_leaving_the_index_as_it_was(root: Path) -> None:
-    _write_record(root / supervise.OWNER / "process" / "kept.json")
-    _write_record(root / supervise.OWNER / "process" / "stray.json")
-    _enter_live(root, "kept")
-
-    with supervise.Record.load(root / supervise.OWNER / "process" / "stray.json") as loaded:
-        loaded.discard()
-
-    assert _live(root) == ["kept"]
+    assert not has_row(root / supervise.OWNER / "process" / "discarded.json")
 
 
 def test_a_discarded_record_whose_fifo_a_crashed_fresh_start_left_a_second_name_of_leaves_no_name_of_it(root: Path) -> None:
@@ -374,16 +285,6 @@ def test_a_discarded_record_whose_fifo_a_crashed_fresh_start_left_a_second_name_
     assert sorted(path.name for path in record.parent.iterdir()) == []
 
 
-def test_a_record_discarded_where_no_live_index_is_kept_writes_none(root: Path) -> None:
-    _write_record(root / supervise.OWNER / "process" / "alone.json")
-
-    with supervise.Record.load(root / supervise.OWNER / "process" / "alone.json") as loaded:
-        loaded.discard()
-
-    assert not (root / supervise.OWNER / "live" / "process.json").exists()
-    assert _listed(supervise.records()) == []
-
-
 def test_an_open_of_a_fifo_that_is_gone_raises_its_error_leaving_no_descriptor_or_second_name(scratch: Path) -> None:
     fifo, held = scratch / "gone.in", scratch / "gone.in.held"
     descriptors = psutil.Process().num_fds()
@@ -396,9 +297,10 @@ def test_an_open_of_a_fifo_that_is_gone_raises_its_error_leaving_no_descriptor_o
 
 
 def test_a_reader_whose_wakeup_cannot_be_made_raises_leaving_no_descriptor_of_its_file_open(scratch: Path) -> None:
-    output = scratch / "named.out"
+    output = scratch / "test" / "process" / "named.out"
+    output.parent.mkdir(parents=True)
     output.write_bytes(b"")
-    record = _write_record(scratch / "named.json", pid=os.getpid(), start=supervise.start_time(os.getpid()))
+    record = _write_record(scratch / "test" / "process" / "named.json", pid=os.getpid(), start=supervise.start_time(os.getpid()))
     descriptors = psutil.Process().num_fds()
 
     # a kernel with neither kqueue nor epoll with pidfds
@@ -461,14 +363,8 @@ def test_an_adoption_interrupted_while_it_takes_up_a_record_closes_every_record_
 _RUNS = 6
 
 
-def test_runs_that_each_end_and_are_discarded_leave_the_index_of_live_records_as_it_was(root: Path) -> None:
-    owner = root / supervise.OWNER
-    before = supervise.LiveIndex(owner).ids()
-
+def test_runs_that_each_end_and_are_discarded_leave_no_record(root: Path) -> None:
     for _ in range(_RUNS):
         supervise.Popen(["/usr/bin/true"]).communicate(timeout=5)
 
-    # neither serena's index nor the legacy index brain-supervise enters each run's id into holds an id of a discarded run
-    legacy = owner / "live" / "process.json"
-    assert supervise.LiveIndex(owner).ids() == before
-    assert (json.loads(legacy.read_text()) if legacy.exists() else []) == before
+    assert SERVICE.list(root, supervise.OWNER) == []

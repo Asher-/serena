@@ -41,6 +41,7 @@ from solidlsp.ls_process import StdioLanguageServer, TCPConnectionInfo, TCPLangu
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.util import supervise
 from test.serena.ends import end_with_test
+from test.solidlsp.util.supervise_routes.support import write_record
 
 
 @dataclass
@@ -158,17 +159,6 @@ def test_a_call_the_journal_cannot_record_for_another_os_error_leaves_the_daemon
     assert raised.value.errno == errno.ENOENT
     assert ending.shutdowns == 0
     assert ending.signals == []
-
-
-def test_a_record_entered_with_no_descriptor_left_ends_the_daemon(ending: _Ending, root: Path) -> None:
-    """A process record whose entry in the live index cannot be created for want of file descriptors ends the daemon."""
-    index = supervise.LiveIndex(root / supervise.OWNER)
-
-    with _descriptors_exhausted(), pytest.raises(OSError) as raised:
-        index.enter("entered")
-
-    assert raised.value.errno == errno.EMFILE
-    _assert_ended(ending)
 
 
 def test_a_language_server_stderr_reader_failing_for_want_of_descriptors_ends_the_daemon(ending: _Ending) -> None:
@@ -440,23 +430,17 @@ class _ExhaustedContinuation(supervise.Continuation):
 
 def test_an_adopted_call_whose_result_fails_for_want_of_descriptors_ends_the_daemon(ending: _Ending, root: Path) -> None:
     """A call left by an ended instance whose continuation fails for want of file descriptors ends the daemon."""
-    process = root / supervise.OWNER / "process"
-    process.mkdir(parents=True, exist_ok=True)
-    (process / "ended.json").write_text(
-        json.dumps(
-            {
-                "owner": supervise.OWNER,
-                "id": "ended",
-                "call_id": "call-1",
-                "waiting": {"kind": "exhausted"},
-                "ended_at": "2026-11-16T00:00:00Z",
-                "exit_code": 0,
-            }
-        )
+    write_record(
+        root / supervise.OWNER / "process" / "ended.json",
+        {
+            "owner": supervise.OWNER,
+            "id": "ended",
+            "call_id": "call-1",
+            "waiting": {"kind": "exhausted"},
+            "ended_at": "2026-11-16T00:00:00Z",
+            "exit_code": 0,
+        },
     )
-    live = root / supervise.OWNER / "live" / "process.json"
-    live.parent.mkdir(parents=True, exist_ok=True)
-    live.write_text(json.dumps(["ended"]))
     continuations = supervise.Continuations()
     continuations.register("exhausted", _ExhaustedContinuation())
 
@@ -577,14 +561,10 @@ def test_a_record_that_cannot_be_taken_up_for_want_of_descriptors_ends_the_daemo
     ending: _Ending, root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A process record whose take-up fails for want of file descriptors is skipped, and the daemon is ended."""
-    process = root / supervise.OWNER / "process"
-    process.mkdir(parents=True, exist_ok=True)
-    (process / "ended.json").write_text(
-        json.dumps({"owner": supervise.OWNER, "id": "ended", "ended_at": "2026-11-16T00:00:00Z", "exit_code": 0})
+    write_record(
+        root / supervise.OWNER / "process" / "ended.json",
+        {"owner": supervise.OWNER, "id": "ended", "ended_at": "2026-11-16T00:00:00Z", "exit_code": 0},
     )
-    live = root / supervise.OWNER / "live" / "process.json"
-    live.parent.mkdir(parents=True, exist_ok=True)
-    live.write_text(json.dumps(["ended"]))
     monkeypatch.setattr(supervise.Adoption, "_take_up", _exhausted)
 
     supervise.Adoption(MagicMock(), (), (), supervise.Continuations()).adopt()

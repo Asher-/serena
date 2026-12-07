@@ -23,6 +23,7 @@ import pytest
 from solidlsp.structural.bridge_process import BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
+from test.solidlsp.util.supervise_routes.support import has_row
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -151,7 +152,7 @@ def test_a_bridge_held_since_startup_that_ends_unused_has_its_outcome_consumed(r
 
     os.kill(pid, signal.SIGKILL)
 
-    _await(lambda: not path.exists() and not record.exists(), "the ended bridge's state and record were not consumed")
+    _await(lambda: not path.exists() and not has_row(record), "the ended bridge's state and record were not consumed")
 
 
 def test_the_consumed_prefix_of_a_bridges_stdout_is_freed_and_a_next_instance_reads_on_from_a_frame_boundary(

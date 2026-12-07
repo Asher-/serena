@@ -32,6 +32,7 @@ from test.solidlsp.util.supervise_routes.support import (
     _TracedStarts,
     _waited,
     _Wakeups,
+    has_row,
     write_record,
 )
 
@@ -91,7 +92,7 @@ def test_communicate_writes_its_input_to_the_fifo_and_keeps_a_kept_record() -> N
     process = supervise.Popen(["/usr/bin/head", "-n", "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, keep=True)
 
     assert process.communicate(b"line\nrest\n") == (b"line\n", None)
-    assert process.record.exists()
+    assert has_row(process.record)
     process.close_streams()
     process.release()
 

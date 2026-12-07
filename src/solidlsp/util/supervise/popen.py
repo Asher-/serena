@@ -38,7 +38,7 @@ from solidlsp.util.supervise.processes import (
     read_outcome,
     restart_root,
 )
-from solidlsp.util.supervise.record import LiveIndex, Record, Waiting, _discard, _signal, reclaim
+from solidlsp.util.supervise.record import Record, Waiting, _discard, _signal, reclaim
 from solidlsp.util.supervise.wakeup import Wakeup, _refusing_writer, _Watching, await_end
 
 
@@ -186,14 +186,12 @@ class Popen:
 
     def _start_supervised(self, spec: dict[str, Any], stdin: Any, input_bytes: bytes | None, stdout: Any, stderr: Any) -> int:
         """
-        Starts the supervisor with the process's streams placed in ``spec``, the id in the index of live records from before
-        its record exists, and forgotten when no process starts.
+        Starts the supervisor with the process's streams placed in ``spec``.
 
         :return: the process's pid
         :raises OSError: the supervisor's failure, as the OS error it met when it names one
         """
-        index, handed = LiveIndex(self._directory.parent), list[int]()
-        index.enter(self.identifier)
+        handed = list[int]()
         try:
             self._place_stdin(spec, stdin, input_bytes, handed)
             self._place_output(spec, "stdout", stdout, handed)
@@ -201,9 +199,6 @@ class Popen:
             report = self._start(spec, handed)
             if report.get("errno") or report.get("error"):
                 raise OSError(report["errno"], report["error"]) if report.get("errno") else OSError(report["error"])
-        except BaseException:
-            index.forget(self.identifier)
-            raise
         finally:
             for fd in handed:
                 os.close(fd)

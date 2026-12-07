@@ -28,6 +28,7 @@ from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, LanguageServerStates
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
+from test.solidlsp.util.supervise_routes.support import has_row
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -225,7 +226,7 @@ def test_every_live_server_is_owned_from_startup_and_one_that_ends_unused_has_it
     subprocess.run([supervise.program(), "stop", "-signal", "SIGTERM", str(record)], check=True)
     # the watcher consumes the ended server's outcome, as the instance that started it would have, and then ends
     watcher.join(_DEADLINE_SECONDS)
-    assert not path.exists() and not record.exists(), "the ended server's state and record were not consumed"
+    assert not path.exists() and not has_row(record), "the ended server's state and record were not consumed"
     assert not supervise.start_time(pid)
 
 

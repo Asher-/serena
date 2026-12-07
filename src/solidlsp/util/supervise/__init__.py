@@ -57,7 +57,6 @@ from solidlsp.util.supervise.processes import (
     start_time,
 )
 from solidlsp.util.supervise.record import (
-    LiveIndex,
     Record,
     Waiting,
     _discard,
@@ -98,7 +97,6 @@ __all__ = [
     "Calls",
     "Continuation",
     "Continuations",
-    "LiveIndex",
     "Outcome",
     "Popen",
     "Processes",

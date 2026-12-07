@@ -33,7 +33,6 @@ from test.solidlsp.util.supervise_routes.support import (
     _BlockingStarts,
     _closing,
     _CountedStarts,
-    _enter_live,
     _ExitObserver,
     _naming,
     _open_descriptors,
@@ -45,6 +44,7 @@ from test.solidlsp.util.supervise_routes.support import (
     _TracedStarts,
     _waited,
     _Wakeups,
+    has_row,
     write_record,
 )
 
@@ -149,7 +149,7 @@ def test_a_release_of_a_running_process_ends_it_and_its_supervisor_before_removi
 
     process.release()
 
-    record_gone = not process.record.exists()
+    record_gone = not has_row(process.record)
     exited = [watch.exited(0.5) for watch in exits]
     for watch in exits:
         watch.close()
@@ -418,7 +418,7 @@ def test_a_release_whose_first_read_of_the_live_supervisor_is_refused_waits_for_
     assert ending.raised == []
     assert not ending.returned_while_the_supervisor_ran
     assert ending.returned and ending.supervisor_exited_at_return
-    assert not ending.record.exists()
+    assert not has_row(ending.record)
     assert ending.refused
 
 
@@ -459,7 +459,7 @@ def test_a_release_of_an_ended_process_removes_its_record() -> None:
 
     process.release()
 
-    assert not process.record.exists()
+    assert not has_row(process.record)
 
 
 def test_a_release_whose_record_is_already_gone_removes_its_streams() -> None:
@@ -529,25 +529,17 @@ def test_on_linux_a_reclaim_punches_out_the_whole_blocks_and_a_refusal_leaves_th
     assert stream.read_bytes() == b"x" * 100
 
 
-def test_the_records_leave_out_one_that_cannot_be_read_and_one_whose_outcome_is_consumed() -> None:
+def test_the_records_leave_out_one_whose_outcome_is_consumed() -> None:
     process = supervise.Popen(["/bin/sleep", "300"], waiting=supervise.Waiting.of("test"), keep=True)
-    directory = process.record.parent
-    torn = directory / "torn.json"
-    torn.write_text("{")
-    gone = directory / "gone.json"
-    gone.symlink_to(directory / "nowhere.json")
-    consumed = directory / "consumed.json"
+    consumed = process.record.parent / "consumed.json"
     write_record(consumed, {**SERVICE.show(process.record), "consumed": True})
-    _enter_live(supervise.restart_root(), "torn", "gone", "consumed")
 
     listed = supervise.records()
     for record in listed:
         record.close()
     found = [record.path for record in listed]
 
-    # the fixture's sweep reads every record it finds
-    for path in (torn, gone, consumed):
-        path.unlink()
+    SERVICE.forget(consumed)
     assert found == [process.record]
 
 

@@ -3,7 +3,6 @@ The concurrent SSE test's wait for its server to bind and its count of its proje
 and sockets.
 """
 
-import json
 import signal
 import socket
 import subprocess
@@ -22,6 +21,7 @@ from test.serena.test_concurrent_sse import (
     _stop_server,
     _wait_for_http_server,
 )
+from test.solidlsp.util.supervise_routes.support import write_record
 
 
 @pytest.fixture
@@ -114,15 +114,11 @@ SWIFT_BUILD = ["/usr/bin/swift-build", "--scratch-path", "/tmp/sourcekit-lsp"]
 def _write_record(
     root: Path, owner: str, identifier: str, process: subprocess.Popen, arguments: list[str], working_directory: Path
 ) -> None:
-    """Writes a supervise record of ``process`` under ``owner`` and names it in the owner's index of live records."""
+    """Writes a supervise record of ``process`` under ``owner``."""
     records = root / owner / "process"
-    records.mkdir(parents=True, exist_ok=True)
     fields = {"owner": owner, "id": identifier, "path": arguments[0], "args": arguments, "dir": str(working_directory)}
     fields |= {"pid": process.pid, "start": supervise.start_time(process.pid)}
-    (records / f"{identifier}.json").write_text(json.dumps(fields))
-    index = root / owner / "live" / "process.json"
-    index.parent.mkdir(parents=True, exist_ok=True)
-    index.write_text(json.dumps([*(json.loads(index.read_text()) if index.exists() else []), identifier]))
+    write_record(records / f"{identifier}.json", fields)
 
 
 def test_the_count_takes_the_live_sourcekit_lsp_records_in_the_repository_of_the_server_on_the_port_only(

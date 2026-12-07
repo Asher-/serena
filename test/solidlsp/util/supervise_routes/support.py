@@ -2,7 +2,6 @@
 
 import contextlib
 import ctypes
-import json
 import os
 import select
 import signal
@@ -395,14 +394,6 @@ def _await_zombie(pid: int) -> None:
         raise OSError(error, os.strerror(error))
 
 
-def _enter_live(root: Path, *identifiers: str) -> None:
-    """Enters each id into the index of serena's live records, as brain-supervise does before it writes a record."""
-    index = root / supervise.OWNER / "live" / "process.json"
-    index.parent.mkdir(parents=True, exist_ok=True)
-    ids = json.loads(index.read_text()) if index.exists() else []
-    index.write_text(json.dumps(ids + list(identifiers)))
-
-
 def _open_descriptors() -> int:
     """:return: how many descriptors this process has open."""
     return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
@@ -494,6 +485,15 @@ def write_record(record: Path, fields: dict[str, Any]) -> None:
     # the record's stream files live beside the path that names its row
     record.parent.mkdir(parents=True, exist_ok=True)
     SERVICE.save({**fields, "root": str(root), "owner": owner, "id": identifier})
+
+
+def has_row(record: Path) -> bool:
+    """:return: whether a row of supervise_records has the record path (decision://macos/zero_leak_sources/t6_serena_reads_record_rows)."""
+    try:
+        SERVICE.show(record)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _replace_holding(record: Path, fields: dict[str, Any]) -> None:
