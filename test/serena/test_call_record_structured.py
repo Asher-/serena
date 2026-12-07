@@ -21,7 +21,15 @@ from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.call_record import CallRecord
 from serena.config.serena_config import SerenaConfig
 from serena.mcp import SerenaFastMCPTool, SerenaPipeFrameHandler
-from serena.tools import ActivateProjectTool, CursorGrepTool, CursorMoveTool, CursorStartTool, GetCurrentConfigTool, ReadFileTool, Tool
+from serena.tools import (
+    ActivateProjectTool,
+    CursorGrepTool,
+    CursorMoveTool,
+    CursorStartTool,
+    GetCurrentConfigTool,
+    StatTool,
+    Tool,
+)
 
 PACKAGE_FILE = "node_modules/@types/x/package.json"
 """a file whose path holds an '@', as a scoped npm package's does"""
@@ -69,9 +77,8 @@ def _call(agent: SerenaAgent, session_id: str, tool_class: type[Tool], **argumen
     :param session_id: the pipe session the call runs under
     :return: the text of one call of the tool through an MCP server, and the structured content it answered with
     """
-    server = MCPServer("test")
     tool = agent.get_tool(tool_class)
-    server._tool_manager._tools[tool.get_name()] = SerenaFastMCPTool(tool, openai_tool_compatible=False, structured_output=None)
+    server = MCPServer("test", tools=[SerenaFastMCPTool(tool, openai_tool_compatible=False, structured_output=None)])
 
     # an in-memory server carries no request headers, so the call runs under a pipe session's key, as a pipe transport's does
     def run() -> Any:
@@ -113,9 +120,19 @@ class TestStructuredRoot:
 
     def test_a_read_tool_without_the_root_marker_reports_root(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
         _call(agent, pipe_session, ActivateProjectTool, project=str(root))
-        _, structured = _call(agent, pipe_session, ReadFileTool, relative_path=PACKAGE_FILE)
+        text, structured = _call(agent, pipe_session, StatTool, relative_path=PACKAGE_FILE)
+        assert PACKAGE_FILE in text and not text.startswith("Error"), text
         assert structured["root"] == str(root)
         assert "cursors" not in structured
+
+    def test_a_call_naming_a_parameter_by_its_alias_reports_root(
+        self, agent: SerenaAgent, root: Path, pipe_session: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(StatTool, "get_param_aliases", classmethod(lambda cls: {"path": "relative_path"}))
+        _call(agent, pipe_session, ActivateProjectTool, project=str(root))
+        text, structured = _call(agent, pipe_session, StatTool, path=PACKAGE_FILE)
+        assert PACKAGE_FILE in text and not text.startswith("Error"), text
+        assert structured["root"] == str(root)
 
     def test_call_resolving_against_no_project_reports_no_root(self, agent: SerenaAgent, pipe_session: str) -> None:
         _, structured = _call(agent, pipe_session, GetCurrentConfigTool)
@@ -199,13 +216,11 @@ class TestPipeTransport:
 
     @staticmethod
     def _pipe_call(agent: SerenaAgent, session_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        handler = SerenaPipeFrameHandler(agent)
-
-        def run() -> dict[str, Any]:
-            _PIPE_SESSION_ID_VAR.set(session_id)
-            return handler._handle_tools_call({"name": name, "arguments": arguments})
-
-        return contextvars.copy_context().run(run)
+        """:return: the result of one tools/call frame dispatched through the pipe handler, as the daemon dispatches it"""
+        frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        response = asyncio.run(SerenaPipeFrameHandler(agent).handle(session_id, frame))
+        assert response is not None and "result" in response, response
+        return response["result"]
 
     def test_pipe_activation_and_cursor_report_root_and_cursors(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
         activation = self._pipe_call(agent, pipe_session, "activate_project", {"project": str(root)})

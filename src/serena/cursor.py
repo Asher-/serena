@@ -692,7 +692,8 @@ class CursorManager:
     def _hold_cursor(self, cursor_id: str, state: AnyCursorState) -> None:
         """
         Holds a new cursor as the most recently used one, evicting the least recently used cursor on the insert that
-        crosses :attr:`MAX_CURSORS`.
+        crosses :attr:`MAX_CURSORS`, and records it, with the file it is on, for the call's structured content
+        (task://issue_bin_closure_gate_cursor_path.2).
 
         :param cursor_id: the cursor's ID, which no held cursor has
         :param state: the cursor

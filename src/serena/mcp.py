@@ -915,7 +915,8 @@ class SerenaPipeFrameHandler(FrameHandler):
         transport-layer Session is not present in the daemon-side dispatch path. Tool errors
         are caught by :meth:`Tool.apply_ex` itself (with ``catch_exceptions=True``); the
         method returns the tool's stringified output, which we wrap in the standard MCP
-        text-content shape.
+        text-content shape, with the root and cursors the call recorded beside the text in
+        ``structuredContent``.
         """
         name = params.get("name")
         if not isinstance(name, str):
