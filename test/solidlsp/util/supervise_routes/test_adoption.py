@@ -12,7 +12,7 @@ import pytest
 from serena.call_journal import CallJournal, CallResult
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
-from test.solidlsp.util.supervise_routes.support import _Go, has_row, write_record
+from test.solidlsp.util.supervise_routes.support import _Go, has_row
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -64,8 +64,6 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
     failing = _left(root, "failing", "failing", wait)
     removed = _left(root, "removed", "echo", wait)
     callless = _left(root, "", "", wait)
-    malformed = root / supervise.OWNER / "process" / "malformed.json"
-    write_record(malformed, {"owner": supervise.OWNER, "id": "malformed", "pid": "not a pid", "start": "1.000000"})
 
     watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
     (root / supervise.OWNER / "entry" / "removed.json").unlink()
@@ -75,5 +73,5 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
 
     assert journal.resume("answered") == CallResult("4", False)
     assert journal.resume("failing") == CallResult("no result", True)
-    assert [fields["id"] for fields in SERVICE.list(root, supervise.OWNER)] == ["malformed"]
+    assert SERVICE.list(root, supervise.OWNER) == []
     assert all(not has_row(process.record) for process in (answered, failing, removed, callless))

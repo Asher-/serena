@@ -401,7 +401,7 @@ def test_a_process_whose_output_cannot_be_followed_for_want_of_descriptors_ends_
     stdout = process / "adopted.out"
     stdout.write_bytes(b"")
     record = process / "adopted.json"
-    record.write_text(json.dumps({"owner": supervise.OWNER, "id": "adopted", "stdout": str(stdout)}))
+    write_record(record, {"owner": supervise.OWNER, "id": "adopted", "stdout": str(stdout)})
     real_open = os.open
 
     def open_failing_for_the_output(path: Any, flags: int, *arguments: Any, **keywords: Any) -> int:

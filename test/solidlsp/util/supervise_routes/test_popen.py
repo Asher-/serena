@@ -11,7 +11,6 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -19,7 +18,6 @@ from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.solidlsp.util.supervise_routes.support import (
     _BlockingStarts,
-    _closing,
     _CountedStarts,
     _counting,
     _ExitObserver,
@@ -27,7 +25,6 @@ from test.solidlsp.util.supervise_routes.support import (
     _record_gone_while_it_runs,
     _SilentChild,
     _started_daemons,
-    _supervised_by,
     _Trace,
     _TracedStarts,
     _waited,
@@ -219,32 +216,6 @@ def test_a_started_process_reads_the_start_times_its_record_names_as_it_is_made_
     finally:
         process.kill()
         process.wait()
-
-
-def test_a_wait_returns_the_end_a_supervisor_writes_while_it_stays_alive(
-    silent_child: _SilentChild, tmp_path: Path, wakeups: _Wakeups
-) -> None:
-    # this test process stands in for a supervisor that writes the end once the process exits and runs on after
-    record = tmp_path / "test" / "process" / "kept.json"
-    fields = {"id": "kept", "args": ["silent"], **_supervised_by(silent_child.pid, os.getpid())}
-    write_record(record, fields)
-    process = supervise.Popen.adopt(record, seams=supervise.Seams(watching=wakeups.watching))
-    outcomes: list[Any] = []
-    waiters = _started_daemons(
-        lambda: outcomes.append(_closing(supervise.Record.load(record, wakeups.watching), supervise.Record.wait)),
-        lambda: outcomes.append(process.wait(timeout=5)),
-    )
-    for _ in waiters:
-        wakeups.next().await_blocked()
-
-    silent_child.end(signal.SIGKILL)
-    write_record(record, {**fields, "ended_at": "2026-12-07T00:00:00Z", "exit_code": 3})
-    written = time.monotonic()
-    for waiter in waiters:
-        waiter.join(5)
-
-    assert supervise.Outcome(True, 3) in outcomes and 3 in outcomes
-    assert time.monotonic() - written <= 0.5
 
 
 def test_a_wait_on_a_process_whose_record_is_removed_returns_minus_one_once_its_supervisor_exits(

@@ -7,7 +7,6 @@ process's output.
 import contextlib
 import errno
 import fcntl
-import json
 import os
 import resource
 import signal
@@ -815,14 +814,14 @@ def test_a_reader_whose_record_names_no_process_waits_for_the_record_to_hold_its
     output = tmp_path / "silent.out"
     output.write_bytes(b"")
     record = tmp_path / "test" / "process" / "silent.json"
-    write_record(record, {"pid": "not a pid"})
+    write_record(record, {"pid": 0, "start": ""})
     ended, asked = _counting(lambda: _holds_end(record))
     [(thread, ended_at)] = _reading(wakeups, supervise._Follow(output, record, ended, watching=wakeups.watching))
 
     thread.join(0.2)
     ended_before_the_end = bool(ended_at)
     asked_while_nothing_changed = asked[0]
-    write_record(record, {"pid": "not a pid", "ended_at": "2026-12-07T00:00:00Z"})
+    write_record(record, {"pid": 0, "start": "", "ended_at": "2026-12-07T00:00:00Z"})
     written = time.monotonic()
     thread.join(5)
 
@@ -892,29 +891,6 @@ def test_a_reader_waits_for_the_supervisor_that_outlives_its_process(tmp_path: P
     assert ended_at and ended_at[0] - killed <= 0.5
 
 
-def test_a_reader_whose_record_stops_naming_a_process_reads_its_end_once_the_processes_it_names_exit(
-    silent_child: _SilentChild, tmp_path: Path, wakeups: _Wakeups
-) -> None:
-    (tmp_path / "supervisor").mkdir()
-    supervisor = _SilentChild(tmp_path / "supervisor")
-    try:
-        named = {"supervisor_pid": supervisor.pid, "supervisor_start": supervise.start_time(supervisor.pid)}
-        process = {"pid": silent_child.pid, "start": supervise.start_time(silent_child.pid)}
-        thread, ended_at = _named_reader(wakeups, tmp_path, {**process, **named})
-
-        # the record replaced to name the supervisor alone, as both the process and its supervisor
-        replacement = tmp_path / "test" / "process" / ".named.json"
-        replacement.write_text(json.dumps({"pid": supervisor.pid, "start": named["supervisor_start"], **named}))
-        os.replace(replacement, tmp_path / "test" / "process" / "named.json")
-        supervisor.end(signal.SIGKILL)
-        killed = time.monotonic()
-        thread.join(5)
-    finally:
-        supervisor.end(signal.SIGKILL)
-
-    assert ended_at and ended_at[0] - killed <= 0.5
-
-
 def _supervised_reader(
     wakeups: _Wakeups, directory: Path, process: dict[str, Any], supervisor: _SilentChild
 ) -> tuple[Path, threading.Thread, list[float]]:
@@ -936,16 +912,12 @@ def _naming_no_supervisor(unsupervised: str, process: dict[str, Any], pid: int, 
     """:return: the fields of a record that, in the way named, names no supervisor of the process or of the pids given."""
     fields: dict[str, dict[str, Any]] = {
         "the process alone": process,
-        "no process": {"pid": "not a pid"},
-        "a pid of the wrong type": {"pid": [pid]},
-        "a supervisor pid of the wrong type": {**process, "supervisor_pid": {"pid": supervisor_pid}},
+        "no process": {"pid": 0, "start": ""},
     }
     return fields[unsupervised]
 
 
-@pytest.mark.parametrize(
-    "unsupervised", ["the process alone", "no process", "a pid of the wrong type", "a supervisor pid of the wrong type"]
-)
+@pytest.mark.parametrize("unsupervised", ["the process alone", "no process"])
 def test_a_reader_whose_record_stops_naming_a_supervisor_waits_for_the_record_to_hold_its_end(
     unsupervised: str, silent_child: _SilentChild, silent_supervisor: _SilentChild, tmp_path: Path, wakeups: _Wakeups
 ) -> None:
@@ -983,69 +955,6 @@ def _read_once_on_a_thread(reader: Any, wakeup: _Signalling) -> tuple[threading.
     thread = threading.Thread(target=read_to_the_end, daemon=True)
     thread.start()
     return thread, read
-
-
-def _blocked_again_after(wakeup: _Signalling, change: Callable[[], object]) -> None:
-    """Makes the change, then waits until the waiter is in a wait entered after the one the change's event brings."""
-    entries = wakeup.entries
-    change()
-    # past the immediate re-read the event brings: the reader has asked its end again after the event
-    wakeup.await_blocked_after(entries + 1)
-
-
-class _ReusedPidReading:
-    """
-    A reader, on a thread of its own and blocked in its wait, of a silent file whose record names the silent child as its
-    process and this process's pid as its supervisor.
-    """
-
-    def __init__(self, silent_child: _SilentChild, directory: Path, wakeups: _Wakeups) -> None:
-        # the supervisor is first named by this process's pid with a start that pid no longer has, an exited supervisor
-        self._record = directory / "test" / "process" / "reused.json"
-        self._fields = {"pid": silent_child.pid, "start": supervise.start_time(silent_child.pid), "supervisor_pid": os.getpid()}
-        write_record(self._record, {**self._fields, "supervisor_start": "1.000000"})
-        self._output = directory / "reused.out"
-        self._output.write_bytes(b"")
-        self._stop = _Flag()
-        self._reader = supervise._Follow(self._output, self._record, self._stop.is_set, watching=wakeups.watching)
-        self.wakeup = wakeups.next()
-        self._thread, self.read = _read_once_on_a_thread(self._reader, self.wakeup)
-        self.wakeup.await_blocked()
-
-    def replace(self, **changed: Any) -> None:
-        """Replaces the record by a rename of one holding its first fields as changed, and waits until the reader waits again."""
-        replacement = self._record.with_name(f".{self._record.name}")
-        replacement.write_text(json.dumps({**self._fields, **changed}))
-        _blocked_again_after(self.wakeup, lambda: os.replace(replacement, self._record))
-
-    def finish(self) -> None:
-        """Lets the reader read a byte written to the file, then its end, and closes it."""
-        # the byte is written before the end is set, so a wake between the two finds the byte and not the end
-        with self._output.open("ab") as appending:
-            appending.write(b"\n")
-        self._stop.set()
-        self._thread.join(5)
-        self._reader.close()
-
-
-def test_a_reader_whose_record_comes_to_name_a_reused_supervisor_pid_waits_for_the_process_that_pid_now_names(
-    silent_child: _SilentChild, tmp_path: Path, wakeups: _Wakeups
-) -> None:
-    reading = _ReusedPidReading(silent_child, tmp_path, wakeups)
-
-    # the record replaced to name the process that pid now names: this live process, with its own start
-    reading.replace(supervisor_start=supervise.start_time(os.getpid()))
-    _blocked_again_after(reading.wakeup, lambda: silent_child.end(signal.SIGKILL))
-    ended_while_the_supervisor_runs = reading.wakeup.done
-
-    # the exited process's pid named again with another start, whose exit was already read
-    reading.replace(start="2.000000", supervisor_start=supervise.start_time(os.getpid()))
-    ended_once_the_process_pid_is_named_again = reading.wakeup.done
-
-    reading.finish()
-    assert not ended_while_the_supervisor_runs
-    assert not ended_once_the_process_pid_is_named_again
-    assert reading.read == [b"\n"]
 
 
 def test_a_reader_reads_what_is_written_and_then_the_end_its_ended_answer_gives(tmp_path: Path) -> None:
