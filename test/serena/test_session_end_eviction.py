@@ -20,7 +20,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import psutil
@@ -35,6 +35,7 @@ from serena.config.serena_config import ProjectConfig, SerenaConfig, SerenaPaths
 from serena.cursor import StructuralCursorState
 from serena.language_backend import BuiltinLanguageBackend
 from serena.ls_manager import LanguageServerManager
+from serena.mcp import SessionEndRoute
 from serena.project import Project
 from serena.tools import Tool
 from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
@@ -562,21 +563,40 @@ def _start_body(session_id: str, child: subprocess.Popen[bytes], process_start: 
     return {"claude_session_id": session_id, "pid": child.pid, "process_start": start}
 
 
+def _post_to_restarted_daemon(agent: SerenaAgent, body: dict[str, str]) -> Any:
+    """
+    Shuts ``agent`` down and posts ``body`` to /sessions/end of a freshly built agent over the same store, as a restarted
+    daemon receives it.
+
+    :return: the response
+    """
+    agent.on_shutdown(timeout=0.1)
+    restarted = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    try:
+        server = FastMCP(name="Serena")
+        SessionEndRoute(restarted).register(server)
+        return _client(server).post(_SESSION_END_PATH, json=body)
+    finally:
+        restarted.on_shutdown(timeout=0.1)
+
+
 class TestSessionEndRemovesTheEndedSessionsRecords:
     """verifies that /sessions/end removes the explicit-activation records of the session it reports ended, and no others."""
 
-    @pytest.mark.parametrize("writer", ["receiving_agent", "earlier_daemon"])
+    @pytest.mark.parametrize("receiver", ["writing_agent", "restarted_daemon"])
     def test_ending_a_claude_session_removes_its_records_and_its_agents(
-        self, agent: SerenaAgent, listener: FastMCP, tmp_path: Path, writer: str
+        self, agent: SerenaAgent, listener: FastMCP, tmp_path: Path, receiver: str
     ) -> None:
         ended, kept = _session_id(), _session_id()
         ended_keys = (f"session/{ended}", f"session/{ended}/agent/A")
         kept_keys = (f"session/{kept}", f"session/{kept}/agent/A")
-        store = agent._explicit_project_root_store if writer == "receiving_agent" else _records()
         for key in ended_keys + kept_keys:
-            store.set(key, str(tmp_path))
+            agent._explicit_project_root_store.set(key, str(tmp_path))
 
-        response = _client(listener).post(_SESSION_END_PATH, json={"claude_session_id": ended})
+        if receiver == "writing_agent":
+            response = _client(listener).post(_SESSION_END_PATH, json={"claude_session_id": ended})
+        else:
+            response = _post_to_restarted_daemon(agent, {"claude_session_id": ended})
 
         assert response.status_code == 200, response.text
         for key in ended_keys:
