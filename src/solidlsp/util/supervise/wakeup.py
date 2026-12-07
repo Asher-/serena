@@ -31,6 +31,9 @@ from solidlsp.util.supervise.processes import (
     alive,
 )
 
+_UNSUPERVISED_READ = 0.25
+"""How long a wait on a record that names no supervisor sleeps before reading the record again, in seconds."""
+
 
 class Wakeup(ABC):
     """
@@ -158,6 +161,12 @@ class Wakeup(ABC):
             self._exit_unseen = False
             return
 
+        # a row that names no supervisor names no exit that brings its end, so it is read again after a short wait
+        if self._supervisor is None:
+            self._poll(_UNSUPERVISED_READ if timeout is None else min(timeout, _UNSUPERVISED_READ))
+            self._record_armed = False
+            return
+
         self._poll(timeout)
 
     def exit_seen(self, pid: int) -> None:
@@ -250,36 +259,16 @@ class Wakeup(ABC):
 
     def _arm_record_watches(self, writes: bool) -> None:
         """
-        Watches the record or, while it does not exist, the nearest existing directory on its path, replacing what an
-        earlier arming watched. The record is watched for its removal or rename, and for its writes when asked; a
-        directory for an entry created in it or moved into it, or its own removal.
+        Marks the record read for what it names. A record is a row of supervise_records, which reports no change, so
+        nothing of it is watched: its supervisor writes the process's end before it exits, so the supervisor's exit,
+        which is waited on, is when the row is read again, and a row that names no supervisor is read again at every
+        wait (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
 
-        :param writes: whether the record's writes are watched.
+        :param writes: whether the record's writes matter to the wait.
         """
-        # the record or a directory on its path created before the watch of its parent was registered made no event:
-        # the watches are registered again until what exists is what is watched
-        watched = None
-        while (state := self._watch_target()) != watched:
-            watched = state
-            self._release_record_watches()
-            with DescriptorExhaustion.watched("watching the record of a supervised process"):
-                try:
-                    self._watch(state, state == self._record, writes)
-                except FileNotFoundError:
-                    # gone between the check and the watch: what exists now is found and watched instead
-                    watched = None
-                    continue
+        self._release_record_watches()
         self._record_armed = True
         self._writes_watched = writes
-
-    def _watch_target(self) -> Path:
-        """:return: the record file where it exists, and otherwise the nearest existing directory on its path."""
-        if self._record.exists():
-            return self._record
-        ancestor = self._record.parent
-        while not ancestor.is_dir() and ancestor != ancestor.parent:
-            ancestor = ancestor.parent
-        return ancestor
 
     @abstractmethod
     def release_on(self, descriptor: int) -> None:

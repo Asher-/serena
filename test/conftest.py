@@ -6,6 +6,7 @@ import re
 import shutil as _sh
 import subprocess
 import tempfile
+import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -42,6 +43,16 @@ SCRATCH_ROOT = _PROCESS_SCRATCH.directory
 # reads SERENA_HOME once, so a later assignment would leave this process on the developer's home.
 SERENA_HOME = Path(tempfile.mkdtemp(prefix="serena-home-", dir=SCRATCH_ROOT))
 os.environ["SERENA_HOME"] = str(SERENA_HOME)
+
+# brain-supervise keeps each record as a row of the database STRONGAI_DATABASE_URL names, and a program started with
+# none names the live claude_brain database, so a run names a test database or runs nothing
+# (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+_RECORDS_DSN = os.environ.get("STRONGAI_DATABASE_URL", "")
+if not _RECORDS_DSN or urllib.parse.urlparse(_RECORDS_DSN).path.strip("/") in ("", "claude_brain"):
+    raise pytest.UsageError(
+        "STRONGAI_DATABASE_URL must name a test database for the records brain-supervise keeps, not "
+        f"{_RECORDS_DSN or 'nothing'}; the live claude_brain database is never one"
+    )
 
 from serena.agent import SerenaAgent
 from serena.config.serena_config import ProjectConfig, SerenaConfig, SerenaPaths
