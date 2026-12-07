@@ -62,17 +62,16 @@ def test_serve_over_http_refuses_another_transport() -> None:
 
 @pytest.mark.parametrize("with_agent", [True, False])
 @pytest.mark.parametrize("with_journal", [True, False])
-@pytest.mark.parametrize("with_time_file", [True, False])
-def test_on_process_exit_ends_what_the_factory_holds(with_agent: bool, with_journal: bool, with_time_file: bool) -> None:
+def test_on_process_exit_ends_what_the_factory_holds(with_agent: bool, with_journal: bool) -> None:
     factory = SerenaMCPFactory("stdio")
     agent, journal, time_file = MagicMock(), MagicMock(), MagicMock()
     factory.agent = agent if with_agent else None
     factory._call_journal = journal if with_journal else None
-    factory._tool_time_file = time_file if with_time_file else None
+    factory._tool_time_file = time_file
     factory._on_process_exit()
     assert agent.on_shutdown.call_count == int(with_agent)
     assert journal.close.call_count == int(with_journal)
-    assert time_file.close.call_count == int(with_time_file)
+    assert time_file.close.call_count == 1
 
 
 def _patch_factory(monkeypatch: pytest.MonkeyPatch, config: SimpleNamespace) -> MagicMock:

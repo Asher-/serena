@@ -10,6 +10,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
 from serena.util.exception import show_fatal_exception_safe
 from serena.util.logging import AppendingLogHandler, MemoryLogHandler
 from solidlsp.util import supervise
+from solidlsp.util.elected_slot import ElectedSlot
 
 log = logging.getLogger(__name__)
 
@@ -123,49 +125,79 @@ class _ToolTimeFile:
     ``SERENA_TOOL_TIME_FILE``: one line per call, holding the tool's name and the milliseconds from the tool-call handler's
     await of the call to the call's end, separated by a tab. Each line is appended on a worker of the event loop's default
     executor, in one write to the descriptor the file was opened with for appending, so the lines of concurrent calls are
-    written concurrently, and the loop's shutdown of that executor waits for every line not yet written.
+    written concurrently, and the loop's shutdown of that executor waits for every line not yet written. The first append
+    reads the variable and opens the file, so neither happens on the event loop or on the main thread; of the first appends
+    racing, one is elected to open it, and the others wait for that open.
     """
 
     _VARIABLE = "SERENA_TOOL_TIME_FILE"
 
-    def __init__(self, path: Path) -> None:
-        """
-        :param path: the file the lines are appended to; it is opened now, created if absent, and stays open until
-            :meth:`close`
-        """
-        self._handler = AppendingLogHandler.to_file(path)
-
-    @classmethod
-    def named(cls) -> "_ToolTimeFile | None":
-        """
-        :return: the timing file the environment names, opened, or None while it names none
-        """
-        path = os.environ.get(cls._VARIABLE)
-        return cls(Path(path)) if path else None
+    def __init__(self) -> None:
+        self._opened: ElectedSlot[Future[AppendingLogHandler | None]] = ElectedSlot()
+        """the opening of the file, elected among the first appends: its handler, or None while no file can be written"""
 
     def record(self, tool_name: str, started: float, ended: float) -> None:
         """
         Has the line of a call appended on a worker of the running event loop's default executor and returns without waiting
-        for the write. The append reports its own failure (see :meth:`_append`), so the future of the write holds no outcome
-        to be awaited.
+        for the write; once an append has found that no file can be written, nothing is submitted. The append reports its own
+        failure (see :meth:`_open` and :meth:`_append`), so the future of the write holds no outcome to be awaited.
 
         :param tool_name: the name of the called tool
         :param started: the :func:`time.perf_counter` reading taken as the handler began awaiting the call
         :param ended: the :func:`time.perf_counter` reading taken as the call ended
         """
-        asyncio.get_running_loop().run_in_executor(None, self._append, tool_name, started, ended)
+        settled = self._settled()
+        if settled is None or settled.result() is not None:
+            asyncio.get_running_loop().run_in_executor(None, self._append, tool_name, started, ended)
 
     def _append(self, tool_name: str, started: float, ended: float) -> None:
         """
-        Formats the line of a call and appends it; the handler reports a failed write as it fails.
+        Formats the line of a call and appends it to the file, if one can be written; the handler reports a failed write as it
+        fails.
         """
-        self._handler.emit(makeLogRecord({"msg": f"{tool_name}\t{(ended - started) * 1000:.3f}"}))
+        handler = self._handler()
+        if handler is not None:
+            handler.emit(makeLogRecord({"msg": f"{tool_name}\t{(ended - started) * 1000:.3f}"}))
+
+    def _handler(self) -> AppendingLogHandler | None:
+        """
+        :return: the handler of the opened file, or None while no file can be written; the append that is elected opens the
+            file, and an append racing it waits for that open
+        """
+        opening: Future[AppendingLogHandler | None] = Future()
+        elected = self._opened.claim(opening)
+        if elected is opening:
+            opening.set_result(self._open())
+        return elected.result()
+
+    def _open(self) -> AppendingLogHandler | None:
+        """
+        :return: a handler appending to the file the environment names, created if absent; None while it names none, or if
+            the file cannot be opened, which is logged
+        """
+        path = os.environ.get(self._VARIABLE)
+        if not path:
+            return None
+        try:
+            return AppendingLogHandler.to_file(Path(path))
+        except OSError as e:
+            log.error(f"The tool time file {path} cannot be opened, so no tool time is recorded: {e}")
+            return None
+
+    def _settled(self) -> "Future[AppendingLogHandler | None] | None":
+        """
+        :return: the opening of the file once it has ended, or None while no append has opened it yet
+        """
+        opened = self._opened.held()
+        return opened if opened is not None and opened.done() else None
 
     def close(self) -> None:
         """
-        Closes the file; called once the event loops whose calls it records have ended.
+        Closes the file, if it was opened; called once the event loops whose calls it records have ended.
         """
-        self._handler.close()
+        settled = self._settled()
+        if settled is not None and (handler := settled.result()) is not None:
+            handler.close()
 
 
 class SerenaFastMCPTool(FastMCPTool):
@@ -362,8 +394,8 @@ class SerenaMCPFactory:
         self.memory_log_handler = memory_log_handler
         self._call_journal: CallJournal | None = None
         """the journal of a listening server's calls, closed at the process's exit"""
-        self._tool_time_file: _ToolTimeFile | None = None
-        """the file the server-side time of each call is appended to, opened as the tools are published, closed at exit"""
+        self._tool_time_file = _ToolTimeFile()
+        """the file the server-side time of each call is appended to, opened by the first call's append, closed at exit"""
 
     @staticmethod
     def _sanitize_for_openai_tools(schema: dict) -> dict:
@@ -504,7 +536,6 @@ class SerenaMCPFactory:
         """
         if mcp is not None:
             mcp._tool_manager._tools = {}
-            self._tool_time_file = _ToolTimeFile.named()
             for tool in self._iter_tools():
                 mcp_tool = self.make_mcp_tool(
                     tool, openai_tool_compatible=openai_tool_compatible, structured_output=structured_output, time_file=self._tool_time_file
@@ -662,8 +693,7 @@ class SerenaMCPFactory:
             self.agent.on_shutdown(ending_process=True)
         if self._call_journal is not None:
             self._call_journal.close()
-        if self._tool_time_file is not None:
-            self._tool_time_file.close()
+        self._tool_time_file.close()
 
     def _get_initial_instructions(self) -> str:
         assert self.agent is not None

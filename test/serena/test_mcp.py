@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import threading
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
@@ -16,6 +17,7 @@ from serena.config.context_mode import SerenaAgentContext
 from serena.mcp import SerenaMCPFactory, _ToolTimeFile
 from serena.repl.facade import ApiScope
 from serena.repl.repl import SerenaRepl
+from serena.util.logging import AppendingLogHandler
 
 make_tool = SerenaMCPFactory.make_mcp_tool
 
@@ -141,7 +143,7 @@ def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_
 ) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    time_file = _ToolTimeFile.named()
+    time_file = _ToolTimeFile()
     mcp_tool = make_tool(SlowTool(), time_file=time_file)
 
     async def call_twice() -> None:
@@ -150,7 +152,6 @@ def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_
 
     # asyncio.run returns once the default executor, which appends the lines, has shut down
     asyncio.run(call_twice())
-    assert time_file is not None
     time_file.close()
 
     records = read_timing_records(timing_file)
@@ -161,7 +162,7 @@ def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_
 def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    time_file = _ToolTimeFile.named()
+    time_file = _ToolTimeFile()
     mcp_tool = make_tool(BlockedTool(), time_file=time_file)
 
     async def call_and_cancel() -> None:
@@ -173,7 +174,6 @@ def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tm
             await call
 
     asyncio.run(call_and_cancel())
-    assert time_file is not None
     time_file.close()
 
     assert [name for name, _ in read_timing_records(timing_file)] == [mcp_tool.name]
@@ -182,10 +182,58 @@ def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tm
 def test_a_tool_call_writes_no_timing_file_while_no_file_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SERENA_TOOL_TIME_FILE", raising=False)
     monkeypatch.chdir(tmp_path)
+    time_file = _ToolTimeFile()
+    mcp_tool = make_tool(BasicTool(), time_file=time_file)
 
-    asyncio.run(make_tool(BasicTool(), time_file=_ToolTimeFile.named()).fn(name="Alice", age=30))
+    async def call_twice() -> None:
+        await mcp_tool.fn(name="Alice", age=30)
+        await mcp_tool.fn(name="Bob", age=40)
+
+    asyncio.run(call_twice())
+    time_file.close()
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_tool_call_is_answered_and_the_failure_logged_when_the_named_timing_file_cannot_be_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(tmp_path / "missing" / "tool_time.tsv"))
+    time_file = _ToolTimeFile()
+
+    result = asyncio.run(make_tool(BasicTool(), time_file=time_file).fn(name="Alice", age=30))
+    time_file.close()
+
+    assert result == "Hello Alice, you are 30 years old!"
+    assert "cannot be opened" in caplog.text
+
+
+def test_appends_racing_the_first_open_are_written_to_one_opened_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    opened, entered, release = [], threading.Event(), threading.Event()
+    to_file = AppendingLogHandler.to_file
+
+    def held_open(path: Path) -> AppendingLogHandler:
+        opened.append(path)
+        entered.set()
+        release.wait(1)
+        return to_file(path)
+
+    monkeypatch.setattr(AppendingLogHandler, "to_file", held_open)
+    time_file = _ToolTimeFile()
+    first = threading.Thread(target=time_file._append, args=("first", 0.0, 0.001))
+    second = threading.Thread(target=time_file._append, args=("second", 0.0, 0.001))
+    first.start()
+    entered.wait(1)
+    second.start()
+    release.set()
+    first.join(1)
+    second.join(1)
+    time_file.close()
+
+    assert sorted(name for name, _ in read_timing_records(timing_file)) == ["first", "second"]
+    assert opened == [timing_file]
 
 
 def test_the_tools_a_factory_publishes_append_to_the_named_timing_file_until_the_process_exits(
@@ -204,15 +252,33 @@ def test_the_tools_a_factory_publishes_append_to_the_named_timing_file_until_the
     assert [name for name, _ in read_timing_records(timing_file)] == ["slow"]
 
 
-def test_a_factory_without_a_server_opens_no_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    timing_file = tmp_path / "tool_time.tsv"
-    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+def test_a_factory_opens_its_timing_file_off_the_main_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(tmp_path / "tool_time.tsv"))
+    opening_threads: list[threading.Thread] = []
+    to_file = AppendingLogHandler.to_file
+
+    def observed_open(path: Path) -> AppendingLogHandler:
+        opening_threads.append(threading.current_thread())
+        return to_file(path)
+
+    monkeypatch.setattr(AppendingLogHandler, "to_file", observed_open)
+    factory = SerenaMCPFactory("stdio")
+    monkeypatch.setattr(factory, "_iter_tools", lambda: iter([SlowTool()]))
+    server = MagicMock()
+
+    factory._set_mcp_tools(server, openai_tool_compatible=True, structured_output=None)
+    asyncio.run(server._tool_manager._tools["slow"].fn(name="Alice", age=30))
+    factory._on_process_exit()
+
+    assert len(opening_threads) == 1
+    assert opening_threads[0] is not threading.main_thread()
+
+
+def test_a_factory_with_no_server_to_publish_to_exits_cleanly() -> None:
     factory = SerenaMCPFactory("stdio")
 
     factory._set_mcp_tools(cast(FastMCP, None), openai_tool_compatible=True, structured_output=None)
     factory._on_process_exit()
-
-    assert not timing_file.exists()
 
 
 def test_make_tool_no_params() -> None:
