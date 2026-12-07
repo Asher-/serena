@@ -375,6 +375,25 @@ def test_a_factory_serves_with_a_switch_interval_of_half_a_millisecond() -> None
     assert intervals == [0.0005]
 
 
+def test_a_factory_sets_its_switch_interval_off_the_main_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    setting_threads: list[threading.Thread] = []
+    setswitchinterval = sys.setswitchinterval
+
+    def observed_set(interval: float) -> None:
+        setting_threads.append(threading.current_thread())
+        setswitchinterval(interval)
+
+    monkeypatch.setattr(sys, "setswitchinterval", observed_set)
+    factory = SerenaMCPFactory("stdio")
+
+    async def serving() -> None:
+        pass
+
+    asyncio.run(factory.serve(serving()))
+
+    assert [thread is threading.main_thread() for thread in setting_threads] == [False]
+
+
 def test_make_tool_no_params() -> None:
     """Test make_tool with a function that has no parameters."""
 

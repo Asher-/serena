@@ -697,23 +697,25 @@ class SerenaMCPFactory:
 
     _SWITCH_INTERVAL = 0.0005
     """
-    the seconds after which the interpreter asks the thread holding the global interpreter lock to release it, in place of
-    the default 5 ms: a thread a call hands over to waits for the lock at most this long while the event loop holds it
+    the interpreter's switch interval in seconds, in place of the default 5 ms: the time after which a thread waiting for
+    the global interpreter lock asks the thread holding it to release it. The interpreter documents that the actual wait can
+    be longer, and that the operating system decides which waiting thread takes the lock next.
     """
 
     async def serve(self, serving: Awaitable[None]) -> None:
         """
         Sets the interpreter's switch interval to :attr:`_SWITCH_INTERVAL`, awaits a serving of the server this factory
-        created until it ends, then closes the timing file on a worker of the running event loop's default executor, before
-        that loop and executor end.
+        created until it ends, then closes the timing file. The setting and the closing each run on a worker of the running
+        event loop's default executor, before that loop and executor end.
 
         :param serving: the serving of the server
         """
-        sys.setswitchinterval(self._SWITCH_INTERVAL)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, sys.setswitchinterval, self._SWITCH_INTERVAL)
         try:
             await serving
         finally:
-            await asyncio.get_running_loop().run_in_executor(None, self._tool_time_file.close)
+            await loop.run_in_executor(None, self._tool_time_file.close)
 
     def _get_initial_instructions(self) -> str:
         assert self.agent is not None
