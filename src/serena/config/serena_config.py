@@ -1457,12 +1457,13 @@ class ProjectRegistry(Collection[RegisteredProject]):
 
     def _release_reservation(self, key: tuple[int, int] | str) -> None:
         """
-        Removes the slot under the given key if it is unfilled; runs on the owner of its root once every initial registration
-        has ended, when nothing else changes the registry's slots.
+        Removes the slot under the given key if no project fills it; runs on the owner of its root once every initial
+        registration has ended, when no slot is filled any longer. Two spellings of one directory share its key but not
+        their owners, so two releases of one slot may run at once: each removes it at most once, and neither raises.
         """
         slot = self._by_root.get(key)
         if slot is not None and slot.held() is None:
-            del self._by_root[key]
+            self._by_root.pop(key, None)
 
     def get_or_register(self, root: Path, register: Callable[[], RegisteredProject]) -> RegisteredProject:
         """

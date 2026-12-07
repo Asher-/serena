@@ -1,6 +1,7 @@
 import itertools
 import logging
 import os
+import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -12,6 +13,7 @@ import pytest
 
 from serena.config import serena_config
 from serena.config.serena_config import ProjectRegistry, RegisteredProject, _ProjectInstanceSlot
+from solidlsp.util.elected_slot import ElectedSlot
 from solidlsp.util.serial_executor import SerialExecutor
 from test.serena.ends import end_with_test, owner_taken
 
@@ -1009,6 +1011,39 @@ def _held_from_reelection(project: RegisteredProject) -> _HeldPersistence:
     return held
 
 
+def _unfilled_slots(registry: ProjectRegistry) -> list[Any]:
+    """
+    :return: the keys of the registry's root slots that no project fills: a private read, since every public lookup, the
+        iteration and len() pass over an unfilled slot
+    """
+    return [key for key, slot in list(registry._by_root.items()) if slot.held() is None]
+
+
+def _failing_election(project: RegisteredProject, error: Exception) -> None:
+    """Makes the project's election raise the given error, a private hook: no public operation fails a registry's registration."""
+
+    def fail() -> Any:
+        raise error
+
+    project._elect_owner = fail  # type: ignore[method-assign]
+
+
+def _releases_met(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Makes the reads of a slot's holder that ProjectRegistry._release_reservation makes wait for each other in pairs, so
+    that two releases of one root's slot, on two roots' owners, each read the slot before either removes it: a private
+    hook, since no public operation ends between a release's read of the slot and its removal.
+    """
+    met, held, release = threading.Barrier(2, timeout=1), ElectedSlot.held, ProjectRegistry._release_reservation.__code__
+
+    def held_once_met(slot: Any) -> Any:
+        if sys._getframe(1).f_code is release:
+            met.wait()
+        return held(slot)
+
+    monkeypatch.setattr(ElectedSlot, "held", held_once_met)
+
+
 class TestProjectRegistryInitialProjectsOrder:
     def test_the_initial_projects_keep_their_order_when_a_later_one_is_registered_first(self, tmp_path: Path) -> None:
         (first_root := tmp_path / "first").mkdir()
@@ -1065,7 +1100,7 @@ class TestProjectRegistryInitialProjectsOrder:
 
         assert raised.value is error
         constructed = second._registries[0]
-        assert len(constructed) == 1 and list(constructed) == [second]
+        assert list(constructed) == [second] and _unfilled_slots(constructed) == []
         # the discarded registry is closed: the end of its registration has run on the registration's owner
         assert second.holds is not None and second.holds.closed
 
@@ -1098,6 +1133,28 @@ class TestProjectRegistryInitialProjectsOrder:
         assert owner in (upper, lower) and list(registry) == [owner] and len(registry) == 1
         assert {upper in registry, lower in registry} == {True, False}
 
+    @pytest.mark.skipif(not os.path.exists(str(Path(__file__)).swapcase()), reason="needs a case-insensitive file system")
+    def test_of_two_initial_projects_at_two_spellings_of_one_directory_whose_registrations_failed_the_error_is_raised(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        Both elections raise, and the two releases of the directory's slot, on the two spellings' owners, each read the slot
+        before either removes it: private hooks, since no public operation fails a registration or ends inside a release.
+        """
+        (tmp_path / "Proj").mkdir()
+        (other_root := tmp_path / "other").mkdir()
+        upper, lower, other = _project(tmp_path / "Proj"), _project(tmp_path / "proj"), _project(other_root)
+        error = RuntimeError("election failed")
+        _failing_election(upper, error)
+        _failing_election(lower, error)
+        _releases_met(monkeypatch)
+
+        with pytest.raises(RuntimeError) as raised:
+            ProjectRegistry([upper, lower, other])
+
+        assert raised.value is error
+        # the discarded registry is closed: the end of its registration has run on the registration's owner
+        assert other.holds is not None and other.holds.closed
     def test_a_root_whose_directory_is_made_after_its_slot_leaves_no_unfilled_slot(self, tmp_path: Path) -> None:
         """The election is observed, a private hook: no public operation ends between a construction's slots and its submissions."""
         root = tmp_path / "made"
@@ -1111,7 +1168,7 @@ class TestProjectRegistryInitialProjectsOrder:
 
         registry = constructed.result(timeout=1)
         end_with_test(registry.close)
-        assert list(registry) == [project] and len(registry) == 1
+        assert list(registry) == [project] and _unfilled_slots(registry) == []
 
     def test_of_two_initial_projects_at_one_root_the_first_is_registered(self, tmp_path: Path) -> None:
         first, second = _project(tmp_path), _project(tmp_path)
@@ -1147,7 +1204,7 @@ class TestProjectRegistryInitialProjectsElectedAnew:
         registry = constructed.result(timeout=1)
         end_with_test(registry.close)
         # no root stays reserved once the stale registrations have been made anew
-        assert list(registry) == [first, second] and len(registry) == 2
+        assert list(registry) == [first, second] and _unfilled_slots(registry) == []
 
     def test_a_stale_project_is_registered_anew_while_another_roots_owner_is_held_from_the_first_election_on(self, tmp_path: Path) -> None:
         (first_root := tmp_path / "first").mkdir()
