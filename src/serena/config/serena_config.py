@@ -793,7 +793,7 @@ class _ProjectInstanceSlot:
     @property
     def instance(self) -> Optional["Project"]:
         """
-        The instance built here, None while none has been built
+        the instance built here, None while none has been built
         """
         return self._instance if self._settled.is_set() else None
 
@@ -1378,8 +1378,6 @@ class ProjectRegistry(Collection[RegisteredProject]):
         """
         # the slot of each root directory, by the identity of the directory (see _root_key), in the order of their making
         self._by_root: dict[tuple[int, int] | str, ElectedSlot[RegisteredProject]] = {}
-        # the keys of the slots a project fills
-        self._filled: set[tuple[int, int] | str] = set()
         # the key under which each resolved root was registered
         self._root_keys: dict[str, tuple[int, int] | str] = {}
         self._by_name: dict[str, dict[str, RegisteredProject]] = {}
@@ -1561,7 +1559,6 @@ class ProjectRegistry(Collection[RegisteredProject]):
         if registered is not project:
             election.withdraw()
             return registered
-        self._filled.add(key)
         self._index(project, key)
         if persist is not None:
             persist()
@@ -1588,7 +1585,6 @@ class ProjectRegistry(Collection[RegisteredProject]):
         if ownership is None or key is None or self._project_at(key) is not project:
             return False
         del self._by_root[key]
-        self._filled.discard(key)
         self._unindex(project)
         if persist is not None:
             persist()
@@ -1698,7 +1694,7 @@ class ProjectRegistry(Collection[RegisteredProject]):
         return iter([project for slot in list(self._by_root.values()) if (project := slot.held()) is not None])
 
     def __len__(self) -> int:
-        return len(self._filled)
+        return sum(1 for _ in self)
 
     def _project_at(self, key: tuple[int, int] | str) -> RegisteredProject | None:
         """
@@ -2301,6 +2297,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         :return: the project registered at the project's root: the given one, unless another was registered there before,
             in which case nothing is added
         """
+
         registrations = self._registrations()
         persist = None if registrations is None else lambda: registrations.register(registered_project.project_root)
         return self.projects.register(registered_project, persist)
@@ -2317,6 +2314,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         :param registered_project: the project to remove, which must be an element of :attr:`projects`
         """
+
         registrations = self._registrations()
 
         def persist() -> None:
