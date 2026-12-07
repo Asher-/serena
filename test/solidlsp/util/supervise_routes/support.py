@@ -487,6 +487,14 @@ def write_record(record: Path, fields: dict[str, Any]) -> None:
     SERVICE.save({**fields, "root": str(root), "owner": owner, "id": identifier})
 
 
+def kill_unended(root: Path) -> None:
+    """Kills the process of every record serena owns under the root whose row holds no end, whatever a test left running."""
+    for fields in SERVICE.list(root, supervise.OWNER):
+        if "ended_at" not in fields:
+            path = root / supervise.OWNER / "process" / f"{fields['id']}.json"
+            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+
+
 def has_row(record: Path) -> bool:
     """:return: whether a row of supervise_records has the record path (decision://macos/zero_leak_sources/t6_serena_reads_record_rows)."""
     try:

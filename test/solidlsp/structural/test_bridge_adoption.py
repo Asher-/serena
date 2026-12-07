@@ -23,7 +23,7 @@ import pytest
 from solidlsp.structural.bridge_process import BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
-from test.solidlsp.util.supervise_routes.support import has_row
+from test.solidlsp.util.supervise_routes.support import has_row, kill_unended
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -80,9 +80,7 @@ def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 @pytest.fixture
@@ -136,6 +134,8 @@ def test_every_live_bridge_is_owned_from_startup_and_its_first_use_attaches_to_i
     [path] = _state_files()
 
     BridgeStates.hold_everywhere()
+    # the take-over renamed the state file to a name that says this instance holds it
+    [path] = _state_files()
     owner = json.loads(path.read_text())["instance_pid"]
     bridge = StructuralBridge(command, "stand-in")
 

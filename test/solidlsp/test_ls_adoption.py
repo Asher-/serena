@@ -28,7 +28,7 @@ from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, LanguageServerStates
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
-from test.solidlsp.util.supervise_routes.support import has_row
+from test.solidlsp.util.supervise_routes.support import has_row, kill_unended
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -108,9 +108,7 @@ def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in (directory / supervise.OWNER / "process").glob("*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    kill_unended(directory)
 
 
 def _command(scratch: Path, mode: str = "answers") -> list[str]:

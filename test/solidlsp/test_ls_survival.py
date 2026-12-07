@@ -26,6 +26,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import LanguageServerStates
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import _create_ls, get_repo_path
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -182,7 +183,7 @@ def _quiet() -> bool:
     if not states:
         return False
     state = json.loads(states[0].read_text())
-    stdout = json.loads(Path(state["record"]).read_text())["stdout"]
+    stdout = SERVICE.show(state["record"])["stdout"]
     return state["stdout_offset"] == Path(stdout).stat().st_size
 
 
@@ -193,7 +194,7 @@ def _await_quiet(deadline_seconds: float = 120, quiet_seconds: float = 3) -> Non
     """
     [state_file] = LanguageServerStates.kind_directory().rglob("*.json")
     record = Path(json.loads(state_file.read_text())["record"])
-    stdout = Path(json.loads(record.read_text())["stdout"])
+    stdout = Path(SERVICE.show(record)["stdout"])
     deadline = time.monotonic() + deadline_seconds
     with stdout.open("rb") as output:
         wakeup = supervise.Wakeup.watching(output.fileno(), record)
