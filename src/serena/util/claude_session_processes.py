@@ -13,6 +13,7 @@ import errno
 import hashlib
 import json
 import os
+import queue
 import select
 import threading
 import time
@@ -107,9 +108,17 @@ class _ExitQueue(ABC):
         :return: the pids of the processes whose exits were reported, or None once the queue is to close
         """
 
+    def wake(self) -> None:
+        """Wakes the waiter, whose wait then answers with no exit."""
+        os.write(self._wake_write, b"a")
+
     def wake_to_close(self) -> None:
         """Wakes the waiter, whose wait then answers that the queue is to close."""
-        os.write(self._wake_write, b"x")
+        os.write(self._wake_write, b"c")
+
+    def _closing(self) -> bool:
+        """:return: whether the wakes waiting on the queue's pipe, which this reads, include one to close"""
+        return b"c" in os.read(self._wake_read, 4096)
 
     def close(self) -> None:
         """Releases the queue's descriptors."""
@@ -135,9 +144,9 @@ class _KqueueExits(_ExitQueue):
 
     def wait(self) -> list[int] | None:
         events = self._queue.control(None, 16, None)
-        if any(event.filter == select.KQ_FILTER_READ for event in events):
+        if any(event.filter == select.KQ_FILTER_READ for event in events) and self._closing():
             return None
-        return [event.ident for event in events]
+        return [event.ident for event in events if event.filter == select.KQ_FILTER_PROC]
 
     def close(self) -> None:
         self._queue.close()
@@ -164,10 +173,11 @@ class _EpollExits(_ExitQueue):
 
     def wait(self) -> list[int] | None:
         descriptors = [descriptor for descriptor, _mask in self._queue.poll()]
-        if self._wake_read in descriptors:
+        if self._wake_read in descriptors and self._closing():
             return None
-        pids = [self._pids_by_pidfd.pop(descriptor) for descriptor in descriptors]
-        for descriptor in descriptors:
+        exited = [descriptor for descriptor in descriptors if descriptor != self._wake_read]
+        pids = [self._pids_by_pidfd.pop(descriptor) for descriptor in exited]
+        for descriptor in exited:
             os.close(descriptor)
         return pids
 
@@ -196,7 +206,9 @@ class ClaudeSessionProcesses:
         self._end_session = end_session
         self._exits = _ExitQueue.of_kernel()
         self._waiting: dict[int, set[ClaudeProcess]] = {}
-        """the registered processes whose exits are awaited, by pid"""
+        """the registered processes whose exits are awaited, by pid; read and written by the exits thread alone"""
+        self._arms: queue.SimpleQueue[ClaudeProcess] = queue.SimpleQueue()
+        """the registrations handed to the exits thread, which awaits each"""
         self._unstarted: list[threading.Thread] = [threading.Thread(target=self._run, name="claude-session-exits", daemon=True)]
         self._rearming: list[bool] = []
         """holds a token from :meth:`rearm` until the exits thread, which reads the registrations, takes it"""
@@ -215,7 +227,10 @@ class ClaudeSessionProcesses:
         except OSError as e:
             log.warning(f"Could not record the Claude Code process of session {process.claude_session_id!r}: {e}")
             return
-        self._await(process)
+        self._arms.put(process)
+        self._start()
+        if self._open:
+            self._exits.wake()
 
     def rearm(self) -> None:
         """
@@ -270,7 +285,6 @@ class ClaudeSessionProcesses:
         """
         if self._exits.register(process.pid):
             self._waiting.setdefault(process.pid, set()).add(process)
-            self._start()
             if process.runs():
                 return
         self._exited(process)
@@ -288,11 +302,25 @@ class ClaudeSessionProcesses:
         while self._rearming:
             self._rearming.pop()
             self._rearm_recorded()
+        self._take_arms()
         self._await_exits()
+
+    def _take_arms(self) -> None:
+        """Awaits each registration handed to the exits thread, which this runs on."""
+        while True:
+            try:
+                process = self._arms.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._await(process)
+            except (OSError, ValueError) as e:
+                log.warning(f"Could not await the Claude Code process of session {process.claude_session_id!r}: {e}")
 
     def _await_exits(self) -> None:
         """Ends the session of each registered process whose exit the kernel reports, until the queue is closed."""
         while (pids := self._exits.wait()) is not None:
+            self._take_arms()
             for pid in pids:
                 for process in self._waiting.pop(pid, set()):
                     self._exited(process)
