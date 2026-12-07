@@ -85,3 +85,10 @@ def test_a_service_whose_program_ended_is_started_again(tmp_path: Path) -> None:
 def test_a_program_that_answers_nothing_is_an_error() -> None:
     with pytest.raises(OSError, match="ended without answering"):
         RecordService(["/usr/bin/true"]).show("/r/o/process/x.json")
+
+
+def test_a_reply_cut_short_by_the_programs_end_is_an_os_error() -> None:
+    service = RecordService(["/bin/sh", "-c", 'read _; printf \'{"ok": tr\''])
+
+    with pytest.raises(OSError):
+        service.show("/nowhere/test/process/a.json")

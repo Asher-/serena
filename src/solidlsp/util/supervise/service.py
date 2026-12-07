@@ -128,9 +128,14 @@ class RecordService:
             except OSError:
                 answered = b""
             if answered:
-                reply = json.loads(answered)
+                try:
+                    reply = json.loads(answered)
+                except ValueError:
+                    # a reply cut short by the program's end
+                    reply = None
                 if isinstance(reply, dict):
                     return reply
+                self._end()
                 raise OSError(errno.EIO, f"brain-supervise serve answered {answered!r}")
             self._end()
             if attempt == 1:
