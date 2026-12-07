@@ -256,9 +256,8 @@ class SerenaFastMCPTool(FastMCPTool):
             try:
                 return await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
             finally:
-                ended = time.perf_counter()
                 if time_file is not None:
-                    await time_file.record(func_name, started, ended)
+                    await time_file.record(func_name, started, time.perf_counter())
 
         return execute_fn
 
@@ -398,7 +397,7 @@ class SerenaMCPFactory:
         self._call_journal: CallJournal | None = None
         """the journal of a listening server's calls, closed at the process's exit"""
         self._tool_time_file = _ToolTimeFile()
-        """the file the server-side time of each call is appended to, opened by the first call's append, closed at exit"""
+        """the file the server-side time of each call is appended to, opened by the first call's append, closed once the server's serving ends"""
 
     @staticmethod
     def _sanitize_for_openai_tools(schema: dict) -> dict:

@@ -3,7 +3,6 @@
 import asyncio
 import dataclasses
 import threading
-import time
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
@@ -20,6 +19,7 @@ from serena.mcp import SerenaMCPFactory, _ToolTimeFile
 from serena.repl.facade import ApiScope
 from serena.repl.repl import SerenaRepl
 from serena.util.logging import AppendingLogHandler
+from solidlsp.util.elected_slot import ElectedSlot
 
 make_tool = SerenaMCPFactory.make_mcp_tool
 
@@ -163,24 +163,27 @@ def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_
 def test_a_tool_call_returns_once_its_line_is_in_the_named_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    to_file = AppendingLogHandler.to_file
+    opening, released, to_file = threading.Event(), threading.Event(), AppendingLogHandler.to_file
 
-    def slow_open(path: Path) -> AppendingLogHandler:
-        time.sleep(SlowTool.CALL_SECONDS)
+    def held_open(path: Path) -> AppendingLogHandler:
+        opening.set()
+        released.wait(1)
         return to_file(path)
 
-    monkeypatch.setattr(AppendingLogHandler, "to_file", slow_open)
+    monkeypatch.setattr(AppendingLogHandler, "to_file", held_open)
     time_file = _ToolTimeFile()
     mcp_tool = make_tool(BasicTool(), time_file=time_file)
 
-    async def call_and_read() -> list[list[str]]:
-        await mcp_tool.fn(name="Alice", age=30)
-        return read_timing_records(timing_file) if timing_file.exists() else []
+    async def call_while_its_line_is_held() -> bool:
+        call = asyncio.create_task(mcp_tool.fn(name="Alice", age=30))
+        await asyncio.get_running_loop().run_in_executor(None, opening.wait, 1)
+        answered_before_written = call.done()
+        released.set()
+        await call
+        return answered_before_written
 
-    records = asyncio.run(call_and_read())
+    assert asyncio.run(call_while_its_line_is_held()) is False
     time_file.close()
-
-    assert [name for name, _ in records] == [mcp_tool.name]
 
 
 def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,25 +238,24 @@ def test_a_tool_call_is_answered_and_the_failure_logged_when_the_named_timing_fi
 def test_appends_racing_the_first_open_are_written_to_one_opened_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    opened, released, to_file = [], threading.Event(), AppendingLogHandler.to_file
+    opened, both_found_it_empty, held, to_file = [], threading.Barrier(2), ElectedSlot.held, AppendingLogHandler.to_file
 
-    def held_open(path: Path) -> AppendingLogHandler:
-        opened.append(path)
-        released.wait(1)
-        return to_file(path)
+    def racing_held(slot: ElectedSlot) -> object:
+        found = held(slot)
+        if threading.current_thread() in appends:
+            both_found_it_empty.wait(1)
+        return found
 
-    monkeypatch.setattr(AppendingLogHandler, "to_file", held_open)
+    monkeypatch.setattr(ElectedSlot, "held", racing_held)
+    monkeypatch.setattr(AppendingLogHandler, "to_file", lambda path: opened.append(path) or to_file(path))
     time_file = _ToolTimeFile()
     appends = [threading.Thread(target=time_file._append, args=(name, 0.0, 0.001)) for name in ("first", "second")]
     for append in appends:
         append.start()
-    racing = [append.join(0.1) or append.is_alive() for append in appends]
-    released.set()
     for append in appends:
         append.join(1)
     time_file.close()
 
-    assert racing == [True, True]
     assert sorted(name for name, _ in read_timing_records(timing_file)) == ["first", "second"]
     assert opened == [timing_file]
 
