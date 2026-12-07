@@ -940,8 +940,8 @@ def test_a_state_file_that_is_gone_or_holds_no_whole_state_loads_as_no_state(tmp
     states = LanguageServerStates(["unreadable"], str(tmp_path))
     torn = tmp_path / "torn.json"
     torn.write_text('{"record": ')
-    unknown = tmp_path / "test" / "process" / "unknown.json"
-    write_record(unknown, {"unknown": 1})
+    unknown = tmp_path / "unknown.json"
+    unknown.write_text(json.dumps({"unknown": 1}))
 
     assert states.load(tmp_path / "gone.json") is None
     assert states.load(torn) is None

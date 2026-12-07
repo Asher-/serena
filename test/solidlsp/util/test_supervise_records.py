@@ -52,7 +52,7 @@ def _enter_live(root: Path, *identifiers: str) -> None:
     index = root / supervise.OWNER / "live" / "process.json"
     index.parent.mkdir(parents=True, exist_ok=True)
     ids = json.loads(index.read_text()) if index.exists() else []
-    write_record(index, ids + list(identifiers))
+    index.write_text(json.dumps(ids + list(identifiers)))
 
 
 def _live(root: Path) -> list[str]:
