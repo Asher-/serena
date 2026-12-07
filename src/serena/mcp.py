@@ -125,9 +125,9 @@ class _ToolTimeFile:
     ``SERENA_TOOL_TIME_FILE``: one line per call, holding the tool's name and the milliseconds from the tool-call handler's
     await of the call to the call's end, separated by a tab. Each line is appended on a worker of the event loop's default
     executor, in one write to the descriptor the file was opened with for appending, so the lines of concurrent calls are
-    written concurrently, and the loop's shutdown of that executor waits for every line not yet written. The first append
-    reads the variable and opens the file, so neither happens on the event loop or on the main thread; of the first appends
-    racing, one is elected to open it, and the others wait for that open.
+    written concurrently, and a call is answered only once its line is written. The first append reads the variable and
+    opens the file, so neither happens on the event loop or on the main thread; of the first appends racing, one is elected
+    to open it, and the others wait for that open.
     """
 
     _VARIABLE = "SERENA_TOOL_TIME_FILE"
@@ -136,11 +136,11 @@ class _ToolTimeFile:
         self._opened: ElectedSlot[Future[AppendingLogHandler | None]] = ElectedSlot()
         """the opening of the file, elected among the first appends: its handler, or None while no file can be written"""
 
-    def record(self, tool_name: str, started: float, ended: float) -> None:
+    async def record(self, tool_name: str, started: float, ended: float) -> None:
         """
-        Has the line of a call appended on a worker of the running event loop's default executor and returns without waiting
-        for the write; once an append has found that no file can be written, nothing is submitted. The append reports its own
-        failure (see :meth:`_open` and :meth:`_append`), so the future of the write holds no outcome to be awaited.
+        Appends the line of a call on a worker of the running event loop's default executor and returns once it is written;
+        once an append has found that no file can be written, nothing is appended. The append reports its own failure (see
+        :meth:`_open` and :meth:`_append`).
 
         :param tool_name: the name of the called tool
         :param started: the :func:`time.perf_counter` reading taken as the handler began awaiting the call
@@ -148,7 +148,7 @@ class _ToolTimeFile:
         """
         settled = self._settled()
         if settled is None or settled.result() is not None:
-            asyncio.get_running_loop().run_in_executor(None, self._append, tool_name, started, ended)
+            await asyncio.get_running_loop().run_in_executor(None, self._append, tool_name, started, ended)
 
     def _append(self, tool_name: str, started: float, ended: float) -> None:
         """
@@ -195,7 +195,7 @@ class _ToolTimeFile:
 
     def close(self) -> None:
         """
-        Closes the file, if it was opened; called once the event loops whose calls it records have ended.
+        Closes the file, if it was opened; called once no call records to it any longer.
         """
         settled = self._settled()
         if settled is not None and (handler := settled.result()) is not None:
@@ -256,8 +256,9 @@ class SerenaFastMCPTool(FastMCPTool):
             try:
                 return await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
             finally:
+                ended = time.perf_counter()
                 if time_file is not None:
-                    time_file.record(func_name, started, time.perf_counter())
+                    await time_file.record(func_name, started, ended)
 
         return execute_fn
 
@@ -688,14 +689,24 @@ class SerenaMCPFactory:
 
     def _on_process_exit(self) -> None:
         """
-        Tear down the agent at process exit (atexit handler), then close the call journal, whose owners end with it, and the
-        timing file, whose writes the server's event loop waited for as it ended.
+        Tear down the agent at process exit (atexit handler), then close the call journal, whose owners end with it.
         """
         if self.agent is not None:
             self.agent.on_shutdown(ending_process=True)
         if self._call_journal is not None:
             self._call_journal.close()
-        self._tool_time_file.close()
+
+    async def serve(self, serving: Awaitable[None]) -> None:
+        """
+        Awaits a serving of the server this factory created until it ends, then closes the timing file on a worker of the
+        running event loop's default executor, before that loop and executor end.
+
+        :param serving: the serving of the server
+        """
+        try:
+            await serving
+        finally:
+            await asyncio.get_running_loop().run_in_executor(None, self._tool_time_file.close)
 
     def _get_initial_instructions(self) -> str:
         assert self.agent is not None

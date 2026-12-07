@@ -3,10 +3,12 @@
 import asyncio
 import dataclasses
 import threading
+import time
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
 
+import psutil
 import pytest
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.server import MCPServer as FastMCP
@@ -150,13 +152,35 @@ def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_
         await mcp_tool.fn(name="Alice", age=30)
         await mcp_tool.fn(name="Bob", age=40)
 
-    # asyncio.run returns once the default executor, which appends the lines, has shut down
     asyncio.run(call_twice())
     time_file.close()
 
     records = read_timing_records(timing_file)
     assert [name for name, _ in records] == [mcp_tool.name, mcp_tool.name]
     assert all(float(milliseconds) >= SlowTool.CALL_SECONDS * 1000 for _, milliseconds in records)
+
+
+def test_a_tool_call_returns_once_its_line_is_in_the_named_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    to_file = AppendingLogHandler.to_file
+
+    def slow_open(path: Path) -> AppendingLogHandler:
+        time.sleep(SlowTool.CALL_SECONDS)
+        return to_file(path)
+
+    monkeypatch.setattr(AppendingLogHandler, "to_file", slow_open)
+    time_file = _ToolTimeFile()
+    mcp_tool = make_tool(BasicTool(), time_file=time_file)
+
+    async def call_and_read() -> list[list[str]]:
+        await mcp_tool.fn(name="Alice", age=30)
+        return read_timing_records(timing_file) if timing_file.exists() else []
+
+    records = asyncio.run(call_and_read())
+    time_file.close()
+
+    assert [name for name, _ in records] == [mcp_tool.name]
 
 
 def test_a_cancelled_tool_call_appends_its_tool_name_to_the_named_timing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,32 +235,30 @@ def test_a_tool_call_is_answered_and_the_failure_logged_when_the_named_timing_fi
 def test_appends_racing_the_first_open_are_written_to_one_opened_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     timing_file = tmp_path / "tool_time.tsv"
     monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
-    opened, entered, release = [], threading.Event(), threading.Event()
-    to_file = AppendingLogHandler.to_file
+    opened, released, to_file = [], threading.Event(), AppendingLogHandler.to_file
 
     def held_open(path: Path) -> AppendingLogHandler:
         opened.append(path)
-        entered.set()
-        release.wait(1)
+        released.wait(1)
         return to_file(path)
 
     monkeypatch.setattr(AppendingLogHandler, "to_file", held_open)
     time_file = _ToolTimeFile()
-    first = threading.Thread(target=time_file._append, args=("first", 0.0, 0.001))
-    second = threading.Thread(target=time_file._append, args=("second", 0.0, 0.001))
-    first.start()
-    entered.wait(1)
-    second.start()
-    release.set()
-    first.join(1)
-    second.join(1)
+    appends = [threading.Thread(target=time_file._append, args=(name, 0.0, 0.001)) for name in ("first", "second")]
+    for append in appends:
+        append.start()
+    racing = [append.join(0.1) or append.is_alive() for append in appends]
+    released.set()
+    for append in appends:
+        append.join(1)
     time_file.close()
 
+    assert racing == [True, True]
     assert sorted(name for name, _ in read_timing_records(timing_file)) == ["first", "second"]
     assert opened == [timing_file]
 
 
-def test_the_tools_a_factory_publishes_append_to_the_named_timing_file_until_the_process_exits(
+def test_the_tools_a_factory_publishes_append_to_the_named_timing_file_until_its_serving_ends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     timing_file = tmp_path / "tool_time.tsv"
@@ -246,10 +268,52 @@ def test_the_tools_a_factory_publishes_append_to_the_named_timing_file_until_the
     server = MagicMock()
 
     factory._set_mcp_tools(server, openai_tool_compatible=True, structured_output=None)
-    asyncio.run(server._tool_manager._tools["slow"].fn(name="Alice", age=30))
-    factory._on_process_exit()
+    asyncio.run(factory.serve(server._tool_manager._tools["slow"].fn(name="Alice", age=30)))
 
     assert [name for name, _ in read_timing_records(timing_file)] == ["slow"]
+
+
+def test_a_factory_closes_its_timing_file_off_the_main_thread_once_its_serving_has_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    closing_threads: list[threading.Thread] = []
+    close = AppendingLogHandler.close
+
+    def observed_close(handler: AppendingLogHandler) -> None:
+        closing_threads.append(threading.current_thread())
+        close(handler)
+
+    monkeypatch.setattr(AppendingLogHandler, "close", observed_close)
+    factory = SerenaMCPFactory("stdio")
+    monkeypatch.setattr(factory, "_iter_tools", lambda: iter([SlowTool()]))
+    server = MagicMock()
+
+    factory._set_mcp_tools(server, openai_tool_compatible=True, structured_output=None)
+    asyncio.run(factory.serve(server._tool_manager._tools["slow"].fn(name="Alice", age=30)))
+
+    assert [thread is threading.main_thread() for thread in closing_threads] == [False]
+    assert timing_file.resolve() not in [Path(file.path).resolve() for file in psutil.Process().open_files()]
+
+
+def test_a_factory_closes_its_timing_file_once_its_serving_has_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    factory = SerenaMCPFactory("stdio")
+    monkeypatch.setattr(factory, "_iter_tools", lambda: iter([SlowTool()]))
+    server = MagicMock()
+    factory._set_mcp_tools(server, openai_tool_compatible=True, structured_output=None)
+
+    async def failing_serving() -> None:
+        await server._tool_manager._tools["slow"].fn(name="Alice", age=30)
+        raise OSError("the listener failed")
+
+    with pytest.raises(OSError, match="the listener failed"):
+        asyncio.run(factory.serve(failing_serving()))
+
+    assert [name for name, _ in read_timing_records(timing_file)] == ["slow"]
+    assert timing_file.resolve() not in [Path(file.path).resolve() for file in psutil.Process().open_files()]
 
 
 def test_a_factory_opens_its_timing_file_off_the_main_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -267,18 +331,24 @@ def test_a_factory_opens_its_timing_file_off_the_main_thread(tmp_path: Path, mon
     server = MagicMock()
 
     factory._set_mcp_tools(server, openai_tool_compatible=True, structured_output=None)
-    asyncio.run(server._tool_manager._tools["slow"].fn(name="Alice", age=30))
-    factory._on_process_exit()
+    asyncio.run(factory.serve(server._tool_manager._tools["slow"].fn(name="Alice", age=30)))
 
     assert len(opening_threads) == 1
     assert opening_threads[0] is not threading.main_thread()
 
 
-def test_a_factory_with_no_server_to_publish_to_exits_cleanly() -> None:
+def test_a_factory_with_no_server_to_publish_to_runs_its_serving_to_its_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(tmp_path / "tool_time.tsv"))
     factory = SerenaMCPFactory("stdio")
+    served: list[str] = []
+
+    async def serving() -> None:
+        served.append("served")
 
     factory._set_mcp_tools(cast(FastMCP, None), openai_tool_compatible=True, structured_output=None)
-    factory._on_process_exit()
+    asyncio.run(factory.serve(serving()))
+
+    assert served == ["served"]
 
 
 def test_make_tool_no_params() -> None:

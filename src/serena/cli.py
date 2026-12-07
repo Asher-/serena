@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import asyncio
 import collections
 import faulthandler
 import glob
@@ -660,8 +661,6 @@ class TopLevelCommands(AutoRegisteringGroup):
         # behaviour (FastMCP server only) is preserved bit-for-bit so existing
         # daemon plists continue to work unchanged.
         if pipe_socket_path:
-            import asyncio as _asyncio
-
             from serena.mcp import build_pipe_listener
 
             assert factory.agent is not None, "create_mcp_server must populate factory.agent"
@@ -681,14 +680,12 @@ class TopLevelCommands(AutoRegisteringGroup):
                 finally:
                     await listener.stop()
 
-            _asyncio.run(_run_with_pipe())
+            asyncio.run(factory.serve(_run_with_pipe()))
         elif transport == "stdio":
-            server.run(transport="stdio")
+            asyncio.run(factory.serve(server.run_stdio_async()))
         else:
-            import asyncio as _asyncio
-
             assert factory.agent is not None, "create_mcp_server must populate factory.agent"
-            _asyncio.run(serve_over_http(server, factory.agent, transport, host, port))
+            asyncio.run(factory.serve(serve_over_http(server, factory.agent, transport, host, port)))
 
     @staticmethod
     @click.command(

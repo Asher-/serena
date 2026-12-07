@@ -33,6 +33,7 @@ from serena.mcp import build_pipe_listener as _build_pipe_listener
 from serena.mcp import serve_over_http as _serve_over_http
 from serena.pipe_protocol import PipeEnvelope, PipeHandshake
 from test.serena.ends import config_closed_with_test, end_with_test
+from test.serena.factory_serve import awaited_serve
 
 _OPERATOR_LOG_CEILING = 100 * 1024 * 1024
 """the size in bytes above which start-mcp-server sets a pre-existing operator log aside as legacy"""
@@ -52,7 +53,7 @@ class _Daemon:
     """the home directory the command runs under"""
 
     factory_cls: MagicMock
-    """the double of :class:`serena.mcp.SerenaMCPFactory`, whose instance builds :attr:`server`"""
+    """the double of :class:`serena.mcp.SerenaMCPFactory`, whose instance builds :attr:`server` and awaits its serving"""
 
     server: MagicMock
     """the double of the FastMCP server the factory builds, whose serving methods return at once"""
@@ -117,7 +118,7 @@ def daemon(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Daemon]
         patch("serena.mcp.build_pipe_listener", return_value=pipe_listener) as build_pipe_listener,
         patch("serena.mcp.serve_over_http", new_callable=AsyncMock) as serve_over_http,
     ):
-        factory_cls.return_value.create_mcp_server.return_value = server
+        factory_cls.return_value.configure_mock(**{"create_mcp_server.return_value": server, "serve": awaited_serve})
         yield _Daemon(
             home=home,
             factory_cls=factory_cls,

@@ -35,6 +35,7 @@ from serena.tools import Tool
 from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
 from solidlsp.ls_config import LanguageServerId
 from test.serena.ends import registered_with_test
+from test.serena.factory_serve import awaited_serve
 from test.serena.test_session_agent_separation import _activatable_project_at, _RecordingActivationTool
 from test.serena.test_streamable_http_cc_session_key import _CursorFindingTool, _CursorPlantingTool
 
@@ -120,7 +121,7 @@ def listener(agent: SerenaAgent) -> FastMCP:
         patch("serena.mcp.serve_over_http", new_callable=AsyncMock) as serve,
     ):
         factory_cls.return_value.agent = agent
-        factory_cls.return_value.create_mcp_server.return_value = server
+        factory_cls.return_value.configure_mock(**{"create_mcp_server.return_value": server, "serve": awaited_serve})
         result = CliRunner().invoke(TopLevelCommands.start_mcp_server, ["--transport", "streamable-http"])
 
     # the log handlers start-mcp-server installs on the root logger, removed so they do not outlive the test

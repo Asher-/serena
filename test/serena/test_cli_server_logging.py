@@ -13,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from serena.cli import TopLevelCommands
 from serena.config.serena_config import SerenaPaths
 from serena.util.logging import MemoryLogHandler
+from test.serena.factory_serve import awaited_serve
 
 
 @pytest.mark.parametrize("transport", ["sse", "streamable-http"])
@@ -20,7 +21,7 @@ from serena.util.logging import MemoryLogHandler
 def test_http_startup_preserves_dashboard_logging(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, transport: str, fail: bool) -> None:
     # isolate agent construction while retaining HTTP server logging configuration
     factory = MagicMock()
-    factory.return_value.create_mcp_server.return_value = MCPServer("test")
+    factory.return_value.configure_mock(**{"create_mcp_server.return_value": MCPServer("test"), "serve": awaited_serve})
     monkeypatch.setattr("serena.mcp.SerenaMCPFactory", factory)
     monkeypatch.setattr(SerenaPaths(), "get_next_log_file_path", lambda prefix: str(tmp_path / "server.log"))
     loggers = [logging.getLogger(name) for name in ("uvicorn.error", "uvicorn.access", "uvicorn.asgi")]
