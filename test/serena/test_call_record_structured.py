@@ -1,7 +1,8 @@
 """
-A call through the MCP server reports, beside its text, the project root it resolved against and every cursor it opened or
-moved, as the ``root`` and ``cursors`` fields of the result's structured content (task://issue_bin_closure_gate_cursor_path.2).
-brain's hooks/track-serena-cursor-path.sh reads these fields instead of parsing the text.
+A call that resolves against a project reports, beside its text, that project's root, and a cursor tool reports every cursor it
+opened or moved with the path of the file it is on, as the ``root`` and ``cursors`` fields of the result's structured content,
+over the MCP server and over the pipe transport alike (task://issue_bin_closure_gate_cursor_path.2). A call resolving against no
+project reports neither.
 """
 
 import asyncio
@@ -20,7 +21,7 @@ from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
 from serena.call_record import CallRecord
 from serena.config.serena_config import SerenaConfig
 from serena.mcp import SerenaFastMCPTool, SerenaPipeFrameHandler
-from serena.tools import ActivateProjectTool, CursorGrepTool, CursorMoveTool, CursorStartTool, GetCurrentConfigTool, Tool
+from serena.tools import ActivateProjectTool, CursorGrepTool, CursorMoveTool, CursorStartTool, GetCurrentConfigTool, ReadFileTool, Tool
 
 PACKAGE_FILE = "node_modules/@types/x/package.json"
 """a file whose path holds an '@', as a scoped npm package's does"""
@@ -82,7 +83,20 @@ def _call(agent: SerenaAgent, session_id: str, tool_class: type[Tool], **argumen
     return text, dict(result.structured_content or {})
 
 
+def _python_root(agent: SerenaAgent) -> str:
+    """:return: the root of the Python test repo as the agent registered it"""
+    registered = agent.serena_config.get_registered_project("test_repo_python")
+    assert registered is not None
+    return str(registered.project_root)
+
+
 class TestStructuredRoot:
+    def test_existing_project_not_yet_active_reports_its_root(self, python_serena_agent: SerenaAgent, pipe_session: str) -> None:
+        text, structured = _call(python_serena_agent, pipe_session, ActivateProjectTool, project="test_repo_python")
+        python_serena_agent.evict_pipe_session(pipe_session)
+        assert "is activated" in text
+        assert structured["root"] == _python_root(python_serena_agent)
+
     def test_new_activation_reports_root(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
         text, structured = _call(agent, pipe_session, ActivateProjectTool, project=str(root))
         assert text.startswith("Created and activated")
@@ -96,6 +110,12 @@ class TestStructuredRoot:
         assert structured["root"] == str(root)
         _, again = _call(python_agent, pipe_session, ActivateProjectTool, project="test_repo_python")
         assert again["root"] == str(root)
+
+    def test_a_read_tool_without_the_root_marker_reports_root(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
+        _call(agent, pipe_session, ActivateProjectTool, project=str(root))
+        _, structured = _call(agent, pipe_session, ReadFileTool, relative_path=PACKAGE_FILE)
+        assert structured["root"] == str(root)
+        assert "cursors" not in structured
 
     def test_call_resolving_against_no_project_reports_no_root(self, agent: SerenaAgent, pipe_session: str) -> None:
         _, structured = _call(agent, pipe_session, GetCurrentConfigTool)
@@ -133,6 +153,7 @@ class TestStructuredCursors:
             python_agent, pipe_session, CursorMoveTool, cursor_id="m1", target_name="create_user", because="to test the move"
         )
         assert structured.get("cursors") == {"m1": SERVICES_FILE}, text
+        assert structured["root"] == _python_root(python_agent)
 
     def test_cursor_grep_reports_every_cursor_it_opens(self, python_agent: SerenaAgent, pipe_session: str) -> None:
         text, structured = _call(
@@ -146,6 +167,7 @@ class TestStructuredCursors:
         opened = [line.split("]")[0].lstrip("[") for line in text.splitlines() if line.startswith("[")]
         assert len(opened) == 2, text
         assert structured["cursors"] == dict.fromkeys(opened, SERVICES_FILE)
+        assert structured["root"] == _python_root(python_agent)
 
 
 class TestCallRecord:
