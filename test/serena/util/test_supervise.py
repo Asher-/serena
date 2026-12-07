@@ -4,7 +4,6 @@ BRAIN_SUPERVISE. A process outlives the end of the process that started it, whic
 child exists to show.
 """
 
-import json
 import os
 import signal
 import subprocess
@@ -17,6 +16,7 @@ import psutil
 import pytest
 
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -166,39 +166,62 @@ def test_on_macos_fionread_counts_no_bytes_of_a_stdin_fifo_opened_read_write_tho
     assert process.wait() == 0
 
 
-def test_a_read_only_stdin_keeps_the_record_on_the_process_and_is_adopted_by_the_next(tmp_path: Path) -> None:
-    # a starter leading a group of its own, killed with the process reading its FIFO read-only
-    script = textwrap.dedent(
-        """
-        import subprocess, sys, time
-        from solidlsp.util import supervise
-        process = supervise.Popen(
-            ["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, waiting=supervise.Waiting.of("test"), keep=True, read_only_stdin=True
-        )
-        process.stdin.write(b"before\\n")
-        process.stdin.flush()
-        print(process.record, process.stdout.readline().decode().strip(), flush=True)
-        time.sleep(300)
-        """
+_KILLED_STARTER = textwrap.dedent(
+    """
+    import subprocess, sys, time
+    from solidlsp.util import supervise
+    process = supervise.Popen(
+        ["/bin/cat"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        waiting=supervise.Waiting.of("test"),
+        keep=True,
+        read_only_stdin=sys.argv[1] == "True",
     )
-    starter = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    process.stdin.write(b"before\\n")
+    process.stdin.flush()
+    print(process.record, process.stdout.readline().decode().strip(), flush=True)
+    time.sleep(300)
+    """
+)
+"""A starter of a kept /bin/cat that has echoed one line, which then runs on until it is killed."""
+
+
+def _record_of_a_killed_starter(read_only_stdin: bool) -> Path:
+    """
+    :param read_only_stdin: whether the process reads its FIFO read-only.
+    :return: the record of the process a starter leading a group of its own started, once that group is killed with the
+        process's stdin FIFO and stdout still open.
+    """
+    starter = subprocess.Popen(
+        [sys.executable, "-c", _KILLED_STARTER, str(read_only_stdin)], stdout=subprocess.PIPE, text=True, start_new_session=True
+    )
     assert starter.stdout is not None
     record_path, seen = starter.stdout.readline().split()
     assert seen == "before"
-    record = Path(record_path)
     os.killpg(starter.pid, signal.SIGKILL)
     starter.wait()
+    return Path(record_path)
 
-    # the next instance reaches the same process through the record's FIFO
-    fields = json.loads(record.read_text())
-    assert psutil.pid_exists(fields["pid"])
-    process = supervise.Popen.adopt(record, stdout_offset=len(b"before\n"))
+
+def _echoed_and_terminated(process: supervise.Popen) -> int:
+    """:return: the return code of the adopted /bin/cat, once it has echoed a line written to it and been terminated."""
     assert process.stdin is not None and process.stdout is not None
     process.stdin.write(b"after\n")
     process.stdin.flush()
     assert process.stdout.readline() == b"after\n"
     process.terminate()
-    assert process.wait() == -signal.SIGTERM
+    return process.wait()
+
+
+def test_a_read_only_stdin_keeps_the_record_on_the_process_and_is_adopted_by_the_next(tmp_path: Path) -> None:
+    record = _record_of_a_killed_starter(read_only_stdin=True)
+
+    # the next instance reaches the same process through the record's FIFO
+    fields = SERVICE.show(record)
+    assert psutil.pid_exists(fields["pid"])
+    process = supervise.Popen.adopt(record, stdout_offset=len(b"before\n"))
+    assert _echoed_and_terminated(process) == -signal.SIGTERM
 
 
 def test_a_signal_reaches_a_child_of_the_process() -> None:
@@ -214,37 +237,14 @@ def test_a_signal_reaches_a_child_of_the_process() -> None:
 
 
 def test_a_process_outlives_a_kill_of_its_starters_group_and_is_adopted_by_the_next(tmp_path: Path) -> None:
-    # a starter leading a group of its own, killed with the process's stdin FIFO and stdout still open
-    script = textwrap.dedent(
-        """
-        import subprocess, sys, time
-        from solidlsp.util import supervise
-        process = supervise.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, waiting=supervise.Waiting.of("test"), keep=True)
-        process.stdin.write(b"before\\n")
-        process.stdin.flush()
-        print(process.record, process.stdout.readline().decode().strip(), flush=True)
-        time.sleep(300)
-        """
-    )
-    starter = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True, start_new_session=True)
-    assert starter.stdout is not None
-    record_path, seen = starter.stdout.readline().split()
-    assert seen == "before"
-    record = Path(record_path)
-    os.killpg(starter.pid, signal.SIGKILL)
-    starter.wait()
+    record = _record_of_a_killed_starter(read_only_stdin=False)
 
     # the next instance, reading on from the first byte the ended one did not consume
-    fields = json.loads(record.read_text())
+    fields = SERVICE.show(record)
     assert psutil.pid_exists(fields["pid"])
     process = supervise.Popen.adopt(record, stdout_offset=len(b"before\n"))
     assert process.pid == fields["pid"]
-    assert process.stdin is not None and process.stdout is not None
-    process.stdin.write(b"after\n")
-    process.stdin.flush()
-    assert process.stdout.readline() == b"after\n"
-    process.terminate()
-    assert process.wait() == -signal.SIGTERM
+    assert _echoed_and_terminated(process) == -signal.SIGTERM
 
 
 def test_a_process_that_ends_at_once_does_not_hold_up_the_open_of_its_fifo() -> None:

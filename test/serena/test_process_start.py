@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 SOURCE_ROOT = Path(__file__).parents[2] / "src"
-SUPERVISOR_CLIENTS = {SOURCE_ROOT / "solidlsp" / "util" / "supervise" / name for name in ("record.py", "popen.py")}
+SUPERVISOR_CLIENTS = {SOURCE_ROOT / "solidlsp" / "util" / "supervise" / name for name in ("record.py", "popen.py", "service.py")}
 """The modules of :mod:`solidlsp.util.supervise` that start the brain-supervise program."""
 
 DIRECT_STARTS = {
@@ -83,6 +83,10 @@ PID_BOOKKEEPING = {
     ("solidlsp/util/supervise/processes.py", "own_start_time"),
     ("solidlsp/ls_survival.py", "own_paths"),
     ("solidlsp/ls_survival.py", "hold"),
+    ("solidlsp/ls_survival.py", "take"),
+    ("solidlsp/util/supervise/popen.py", "_holder"),
+    ("solidlsp/util/supervise/service.py", "_started"),
+    ("solidlsp/util/supervise/service.py", "end"),
     ("solidlsp/ls_survival.py", "_claimed"),
     ("solidlsp/ls_survival.py", "save"),
     ("solidlsp/util/claim_file.py", "current"),
@@ -245,7 +249,8 @@ def test_only_the_supervisor_client_starts_a_process_directly() -> None:
 
 def test_the_supervisor_client_starts_the_program_and_nothing_else() -> None:
     starts = [start for client in SUPERVISOR_CLIENTS for start in direct_starts(client.read_text(encoding="utf-8"))]
-    assert sorted(starts) == ["subprocess.Popen", "subprocess.run"]
+    # brain-supervise is started by subprocess.Popen alone: a supervisor per process, and a record service per thread
+    assert sorted(set(starts)) == ["subprocess.Popen"]
 
 
 def test_the_command_line_editor_starts_the_editor_directly_and_is_the_one_exemption() -> None:

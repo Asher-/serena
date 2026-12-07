@@ -784,50 +784,37 @@ def test_a_reader_reads_its_end_once_the_process_exits_whatever_the_answer_to_wh
     assert asked[0] <= 4
 
 
-def test_a_reader_whose_record_directory_is_gone_reads_its_end_once_the_record_appears_naming_a_live_process_and_then_holds_its_end(
-    tmp_path: Path, wakeups: _Wakeups
+@pytest.mark.parametrize("stored", ["no row", "a row naming no process"])
+def test_a_reader_whose_record_names_no_live_process_and_no_supervisor_reads_its_end_at_once(
+    stored: str, tmp_path: Path, wakeups: _Wakeups
 ) -> None:
-    output = tmp_path / "silent.out"
-    output.write_bytes(b"")
-    directory = tmp_path / "restart" / "process"
-    record = directory / "test" / "process" / "silent.json"
-    ended, asked = _counting(lambda: _holds_end(record))
-    [(thread, ended_at)] = _reading(wakeups, supervise._Follow(output, record, ended, watching=wakeups.watching))
-
-    thread.join(0.2)
-    asked_while_nothing_changed = asked[0]
-    directory.mkdir(parents=True)
-    named = {"pid": os.getpid(), "start": supervise.start_time(os.getpid())}
-    write_record(record, named)
-    thread.join(0.1)
-    ended_before_the_end = bool(ended_at)
-    write_record(record, {**named, "ended_at": "2026-12-07T00:00:00Z"})
-    written = time.monotonic()
-    thread.join(5)
-
-    assert asked_while_nothing_changed <= 2
-    assert not ended_before_the_end
-    assert ended_at and ended_at[0] - written <= 0.5
-
-
-def test_a_reader_whose_record_names_no_process_waits_for_the_record_to_hold_its_end(tmp_path: Path, wakeups: _Wakeups) -> None:
+    # no process is left to write its end, so the record is lost as read_outcome reads it, with no wait on a write
     output = tmp_path / "silent.out"
     output.write_bytes(b"")
     record = tmp_path / "test" / "process" / "silent.json"
-    write_record(record, {"pid": 0, "start": ""})
-    ended, asked = _counting(lambda: _holds_end(record))
-    [(thread, ended_at)] = _reading(wakeups, supervise._Follow(output, record, ended, watching=wakeups.watching))
+    if stored == "a row naming no process":
+        write_record(record, {"pid": 0, "start": ""})
+    began = time.monotonic()
+    [(thread, ended_at)] = _reading(wakeups, supervise._Follow(output, record, lambda: False, watching=wakeups.watching))
+    thread.join(5)
+
+    assert ended_at and ended_at[0] - began <= 0.5
+
+
+def test_a_reader_whose_record_names_no_process_yet_reads_its_end_once_its_supervisor_wrote_it_and_exited(
+    tmp_path: Path, silent_supervisor: _SilentChild, wakeups: _Wakeups
+) -> None:
+    record, thread, ended_at = _supervised_reader(wakeups, tmp_path, {"pid": 0, "start": ""}, silent_supervisor)
 
     thread.join(0.2)
     ended_before_the_end = bool(ended_at)
-    asked_while_nothing_changed = asked[0]
-    write_record(record, {"pid": 0, "start": "", "ended_at": "2026-12-07T00:00:00Z"})
-    written = time.monotonic()
+    _replace_holding(record, {**_supervised_by_fields(silent_supervisor), "pid": 0, "start": "", "ended_at": "2026-12-07T00:00:00Z"})
+    silent_supervisor.end(signal.SIGKILL)
+    exited = time.monotonic()
     thread.join(5)
 
     assert not ended_before_the_end
-    assert asked_while_nothing_changed <= 2
-    assert ended_at and ended_at[0] - written <= 0.5
+    assert ended_at and ended_at[0] - exited <= 0.5
 
 
 def _named_reader(wakeups: _Wakeups, directory: Path, fields: dict[str, Any]) -> tuple[threading.Thread, list[float]]:
@@ -908,38 +895,29 @@ def _supervised_reader(
     return record, thread, ended_at
 
 
-def _naming_no_supervisor(unsupervised: str, process: dict[str, Any], pid: int, supervisor_pid: int) -> dict[str, Any]:
-    """:return: the fields of a record that, in the way named, names no supervisor of the process or of the pids given."""
-    fields: dict[str, dict[str, Any]] = {
-        "the process alone": process,
-        "no process": {"pid": 0, "start": ""},
-    }
-    return fields[unsupervised]
+def _supervised_by_fields(supervisor: _SilentChild) -> dict[str, Any]:
+    """:return: the fields of a record naming the stand-in as its supervisor."""
+    return {"supervisor_pid": supervisor.pid, "supervisor_start": supervise.start_time(supervisor.pid)}
 
 
-@pytest.mark.parametrize("unsupervised", ["the process alone", "no process"])
-def test_a_reader_whose_record_stops_naming_a_supervisor_waits_for_the_record_to_hold_its_end(
-    unsupervised: str, silent_child: _SilentChild, silent_supervisor: _SilentChild, tmp_path: Path, wakeups: _Wakeups
+def test_a_reader_whose_record_stops_naming_a_supervisor_ends_at_the_exit_of_the_process_it_names(
+    silent_child: _SilentChild, silent_supervisor: _SilentChild, tmp_path: Path, wakeups: _Wakeups
 ) -> None:
     process = {"pid": silent_child.pid, "start": supervise.start_time(silent_child.pid)}
     record, thread, ended_at = _supervised_reader(wakeups, tmp_path, process, silent_supervisor)
 
-    # the record replaced by one that names no supervisor
-    fields = _naming_no_supervisor(unsupervised, process, silent_child.pid, silent_supervisor.pid)
-    _replace_holding(record, fields)
-    # every process the first record named exits, the supervisor it no longer names among them: no exit now stands
-    # for the record's end, which a record naming no supervisor states alone
-    silent_child.end(signal.SIGKILL)
+    # the record replaced by one that names no supervisor: no process is left to write an end once the process it names
+    # has exited, so the record is lost from then on (see read_outcome)
+    _replace_holding(record, process)
     silent_supervisor.end(signal.SIGKILL)
     thread.join(0.2)
-    ended_before_the_end = bool(ended_at)
-
-    _replace_holding(record, {**fields, "ended_at": "2026-12-07T00:00:00Z"})
-    written = time.monotonic()
+    ended_while_the_process_lives = bool(ended_at)
+    silent_child.end(signal.SIGKILL)
+    killed = time.monotonic()
     thread.join(5)
 
-    assert not ended_before_the_end
-    assert ended_at and ended_at[0] - written <= 0.5
+    assert not ended_while_the_process_lives
+    assert ended_at and ended_at[0] - killed <= 0.5
 
 
 def _read_once_on_a_thread(reader: Any, wakeup: _Signalling) -> tuple[threading.Thread, list[bytes]]:

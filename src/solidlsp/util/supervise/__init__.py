@@ -19,7 +19,18 @@ adoption and continuations).
 
 from solidlsp.util.supervise.adoption import CONTINUATIONS, Adoption, Calls, Continuation, Continuations
 from solidlsp.util.supervise.fifo import _FifoOpen, _FifoWriter, _Follow
-from solidlsp.util.supervise.popen import Popen, Seams, _argv, _descriptor, _give_spec, _is_pipe_or_socket, _not_runnable, check_output, run
+from solidlsp.util.supervise.popen import (
+    Popen,
+    PopenOptions,
+    Seams,
+    _argv,
+    _descriptor,
+    _give_spec,
+    _is_pipe_or_socket,
+    _not_runnable,
+    check_output,
+    run,
+)
 from solidlsp.util.supervise.processes import (
     _F_PUNCHHOLE,
     _F_SETNOSIGPIPE,
@@ -31,7 +42,6 @@ from solidlsp.util.supervise.processes import (
     EVENT_QUEUES,
     INLINE_KIND,
     PROCESSES,
-    PROGRAM_ENV,
     RECLAIM_BYTES,
     ROOT_ENV,
     WITHHOLDS_SIGPIPE,
@@ -51,7 +61,6 @@ from solidlsp.util.supervise.processes import (
     alive,
     await_exit,
     own_start_time,
-    program,
     read_outcome,
     restart_root,
     start_time,
@@ -68,6 +77,7 @@ from solidlsp.util.supervise.record import (
     reclaim,
     records,
 )
+from solidlsp.util.supervise.service import PROGRAM_ENV, program
 from solidlsp.util.supervise.wakeup import Wakeup, _await_on, _EpollWakeup, _Inotify, _KqueueWakeup, _refusing_writer, _Watching, await_end
 
 OWNER = "serena"
@@ -99,6 +109,7 @@ __all__ = [
     "Continuations",
     "Outcome",
     "Popen",
+    "PopenOptions",
     "Processes",
     "Record",
     "Seams",

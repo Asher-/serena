@@ -39,11 +39,10 @@ from solidlsp.util.supervise.processes import (
     _recorded_end,
     alive,
     own_start_time,
-    program,
     read_outcome,
     restart_root,
 )
-from solidlsp.util.supervise.service import SERVICE
+from solidlsp.util.supervise.service import SERVICE, program
 from solidlsp.util.supervise.wakeup import Wakeup, _await_on, _Watching, await_end
 
 log = logging.getLogger(__name__)

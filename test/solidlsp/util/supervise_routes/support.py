@@ -2,6 +2,7 @@
 
 import contextlib
 import ctypes
+import json
 import os
 import select
 import signal
@@ -331,6 +332,11 @@ class _ExitObserver:
         assert self._observer.stdout is not None
         assert self._observer.stdout.readline() == "ready\n", "the exit observer did not watch the process"
 
+    def exits_within(self, seconds: float) -> bool:
+        """:return: whether the observer reports the exit within the time; nothing is read of the report."""
+        assert self._observer.stdout is not None
+        return _readable(self._observer.stdout.fileno(), seconds)
+
     def exited_at(self) -> float:
         """:return: the time.monotonic() at which the observer saw the exit, which it reports once the process exits."""
         assert self._observer.stdout is not None
@@ -478,13 +484,57 @@ def _supervised_by(pid: int, supervisor_pid: int) -> dict[str, Any]:
 def write_record(record: Path, fields: dict[str, Any]) -> None:
     """
     Writes the fields as the row the record path names, <root>/<owner>/process/<id>.json, in place of any row it names
-    (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+    (task://zero_leak_sources.32).
     """
     root, owner, identifier = record.parent.parent.parent, record.parent.parent.name, record.stem
     assert record.parent.name == "process" and record.suffix == ".json", f"{record} names no record"
     # the record's stream files live beside the path that names its row
     record.parent.mkdir(parents=True, exist_ok=True)
     SERVICE.save({**fields, "root": str(root), "owner": owner, "id": identifier})
+
+
+class _RowStates(threading.local):
+    """
+    The state column of supervise_records, which ``brain-supervise serve`` shows none of: the holder a hold named and
+    the stop a stop left for the supervisor. Each thread reads it through one psql session of its own, held for the
+    thread's life rather than started per read.
+    """
+
+    _DONE = "-- read --"
+
+    def __init__(self) -> None:
+        self._session: subprocess.Popen[str] | None = None
+
+    def of(self, record: Path) -> dict[str, Any] | None:
+        """:return: the state of the row the record path names; None when no row has it."""
+        root, owner, identifier = (_literal(str(part)) for part in (record.parent.parent.parent, record.parent.parent.name, record.stem))
+        session = self._started()
+        assert session.stdin is not None and session.stdout is not None
+        session.stdin.write(f"select state from supervise_records where root = {root} and owner = {owner} and id = {identifier};\n")
+        session.stdin.write(f"\\echo '{self._DONE}'\n")
+        session.stdin.flush()
+        lines = list(iter(session.stdout.readline, f"{self._DONE}\n"))
+        return json.loads(lines[0]) if lines else None
+
+    def _started(self) -> "subprocess.Popen[str]":
+        if self._session is None:
+            database = os.environ["STRONGAI_DATABASE_URL"]
+            self._session = subprocess.Popen(
+                ["psql", "-X", "-At", "-q", "-v", "ON_ERROR_STOP=0", "-d", database],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        return self._session
+
+
+def _literal(value: str) -> str:
+    """:return: the value as an SQL string literal."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+ROW_STATES = _RowStates()
+"""The state of a row, read through this thread's psql session."""
 
 
 def rows(root: Path) -> list[tuple[Path, dict[str, Any]]]:
@@ -502,7 +552,7 @@ def kill_unended(root: Path) -> None:
 
 
 def has_row(record: Path) -> bool:
-    """:return: whether a row of supervise_records has the record path (decision://macos/zero_leak_sources/t6_serena_reads_record_rows)."""
+    """:return: whether a row of supervise_records has the record path (task://zero_leak_sources.32)."""
     try:
         SERVICE.show(record)
     except FileNotFoundError:

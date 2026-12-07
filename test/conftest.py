@@ -44,9 +44,9 @@ SCRATCH_ROOT = _PROCESS_SCRATCH.directory
 SERENA_HOME = Path(tempfile.mkdtemp(prefix="serena-home-", dir=SCRATCH_ROOT))
 os.environ["SERENA_HOME"] = str(SERENA_HOME)
 
-# brain-supervise keeps each record as a row of the database STRONGAI_DATABASE_URL names, and a program started with
-# none names the live claude_brain database, so a run names a test database or runs nothing
-# (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+# brain-supervise keeps each record as a row of the database its spec or STRONGAI_DATABASE_URL names, and a program
+# built for use, as BRAIN_SUPERVISE names it, that is given neither keeps it in the live claude_brain database
+# (shared-core supervise/live.go DSN and defaultDSN), so a run names a test database or runs nothing.
 _RECORDS_DSN = os.environ.get("STRONGAI_DATABASE_URL", "")
 if not _RECORDS_DSN or urllib.parse.urlparse(_RECORDS_DSN).path.strip("/") in ("", "claude_brain"):
     raise pytest.UsageError(

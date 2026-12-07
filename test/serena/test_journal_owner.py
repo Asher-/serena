@@ -23,6 +23,7 @@ from serena.call_journal import DEFAULT_PORT, SERVER, CallJournal, daemon_owner
 from solidlsp.ls_survival import LANGUAGE_SERVER_KIND
 from solidlsp.structural.bridge_process import BRIDGE_KIND
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.serena.test_call_journal import _Holder
 from test.serena.test_restart_survival import _python_project_copy, _Serena
 from test.serena.test_startup_adoption import _first_instance_killed_while, _records
@@ -104,9 +105,12 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     directory.mkdir()
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    for path in directory.glob("*/process/*.json"):
-        if "ended_at" not in json.loads(path.read_text()):
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+    # each owner's rows, named by the process directory its streams are kept in
+    for owner in [path.parent.name for path in directory.glob("*/process")]:
+        for fields in SERVICE.list(directory, owner):
+            if "ended_at" not in fields:
+                path = directory / owner / "process" / f"{fields['id']}.json"
+                subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
 
 
 @pytest.fixture
@@ -203,7 +207,7 @@ def _free_port() -> int:
 
 
 def _running(record: supervise.Record) -> bool:
-    pid = json.loads(record.path.read_text())["pid"]
+    pid = SERVICE.show(record.path)["pid"]
     try:
         return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:

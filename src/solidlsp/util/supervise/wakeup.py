@@ -31,9 +31,6 @@ from solidlsp.util.supervise.processes import (
     alive,
 )
 
-_UNSUPERVISED_READ = 0.25
-"""How long a wait on a record that names no supervisor sleeps before reading the record again, in seconds."""
-
 
 class Wakeup(ABC):
     """
@@ -129,14 +126,15 @@ class Wakeup(ABC):
     @property
     def processes_ended(self) -> bool:
         """
-        Whether the record names a supervisor and every process it names, the supervisor among them, has exited, as
-        their exits report it: the supervisor writes the process's end before it exits, so a record whose process and
-        supervisor are both gone holds an end whatever else it says (see :func:`read_outcome`). A record that names no
-        supervisor ends by what it states alone. No end is read from the exits while a change to the record has been
-        reported and the record not read since, since the processes known are then those of the record it replaced
-        (bug://serena/supervise/wakeup/record/stale/end).
+        Whether every process the record names, its supervisor among them, has exited, as their exits report it: the
+        supervisor writes the process's end before it exits, so a record whose process and supervisor are both gone
+        holds an end whatever else it says, and one that holds none is lost (see :func:`read_outcome`). A record that
+        names no supervisor has no one left to write its end once the process it names has exited, so it is lost from
+        then on, as it is at once when it names no live process. No end is read from the exits while a change to the
+        record has been reported and the record not read since, since the processes known are then those of the record
+        it replaced (bug://serena/supervise/wakeup/record/stale/end).
         """
-        return not self._record_unread and self._supervisor is not None and not self._exits_pending
+        return not self._record_unread and not self._exits_pending
 
     @property
     def _writes_carry_the_end(self) -> bool:
@@ -159,12 +157,6 @@ class Wakeup(ABC):
         # an exit no event will report is answered by reading the end again at once
         if self._exit_unseen:
             self._exit_unseen = False
-            return
-
-        # a row that names no supervisor names no exit that brings its end, so it is read again after a short wait
-        if self._supervisor is None:
-            self._poll(_UNSUPERVISED_READ if timeout is None else min(timeout, _UNSUPERVISED_READ))
-            self._record_armed = False
             return
 
         self._poll(timeout)
@@ -261,8 +253,8 @@ class Wakeup(ABC):
         """
         Marks the record read for what it names. A record is a row of supervise_records, which reports no change, so
         nothing of it is watched: its supervisor writes the process's end before it exits, so the supervisor's exit,
-        which is waited on, is when the row is read again, and a row that names no supervisor is read again at every
-        wait (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+        which is waited on, is when the row is read again (task://zero_leak_sources.32: "Wake a wait on the process's
+        exit and on its row's recorded end").
 
         :param writes: whether the record's writes matter to the wait.
         """

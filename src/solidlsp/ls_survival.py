@@ -61,10 +61,33 @@ class KeptState:
             state then names no new holder. A record no longer stored names no process, so there is no holder to record.
         """
         start = supervise.own_start_time(processes)
-        with contextlib.suppress(FileNotFoundError):
-            supervise.name_holder(self.record, os.getpid(), start)
+        self._name_holder(os.getpid(), start)
         self.instance_pid = os.getpid()
         self.instance_start = start
+
+    def take(self, processes: supervise.Processes = supervise.PROCESSES) -> None:
+        """
+        Names this instance in the state as the one holding the process, and not yet as the holder its supervisor reads:
+        a take-over names it there once its claim of the state has won (see :meth:`name_holder`).
+
+        :param processes: the reader of this instance's start time.
+        :raises OSError: when this instance's start time could not be read.
+        """
+        self.instance_start = supervise.own_start_time(processes)
+        self.instance_pid = os.getpid()
+
+    def name_holder(self) -> None:
+        """
+        Names the instance the state names as the holder its supervisor reads.
+
+        :raises OSError: when the holder could not be recorded. A record no longer stored names no process, so there is
+            no holder to record.
+        """
+        self._name_holder(self.instance_pid, self.instance_start)
+
+    def _name_holder(self, pid: int, start: str) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            supervise.name_holder(self.record, pid, start)
 
     def adoptable(self) -> bool:
         """
@@ -218,18 +241,16 @@ class KeptStates(Generic[S]):
     def _taken_over(self, path: Path) -> S | None:
         """
         :param path: a state file.
-        :return: its state, now this instance's, when the instance its name says holds it has ended and this instance's
-            rename of the file to a name saying it holds it is the one made; None when its holder is alive, or another
-            instance's rename came first. The name, not what the file holds, says who holds it, so a file another instance
-            has just renamed to its own name is never taken from it before it has written its state there.
+        :return: its state, now this instance's, when its named holder has ended and this instance's rename of the file to
+            a name saying it holds it is the one made; None when its holder is alive, or another instance's rename came
+            first. The name, not what the file holds, says who holds it, so a file another instance has just renamed to
+            its own name is never taken from it before it has written its state there.
+        :raises OSError: when this instance's start time could not be read, or the holder could not be recorded.
         """
         holder = self._holder(path)
-        if holder is None or supervise.alive(*holder, self._processes):
+        if holder is None or supervise.alive(*holder, self._processes) or (state := self.load(path)) is None:
             return None
-        state = self.load(path)
-        if state is None:
-            return None
-        state.hold(self._processes)
+        state.take(self._processes)
         try:
             # of the instances renaming the ended holder's file, one renames it: the others find it gone
             path.rename(self.path_of(state))
@@ -237,6 +258,8 @@ class KeptStates(Generic[S]):
             return None
         self.save(state)
         _unlink_hold_names(path)
+        # named once this instance's rename has won, so an instance whose rename lost never names itself the holder
+        state.name_holder()
         return state
 
     def load(self, path: Path) -> S | None:

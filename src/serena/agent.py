@@ -1127,21 +1127,30 @@ class DashboardManager:
             log.info("Not starting the Serena dashboard viewer because no usable display was detected.")
             return None
         if SerenaDashboardViewer.is_current_platform_supported():
-            # the viewer of this dashboard an ended instance started, or else a new one; it watches no pid of serena's,
-            # since it outlives serena as a language server does (bug://serena/language_server/initialize/process_id/client/watch)
-            program = "import sys; from serena.agent import DashboardManager; DashboardManager._start_dashboard_viewer_process_function(sys.argv[1], sys.argv[2] == 'True')"
-            return self._adopt_dashboard_viewer(self.served_url) or supervise.Popen(
-                [sys.executable, "-c", program, self.served_url, str(minimized)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                call_id="",
-                waiting=supervise.Waiting.of(_DASHBOARD_VIEWER_KIND, {"url": self.served_url}),
-                keep=True,
-            )
+            # the viewer of this dashboard an ended instance started, or else a new one
+            return self._adopt_dashboard_viewer(self.served_url) or self._new_dashboard_viewer(minimized)
         else:
             log.info("Not starting Serena dashboard viewer because the current platform does not support it; using browser-based fallback")
             if not minimized:
                 self.open_dashboard_in_browser()
+
+    def _new_dashboard_viewer(self, minimized: bool) -> supervise.Popen:
+        """
+        :param minimized: whether the viewer starts minimized.
+        :return: a viewer of this dashboard, started now. It watches no pid of serena's, since it outlives serena as a
+            language server does (bug://serena/language_server/initialize/process_id/client/watch), and is held as one
+            is: its supervisor ends it once no instance has held it for the holder grace.
+        """
+        program = "import sys; from serena.agent import DashboardManager; DashboardManager._start_dashboard_viewer_process_function(sys.argv[1], sys.argv[2] == 'True')"
+        return supervise.Popen(
+            [sys.executable, "-c", program, self.served_url, str(minimized)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            call_id="",
+            waiting=supervise.Waiting.of(_DASHBOARD_VIEWER_KIND, {"url": self.served_url}),
+            keep=True,
+            held=True,
+        )
 
     @staticmethod
     def _adopt_dashboard_viewer(url: str) -> supervise.Popen | None:
@@ -1149,6 +1158,7 @@ class DashboardManager:
         :param url: the dashboard's URL.
         :return: a live viewer of that URL an ended instance started, now this instance's, so that no second viewer is
             started (pg://brain/daemon/restart/readoption), or None when there is none.
+        :raises OSError: when this instance could not be named the holder of the viewer it takes over.
         """
         found = supervise.records()
         try:
@@ -1157,7 +1167,11 @@ class DashboardManager:
                 if waiting.kind != _DASHBOARD_VIEWER_KIND or waiting.state != {"url": url} or waiting.started_by_a_live_instance():
                     continue
                 if not record.outcome().ended:
-                    return supervise.Popen.adopt(record.path)
+                    adopted = supervise.Popen.adopt(record.path)
+                    # this instance holds it now, so its supervisor does not end it while this instance lives
+                    with suppress(FileNotFoundError):
+                        supervise.name_holder(record.path, os.getpid(), supervise.own_start_time())
+                    return adopted
             return None
         finally:
             for record in found:

@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from secrets import token_hex
-from typing import IO, Any
+from typing import IO, Any, TypedDict, Unpack
 
 from solidlsp.util import supervise
 from solidlsp.util.supervise.fifo import _FifoOpen, _FifoWriter, _Follow
@@ -34,11 +34,11 @@ from solidlsp.util.supervise.processes import (
     _Opener,
     _recorded_end,
     own_start_time,
-    program,
     read_outcome,
     restart_root,
 )
 from solidlsp.util.supervise.record import Record, Waiting, _discard, _signal, reclaim
+from solidlsp.util.supervise.service import program
 from solidlsp.util.supervise.wakeup import Wakeup, _refusing_writer, _Watching, await_end
 
 
@@ -60,6 +60,46 @@ class Seams:
     :data:`WITHHOLDS_SIGPIPE` says the platform allows."""
 
 
+class PopenOptions(TypedDict, total=False):
+    """What a :class:`Popen` takes beside its command, each as for ``subprocess.Popen`` unless said otherwise."""
+
+    stdin: Any
+    stdout: Any
+    stderr: Any
+    shell: bool
+    cwd: str | os.PathLike | None
+    env: Mapping[str, str] | None
+    text: bool | None
+    encoding: str | None
+    errors: str | None
+    universal_newlines: bool | None
+    bufsize: int
+    """0 leaves the process's streams unbuffered here."""
+    start_new_session: bool
+    """accepted for ``subprocess.Popen``'s callers; every supervised process is already out of serena's session."""
+    creationflags: int
+    """accepted for ``subprocess.Popen``'s callers, and unused where serena runs."""
+    call_id: str | None
+    """the call waiting on the process's outcome; None names the call :data:`CALL_ID` names, and "" names none, for a
+    process that outlives the call that started it or that no call waits on."""
+    waiting: Waiting | None
+    """what consumes the outcome, for serena's next instance; None is :data:`INLINE_KIND` for a process a call waits on,
+    and nothing otherwise."""
+    keep: bool
+    """whether the record and its streams stay once the process's outcome has been read, for a process serena's next
+    instance takes over: :meth:`Popen.release` removes them."""
+    held: bool
+    """whether this instance holds the process: its supervisor ends it once no holder of it has been alive for
+    brain-supervise's holder grace, and a next instance that takes it over names itself its holder (:func:`name_holder`)."""
+    input_bytes: bytes | None
+    """the bytes the process reads as its standard input, to their end."""
+    read_only_stdin: bool
+    """whether the process's descriptor 0 is its FIFO opened read-only, for a program that sizes its reads with FIONREAD:
+    see :data:`_READ_ONLY_STDIN`."""
+    seams: "Seams | None"
+    """what the process's waits, reads and FIFO writes go through; None is :class:`Seams`' defaults."""
+
+
 class Popen:
     """
     A supervised process, with the interface of ``subprocess.Popen``. Stdin is /dev/null unless it is
@@ -79,93 +119,65 @@ class Popen:
     _bufsize = -1
     _stdout_path: Path | None = None
 
-    def __init__(
-        self,
-        args: str | Sequence[str],
-        stdin: Any = None,
-        stdout: Any = None,
-        stderr: Any = None,
-        shell: bool = False,
-        cwd: str | os.PathLike | None = None,
-        env: Mapping[str, str] | None = None,
-        text: bool | None = None,
-        encoding: str | None = None,
-        errors: str | None = None,
-        universal_newlines: bool | None = None,
-        bufsize: int = -1,
-        start_new_session: bool = True,
-        creationflags: int = 0,
-        call_id: str | None = None,
-        waiting: Waiting | None = None,
-        keep: bool = False,
-        held: bool = False,
-        input_bytes: bytes | None = None,
-        read_only_stdin: bool = False,
-        seams: "Seams | None" = None,
-    ) -> None:
+    def __init__(self, args: str | Sequence[str], **options: Unpack[PopenOptions]) -> None:
         """
         :param args: as for ``subprocess.Popen``.
-        :param stdin: as for ``subprocess.Popen``.
-        :param stdout: as for ``subprocess.Popen``.
-        :param stderr: as for ``subprocess.Popen``.
-        :param shell: as for ``subprocess.Popen``.
-        :param cwd: as for ``subprocess.Popen``.
-        :param env: as for ``subprocess.Popen``.
-        :param text: as for ``subprocess.Popen``.
-        :param encoding: as for ``subprocess.Popen``.
-        :param errors: as for ``subprocess.Popen``.
-        :param universal_newlines: as for ``subprocess.Popen``.
-        :param bufsize: as for ``subprocess.Popen``: 0 leaves the process's streams unbuffered here.
-        :param start_new_session: accepted for ``subprocess.Popen``'s callers; every supervised process
-            is already out of serena's session.
-        :param creationflags: accepted for ``subprocess.Popen``'s callers, and unused where serena runs.
-        :param call_id: the call waiting on the process's outcome; None names the call :data:`CALL_ID` names, and ""
-            names none, for a process that outlives the call that started it or that no call waits on.
-        :param waiting: what consumes the outcome, for serena's next instance; None is :data:`INLINE_KIND` for a
-            process a call waits on, and nothing otherwise.
-        :param keep: whether the record and its streams stay once the process's outcome has been read, for a process
-            serena's next instance takes over: :meth:`release` removes them.
-        :param held: whether this instance holds the process: its supervisor ends it once no holder of it has been
-            alive for brain-supervise's holder grace, and a next instance that takes it over names itself its holder
-            (:func:`name_holder`).
-        :param input_bytes: the bytes the process reads as its standard input, to their end.
-        :param read_only_stdin: whether the process's descriptor 0 is its FIFO opened read-only, for a
-            program that sizes its reads with FIONREAD: see :data:`_READ_ONLY_STDIN`.
-        :param seams: what the process's waits, reads and FIFO writes go through; None is :class:`Seams`' defaults.
+        :param options: what :class:`PopenOptions` names.
         """
         self.args = args
-        self._use(seams or Seams())
-        self.returncode = None
-        self._text = bool(text or encoding or errors or universal_newlines)
-        self._encoding = encoding
-        self._errors = errors
-        self._bufsize = bufsize
-        self._kept = keep
-        self._stdout_path: Path | None = None
+        self._use(options.get("seams") or Seams())
+        self._take_stream_options(options)
+        self._kept = options.get("keep", False)
         self.identifier = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + token_hex(6)
+        self._place_record()
+        spec = self._spec(*self._command(args, options), options)
+        stdin, stdout, stderr = options.get("stdin"), options.get("stdout"), options.get("stderr")
+        self.pid: int = self._start_supervised(spec, stdin, options.get("input_bytes"), stdout, stderr)
+        self._open_ends(spec, stdin, stdout, stderr)
 
-        # the record's directory and the command as the program takes it
+    def _take_stream_options(self, options: Mapping[str, Any]) -> None:
+        """Takes how the process's streams read and write here: as text, in which encoding, and how buffered."""
+        self.returncode = None
+        self._text = bool(options.get("text") or options.get("encoding") or options.get("errors") or options.get("universal_newlines"))
+        self._encoding = options.get("encoding")
+        self._errors = options.get("errors")
+        self._bufsize = options.get("bufsize", -1)
+        self._stdout_path = None
+
+    def _place_record(self) -> None:
+        """Names the record of the process, in the directory of the records serena owns, made when it is missing."""
         directory = restart_root() / supervise.OWNER / "process"
         directory.mkdir(parents=True, exist_ok=True)
         self.record = directory / f"{self.identifier}.json"
         self._directory = directory
-        argv = _argv(args, shell)
+
+    def _command(self, args: str | Sequence[str], options: Mapping[str, Any]) -> tuple[list[str], str]:
+        """
+        :return: the command as the program takes it, and the path of the program it runs.
+        :raises OSError: as exec raises it when no runnable program has the command's name, or the directory is missing.
+        """
+        argv = _argv(args, options.get("shell", False))
+        env, cwd = options.get("env"), options.get("cwd")
         path_var = (env if env is not None else os.environ).get("PATH")
         resolved = shutil.which(argv[0], path=path_var)
         if resolved is None:
             raise _not_runnable(argv[0], path_var)
         if cwd is not None and not os.path.isdir(cwd):
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(cwd))
-        if read_only_stdin:
-            argv = ["/bin/sh", "-c", _READ_ONLY_STDIN, str(directory / f"{self.identifier}.in"), *argv]
+        if options.get("read_only_stdin", False):
+            argv = ["/bin/sh", "-c", _READ_ONLY_STDIN, str(self._directory / f"{self.identifier}.in"), *argv]
             resolved = argv[0]
+        return argv, resolved
 
-        # the call waiting on the process, and what consumes its outcome, which names this instance as the starter
+    def _spec(self, argv: list[str], resolved: str, options: Mapping[str, Any]) -> dict[str, Any]:
+        """:return: what the supervisor starts: the command, the call waiting on it, what consumes its outcome, its holder."""
+        call_id = options.get("call_id")
         if call_id is None:
             call_id = CALL_ID.get() or ""
+        waiting = options.get("waiting")
         if waiting is None:
             waiting = Waiting.of(INLINE_KIND if call_id else "", processes=self._processes)
-
+        env, cwd = options.get("env"), options.get("cwd")
         spec: dict[str, Any] = {
             "owner": supervise.OWNER,
             "id": self.identifier,
@@ -177,12 +189,11 @@ class Popen:
             "dir": os.fspath(cwd) if cwd is not None else "",
             "env": None if env is None else [f"{key}={value}" for key, value in env.items()],
         }
-        if held:
-            spec["holder_pid"] = os.getpid()
-            spec["holder_start"] = own_start_time(self._processes)
+        return spec | self._holder(options.get("held", False))
 
-        self.pid: int = self._start_supervised(spec, stdin, input_bytes, stdout, stderr)
-        self._open_ends(spec, stdin, stdout, stderr)
+    def _holder(self, held: bool) -> dict[str, Any]:
+        """:return: the spec's naming of this instance as the holder of the process, when it holds it."""
+        return {"holder_pid": os.getpid(), "holder_start": own_start_time(self._processes)} if held else {}
 
     def _start_supervised(self, spec: dict[str, Any], stdin: Any, input_bytes: bytes | None, stdout: Any, stderr: Any) -> int:
         """

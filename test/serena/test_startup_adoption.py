@@ -256,18 +256,21 @@ def test_a_process_a_live_instance_started_is_left_to_it(root: Path) -> None:
     process.release()
 
 
+_KEPT_STARTER = textwrap.dedent(
+    """
+    import sys, time
+    from solidlsp.util import supervise
+    supervise.Popen(["/bin/sleep", "300"], call_id="", waiting=supervise.Waiting.of(sys.argv[1]), keep=True)
+    print("started", flush=True)
+    time.sleep(300)
+    """
+)
+"""An instance that starts a kept process waited on as the kind it is given, and runs on."""
+
+
 def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root: Path) -> None:
-    starter = textwrap.dedent(
-        """
-        import sys, time
-        from solidlsp.util import supervise
-        supervise.Popen(["/bin/sleep", "300"], call_id="", waiting=supervise.Waiting.of(sys.argv[1]), keep=True)
-        print("started", flush=True)
-        time.sleep(300)
-        """
-    )
     instance = subprocess.Popen(
-        [sys.executable, "-c", starter, LANGUAGE_SERVER_KIND],
+        [sys.executable, "-c", _KEPT_STARTER, LANGUAGE_SERVER_KIND],
         env={**os.environ, supervise.ROOT_ENV: str(root)},
         stdout=subprocess.PIPE,
         text=True,

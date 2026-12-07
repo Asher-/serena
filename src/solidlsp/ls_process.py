@@ -697,14 +697,7 @@ class StdioLanguageServer(LanguageServerInterface):
         return self._process.pid if self._process is not None else None
 
     def _start(self) -> None:
-        child_proc_env = os.environ.copy()
-        child_proc_env.update(self._process_launch_info.env)
-
-        cmd = subprocess_util.convert_shell_cmd(self._process_launch_info.cmd)
         log.info("Starting language server process via command: %s", self._process_launch_info.cmd)
-        kwargs = subprocess_util.subprocess_kwargs()
-        kwargs.update(start_new_session=self._start_independent_lsp_process, seams=self._SEAMS)
-
         # a live server this instance took over when it started or an ended instance held, or else a new one, which
         # outlives the call that starts it and so names none
         self._states = LanguageServerStates(self._process_launch_info.cmd, self._process_launch_info.cwd)
@@ -716,35 +709,47 @@ class StdioLanguageServer(LanguageServerInterface):
             self._request_ids = itertools.count(adoptable.request_id)
             self._state, self._adopted = adoptable, True
         else:
-            process = supervise.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stdin=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=child_proc_env,
-                cwd=self._process_launch_info.cwd,
-                shell=True,
-                call_id="",
-                waiting=supervise.Waiting.of(LANGUAGE_SERVER_KIND),
-                keep=True,
-                held=True,
-                read_only_stdin=self._process_launch_info.read_only_stdin,
-                **kwargs,
-            )
+            process = self._new_process()
             self._state = LanguageServerState(record=str(process.record), instance_pid=0)
         self._process = process
         self._state.hold()
         self._save_state()
+        self._raise_if_ended(process)
+        self._start_readers()
 
-        # Check if process terminated immediately
+    def _new_process(self) -> supervise.Popen:
+        """:return: a new server, held by this instance and kept for its next instance."""
+        child_proc_env = os.environ.copy()
+        child_proc_env.update(self._process_launch_info.env)
+        kwargs = subprocess_util.subprocess_kwargs()
+        kwargs.update(start_new_session=self._start_independent_lsp_process, seams=self._SEAMS)
+        return supervise.Popen(
+            subprocess_util.convert_shell_cmd(self._process_launch_info.cmd),
+            stdout=subprocess.PIPE,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_proc_env,
+            cwd=self._process_launch_info.cwd,
+            shell=True,
+            call_id="",
+            waiting=supervise.Waiting.of(LANGUAGE_SERVER_KIND),
+            keep=True,
+            held=True,
+            read_only_stdin=self._process_launch_info.read_only_stdin,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _raise_if_ended(process: supervise.Popen) -> None:
+        """:raises RuntimeError: when the server has already terminated, naming what it wrote to its stderr."""
         if process.returncode is not None:
             log.error("Language server has already terminated/could not be started")
-            # Process has already terminated
             stderr_data = process.stderr.read() if process.stderr else b""
             error_message = stderr_data.decode("utf-8", errors="replace")
             raise RuntimeError(f"Process terminated immediately with code {process.returncode}. Error: {error_message}")
 
-        # start threads to read stdout and stderr of the process
+    def _start_readers(self) -> None:
+        """Starts the threads reading the server's stdout and stderr."""
         self._readers = (
             threading.Thread(target=self._read_ls_process_stdout, name=f"LSP-stdout-reader:{self.ls_id.get_key()}", daemon=True),
             threading.Thread(target=self._read_ls_process_stderr, name=f"LSP-stderr-reader:{self.ls_id.get_key()}", daemon=True),

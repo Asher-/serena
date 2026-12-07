@@ -28,6 +28,7 @@ from solidlsp.ls_survival import KeptState
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.solidlsp.util.supervise_routes.support import (
+    ROW_STATES,
     _await_zombie,
     _BlockingStarts,
     _closing,
@@ -690,15 +691,21 @@ class _Runs:
 # the exit registered at the record's first read (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle)
 
 
-@pytest.mark.parametrize("deaf", [False, True], ids=["ended by SIGTERM", "killed by SIGKILL"])
-def test_a_stop_of_a_live_process_signals_its_whole_group_within_the_grace_bound(deaf: bool) -> None:
-    # the process leads its group, and a child of it in that group is ended by the same signal; the grace bound is of a
-    # record whose pid was known at its first read (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle)
+def _leading_a_group(deaf: bool) -> tuple[supervise.Popen, int]:
+    """:return: a process leading its group, which ignores SIGTERM when deaf, and a child of it in that group, once both run."""
     trap = "trap '' TERM; " if deaf else ""
     process = supervise.Popen(["/bin/sh", "-c", f"{trap}/bin/sleep 300 & echo $!; echo ready; wait"], stdout=subprocess.PIPE, keep=True)
     assert process.stdout is not None
     grandchild = int(process.stdout.readline())
     assert process.stdout.readline() == b"ready\n"
+    return process, grandchild
+
+
+@pytest.mark.parametrize("deaf", [False, True], ids=["ended by SIGTERM", "killed by SIGKILL"])
+def test_a_stop_of_a_live_process_signals_its_whole_group_within_the_grace_bound(deaf: bool) -> None:
+    # the process leads its group, and a child of it in that group is ended by the same signal; the grace bound is of a
+    # record whose pid was known at its first read (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle)
+    process, grandchild = _leading_a_group(deaf)
     pid = SERVICE.show(process.record)["pid"]
     signals, runs, trace = _Signals(), _Runs(), _Trace()
     record = supervise.Record.load(process.record, *_traced_reads(trace), kill=signals.kill, run=runs.run)
@@ -1222,28 +1229,9 @@ class _StandInSupervisor:
 
     def _left_stop(self) -> int:
         """:return: the signal a stop left in the record's row for its supervisor, read as brain-supervise reads it."""
-        root, owner, identifier = self.record.parent.parent.parent, self.record.parent.parent.name, self.record.stem
-        query = "select state->>'stop' from supervise_records where root = :'root' and owner = :'owner' and id = :'id'"
-        done = subprocess.run(
-            [
-                "psql",
-                "-X",
-                "-At",
-                "-d",
-                os.environ["STRONGAI_DATABASE_URL"],
-                "-v",
-                f"root={root}",
-                "-v",
-                f"owner={owner}",
-                "-v",
-                f"id={identifier}",
-            ],
-            input=query,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return int(done.stdout.strip())
+        state = ROW_STATES.of(self.record)
+        assert state is not None, f"no row has {self.record}"
+        return int(state["stop"])
 
     def end(self) -> None:
         """Writes the process's end by its terminate signal, then exits, as a supervisor does once its process has ended."""

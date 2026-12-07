@@ -28,7 +28,7 @@ from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, Langua
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
-from test.solidlsp.util.supervise_routes.support import has_row, kill_unended, write_record
+from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, kill_unended, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -824,8 +824,8 @@ def test_a_held_record_whose_end_is_written_before_its_supervisor_exits_is_consu
     states, state, wait, watcher = _watched_past_its_first_wait(tmp_path, record)
 
     # the record rewritten holding the process's end while its supervisor lives: a row reports no change, so the
-    # watcher waits on until the supervisor's exit, which its end is written before
-    # (decision://macos/zero_leak_sources/t6_serena_reads_record_rows)
+    # watcher waits on until the supervisor's exit, which its end is written before (task://zero_leak_sources.32: "Wake a
+    # wait on the process's exit and on its row's recorded end")
     write_record(record, {**fields, "ended_at": "2026-11-24T00:00:00Z", "exit_code": 0})
     watcher.join(0.5)
     waited_for_the_supervisor = watcher.is_alive() and states.path_of(state).exists()
@@ -1199,6 +1199,20 @@ def _join_stderr_readers_started_since(before: set[threading.Thread]) -> None:
         reader.join(60)
 
 
+def _reported_end(client: StdioLanguageServer, record: Path, before: set[threading.Thread]) -> tuple[bool, int | None]:
+    """
+    :return: whether the client runs once it has read the end of the server's stderr, and the server's return code. The
+        client is stopped then: a start that returned leaves it holding the ended server and its owner, which its stop
+        releases and retires.
+    """
+    # the client reports the end once its stderr reader, which polls the process, has read the end of the server's stderr
+    _join_stderr_readers_started_since(before)
+    running = client.is_running()
+    returncode = supervise.read_outcome(record).returncode
+    client.stop()
+    return running, returncode
+
+
 def test_an_adopted_server_that_ends_before_its_fifo_is_read_is_reported_as_ended(tmp_path: Path) -> None:
     # a live server an ended instance held, which has closed its stdin and so leaves its FIFO no reader
     go, command, server = _held_server_that_closed_its_stdin(tmp_path)
@@ -1215,12 +1229,7 @@ def test_an_adopted_server_that_ends_before_its_fifo_is_read_is_reported_as_ende
     # decision://serena/supervise_reader_wakeup/related_suite_failures_before_redispatch)
     assert _readable(changed, 60), "the client neither waited on the server's end nor started"
     _let_the_server_end(go, starter, server)
-    # the client reports the end once its stderr reader, which polls the process, has read the end of the server's stderr
-    _join_stderr_readers_started_since(before)
-    running = client.is_running()
-    returncode = supervise.read_outcome(server.record).returncode
-    # a start that returned leaves the client holding the ended server and its owner, which its stop releases and retires
-    client.stop()
+    running, returncode = _reported_end(client, server.record, before)
 
     assert not starter.is_alive()
     assert raised or not running
@@ -1235,3 +1244,60 @@ def test_a_hold_of_a_state_whose_record_has_no_row_names_this_instance_and_recor
 
     assert state.instance_pid == os.getpid() and state.instance_start == supervise.own_start_time()
     assert not has_row(Path(state.record))
+
+
+def test_a_hold_of_a_state_names_this_instance_the_holder_its_row_holds(tmp_path: Path) -> None:
+    record = tmp_path / "test" / "process" / "held.json"
+    write_record(record, {"pid": 0, "start": ""})
+    state = LanguageServerState(record=str(record), instance_pid=0)
+
+    state.hold()
+
+    held = ROW_STATES.of(record)
+    assert held is not None and (held["holder_pid"], held["holder_start"]) == (os.getpid(), supervise.own_start_time())
+    assert (state.instance_pid, state.instance_start) == (os.getpid(), supervise.own_start_time())
+
+
+class _StartedAt(supervise.Processes):
+    """
+    Start-time reads in which this process started at the start given, as another instance would have, and which a gate
+    holds, when one is given, until the test lets the read go on.
+    """
+
+    def __init__(self, start: str, arrived: _Gate | None = None, go: _Gate | None = None) -> None:
+        super().__init__()
+        self._start, self._arrived, self._go = start, arrived, go
+
+    def start_time(self, pid: int) -> str | None:
+        if pid != os.getpid():
+            return supervise.PROCESSES.start_time(pid)
+        if self._arrived is not None and self._go is not None:
+            self._arrived.open()
+            self._go.wait()
+        return self._start
+
+
+def test_after_a_contested_take_over_the_row_names_the_instance_whose_claim_won(tmp_path: Path) -> None:
+    # two instances, told apart by the start each reads for itself, claim a dead instance's state: the second has loaded
+    # the state before the first renames its file, and goes on only once the first has taken the process over
+    record = tmp_path / "test" / "process" / "contested.json"
+    write_record(record, {"pid": 0, "start": ""})
+    ended = subprocess.Popen(["/bin/sleep", "60"])
+    LanguageServerStates(["contested"], str(tmp_path)).save(
+        LanguageServerState(record=str(record), instance_pid=ended.pid, instance_start="dead")
+    )
+    arrived, go, lost = _Gate(), _Gate(), []
+    loser = threading.Thread(
+        target=lambda: lost.append(LanguageServerStates(["contested"], str(tmp_path), _StartedAt("2.000000", arrived, go)).claim())
+    )
+    loser.start()
+    arrived.wait()
+    won = LanguageServerStates(["contested"], str(tmp_path), _StartedAt("1.000000")).claim()
+    go.open()
+    loser.join(10)
+    ended.kill()
+    ended.wait()
+
+    assert won is not None and lost == [None]
+    held = ROW_STATES.of(record)
+    assert held is not None and (held["holder_pid"], held["holder_start"]) == (os.getpid(), "1.000000")

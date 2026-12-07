@@ -1,17 +1,19 @@
-"""The record service: one ``brain-supervise serve`` per process, through which serena reads and changes record rows."""
+"""The record service: a ``brain-supervise serve`` per thread, through which serena reads and changes record rows."""
 
+import concurrent.futures
+import fcntl
 import json
 import os
 import signal
 import subprocess
-import time
+import threading
 from pathlib import Path
 
 import pytest
 
 from solidlsp.util import supervise
-from solidlsp.util.supervise.processes import program
-from solidlsp.util.supervise.service import RecordService
+from solidlsp.util.supervise.service import RecordService, program
+from test.solidlsp.util.supervise_routes.support import ROW_STATES
 
 _DSN = os.environ.get("STRONGAI_DATABASE_URL", "")
 
@@ -21,10 +23,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run(root: Path, args: list[str]) -> Path:
+def _run(root: Path, args: list[str]) -> tuple[Path, subprocess.Popen[bytes]]:
     """
     :return: the record of args, started under brain-supervise run with its records under root, read from the one
-        report line the supervisor writes once the process runs: it holds its output open while it supervises.
+        report line the supervisor writes once the process runs: it holds its output open while it supervises; and
+        the supervisor, which exits once it has written the process's end.
     """
     spec = {"owner": "test", "root": str(root), "path": args[0], "args": args, "env": None, "dsn": _DSN}
     supervisor = subprocess.Popen([program(), "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -33,28 +36,29 @@ def _run(root: Path, args: list[str]) -> Path:
     supervisor.stdin.close()
     report = supervisor.stdout.readline()
     supervisor.stdout.close()
-    return Path(json.loads(report)["record"])
+    return Path(json.loads(report)["record"]), supervisor
 
 
-def _ended(service: RecordService, record: Path) -> dict:
-    """:return: the record's fields once it holds an end."""
-    deadline = time.monotonic() + 10
-    while not (fields := service.show(record)).get("ended_at"):
-        assert time.monotonic() < deadline, f"{record} holds no end after 10 s"
-        time.sleep(0.05)
+def _ended(service: RecordService, record: Path, supervisor: subprocess.Popen[bytes]) -> dict:
+    """:return: the record's fields once its supervisor, which writes the end before it exits, has exited."""
+    supervisor.wait(timeout=10)
+    fields = service.show(record)
+    assert fields.get("ended_at"), f"{record} holds no end after its supervisor exited"
     return fields
 
 
 def test_the_service_shows_lists_holds_stops_consumes_and_forgets_a_record(tmp_path: Path) -> None:
     service = RecordService()
-    ended = _run(tmp_path, ["/bin/sh", "-c", "exit 3"])
-    running = _run(tmp_path, ["/bin/sleep", "60"])
+    ended, ended_supervisor = _run(tmp_path, ["/bin/sh", "-c", "exit 3"])
+    running, running_supervisor = _run(tmp_path, ["/bin/sleep", "60"])
     try:
-        assert _ended(service, ended)["exit_code"] == 3
+        assert _ended(service, ended, ended_supervisor)["exit_code"] == 3
         assert sorted(fields["id"] for fields in service.list(tmp_path, "test")) == sorted([ended.stem, running.stem])
         service.hold(running, 1, "1.000000")
+        held = ROW_STATES.of(running)
+        assert held is not None and (held["holder_pid"], held["holder_start"]) == (1, "1.000000")
         service.stop(running, signal.SIGKILL)
-        assert _ended(service, running)["signal"] == "killed"
+        assert _ended(service, running, running_supervisor)["signal"] == "killed"
         service.consume(ended)
         assert service.show(ended)["consumed"] is True
         service.forget(ended)
@@ -72,15 +76,92 @@ def test_a_record_no_row_holds_is_not_found(tmp_path: Path) -> None:
             ask(missing)
 
 
+def test_a_request_the_program_refuses_is_an_os_error_and_no_missing_record(tmp_path: Path) -> None:
+    # a holder is a pid and its start time, so the program refuses a hold naming neither, whatever row the path names
+    with pytest.raises(OSError) as refused:
+        RecordService().hold(tmp_path / "test" / "process" / "any.json", 0, "")
+
+    assert not isinstance(refused.value, FileNotFoundError)
+
+
 def test_a_service_whose_program_ended_is_started_again(tmp_path: Path) -> None:
     service = RecordService()
     with pytest.raises(FileNotFoundError):
         service.show(tmp_path / "test" / "process" / "missing.json")
-    assert service._process is not None
-    service._process.kill()
-    service._process.wait()
+    served = service._served().process
+    assert served is not None
+    served.kill()
+    served.wait()
     with pytest.raises(FileNotFoundError):
         service.show(tmp_path / "test" / "process" / "missing.json")
+
+
+def _served_in_a_thread(service: RecordService, record: Path) -> subprocess.Popen[bytes]:
+    """:return: the program a thread of its own asked the record's fields through, once that thread has ended."""
+    served: list[subprocess.Popen[bytes]] = []
+
+    def ask() -> None:
+        with pytest.raises(FileNotFoundError):
+            service.show(record)
+        process = service._served().process
+        assert process is not None
+        served.append(process)
+
+    thread = threading.Thread(target=ask)
+    thread.start()
+    thread.join()
+    assert len(served) == 1, "the thread asked nothing"
+    return served[0]
+
+
+def test_each_thread_asks_through_a_program_of_its_own_that_ends_with_the_thread(tmp_path: Path) -> None:
+    service = RecordService()
+    missing = tmp_path / "test" / "process" / "missing.json"
+    with pytest.raises(FileNotFoundError):
+        service.show(missing)
+    own = service._served().process
+    assert own is not None
+
+    first = _served_in_a_thread(service, missing)
+    second = _served_in_a_thread(service, missing)
+
+    assert len({own.pid, first.pid, second.pid}) == 3
+    # the ended thread's program was waited for as its locals were dropped
+    assert first.returncode == 0 and second.returncode == 0
+    assert own.poll() is None
+
+
+def test_a_thread_is_answered_while_another_threads_request_is_unanswered(tmp_path: Path) -> None:
+    # the program holds a request naming "stall" unanswered until a line reaches the FIFO
+    fifo = tmp_path / "release"
+    os.mkfifo(fifo)
+    answer = 'printf \'{"ok": true, "record": {"asked": "%s"}}\\n\' "$asked"'
+    script = f'while read line; do case "$line" in *stall*) asked=stall; read _ < {fifo};; *) asked=other;; esac; {answer}; done'
+    service = RecordService(["/bin/sh", "-c", script])
+    stalled, other = concurrent.futures.ThreadPoolExecutor(1), concurrent.futures.ThreadPoolExecutor(1)
+    held = stalled.submit(service.show, "/r/o/process/stall.json")
+
+    with open(fifo, "w") as release:  # opens once the stalled request's program reads the FIFO
+        answered = other.submit(service.show, "/r/o/process/other.json").result(timeout=10)
+        assert answered == {"asked": "other"}
+        assert not held.done()
+        release.write("go\n")
+    assert held.result(timeout=10) == {"asked": "stall"}
+    stalled.shutdown()
+    other.shutdown()
+
+
+def test_a_threads_program_is_held_on_descriptors_no_process_started_after_it_inherits(tmp_path: Path) -> None:
+    service = RecordService()
+    with pytest.raises(FileNotFoundError):
+        service.show(tmp_path / "test" / "process" / "missing.json")
+    served = service._served().process
+    assert served is not None and served.stdin is not None and served.stdout is not None
+
+    held = [served.stdin.fileno(), served.stdout.fileno()]
+
+    # closed at every exec, so no program serena starts holds the program's input open past this process
+    assert all(fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC for fd in held)
 
 
 def test_a_program_that_answers_nothing_is_an_error() -> None:
@@ -89,7 +170,7 @@ def test_a_program_that_answers_nothing_is_an_error() -> None:
 
 
 def test_a_reply_cut_short_by_the_programs_end_is_an_os_error() -> None:
-    service = RecordService(["/bin/sh", "-c", 'read _; printf \'{"ok": tr\''])
+    service = RecordService(["/bin/sh", "-c", "read _; printf '{\"ok\": tr'"])
 
     with pytest.raises(OSError):
         service.show("/nowhere/test/process/a.json")

@@ -1,23 +1,38 @@
 """
-The record service: the one ``brain-supervise serve`` a serena process holds, through which it reads and changes the
-records brain-supervise keeps as rows of supervise_records, over that program's one pool of database connections rather
-than a program run per read (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+The record service: the ``brain-supervise serve`` each thread of a serena process holds, through which it reads and
+changes the records brain-supervise keeps as rows of supervise_records (task://zero_leak_sources.32), rather than a
+program run per read.
 """
 
 import errno
 import json
 import os
+import shutil
 import subprocess
 import threading
 from pathlib import Path
 from typing import IO, Any
 
+PROGRAM_ENV = "BRAIN_SUPERVISE"
+"""The environment variable naming the brain-supervise program; PATH is searched without it."""
+
+
+def program() -> str:
+    """
+    :return: the path of the brain-supervise program.
+    :raises FileNotFoundError: when it is neither named by :data:`PROGRAM_ENV` nor on PATH.
+    """
+    found = os.environ.get(PROGRAM_ENV) or shutil.which("brain-supervise")
+    if not found:
+        raise FileNotFoundError(errno.ENOENT, f"brain-supervise not found: set {PROGRAM_ENV} or put it on PATH")
+    return found
+
 
 class RecordService:
     """
-    A ``brain-supervise serve`` this process starts at its first request and holds until it ends: the program reads one
-    request a line on its standard input and answers each with one line, and ends once that input closes, so it ends
-    with this process. A request is answered in the order it was made; one thread asks at a time.
+    A ``brain-supervise serve`` for each thread that asks, started at the thread's first request and held until the
+    thread ends: the program reads one request a line on its standard input and answers each with one line, and ends
+    once that input closes, so it ends with its thread or with this process. No thread's request waits on another's.
     """
 
     def __init__(self, command: list[str] | None = None) -> None:
@@ -25,9 +40,7 @@ class RecordService:
         :param command: the command that serves; None is :func:`program` with ``serve``.
         """
         self._command = command
-        self._lock = threading.Lock()
-        self._process: subprocess.Popen[bytes] | None = None
-        self._pid = 0
+        self._local = threading.local()
 
     def show(self, record: Path | str) -> dict[str, Any]:
         """
@@ -102,9 +115,7 @@ class RecordService:
         :raises FileNotFoundError: when no record has the path the request names.
         :raises OSError: when the request was not done, or the program could not be asked.
         """
-        line = json.dumps(request).encode() + b"\n"
-        with self._lock:
-            reply = self._exchange(line)
+        reply = self._served().exchange(json.dumps(request).encode() + b"\n")
         if reply.get("ok"):
             return reply
         message = str(reply.get("error", "no reply"))
@@ -112,61 +123,91 @@ class RecordService:
             raise FileNotFoundError(errno.ENOENT, message, str(subject))
         raise OSError(errno.EIO, message)
 
-    def _exchange(self, line: bytes) -> dict[str, Any]:
+    def _served(self) -> "_Served":
+        """:return: the calling thread's program, which it holds alone."""
+        served = getattr(self._local, "served", None)
+        if served is None:
+            served = self._local.served = _Served(self._command)
+        return served
+
+
+class _Served:
+    """
+    One thread's ``brain-supervise serve``: started at its first exchange and again once it has ended, and ended when
+    the thread drops it, as a thread's locals are dropped when it ends.
+    """
+
+    def __init__(self, command: list[str] | None) -> None:
         """
-        Writes the request line and reads its reply, starting the program first when this process holds none, and once
+        :param command: the command that serves; None is :func:`program` with ``serve``.
+        """
+        self._command = command
+        self.process: subprocess.Popen[bytes] | None = None
+        self._pid = 0
+
+    def exchange(self, line: bytes) -> dict[str, Any]:
+        """
+        Writes the request line and reads its reply, starting the program first when the thread holds none, and once
         more when the one it held has ended.
 
-        :raises OSError: when the program could not be started or answered nothing.
+        :raises OSError: when the program could not be started, or answered nothing or no reply.
         """
-        for attempt in range(2):
-            stdin, stdout = self._started()
-            try:
-                stdin.write(line)
-                stdin.flush()
-                answered = stdout.readline()
-            except OSError:
-                answered = b""
+        for _ in range(2):
+            answered = self._answer(line)
             if answered:
-                try:
-                    reply = json.loads(answered)
-                except ValueError:
-                    # a reply cut short by the program's end
-                    reply = None
-                if isinstance(reply, dict):
-                    return reply
-                self._end()
-                raise OSError(errno.EIO, f"brain-supervise serve answered {answered!r}")
-            self._end()
-            if attempt == 1:
-                raise OSError(errno.EIO, "brain-supervise serve ended without answering")
-        raise AssertionError("unreachable")
+                return self._reply(answered)
+            self.end()
+        raise OSError(errno.EIO, "brain-supervise serve ended without answering")
+
+    def _answer(self, line: bytes) -> bytes:
+        """:return: the line the program answered the request line with; empty when it ended before answering."""
+        stdin, stdout = self._started()
+        try:
+            stdin.write(line)
+            stdin.flush()
+            return stdout.readline()
+        except OSError:
+            return b""
+
+    def _reply(self, answered: bytes) -> dict[str, Any]:
+        """
+        :return: the reply the answered line holds.
+        :raises OSError: when it holds none, as a reply cut short by the program's end does; the program is ended.
+        """
+        try:
+            reply = json.loads(answered)
+        except ValueError:
+            reply = None
+        if isinstance(reply, dict):
+            return reply
+        self.end()
+        raise OSError(errno.EIO, f"brain-supervise serve answered {answered!r}")
 
     def _started(self) -> tuple[IO[bytes], IO[bytes]]:
-        """:return: the standard input and output of this process's program, started now when it holds none."""
-        if self._process is None or self._pid != os.getpid() or self._process.poll() is not None:
-            # imported here: processes reads every record through this service
-            from solidlsp.util.supervise.processes import program
-
-            self._process = subprocess.Popen(
+        """:return: the standard input and output of the program, started now when none runs for this process."""
+        if self.process is None or self._pid != os.getpid() or self.process.poll() is not None:
+            self.process = subprocess.Popen(
                 self._command or [program(), "serve"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
             self._pid = os.getpid()
-        assert self._process.stdin is not None and self._process.stdout is not None
-        return self._process.stdin, self._process.stdout
+        assert self.process.stdin is not None and self.process.stdout is not None
+        return self.process.stdin, self.process.stdout
 
-    def _end(self) -> None:
-        """Ends this process's program, when it holds one it started, and waits for it."""
-        process, self._process = self._process, None
+    def end(self) -> None:
+        """Closes the program's input, so it ends, and waits for it, when this process started one."""
+        process, self.process = self.process, None
         if process is None or self._pid != os.getpid():
             return
         for stream in (process.stdin, process.stdout):
             if stream is not None:
                 stream.close()
         process.wait()
+
+    def __del__(self) -> None:
+        self.end()
 
 
 SERVICE = RecordService()

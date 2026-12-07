@@ -18,6 +18,7 @@ from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_process import LanguageServerTerminatedException, StdioLanguageServer
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 
 _NOTIFY_ON_REQUEST = """
 import sys, time
@@ -97,7 +98,7 @@ def test_the_readers_of_a_server_whose_record_is_gone_end_once_its_outputs_end(e
     # the supervisor ends before it can write the end and the record goes, so no end is read from the record; the outputs
     # read end of file once both processes the record named have exited, as their exits report
     os.kill(fields["supervisor_pid"], signal.SIGKILL)
-    process.record.unlink()
+    SERVICE.forget(process.record)
     os.kill(fields["pid"], signal.SIGKILL)
     for reader in readers:
         reader.join(5)

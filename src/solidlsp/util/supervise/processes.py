@@ -10,7 +10,6 @@ import errno
 import fcntl
 import os
 import select
-import shutil
 import signal
 import sys
 from collections.abc import Callable, Collection
@@ -22,9 +21,6 @@ import psutil
 
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 from solidlsp.util.supervise.service import SERVICE
-
-PROGRAM_ENV = "BRAIN_SUPERVISE"
-"""The environment variable naming the brain-supervise program; PATH is searched without it."""
 
 ROOT_ENV = "BRAIN_RESTART_ROOT"
 """The environment variable naming the directory that holds every server's records."""
@@ -92,17 +88,6 @@ def restart_root() -> Path:
     :return: the directory that holds every server's records, ``~/.brain/restart`` unless overridden.
     """
     return Path(os.environ.get(ROOT_ENV) or Path.home() / ".brain" / "restart")
-
-
-def program() -> str:
-    """
-    :return: the path of the brain-supervise program.
-    :raises FileNotFoundError: when it is neither named by :data:`PROGRAM_ENV` nor on PATH.
-    """
-    found = os.environ.get(PROGRAM_ENV) or shutil.which("brain-supervise")
-    if not found:
-        raise FileNotFoundError(errno.ENOENT, f"brain-supervise not found: set {PROGRAM_ENV} or put it on PATH")
-    return found
 
 
 @dataclass(frozen=True)
@@ -606,7 +591,8 @@ if sys.platform == "win32":
 def _fields(record: Path) -> dict[str, Any]:
     """
     :param record: a record, the path brain-supervise names its row by.
-    :return: its fields, as its row holds them (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+    :return: its fields, as its row of supervise_records holds them, read through brain-supervise
+        (task://zero_leak_sources.32).
     :raises FileNotFoundError: when no record has the path.
     :raises OSError: when it could not be read.
     """

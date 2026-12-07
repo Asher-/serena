@@ -25,9 +25,10 @@ from serena.agent import DashboardManager, SerenaAgent
 from serena.call_journal import CallJournal
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
 from test.serena.ends import end_with_test
-from test.solidlsp.util.supervise_routes.support import kill_unended, rows
+from test.solidlsp.util.supervise_routes.support import ROW_STATES, kill_unended, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -165,12 +166,17 @@ def _received(listener: socket.socket) -> list[str]:
     return data.decode().splitlines()
 
 
-def test_the_viewer_is_given_no_pid_of_serenas(agent: SerenaAgent, listener: socket.socket, root: Path) -> None:
-    assert _manager(agent)._start_dashboard_viewer(minimized=True) is not None
+def test_the_viewer_is_given_no_pid_of_serenas_and_is_held_by_this_instance(
+    agent: SerenaAgent, listener: socket.socket, root: Path
+) -> None:
+    started = _manager(agent)._start_dashboard_viewer(minimized=True)
+    assert started is not None
 
     given = _received(listener)
     assert _URL in given
     assert str(os.getpid()) not in given
+    named = SERVICE.show(started.record)
+    assert (named["holder_pid"], named["holder_start"]) == (os.getpid(), supervise.own_start_time())
 
 
 def test_the_browser_is_opened_on_the_url_by_a_process_the_supervisor_started(
@@ -218,6 +224,8 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
     assert process is not None and process.pid == first
     assert len(_live_viewers(root)) == 1
     assert watchers == []
+    held = ROW_STATES.of(process.record)
+    assert held is not None and (held["holder_pid"], held["holder_start"]) == (os.getpid(), supervise.own_start_time())
 
 
 def test_a_live_viewer_an_ended_instance_started_is_waited_on_where_this_instance_holds_no_viewer(

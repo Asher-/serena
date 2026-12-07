@@ -17,11 +17,10 @@ Two routes are not reached by a stand-in that runs. A program that is found on P
 :func:`time_out_runs`.
 """
 
+import contextlib
 import json
 import shlex
 import subprocess
-import threading
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +29,7 @@ from typing import Any
 import pytest
 
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import RecordService
+from solidlsp.util.supervise.service import SERVICE, RecordService
 
 _SCRIPT = r"""#!/bin/sh
 root={root}
@@ -215,41 +214,44 @@ def assert_started_through_brain_supervise(*stand_ins: StandIn) -> None:
 
 class RecordWatcher:
     """
-    Every brain-supervise record that appears under a restart root while the watcher runs, for a program that cannot
-    be stood in for on PATH because it is started by its absolute path. A record lives from before its process starts
-    until the starter has read the process's outcome, so a watcher that looks every half millisecond sees it.
+    Every brain-supervise record under a restart root that the code run while the watcher runs leaves or ends, for a
+    program that cannot be stood in for on PATH because it is started by its absolute path. A record's row lives until
+    the starter has consumed or forgotten it, so the watcher reads each row as the starter consumes or forgets it, and
+    every row still there when it stops.
     """
-
-    _INTERVAL_SECONDS = 0.0005
 
     def __init__(self, root: Path) -> None:
         """
         :param root: the restart root.
         """
         self._root = root
-        # a service of the watcher's own, so its reads wait on no request of the code it watches
-        self._service = RecordService()
         self._seen: dict[str, dict[str, Any]] = {}
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._watch, name="record-watcher", daemon=True)
+        self._patch = pytest.MonkeyPatch()
 
     def __enter__(self) -> "RecordWatcher":
-        self._thread.start()
+        for name in ("consume", "forget"):
+            self._patch.setattr(RecordService, name, self._reading_first(getattr(RecordService, name)))
         return self
 
     def __exit__(self, *exc: object) -> None:
-        self._stop.set()
-        self._thread.join()
-        self._service._end()
+        self._patch.undo()
+        for fields in SERVICE.list(self._root, supervise.OWNER):
+            self._seen[str(fields.get("id"))] = fields
 
     def records(self) -> list[dict[str, Any]]:
         """
-        :return: the last state seen of each record that appeared.
+        :return: the last state seen of each record.
         """
         return list(self._seen.values())
 
-    def _watch(self) -> None:
-        while not self._stop.is_set():
-            for fields in self._service.list(self._root, supervise.OWNER):
-                self._seen[str(fields.get("id"))] = fields
-            time.sleep(self._INTERVAL_SECONDS)
+    def _reading_first(self, change: Callable[[RecordService, Path | str], None]) -> Callable[[RecordService, Path | str], None]:
+        """:return: change, run once the row of the record it changes, when one under the root, has been seen."""
+
+        def read_then_change(service: RecordService, record: Path | str) -> None:
+            if Path(record).is_relative_to(self._root):
+                with contextlib.suppress(FileNotFoundError):
+                    fields = service.show(record)
+                    self._seen[str(fields.get("id"))] = fields
+            change(service, record)
+
+        return read_then_change
