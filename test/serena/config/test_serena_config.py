@@ -1376,9 +1376,7 @@ class TestSerenaConfigLoadSave:
 
         assert [p.project_config.ignored_paths for p in config.projects] == [["build"]]
 
-    def test_a_settled_project_yml_unchanged_since_the_registry_loaded_is_not_parsed_again(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_a_settled_project_yml_unchanged_since_the_registry_loaded_is_not_parsed_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
         project = self._make_project_dir("settled_project", 'project_name: "settled_project"\nlanguages: ["python"]\n')
         self._write_master_config([project])
         # completed on disk by a first load, then settled past the timestamp granularity
