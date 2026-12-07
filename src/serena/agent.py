@@ -3912,11 +3912,7 @@ class SerenaAgent:
         return self._language_backend == BuiltinLanguageBackend.LSP
 
     def _activate_project(
-        self,
-        project: Project,
-        update_active_modes: bool = True,
-        update_active_tools: bool = True,
-        record_explicit: bool = True,
+        self, project: Project, update_active_modes: bool = True, update_active_tools: bool = True, record_explicit: bool = True
     ) -> bool:
         """
         :param record_explicit: whether, with a session in scope, to record the project's root as the one the session explicitly
@@ -3929,11 +3925,20 @@ class SerenaAgent:
         log.info(f"Activating {project.project_name} at {project.project_root}")
         self._adopt_project_language_backend(project)
         self._bind_project_to_calling_context(project, record_explicit)
+        self._clear_startup_activation_failure()
         project.set_agent(self)
-        self._update_modes_and_tools_on_activation(update_active_modes, update_active_tools)
+        self._report_activation_to_prompt_status(self._update_modes_on_activation(update_active_modes))
+        self._update_tools_on_activation(update_active_tools)
         self._start_project_services(project)
         self._announce_project_activation(project)
         return True
+
+    def _clear_startup_activation_failure(self) -> None:
+        """
+        Forgets the preserved failure of the startup activation, which a successful activation invalidates.
+        """
+        self._startup_activation_error = None
+        self._startup_activation_target = None
 
     def _project_of_calling_context(self) -> Project | None:
         """
@@ -3981,11 +3986,6 @@ class SerenaAgent:
         session_key = _SESSION_KEY_VAR.get(None)
         previous_project = self._active_projects_by_session.get(session_key) if session_key is not None else self._legacy_active_project
         self._active_project = project
-
-        # a successful activation invalidates any preserved startup-activation failure
-        self._startup_activation_error = None
-        self._startup_activation_target = None
-
         self._reset_cursor_manager_of_calling_context(session_key)
         if session_key is not None and record_explicit:
             self._record_explicit_project_root(session_key, project)
@@ -4020,23 +4020,30 @@ class SerenaAgent:
 
         self._session_owner_in_context(session_key).run(record_root)
 
-    def _update_modes_and_tools_on_activation(self, update_active_modes: bool, update_active_tools: bool) -> None:
+    def _update_modes_on_activation(self, update_active_modes: bool) -> set[str] | None:
         """
-        Updates the calling context's active modes and tools for the project just activated, and reports the activation, with
-        the modes it newly activated, to the project prompt status.
-
-        :param update_active_modes: whether to update the active modes
-        :param update_active_tools: whether to update the active tools
+        :param update_active_modes: whether to update the calling context's active modes for the project just activated
+        :return: the names of the modes the update newly activated, or None if the modes were not updated
         """
-        if update_active_modes:
-            active_mode_names_before = set(self._calling_active_modes().get_mode_names())
-            self._update_active_modes()
-            newly_activated_mode_names = set(self._calling_active_modes().get_mode_names()) - active_mode_names_before
-        else:
-            newly_activated_mode_names = None
+        if not update_active_modes:
+            return None
+        active_mode_names_before = set(self._calling_active_modes().get_mode_names())
+        self._update_active_modes()
+        return set(self._calling_active_modes().get_mode_names()) - active_mode_names_before
 
+    def _report_activation_to_prompt_status(self, newly_activated_mode_names: set[str] | None) -> None:
+        """
+        Reports the activation of a project by the calling session to the project prompt status.
+
+        :param newly_activated_mode_names: the names of the modes the activation newly activated, or None if it did not update
+            the modes
+        """
         self._project_prompt_status.on_project_activated(self.get_calling_session_id(), newly_activated_mode_names)
 
+    def _update_tools_on_activation(self, update_active_tools: bool) -> None:
+        """
+        :param update_active_tools: whether to update the calling context's active tools for the project just activated
+        """
         if update_active_tools:
             self._update_active_tools()
 
