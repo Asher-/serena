@@ -21,6 +21,7 @@ from typing import Any
 import psutil
 
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
+from solidlsp.util.supervise.service import SERVICE
 
 PROGRAM_ENV = "BRAIN_SUPERVISE"
 """The environment variable naming the brain-supervise program; PATH is searched without it."""
@@ -609,8 +610,6 @@ def _fields(record: Path) -> dict[str, Any]:
     :raises FileNotFoundError: when no record has the path.
     :raises OSError: when it could not be read.
     """
-    from solidlsp.util.supervise.service import SERVICE
-
     return SERVICE.show(record)
 
 
