@@ -30,8 +30,8 @@ def _directory(tmp_path: Path) -> Path:
     return tmp_path / "state" / "session_project_roots"
 
 
-def _store(tmp_path: Path, **kwargs: float) -> ExplicitProjectRootStore:
-    return ExplicitProjectRootStore(_directory(tmp_path), **kwargs)
+def _store(tmp_path: Path) -> ExplicitProjectRootStore:
+    return ExplicitProjectRootStore(_directory(tmp_path))
 
 
 def _root(tmp_path: Path, name: str) -> str:
@@ -41,9 +41,13 @@ def _root(tmp_path: Path, name: str) -> str:
     return str(root)
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _record_file(tmp_path: Path, key: str) -> Path:
-    """:return: the file of the record of the given key"""
-    return _directory(tmp_path) / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.json"
+    """:return: the file of the record of the given key, in the directory of its owner"""
+    return _directory(tmp_path) / _sha256(ExplicitProjectRootStore.owner(key)) / f"{_sha256(key)}.json"
 
 
 def _write_record(tmp_path: Path, key: str, root: str | None, updated_at: float) -> Path:
@@ -143,15 +147,6 @@ class TestRoundTrip:
         assert reloaded.get("cc-session-a") == _root(tmp_path, "project-a")
         assert reloaded.get("cc-session-b") == _root(tmp_path, "project-b")
 
-    def test_each_record_is_a_file_of_its_own_named_by_its_key(self, tmp_path: Path) -> None:
-        store = _store(tmp_path)
-        store.set("cc-session-a", _root(tmp_path, "project-a"))
-        store.set("cc-session-b", _root(tmp_path, "project-b"))
-        assert sorted(os.listdir(_directory(tmp_path))) == sorted(
-            _record_file(tmp_path, key).name for key in ("cc-session-a", "cc-session-b")
-        )
-        assert json.loads(_record_file(tmp_path, "cc-session-a").read_text(encoding="utf-8"))["root"] == _root(tmp_path, "project-a")
-
     def test_the_directory_is_created_on_first_write(self, tmp_path: Path) -> None:
         directory = tmp_path / "does" / "not" / "exist" / "roots"
         ExplicitProjectRootStore(directory).set("cc-session-a", _root(tmp_path, "project-a"))
@@ -219,40 +214,81 @@ class TestDiscard:
         assert store.get("cc-session-a") == _root(tmp_path, "project-a")
 
 
+class TestRecordsDoNotEndByAge:
+    """A record ends by an event that ends its session, never by its age
+    (decision://serena/lock_removal/explicit_activation_records_end_by_event_user_ruled).
+    """
+
+    def test_a_record_written_a_year_ago_reads_back_its_root(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        written_at = time.time() - 365 * 24 * 60 * 60
+        with monkeypatch.context() as at_write:
+            at_write.setattr(time, "time", lambda: written_at)
+            _store(tmp_path).set("cc-session-a", _root(tmp_path, "project-a"))
+
+        assert _store(tmp_path).get("cc-session-a") == _root(tmp_path, "project-a")
+
+
+class TestFlatLayout:
+    """A record a store of the flat layout wrote, one file per key in the store's directory itself, is read as before."""
+
+    def test_a_record_of_the_flat_layout_reads_back_its_root_and_is_discarded_with_its_owner(self, tmp_path: Path) -> None:
+        flat = _directory(tmp_path) / f"{_sha256('session/S1/agent/A1')}.json"
+        flat.parent.mkdir(parents=True)
+        record = {"key": "session/S1/agent/A1", "root": _root(tmp_path, "project-a"), "updated_at": time.time()}
+        flat.write_text(json.dumps(record), encoding="utf-8")
+
+        assert _store(tmp_path).get("session/S1/agent/A1") == _root(tmp_path, "project-a")
+        _store(tmp_path).discard_owner("session/S1")
+        assert _store(tmp_path).get("session/S1/agent/A1") is None
+
+
+class TestDiscardOwner:
+    """The end of an owner's session removes every record the owner holds, and no other owner's."""
+
+    def test_discarding_an_owner_removes_its_records_and_leaves_other_owners(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        for key in ("session/S1", "session/S1/agent/A1", "session/S2", "F1/agent/A1"):
+            store.set(key, _root(tmp_path, "project-a"))
+
+        store.discard_owner("session/S1")
+
+        reloaded = _store(tmp_path)
+        assert reloaded.get("session/S1") is None
+        assert reloaded.get("session/S1/agent/A1") is None
+        assert reloaded.get("session/S2") == _root(tmp_path, "project-a")
+        assert reloaded.get("F1/agent/A1") == _root(tmp_path, "project-a")
+
+    def test_discarding_an_owner_with_no_record_is_a_noop(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        store.set("session/S2", _root(tmp_path, "project-a"))
+
+        store.discard_owner("session/S1")
+
+        assert store.get("session/S2") == _root(tmp_path, "project-a")
+
+    def test_records_that_cannot_be_removed_are_left_with_a_notice(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = _store(tmp_path)
+        store.set("session/S1", _root(tmp_path, "project-a"))
+
+        def fail_to_remove(*args: object, **kwargs: object) -> None:
+            raise PermissionError("cannot remove")
+
+        monkeypatch.setattr(session_project_roots.shutil, "rmtree", fail_to_remove)
+        with caplog.at_level(logging.WARNING):
+            store.discard_owner("session/S1")
+        monkeypatch.undo()
+
+        assert any("Could not remove the explicit-activation records" in record.getMessage() for record in caplog.records)
+        assert store.get("session/S1") == _root(tmp_path, "project-a")
+
+
 class TestRecordEnds:
     """
-    decision://serena/lock_removal/audit_e8b83ad6_a_g_h_rulings (A): a read that finds a record older than the maximum
-    age (30 days by default) treats it as absent and leaves its file, which the next set of its key replaces
-    (decision://serena/lock_removal/expired_explicit_activation_record_left_in_place_user_ruled), and the discard of its
-    session removes it. A record whose root directory is gone is read as it is, as main reads it, since ruling (A) orders
-    the age alone. Nothing scans the store, at construction or otherwise.
+    A record ends by the discard of its session alone; one whose root directory is gone is read as it is. Nothing scans
+    the store, at construction or otherwise.
     """
-
-    def test_the_default_maximum_age_is_30_days(self) -> None:
-        assert session_project_roots.DEFAULT_MAX_AGE_SECONDS == 30 * 24 * 60 * 60
-
-    def test_a_record_older_than_the_max_age_reads_as_absent_and_its_file_stays(self, tmp_path: Path) -> None:
-        root = _root(tmp_path, "project-a")
-        stale = _write_record(tmp_path, "cc-session-stale", root, time.time() - 100)
-        assert _store(tmp_path, max_age_seconds=10).get("cc-session-stale") is None
-        assert stale.exists()
-        assert os.listdir(_directory(tmp_path)) == [stale.name]
-
-    def test_a_set_after_a_read_found_the_record_expired_replaces_it_and_reads_as_present(self, tmp_path: Path) -> None:
-        stale = _write_record(tmp_path, "cc-session-a", _root(tmp_path, "project-old"), time.time() - 100)
-        store = _store(tmp_path, max_age_seconds=10)
-        assert store.get("cc-session-a") is None
-
-        store.set("cc-session-a", _root(tmp_path, "project-new"))
-
-        assert store.get("cc-session-a") == _root(tmp_path, "project-new")
-        assert os.listdir(_directory(tmp_path)) == [stale.name]
-
-    def test_a_record_within_the_max_age_whose_root_exists_is_kept_by_a_read(self, tmp_path: Path) -> None:
-        root = _root(tmp_path, "project-a")
-        record = _write_record(tmp_path, "cc-session-fresh", root, time.time() - 100)
-        assert _store(tmp_path, max_age_seconds=3600).get("cc-session-fresh") == root
-        assert record.exists()
 
     def test_a_record_whose_root_is_gone_is_read_and_its_file_kept(self, tmp_path: Path) -> None:
         root = _root(tmp_path, "project-a")
@@ -279,6 +315,7 @@ class TestRecordEnds:
         gone = _write_record(tmp_path, "cc-session-gone", str(tmp_path / "gone"), time.time())
         expired = _write_record(tmp_path, "cc-session-expired", _root(tmp_path, "project-old"), time.time() - 100 * 24 * 60 * 60)
         corrupt = _record_file(tmp_path, "cc-session-corrupt")
+        corrupt.parent.mkdir(parents=True)
         corrupt.write_text("{not json at all", encoding="utf-8")
 
         def listing(*args: object, **kwargs: object) -> None:
@@ -318,11 +355,10 @@ class TestMigration:
         assert reloaded.get("cc-session-a") == _root(tmp_path, "project-a")
         assert reloaded.get("F1/session/S1") == _root(tmp_path, "project-s1")
 
-    def test_expired_and_malformed_records_of_an_old_store_are_not_taken_over(self, tmp_path: Path) -> None:
+    def test_malformed_records_of_an_old_store_are_not_taken_over(self, tmp_path: Path) -> None:
         _legacy_file(
             tmp_path,
             {
-                "stale": {"root": _root(tmp_path, "project-old"), "updated_at": time.time() - 100},
                 "no-root": {"updated_at": time.time()},
                 "root-not-a-string": {"root": 17, "updated_at": time.time()},
                 "no-timestamp": {"root": _root(tmp_path, "project-a")},
@@ -331,10 +367,11 @@ class TestMigration:
             },
         )
 
-        store = _store(tmp_path, max_age_seconds=10)
+        store = _store(tmp_path)
 
         assert store.get("good") == _root(tmp_path, "project-c")
-        assert sorted(os.listdir(_directory(tmp_path))) == [_record_file(tmp_path, "good").name]
+        for key in ("no-root", "root-not-a-string", "no-timestamp", "entry-not-an-object"):
+            assert store.get(key) is None
 
     def test_a_record_of_an_old_store_does_not_replace_a_newer_record(self, tmp_path: Path) -> None:
         _store(tmp_path).set("cc-session-a", _root(tmp_path, "project-new"))

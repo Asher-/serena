@@ -22,11 +22,11 @@ from serena.agent import _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR, SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from test.serena.test_session_agent_separation import _activatable_project_at, _make_roots, _RecordingActivationTool
+from test.serena.test_session_end_eviction import _ActiveProjectRootTool
 from test.serena.test_session_project_binding import _active, _project_at
 from test.serena.test_session_project_binding import (
     agent as _agent_fixture,
 )
-from test.serena.test_session_end_eviction import _ActiveProjectRootTool
 from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx, _RequiresProjectTool
 
 agent = _agent_fixture
@@ -157,9 +157,10 @@ def _write_records(path: str, roots_by_key: dict[str, Path]) -> None:
 def _recorded_keys(path: str) -> set[str]:
     """
     :param path: the store's directory
-    :return: the keys of the records in the directory that hold a root
+    :return: the keys of the records in the directory's owner directories that hold a root
     """
-    records = [json.loads((Path(path) / name).read_text(encoding="utf-8")) for name in os.listdir(path)] if os.path.isdir(path) else []
+    files = [file for owner in Path(path).iterdir() for file in owner.iterdir()] if os.path.isdir(path) else []
+    records = [json.loads(file.read_text(encoding="utf-8")) for file in files]
     return {record["key"] for record in records if record["root"] is not None}
 
 
@@ -197,19 +198,6 @@ class TestRecordOutlivesTheForwardedSessionId:
         _activate(agent, monkeypatch, root_1, _FIRST_CONNECTION, **{_SESSION_ID_ARGUMENT: "S1"})
 
         agent.evict_forwarded_session(_FIRST_CONNECTION)
-        result = _root_of_call(agent, monkeypatch, _SECOND_CONNECTION, **{_SESSION_ID_ARGUMENT: "S1"})
-
-        assert result == str(root_1), f"the call after the eviction answered {result!r}"
-
-    def test_the_record_outlives_the_eviction_of_the_claude_session(
-        self, agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, store_path: str
-    ) -> None:
-        """Session S1 activates P1 under F1, the end of session S1 evicts its slots, and its call under F2 is answered from P1."""
-        (root_1,) = _make_roots(tmp_path, "P1")
-        _activate(agent, monkeypatch, root_1, _FIRST_CONNECTION, **{_SESSION_ID_ARGUMENT: "S1"})
-        _Restorations(agent, monkeypatch)
-
-        agent.evict_claude_session("S1")
         result = _root_of_call(agent, monkeypatch, _SECOND_CONNECTION, **{_SESSION_ID_ARGUMENT: "S1"})
 
         assert result == str(root_1), f"the call after the eviction answered {result!r}"

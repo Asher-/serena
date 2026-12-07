@@ -1073,3 +1073,56 @@ class SessionEndRoute:
         evicted = sorted(await asyncio.to_thread(evict, session_id))
         log.info(f"Session end of {field} {session_id} evicted {len(evicted)} slot(s): {evicted}")
         return JSONResponse({"evicted": evicted})
+
+
+class SessionStartRoute:
+    """
+    The HTTP route by which the brain SessionStart hook registers the Claude Code process of a session it starts, whose
+    exit then ends the session (plan://serena/explicit_activation_record_events).
+
+    A POST to :attr:`PATH` whose JSON body ``{"claude_session_id": "<id>", "pid": <pid>, "process_start": "<start>"}``
+    names the session, the pid of its Claude Code process and that process's start time registers the process through
+    :meth:`SerenaAgent.register_claude_process`. A body that is not of that form is answered 400 and registers nothing.
+    """
+
+    PATH = "/sessions/start"
+    """the path of the route on the server's HTTP listener"""
+
+    def __init__(self, agent: SerenaAgent):
+        """
+        :param agent: the agent the route registers processes with
+        """
+        self._agent = agent
+
+    def register(self, server: FastMCP) -> None:
+        """
+        Adds the route to the HTTP listener ``server`` serves.
+
+        :param server: the server whose streamable-http listener serves the route
+        """
+        server.custom_route(self.PATH, methods=["POST"])(self.handle)
+
+    async def handle(self, request: Request) -> Response:
+        """
+        Answers a session-start notification.
+
+        :param request: the POST to :attr:`PATH`
+        :return: 200 naming the registered session, or 400 when the body does not name a non-empty string session id, an
+            int pid and a string start time
+        """
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        fields = body if isinstance(body, dict) else {}
+        session_id, pid, start = fields.get("claude_session_id"), fields.get("pid"), fields.get("process_start")
+        if not (
+            isinstance(session_id, str) and session_id and isinstance(pid, int) and not isinstance(pid, bool) and isinstance(start, str)
+        ):
+            log.warning(f"Refused a session-start notification whose body is malformed: {body!r}")
+            return JSONResponse({"error": "the body must name a claude_session_id, an int pid and a process_start"}, status_code=400)
+
+        # the registration reads the process's start time and may end the session at once, so it runs off the event loop
+        await asyncio.to_thread(self._agent.register_claude_process, session_id, pid, start)
+        log.info(f"Session start of claude_session_id {session_id} registered its Claude Code process {pid}")
+        return JSONResponse({"registered": session_id})

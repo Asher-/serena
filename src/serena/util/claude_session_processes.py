@@ -1,0 +1,311 @@
+"""
+The Claude Code processes whose exit ends their sessions.
+
+The brain SessionStart hook registers the Claude Code process of each session it starts, named by its pid and its start
+time. A Claude Code process that ends without its SessionEnd hook running, as one that crashes or is killed does, ends its
+session by its exit, which the kernel reports on its event queue: a one-shot NOTE_EXIT on a kqueue where the kernel has
+kqueue, and otherwise a pidfd on epoll, as :mod:`solidlsp.util.supervise.wakeup` waits on the exits of supervised
+processes. A process is its pid with its start time, so the exit of a process whose pid is later reused never ends a
+session (plan://serena/explicit_activation_record_events).
+"""
+
+import errno
+import hashlib
+import json
+import os
+import select
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import psutil
+from sensai.util import logging
+
+from serena.config.config_records import RecordFile
+from solidlsp.util.supervise.processes import EVENT_QUEUES, _pidfd_open
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ClaudeProcess:
+    """
+    The Claude Code process of a session, as the brain SessionStart hook registers it.
+    """
+
+    claude_session_id: str
+    """the id of the Claude Code session the process runs"""
+    pid: int
+    """the process's id"""
+    process_start: str
+    """the process's start time, as ``ps -o lstart`` prints it and Claude Code records it in its session file"""
+
+    @classmethod
+    def of_fields(cls, fields: Any) -> "ClaudeProcess | None":
+        """
+        :param fields: the fields of a registration, as read from JSON
+        :return: the process they name, or None unless they hold a string session id, an int pid and a string start time
+        """
+        if not isinstance(fields, dict):
+            return None
+        session_id, pid, start = fields.get("claude_session_id"), fields.get("pid"), fields.get("process_start")
+        if not isinstance(session_id, str) or not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(start, str):
+            return None
+        return cls(session_id, pid, start)
+
+    def runs(self) -> bool:
+        """
+        :return: whether the process of the pid is running, no zombie, and started at :attr:`process_start`; a process
+            whose start time cannot be read does not run
+        """
+        try:
+            process = psutil.Process(self.pid)
+            if process.status() == psutil.STATUS_ZOMBIE:
+                return False
+            started = time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(process.create_time()))
+        except psutil.Error:
+            return False
+        return started.split() == self.process_start.split()
+
+
+class _ExitQueue(ABC):
+    """
+    The kernel's event queue, on which a waiter is woken by the exit of a process registered on it, or by its close.
+    """
+
+    def __init__(self) -> None:
+        self._wake_read, self._wake_write = os.pipe()
+
+    @staticmethod
+    def of_kernel() -> "_ExitQueue":
+        """
+        :return: an exit queue on the kernel's event queue: kqueue where there is one, else epoll with pidfds
+        :raises OSError: where the kernel has neither
+        """
+        if "kqueue" in EVENT_QUEUES:
+            return _KqueueExits()
+        if "epoll" in EVENT_QUEUES:
+            return _EpollExits()
+        raise OSError(errno.ENOSYS, "no kqueue, or epoll with pidfds, to wait on the exit of a Claude Code process")
+
+    @abstractmethod
+    def register(self, pid: int) -> bool:
+        """
+        :param pid: a process whose exit is to be reported
+        :return: whether its exit is registered; False when there is no process of the pid
+        """
+
+    @abstractmethod
+    def wait(self) -> list[int] | None:
+        """
+        Waits until a registered process exits or the queue is woken to close.
+
+        :return: the pids of the processes whose exits were reported, or None once the queue is to close
+        """
+
+    def wake_to_close(self) -> None:
+        """Wakes the waiter, whose wait then answers that the queue is to close."""
+        os.write(self._wake_write, b"x")
+
+    def close(self) -> None:
+        """Releases the queue's descriptors."""
+        os.close(self._wake_read)
+        os.close(self._wake_write)
+
+
+class _KqueueExits(_ExitQueue):
+    """An exit queue on a kqueue, each exit a one-shot NOTE_EXIT."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._queue = select.kqueue()
+        self._queue.control([select.kevent(self._wake_read, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)], 0)
+
+    def register(self, pid: int) -> bool:
+        flags = select.KQ_EV_ADD | select.KQ_EV_ONESHOT
+        try:
+            self._queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=flags, fflags=select.KQ_NOTE_EXIT)], 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def wait(self) -> list[int] | None:
+        events = self._queue.control(None, 16, None)
+        if any(event.filter == select.KQ_FILTER_READ for event in events):
+            return None
+        return [event.ident for event in events]
+
+    def close(self) -> None:
+        self._queue.close()
+        super().close()
+
+
+class _EpollExits(_ExitQueue):
+    """An exit queue on epoll, each exit reported by a pidfd on the process, closed once its exit is reported."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._queue = select.epoll()
+        self._queue.register(self._wake_read, select.EPOLLIN)
+        self._pids_by_pidfd: dict[int, int] = {}
+
+    def register(self, pid: int) -> bool:
+        try:
+            pidfd = _pidfd_open(pid)
+        except ProcessLookupError:
+            return False
+        self._pids_by_pidfd[pidfd] = pid
+        self._queue.register(pidfd, select.EPOLLIN | select.EPOLLONESHOT)
+        return True
+
+    def wait(self) -> list[int] | None:
+        descriptors = [descriptor for descriptor, _mask in self._queue.poll()]
+        if self._wake_read in descriptors:
+            return None
+        pids = [self._pids_by_pidfd.pop(descriptor) for descriptor in descriptors]
+        for descriptor in descriptors:
+            os.close(descriptor)
+        return pids
+
+    def close(self) -> None:
+        for pidfd in self._pids_by_pidfd:
+            os.close(pidfd)
+        self._queue.close()
+        super().close()
+
+
+class ClaudeSessionProcesses:
+    """
+    The registered Claude Code process of each session, one file per session in a directory of its own, named by the
+    SHA-256 of ``session/<id>`` and replaced by each later registration of the session. The exit of a registered process
+    ends its session, but only while the session's file still names that process; so does a registration that names no
+    running process, or a process of another start time. One thread, started at the first registration, waits on the
+    kernel's event queue for the exits.
+    """
+
+    def __init__(self, directory: Path, end_session: Callable[[str], object]) -> None:
+        """
+        :param directory: the directory of the registrations' files; created on first registration
+        :param end_session: ends the Claude Code session of the id given, removing its registration through :meth:`forget`
+        """
+        self._directory = directory
+        self._end_session = end_session
+        self._exits = _ExitQueue.of_kernel()
+        self._waiting: dict[int, set[ClaudeProcess]] = {}
+        """the registered processes whose exits are awaited, by pid"""
+        self._unstarted: list[threading.Thread] = [threading.Thread(target=self._await_exits, name="claude-session-exits", daemon=True)]
+        """the thread awaiting the exits, until its start: whoever pops it starts it, so it is started once"""
+        self._open: list[bool] = [True]
+        """holds a token until the registrations are closed: whoever pops it closes them, so they are closed once"""
+
+    def register(self, process: ClaudeProcess) -> None:
+        """
+        Records ``process`` as the Claude Code process of its session, replacing any earlier one, and awaits its exit.
+
+        :param process: the process the brain SessionStart hook registers
+        """
+        try:
+            RecordFile(self._file(process.claude_session_id)).replace(json.dumps(asdict(process)))
+        except OSError as e:
+            log.warning(f"Could not record the Claude Code process of session {process.claude_session_id!r}: {e}")
+            return
+        self._await(process)
+
+    def rearm(self) -> None:
+        """
+        Awaits the exit of each process the directory records, as at the start of a daemon, which waits on none yet.
+        """
+        try:
+            names = os.listdir(self._directory)
+        except FileNotFoundError:
+            return
+        for name in names:
+            # a candidate a registration is writing is published whole under the registration's own name
+            process = None if name.startswith(".") else self._read(self._directory / name)
+            if process is not None:
+                self._await(process)
+
+    def forget(self, claude_session_id: str) -> None:
+        """
+        Removes the registration of a session, so that the exit of its process ends nothing.
+
+        :param claude_session_id: the id of the session
+        """
+        try:
+            RecordFile(self._file(claude_session_id)).remove()
+        except OSError as e:
+            log.warning(f"Could not remove the Claude Code process of session {claude_session_id!r}: {e}")
+
+    def close(self) -> None:
+        """Stops awaiting exits and releases the kernel's event queue. Idempotent."""
+        try:
+            self._open.pop()
+        except IndexError:
+            return
+        try:
+            self._unstarted.pop()
+        except IndexError:
+            self._exits.wake_to_close()
+        else:
+            self._exits.close()
+
+    def _await(self, process: ClaudeProcess) -> None:
+        """
+        Awaits the exit of ``process``, ending its session at once when it does not run. Its liveness is read after its
+        exit is registered and the process noted, so an exit is never missed between the two.
+
+        :param process: a registered process
+        """
+        if self._exits.register(process.pid):
+            self._waiting.setdefault(process.pid, set()).add(process)
+            self._start()
+            if process.runs():
+                return
+        self._exited(process)
+
+    def _start(self) -> None:
+        """Starts the thread awaiting the exits, unless it has been started."""
+        try:
+            thread = self._unstarted.pop()
+        except IndexError:
+            return
+        thread.start()
+
+    def _await_exits(self) -> None:
+        """Ends the session of each registered process whose exit the kernel reports, until the queue is closed."""
+        while (pids := self._exits.wait()) is not None:
+            for pid in pids:
+                for process in self._waiting.pop(pid, set()):
+                    self._exited(process)
+        self._exits.close()
+
+    def _exited(self, process: ClaudeProcess) -> None:
+        """
+        Ends the session of a process that has exited, or that never ran, if its session's file still names it.
+
+        :param process: the registered process
+        """
+        if self._read(self._file(process.claude_session_id)) != process:
+            return
+        log.info(f"The Claude Code process {process.pid} of session {process.claude_session_id} has ended; ending the session")
+        try:
+            self._end_session(process.claude_session_id)
+        except Exception as e:
+            log.error(f"Could not end session {process.claude_session_id} on the exit of its process: {e}", exc_info=e)
+
+    def _file(self, claude_session_id: str) -> Path:
+        """:return: the file of the registration of the session of the given id"""
+        return self._directory / f"{hashlib.sha256(f'session/{claude_session_id}'.encode()).hexdigest()}.json"
+
+    @staticmethod
+    def _read(path: Path) -> ClaudeProcess | None:
+        """:return: the process the file registers, or None if it is absent, unreadable or malformed"""
+        try:
+            return ClaudeProcess.of_fields(json.loads(RecordFile(path).read() or "null"))
+        except (OSError, ValueError) as e:
+            log.debug(f"Ignoring the Claude Code process registration at {str(path)!r}: {e}")
+            return None

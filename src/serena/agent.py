@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from logging import Logger
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional, TypeVar, cast
 
 import requests
@@ -82,6 +83,7 @@ from serena.tools import (
     ToolRegistry,
     tools_base,
 )
+from serena.util.claude_session_processes import ClaudeProcess, ClaudeSessionProcesses
 from serena.util.gui import system_has_usable_display
 from serena.util.inspection import iter_subclasses
 from serena.util.logging import MemoryLogHandler
@@ -1476,6 +1478,12 @@ class SerenaAgent:
         # consulted by the self-heal when the in-memory record misses, so the binding outlives the
         # process. Swap this attribute to redirect the store (tests).
         self._explicit_project_root_store = ExplicitProjectRootStore(SerenaPaths().explicit_project_roots_dir)
+        # the Claude Code process of each session, whose exit ends the session; a registration made before this
+        # process started is awaited again
+        self._claude_session_processes = ClaudeSessionProcesses(
+            Path(SerenaPaths().explicit_project_roots_dir) / "processes", self.evict_claude_session
+        )
+        self._claude_session_processes.rearm()
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
@@ -3221,14 +3229,18 @@ class SerenaAgent:
 
         A slot lies under ``forwarded_session_id`` when its key equals that id or begins with that id followed by
         ``/``, the separator of a tier-2 key's ``/session/<id>`` and ``/agent/<id>`` suffixes. Each such slot is evicted
-        through :meth:`_evict_session_state`, keeping its durable explicit-activation record, so a call that later
-        arrives under the key restores its explicitly activated project.
+        through :meth:`_evict_session_state`, keeping its durable explicit-activation record, and then every record the
+        forwarded session owns is removed, whether or not any slot lay under it: the records keyed on the bare forwarded
+        id and on its agents. The records of a Claude Code session whose calls arrived under it are kept, since a
+        forwarded session id changes on reconnection (pg://serena/session/continuity).
 
         :param forwarded_session_id: the forwarded session id the multiplexer reports ended
         :return: the evicted session keys
         """
         # the keys indexed under the forwarded id, never a key that merely shares its leading characters
-        return self._evict_ended(("forwarded", forwarded_session_id))
+        evicted = self._evict_ended(("forwarded", forwarded_session_id))
+        self._explicit_project_root_store.discard_owner(forwarded_session_id)
+        return evicted
 
     def evict_claude_session(self, claude_session_id: str) -> list[str]:
         """
@@ -3236,14 +3248,31 @@ class SerenaAgent:
 
         A slot carries ``claude_session_id`` when its key is ``session/<claude_session_id>`` or begins with
         ``session/<claude_session_id>/``. A key whose session id merely begins with ``claude_session_id`` is not evicted.
-        Each such slot is evicted through :meth:`_evict_session_state`, keeping its durable explicit-activation record, so a
-        call that later arrives under the key restores its explicitly activated project.
+        Each such slot is evicted through :meth:`_evict_session_state`, keeping its durable explicit-activation record, and
+        then every record the session owns, its agents' among them, is removed together with the registration of its
+        Claude Code process, whether or not any slot carried the session.
 
-        :param claude_session_id: the Claude Code session id the brain SessionEnd hook reports ended
+        :param claude_session_id: the Claude Code session id the brain SessionEnd hook, or the exit of the session's
+            registered Claude Code process, reports ended
         :return: the evicted session keys
         """
         # the keys indexed under the session id, followed by nothing or by "/"
-        return self._evict_ended(("claude", claude_session_id))
+        evicted = self._evict_ended(("claude", claude_session_id))
+        self._explicit_project_root_store.discard_owner(f"session/{claude_session_id}")
+        self._claude_session_processes.forget(claude_session_id)
+        return evicted
+
+    def register_claude_process(self, claude_session_id: str, pid: int, process_start: str) -> None:
+        """
+        Registers the Claude Code process of a session, replacing any earlier registration of the session; the process's
+        exit ends the session through :meth:`evict_claude_session`, and so does a registration of a process that is not
+        running or that started at another time.
+
+        :param claude_session_id: the Claude Code session id the brain SessionStart hook reports started
+        :param pid: the id of the session's Claude Code process
+        :param process_start: the start time of that process, as ``ps -o lstart`` prints it
+        """
+        self._claude_session_processes.register(ClaudeProcess(claude_session_id, pid, process_start))
 
     def _warn_missing_forwarded_session_id_once(self, session_key: str | int) -> None:
         """Emits a one-time warning when no X-Forwarded-Mcp-Session-Id header is present.
@@ -4408,6 +4437,7 @@ class SerenaAgent:
         self._end_sessions()
         self._shut_down_unheld_started_projects(held, timeout)
         self._end_services()
+        self._claude_session_processes.close()
 
     def _stop_viewers(self, timeout: float) -> None:
         """

@@ -27,9 +27,12 @@ or a tool call from running. Failures are logged at warning level rather than
 raised.
 """
 
+import contextlib
 import hashlib
 import json
+import os
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Final
@@ -40,12 +43,6 @@ from serena.config.config_records import RecordFile
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MAX_AGE_SECONDS: Final[float] = 30 * 24 * 60 * 60
-"""
-age after which a record reads as absent; its file is left in place
-(decision://serena/lock_removal/expired_explicit_activation_record_left_in_place_user_ruled)
-"""
-
 _SESSION_IDENTIFIER_KEY: Final[re.Pattern[str]] = re.compile(r"[^/]+/(session/.+)", re.DOTALL)
 """
 the session key of a call carrying a session identifier, which is the forwarded
@@ -55,45 +52,54 @@ pipe session's key is a project root, and a root or an agent identifier may hold
 """
 
 
+_SESSION_OWNER: Final[re.Pattern[str]] = re.compile(r"(session/[^/]+)(?:/agent/.+)?", re.DOTALL)
+"""
+a record key whose owner is a Claude Code session: ``session/<S>`` or ``session/<S>/agent/<A>``, owned by ``session/<S>``
+"""
+
+_FORWARDED_OWNER: Final[re.Pattern[str]] = re.compile(r"([^/]+)(?:/agent/.+)?", re.DOTALL)
+"""
+a record key whose owner is a forwarded session: a forwarded session id ``<F>`` holding no ``/``, or ``<F>/agent/<A>``,
+owned by ``<F>``
+"""
+
+
 class ExplicitProjectRootStore:
     """
     A crash-safe, process-shared record of each session's explicitly activated project root, by record key (:meth:`_record_key`).
 
-    Each record is a file of its own in the store's directory, named by the SHA-256 of its key, holding its key, its root
-    and the time it was written, and only ever replaced whole (see :class:`~serena.config.config_records.RecordFile`). A
-    write replaces one record and reads no other, so no write can lose another's record and writes need no ordering; a
-    read reads the record's file each time, so it sees every write that ended before it, in this process or another
-    sharing ``SERENA_HOME``. A discard, which the end of the record's session makes, removes the record's file. A record older than the store's
-    maximum age reads as absent and its file is left in place, to be replaced by the next set of its key or removed by
-    the discard of its session; a record whose root directory no longer exists is read as it is. No operation lists or scans the store.
+    Each record is a file of its own in the directory of its owner (:meth:`owner`) within the store's directory, named by
+    the SHA-256 of its key, holding its key, its root and the time it was written, and only ever replaced whole (see
+    :class:`~serena.config.config_records.RecordFile`). A write replaces one record and reads no other, so no write can
+    lose another's record and writes need no ordering; a read reads the record's file each time, so it sees every write
+    that ended before it, in this process or another sharing ``SERENA_HOME``. A record ends only by an event that ends
+    its session: a discard removes the record of one key, and :meth:`discard_owner` the records of an owner. A record
+    whose root directory no longer exists is read as it is. No operation lists or scans the records.
     """
 
-    def __init__(self, directory: str | Path, max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS) -> None:
+    def __init__(self, directory: str | Path) -> None:
         """
         Takes over the records of a store of the old format beside the directory.
 
         :param directory: the directory holding the records; created on first write. A store of the old format, which
             holds every record in one JSON object, is the file of the directory's name with the suffix ``.json``.
-        :param max_age_seconds: records written longer ago than this read as absent.
         """
         self._directory = Path(directory)
-        self._max_age_seconds = max_age_seconds
         self._migrate(self._directory.with_name(f"{self._directory.name}.json"))
 
     def get(self, session_key: str | int) -> str | None:
         """
         :param session_key: the per-session key :meth:`Tool.apply_ex` derived.
         :return: the project root this session explicitly activated, or None if
-            the key is non-durable, unknown, discarded or expired. The record
-            under the session's record key is read first, and one under the
-            session key itself second.
+            the key is non-durable, unknown or discarded. The record under the
+            session's record key is read first, and one under the session key
+            itself second.
         """
         if not isinstance(session_key, str):
             return None
         for key in (self._record_key(session_key), session_key):
-            path = self._file_path(key)
-            entry = self._read(path)
-            if entry is not None and not self._ended(entry) and entry["key"] == key:
+            entry = self._read(self._file_path(key)) or self._adopt(key)
+            if entry is not None and entry["key"] == key:
                 return entry["root"]
         return None
 
@@ -111,8 +117,8 @@ class ExplicitProjectRootStore:
     def discard(self, session_key: str | int) -> None:
         """
         Drop ``session_key``'s record under the session's record key and under
-        the session key itself, removing their files. Idempotent; unknown keys
-        are a no-op.
+        the session key itself, removing their files, and each owner's directory
+        the removal leaves empty. Idempotent; unknown keys are a no-op.
 
         :param session_key: the per-session key being evicted.
         """
@@ -123,6 +129,37 @@ class ExplicitProjectRootStore:
                 RecordFile(self._file_path(key)).remove()
             except OSError as e:
                 log.warning(f"Could not remove the explicit-activation record of {key!r} in {str(self._directory)!r}: {e}")
+            # an owner directory that still holds a record, or is already gone, is left as it is
+            with contextlib.suppress(OSError):
+                self._file_path(key).parent.rmdir()
+
+    def discard_owner(self, owner: str) -> None:
+        """
+        Drop every record of ``owner``, removing the owner's directory and every file in it. Idempotent; an owner with no
+        record is a no-op.
+
+        :param owner: the owner of the records being ended, as :meth:`owner` gives it
+        """
+        try:
+            shutil.rmtree(self._owner_directory(owner))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log.warning(f"Could not remove the explicit-activation records of {owner!r} in {str(self._directory)!r}: {e}")
+
+    @staticmethod
+    def owner(key: str) -> str:
+        """
+        :param key: a record key
+        :return: the owner of the record: ``session/<S>`` for ``session/<S>`` and ``session/<S>/agent/<A>``; ``<F>`` for a
+            forwarded session id ``<F>`` holding no ``/`` and for ``<F>/agent/<A>``; the key itself otherwise, as for a
+            pipe session's absolute project root
+        """
+        for pattern in (_SESSION_OWNER, _FORWARDED_OWNER):
+            match = pattern.fullmatch(key)
+            if match is not None:
+                return match.group(1)
+        return key
 
     @staticmethod
     def _record_key(session_key: str) -> str:
@@ -135,12 +172,44 @@ class ExplicitProjectRootStore:
         match = _SESSION_IDENTIFIER_KEY.fullmatch(session_key)
         return match.group(1) if match is not None else session_key
 
+    @staticmethod
+    def _hashed(text: str) -> str:
+        """:return: the SHA-256 of the text, in hexadecimal"""
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _owner_directory(self, owner: str) -> Path:
+        """
+        :param owner: the owner of records
+        :return: the directory holding the owner's records
+        """
+        return self._directory / self._hashed(owner)
+
     def _file_path(self, key: str) -> Path:
         """
         :param key: a record key
-        :return: the path of the record's file
+        :return: the path of the record's file, in its owner's directory
         """
-        return self._directory / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.json"
+        return self._owner_directory(self.owner(key)) / f"{self._hashed(key)}.json"
+
+    def _adopt(self, key: str) -> dict[str, Any] | None:
+        """
+        Moves the record of the given key that a store of the flat layout wrote into the store's directory itself into
+        its owner's directory.
+
+        :param key: a record key
+        :return: the record moved, or None when the flat layout holds no well-formed record of the key
+        """
+        flat = self._directory / f"{self._hashed(key)}.json"
+        entry = self._read(flat)
+        if entry is None or entry["key"] != key:
+            return None
+        target = self._file_path(key)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(flat, target)
+        except OSError as e:
+            log.warning(f"Could not move the explicit-activation record of {key!r} into its owner's directory: {e}")
+        return entry
 
     @staticmethod
     def _format(key: str, root: str, updated_at: float) -> str:
@@ -164,9 +233,9 @@ class ExplicitProjectRootStore:
     def _read(self, path: Path) -> dict[str, Any] | None:
         """
         :param path: the path of a record's file
-        :return: the record, if the file holds a well-formed one, ended or not; None if the file is absent, unreadable or
-            corrupt. A corrupt record is not an error the caller can act on -- the worst case is the same stranded
-            session we had before the store existed -- so it degrades rather than propagating.
+        :return: the record, if the file holds a well-formed one; None if the file is absent, unreadable or corrupt. A
+            corrupt record is not an error the caller can act on -- the worst case is the same stranded session we had
+            before the store existed -- so it degrades rather than propagating.
         """
         try:
             text = RecordFile(path).read()
@@ -194,25 +263,10 @@ class ExplicitProjectRootStore:
             return None
         return {"key": key, "root": root, "updated_at": float(updated_at)}
 
-    def _expired(self, entry: dict[str, Any]) -> bool:
-        """
-        :param entry: a well-formed record
-        :return: whether it was written longer ago than the store's maximum age
-        """
-        return entry["updated_at"] < time.time() - self._max_age_seconds
-
-    def _ended(self, entry: dict[str, Any]) -> bool:
-        """
-        :param entry: a well-formed record
-        :return: whether the record is expired; a record whose root directory is gone is not ended, as ruling (A) orders
-            the age alone
-        """
-        return self._expired(entry)
-
     def _migrate(self, legacy_path: Path) -> None:
         """
-        Takes over the well-formed, unexpired records of a store of the old format, each created only where no record of
-        its key exists, so that no newer record is replaced; then removes the old store.
+        Takes over the well-formed records of a store of the old format, each created in its owner's directory only where
+        no record of its key exists, so that no newer record is replaced; then removes the old store.
 
         :param legacy_path: the JSON file of the old store
         """
@@ -222,7 +276,7 @@ class ExplicitProjectRootStore:
         try:
             for key, raw_entry in raw.items():
                 entry = self._entry(key, raw_entry) if isinstance(key, str) else None
-                if entry is not None and not self._expired(entry):
+                if entry is not None:
                     RecordFile(self._file_path(key)).create(self._format(key, entry["root"], entry["updated_at"]))
             legacy_path.unlink(missing_ok=True)
         except OSError as e:

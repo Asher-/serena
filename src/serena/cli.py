@@ -511,7 +511,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         trace_lsp_communication: bool | None,
         tool_timeout: float | None,
     ) -> None:
-        from serena.mcp import SerenaMCPFactory, SessionEndRoute, serve_over_http
+        from serena.mcp import SerenaMCPFactory, SessionEndRoute, SessionStartRoute, serve_over_http
 
         # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config);
         # the root logger's records are delivered, without a lock, as each log call is made (a blocked sink blocks it), to
@@ -646,6 +646,8 @@ class TopLevelCommands(AutoRegisteringGroup):
         # the multiplexer reports each ended forwarded session on this server's HTTP listener (pg://serena/session/eviction)
         assert factory.agent is not None, "create_mcp_server must populate factory.agent"
         SessionEndRoute(factory.agent).register(server)
+        # the brain SessionStart hook registers each session's Claude Code process, whose exit ends the session
+        SessionStartRoute(factory.agent).register(server)
         if project_file_arg:
             log.warning(
                 "Positional project arg is deprecated; use --project instead. Used: %s",

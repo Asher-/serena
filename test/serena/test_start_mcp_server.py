@@ -27,7 +27,7 @@ from mcp.server.mcpserver import MCPServer as FastMCP
 from serena.agent import SerenaAgent
 from serena.cli import TopLevelCommands
 from serena.config.serena_config import SerenaConfig, SerenaPaths
-from serena.mcp import SessionEndRoute
+from serena.mcp import SessionEndRoute, SessionStartRoute
 from serena.mcp import build_pipe_listener as _build_pipe_listener
 from serena.mcp import serve_over_http as _serve_over_http
 from serena.pipe_protocol import PipeEnvelope, PipeHandshake
@@ -43,6 +43,9 @@ _OPERATOR_LOG_DIR = Path("Library") / "Logs" / "serena"
 
 _SESSION_END_PATH = "/sessions/end"
 """the path of the session-end route on the daemon's HTTP listener"""
+
+_SESSION_START_PATH = "/sessions/start"
+"""the path of the session-start route on the daemon's HTTP listener"""
 
 
 @dataclass
@@ -246,14 +249,15 @@ class TestPipeForwarder:
 class TestDaemonServer:
     """verifies the server start-mcp-server builds for a daemon transport and serves without a pipe listener."""
 
-    def test_the_server_serves_the_session_end_route_of_the_factorys_agent(self, daemon: _Daemon) -> None:
+    def test_the_server_serves_the_session_routes_of_the_factorys_agent(self, daemon: _Daemon) -> None:
         result = daemon.invoke("--transport", "streamable-http")
 
         assert result.exit_code == 0, repr(result.exception)
-        daemon.server.custom_route.assert_called_once_with(_SESSION_END_PATH, methods=["POST"])
-        handler = daemon.server.custom_route.return_value.call_args.args[0]
-        assert isinstance(handler.__self__, SessionEndRoute)
-        assert handler.__self__._agent is daemon.factory_cls.return_value.agent
+        daemon.server.custom_route.assert_any_call(_SESSION_END_PATH, methods=["POST"])
+        daemon.server.custom_route.assert_any_call(_SESSION_START_PATH, methods=["POST"])
+        routes = [call.args[0].__self__ for call in daemon.server.custom_route.return_value.call_args_list]
+        assert {type(route) for route in routes} == {SessionEndRoute, SessionStartRoute}
+        assert all(route._agent is daemon.factory_cls.return_value.agent for route in routes)
         daemon.serve_over_http.assert_awaited_once_with(
             daemon.server, daemon.factory_cls.return_value.agent, "streamable-http", "127.0.0.1", 8000
         )
