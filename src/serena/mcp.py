@@ -6,7 +6,9 @@ The Serena Model Context Protocol (MCP) Server
 import asyncio
 import atexit
 import contextvars
+import os
 import sys
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -106,6 +108,43 @@ class SerenaMCPRequestContext:
 
 
 _CALL_SESSION_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("serena_call_session_id", default=None)
+
+
+class _ToolTimeFile:
+    """
+    The file the server-side time of each tool call is appended to, named by the environment variable
+    ``SERENA_TOOL_TIME_FILE``: one line per call, holding the tool's name and the milliseconds from the tool-call
+    handler's await of the call to its result, separated by a tab. Nothing is written while the variable is unset.
+    """
+
+    VARIABLE = "SERENA_TOOL_TIME_FILE"
+
+    @classmethod
+    def record(cls, tool_name: str, started: float) -> None:
+        """
+        Appends the time of a call to the file, if one is named, on the event loop's default executor, so that the
+        event loop does not wait for the write.
+
+        :param tool_name: the name of the called tool
+        :param started: the :func:`time.perf_counter` reading taken when the handler began awaiting the call
+        """
+        path = os.environ.get(cls.VARIABLE)
+        if not path:
+            return
+        line = f"{tool_name}\t{(time.perf_counter() - started) * 1000:.3f}\n"
+        asyncio.get_running_loop().run_in_executor(None, cls._append, path, line)
+
+    @staticmethod
+    def _append(path: str, line: str) -> None:
+        """
+        Appends one line to the file in a single write to a descriptor opened for appending, so that lines of calls
+        recorded at once are never interleaved.
+        """
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(descriptor, line.encode())
+        finally:
+            os.close(descriptor)
 """the session id of the tool call being run, taken out of its raw arguments by :class:`_AgentAwareMCPTool`"""
 
 _CALL_AGENT_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("serena_call_agent_id", default=None)
@@ -183,7 +222,10 @@ class SerenaFastMCPTool(FastMCPTool):
             agent_id = _CALL_AGENT_ID_VAR.get()
             if agent_id is not None:
                 kwargs[AGENT_ID_ARGUMENT] = agent_id
-            return await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
+            started = time.perf_counter()
+            result = await tool.apply_ex_async(log_call=True, catch_exceptions=True, **kwargs)
+            _ToolTimeFile.record(func_name, started)
+            return result
 
         # Generate human-readable title from snake_case tool name
         tool_title = " ".join(word.capitalize() for word in func_name.split("_"))

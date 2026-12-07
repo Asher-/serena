@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+from pathlib import Path
 
 import pytest
 from mcp.server.mcpserver import Context
@@ -103,6 +104,35 @@ def test_make_tool_execution() -> None:
     result = asyncio.run(mcp_tool.fn(name="Alice", age=30))
 
     assert result == "Hello Alice, you are 30 years old!"
+
+
+def test_each_tool_call_appends_its_tool_name_and_server_side_time_to_the_named_timing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timing_file = tmp_path / "tool_time.tsv"
+    monkeypatch.setenv("SERENA_TOOL_TIME_FILE", str(timing_file))
+    mcp_tool = make_tool(BasicTool())
+
+    async def call_twice() -> None:
+        await mcp_tool.fn(name="Alice", age=30)
+        await mcp_tool.fn(name="Bob", age=40)
+
+    # asyncio.run returns once the default executor, which appends the lines, has shut down
+    asyncio.run(call_twice())
+
+    records = [line.split("\t") for line in timing_file.read_text().splitlines()]
+    assert [name for name, _ in records] == [mcp_tool.name, mcp_tool.name]
+    assert all(float(milliseconds) >= 0 for _, milliseconds in records)
+
+
+def test_a_tool_call_writes_no_timing_file_while_no_file_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SERENA_TOOL_TIME_FILE", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    asyncio.run(make_tool(BasicTool()).fn(name="Alice", age=30))
+
+    assert list(tmp_path.iterdir()) == []
+
 
 
 def test_make_tool_no_params() -> None:
