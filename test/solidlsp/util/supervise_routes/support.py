@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 
 
 class _Signalling:
@@ -443,8 +444,8 @@ class _SilentChild:
         devnull = [(os.POSIX_SPAWN_OPEN, fd, os.devnull, os.O_RDWR, 0) for fd in (0, 1, 2)]
         self.pid = os.posix_spawn(self.PROGRAM, [self.PROGRAM, "3600"], os.environ, file_actions=devnull)
         self.ended = False
-        self.record = directory / "silent.json"
-        self.record.write_text(json.dumps(_naming(self.pid)))
+        self.record = directory / "test" / "process" / "silent.json"
+        write_record(self.record, _naming(self.pid))
         self.output = directory / "silent.out"
         self.output.write_bytes(b"")
 
@@ -483,11 +484,21 @@ def _supervised_by(pid: int, supervisor_pid: int) -> dict[str, Any]:
     }
 
 
+def write_record(record: Path, fields: dict[str, Any]) -> None:
+    """
+    Writes the fields as the row the record path names, <root>/<owner>/process/<id>.json, in place of any row it names
+    (decision://macos/zero_leak_sources/t6_serena_reads_record_rows).
+    """
+    root, owner, identifier = record.parent.parent.parent, record.parent.parent.name, record.stem
+    assert record.parent.name == "process" and record.suffix == ".json", f"{record} names no record"
+    # the record's stream files live beside the path that names its row
+    record.parent.mkdir(parents=True, exist_ok=True)
+    SERVICE.save({**fields, "root": str(root), "owner": owner, "id": identifier})
+
+
 def _replace_holding(record: Path, fields: dict[str, Any]) -> None:
-    """Replaces the record by the rename of a file beside it holding the fields."""
-    replacement = record.with_name(f".{record.name}")
-    replacement.write_text(json.dumps(fields))
-    os.replace(replacement, record)
+    """Replaces the record by one holding the fields."""
+    write_record(record, fields)
 
 
 class _BlockingStarts(supervise.Processes):

@@ -24,6 +24,7 @@ import psutil
 import pytest
 
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.solidlsp.util.supervise_routes.support import (
     _counting,
     _ExitObserver,
@@ -39,6 +40,7 @@ from test.solidlsp.util.supervise_routes.support import (
     _supervised_by,
     _Trace,
     _Wakeups,
+    write_record,
 )
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -703,8 +705,8 @@ def _marking_asks(asked: _Flag, answer: Callable[[], bool]) -> Callable[[], bool
 
 def test_readers_of_a_silent_process_ask_nothing_while_they_wait(tmp_path: Path, wakeups: _Wakeups) -> None:
     # 10 readers of a file no process writes, whose record names this live process: nothing they wait on happens
-    record = tmp_path / "silent.json"
-    record.write_text(json.dumps({"pid": os.getpid(), "start": supervise.start_time(os.getpid())}))
+    record = tmp_path / "test" / "process" / "silent.json"
+    write_record(record, {"pid": os.getpid(), "start": supervise.start_time(os.getpid())})
     output = tmp_path / "silent.out"
     output.write_bytes(b"")
     stop = _Flag()
@@ -738,9 +740,9 @@ def test_a_reader_of_a_live_process_asks_nothing_while_its_supervisor_rewrites_t
 
     # the record rewritten in place, as a supervisor does, while the process it names lives
     asked.clear()
-    fields = json.loads(silent_child.record.read_text())
-    silent_child.record.write_text(json.dumps({**fields, "rewritten": 1}))
-    silent_child.record.write_text(json.dumps({**fields, "rewritten": 2}))
+    fields = SERVICE.show(silent_child.record)
+    write_record(silent_child.record, {**fields, "rewritten": 1})
+    write_record(silent_child.record, {**fields, "rewritten": 2})
     asked_while_rewritten = asked.wait(0.1)
 
     silent_child.end(signal.SIGKILL)
@@ -764,7 +766,7 @@ def test_a_reader_of_a_silent_process_reads_its_end_soon_after_the_process_ends(
 
 def _holds_end(record: Path) -> bool:
     try:
-        return "ended_at" in json.loads(record.read_text())
+        return "ended_at" in SERVICE.show(record)
     except (OSError, ValueError):
         return False
 
@@ -789,7 +791,7 @@ def test_a_reader_whose_record_directory_is_gone_reads_its_end_once_the_record_a
     output = tmp_path / "silent.out"
     output.write_bytes(b"")
     directory = tmp_path / "restart" / "process"
-    record = directory / "silent.json"
+    record = directory / "test" / "process" / "silent.json"
     ended, asked = _counting(lambda: _holds_end(record))
     [(thread, ended_at)] = _reading(wakeups, supervise._Follow(output, record, ended, watching=wakeups.watching))
 
@@ -797,10 +799,10 @@ def test_a_reader_whose_record_directory_is_gone_reads_its_end_once_the_record_a
     asked_while_nothing_changed = asked[0]
     directory.mkdir(parents=True)
     named = {"pid": os.getpid(), "start": supervise.start_time(os.getpid())}
-    record.write_text(json.dumps(named))
+    write_record(record, named)
     thread.join(0.1)
     ended_before_the_end = bool(ended_at)
-    record.write_text(json.dumps({**named, "ended_at": "now"}))
+    write_record(record, {**named, "ended_at": "2026-12-07T00:00:00Z"})
     written = time.monotonic()
     thread.join(5)
 
@@ -812,15 +814,15 @@ def test_a_reader_whose_record_directory_is_gone_reads_its_end_once_the_record_a
 def test_a_reader_whose_record_names_no_process_waits_for_the_record_to_hold_its_end(tmp_path: Path, wakeups: _Wakeups) -> None:
     output = tmp_path / "silent.out"
     output.write_bytes(b"")
-    record = tmp_path / "silent.json"
-    record.write_text(json.dumps({"pid": "not a pid"}))
+    record = tmp_path / "test" / "process" / "silent.json"
+    write_record(record, {"pid": "not a pid"})
     ended, asked = _counting(lambda: _holds_end(record))
     [(thread, ended_at)] = _reading(wakeups, supervise._Follow(output, record, ended, watching=wakeups.watching))
 
     thread.join(0.2)
     ended_before_the_end = bool(ended_at)
     asked_while_nothing_changed = asked[0]
-    record.write_text(json.dumps({"pid": "not a pid", "ended_at": "now"}))
+    write_record(record, {"pid": "not a pid", "ended_at": "2026-12-07T00:00:00Z"})
     written = time.monotonic()
     thread.join(5)
 
@@ -833,8 +835,8 @@ def _named_reader(wakeups: _Wakeups, directory: Path, fields: dict[str, Any]) ->
     """:return: a started reader of a silent file whose record holds the fields and never an end, waiting for output."""
     output = directory / "named.out"
     output.write_bytes(b"")
-    record = directory / "named.json"
-    record.write_text(json.dumps(fields))
+    record = directory / "test" / "process" / "named.json"
+    write_record(record, fields)
     [(thread, ended_at)] = _reading(wakeups, supervise._Follow(output, record, lambda: False, watching=wakeups.watching))
     return thread, ended_at
 
@@ -846,8 +848,8 @@ def test_a_reader_whose_record_names_a_process_already_gone_reads_its_end_at_onc
 
     output = tmp_path / "named.out"
     output.write_bytes(b"")
-    record = tmp_path / "named.json"
-    record.write_text(json.dumps(_naming(gone.pid, start)))
+    record = tmp_path / "test" / "process" / "named.json"
+    write_record(record, _naming(gone.pid, start))
     # timed from the reader's start: the fixture's file writes are not what the bound is about
     started = time.monotonic()
     reader = supervise._Follow(output, record, lambda: False)
@@ -859,8 +861,8 @@ def test_a_reader_whose_record_names_a_process_already_gone_reads_its_end_at_onc
 def test_a_reader_whose_record_names_a_pid_now_started_at_another_time_reads_its_end_at_once(tmp_path: Path) -> None:
     output = tmp_path / "named.out"
     output.write_bytes(b"")
-    record = tmp_path / "named.json"
-    record.write_text(json.dumps(_naming(os.getpid(), "1.000000")))
+    record = tmp_path / "test" / "process" / "named.json"
+    write_record(record, _naming(os.getpid(), "1.000000"))
     # timed from the reader's start: the fixture's file writes are not what the bound is about
     started = time.monotonic()
     reader = supervise._Follow(output, record, lambda: False)
@@ -901,9 +903,9 @@ def test_a_reader_whose_record_stops_naming_a_process_reads_its_end_once_the_pro
         thread, ended_at = _named_reader(wakeups, tmp_path, {**process, **named})
 
         # the record replaced to name the supervisor alone, as both the process and its supervisor
-        replacement = tmp_path / ".named.json"
+        replacement = tmp_path / "test" / "process" / ".named.json"
         replacement.write_text(json.dumps({"pid": supervisor.pid, "start": named["supervisor_start"], **named}))
-        os.replace(replacement, tmp_path / "named.json")
+        os.replace(replacement, tmp_path / "test" / "process" / "named.json")
         supervisor.end(signal.SIGKILL)
         killed = time.monotonic()
         thread.join(5)
@@ -923,8 +925,8 @@ def _supervised_reader(
     supervised = {**process, "supervisor_pid": supervisor.pid, "supervisor_start": supervise.start_time(supervisor.pid)}
     output = directory / "named.out"
     output.write_bytes(b"")
-    record = directory / "named.json"
-    record.write_text(json.dumps(supervised))
+    record = directory / "test" / "process" / "named.json"
+    write_record(record, supervised)
     reader = supervise._Follow(output, record, lambda: _holds_end(record), watching=wakeups.watching)
     [(thread, ended_at)] = _reading(wakeups, reader)
     return record, thread, ended_at
@@ -960,7 +962,7 @@ def test_a_reader_whose_record_stops_naming_a_supervisor_waits_for_the_record_to
     thread.join(0.2)
     ended_before_the_end = bool(ended_at)
 
-    _replace_holding(record, {**fields, "ended_at": "now"})
+    _replace_holding(record, {**fields, "ended_at": "2026-12-07T00:00:00Z"})
     written = time.monotonic()
     thread.join(5)
 
@@ -999,9 +1001,9 @@ class _ReusedPidReading:
 
     def __init__(self, silent_child: _SilentChild, directory: Path, wakeups: _Wakeups) -> None:
         # the supervisor is first named by this process's pid with a start that pid no longer has, an exited supervisor
-        self._record = directory / "reused.json"
+        self._record = directory / "test" / "process" / "reused.json"
         self._fields = {"pid": silent_child.pid, "start": supervise.start_time(silent_child.pid), "supervisor_pid": os.getpid()}
-        self._record.write_text(json.dumps({**self._fields, "supervisor_start": "1.000000"}))
+        write_record(self._record, {**self._fields, "supervisor_start": "1.000000"})
         self._output = directory / "reused.out"
         self._output.write_bytes(b"")
         self._stop = _Flag()
@@ -1049,8 +1051,8 @@ def test_a_reader_whose_record_comes_to_name_a_reused_supervisor_pid_waits_for_t
 def test_a_reader_reads_what_is_written_and_then_the_end_its_ended_answer_gives(tmp_path: Path) -> None:
     output = tmp_path / "named.out"
     output.write_bytes(b"")
-    record = tmp_path / "named.json"
-    record.write_text(json.dumps(_naming(os.getpid())))
+    record = tmp_path / "test" / "process" / "named.json"
+    write_record(record, _naming(os.getpid()))
     stop = _Flag()
     reader = supervise._Follow(output, record, stop.is_set)
     try:

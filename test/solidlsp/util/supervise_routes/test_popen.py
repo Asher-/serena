@@ -4,7 +4,6 @@ by BRAIN_SUPERVISE: a stdin and an output given as descriptors, a start the supe
 record or supervisor ends.
 """
 
-import json
 import os
 import signal
 import subprocess
@@ -17,6 +16,7 @@ from typing import Any
 import pytest
 
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.solidlsp.util.supervise_routes.support import (
     _BlockingStarts,
     _closing,
@@ -32,6 +32,7 @@ from test.solidlsp.util.supervise_routes.support import (
     _TracedStarts,
     _waited,
     _Wakeups,
+    write_record,
 )
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -107,8 +108,8 @@ def _adopted(
     :param trace: the trace the process's wakeups mark their waits on, or None.
     :return: the child as an adopted supervised process whose record names it as the process and its supervisor.
     """
-    record = directory / "adopted.json"
-    record.write_text(json.dumps({"id": "adopted", "args": ["silent"], **_naming(child.pid)}))
+    record = directory / "test" / "process" / "adopted.json"
+    write_record(record, {"id": "adopted", "args": ["silent"], **_naming(child.pid)})
     watching = wakeups.watching if trace is None else trace.watching(wakeups.watching)
     return supervise.Popen.adopt(record, seams=supervise.Seams(watching=watching, processes=processes))
 
@@ -206,7 +207,7 @@ def test_a_wait_whose_start_time_reads_block_returns_its_end_soon_after_its_supe
 def test_a_started_process_reads_the_start_times_its_record_names_as_it_is_made_and_at_no_wait() -> None:
     starts = _CountedStarts()
     process = supervise.Popen(["/bin/sleep", "300"], keep=True, seams=supervise.Seams(processes=starts))
-    named = json.loads(process.record.read_text())
+    named = SERVICE.show(process.record)
     try:
         for _ in range(3):
             # the reads of the processes the record names, made as the process was made alone
@@ -223,9 +224,9 @@ def test_a_wait_returns_the_end_a_supervisor_writes_while_it_stays_alive(
     silent_child: _SilentChild, tmp_path: Path, wakeups: _Wakeups
 ) -> None:
     # this test process stands in for a supervisor that writes the end once the process exits and runs on after
-    record = tmp_path / "kept.json"
+    record = tmp_path / "test" / "process" / "kept.json"
     fields = {"id": "kept", "args": ["silent"], **_supervised_by(silent_child.pid, os.getpid())}
-    record.write_text(json.dumps(fields))
+    write_record(record, fields)
     process = supervise.Popen.adopt(record, seams=supervise.Seams(watching=wakeups.watching))
     outcomes: list[Any] = []
     waiters = _started_daemons(
@@ -236,7 +237,7 @@ def test_a_wait_returns_the_end_a_supervisor_writes_while_it_stays_alive(
         wakeups.next().await_blocked()
 
     silent_child.end(signal.SIGKILL)
-    record.write_text(json.dumps({**fields, "ended_at": "now", "exit_code": 3}))
+    write_record(record, {**fields, "ended_at": "2026-12-07T00:00:00Z", "exit_code": 3})
     written = time.monotonic()
     for waiter in waiters:
         waiter.join(5)
@@ -333,7 +334,7 @@ def test_a_poll_of_a_record_read_torn_answers_running_until_the_record_is_whole(
 
     process.record.write_text("{")
     torn = process.poll()
-    process.record.write_text(json.dumps({**_naming(silent_child.pid), "ended_at": "now", "exit_code": 6}))
+    write_record(process.record, {**_naming(silent_child.pid), "ended_at": "2026-12-07T00:00:00Z", "exit_code": 6})
 
     assert (torn, process.poll()) == (None, 6)
 

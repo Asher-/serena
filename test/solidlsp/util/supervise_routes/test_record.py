@@ -27,6 +27,7 @@ import pytest
 
 from solidlsp.ls_survival import KeptState
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.solidlsp.util.supervise_routes.support import (
     _await_zombie,
     _BlockingStarts,
@@ -44,6 +45,7 @@ from test.solidlsp.util.supervise_routes.support import (
     _TracedStarts,
     _waited,
     _Wakeups,
+    write_record,
 )
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -60,7 +62,7 @@ def _timed_stop(process: supervise.Popen, stop: Callable[[], supervise.Outcome])
 
     def stopping() -> supervise.Outcome:
         outcome = stop()
-        recorded.append("ended_at" in json.loads(process.record.read_text()))
+        recorded.append("ended_at" in SERVICE.show(process.record))
         return outcome
 
     took, outcomes = _waited(stopping, 60)
@@ -83,11 +85,11 @@ def _bounded_stop(process: supervise.Popen, stop: Callable[[], supervise.Outcome
     :return: the stop's outcome.
     """
     child = _ExitObserver(process.pid)
-    supervisor = _ExitObserver(json.loads(process.record.read_text())["supervisor_pid"])
+    supervisor = _ExitObserver(SERVICE.show(process.record)["supervisor_pid"])
     stopped = time.monotonic()
     took, outcomes, recorded = _timed_stop(process, stop)
     exited, supervisor_exited = child.exited_at() - stopped, supervisor.exited_at() - stopped
-    ended_at = json.loads(process.record.read_text()).get("ended_at")
+    ended_at = SERVICE.show(process.record).get("ended_at")
     trace.mark(
         f"process exited {exited:.3f} s after the stop, its supervisor {supervisor_exited:.3f} s, the record's end {ended_at}, "
         f"stop returned after {took} s with {outcomes!r}"
@@ -139,7 +141,7 @@ def _traced_reads(trace: _Trace) -> tuple[Any, supervise.Processes]:
 
 def test_a_release_of_a_running_process_ends_it_and_its_supervisor_before_removing_its_record() -> None:
     process = supervise.Popen(["/bin/sleep", "300"], keep=True)
-    fields = json.loads(process.record.read_text())
+    fields = SERVICE.show(process.record)
     # the exits watched from before the release. The kernel posts an exit to each watcher in turn, so the release, woken
     # by its own, can return before the test's arrives; the release returning early is pinned by the tests that hold the
     # supervisor stopped (decision://serena/supervise_reader_wakeup/plain_release_test_bounded_exit_oracle)
@@ -331,7 +333,7 @@ class _OneRefusedRead:
         self._process = supervise.Popen(
             ["/bin/sleep", "300"], keep=True, seams=supervise.Seams(watching=self.watching, processes=self.refused)
         )
-        self._fields = json.loads(self._process.record.read_text())
+        self._fields = SERVICE.show(self._process.record)
         self._made = len(self._waits)
         # the bytes of the waits the start made are read, so the next byte is the end's own
         os.read(self._changed, self._made)
@@ -443,7 +445,7 @@ def test_a_recorder_of_this_instance_whose_read_of_its_start_time_is_refused_rai
     waiting_refused = refused.spent
 
     refused.spent = False
-    state = KeptState(record=str(tmp_path / "process.json"), instance_pid=0)
+    state = KeptState(record=str(tmp_path / "test" / "process" / "process.json"), instance_pid=0)
     with pytest.raises(OSError):
         state.hold(refused)
 
@@ -535,7 +537,7 @@ def test_the_records_leave_out_one_that_cannot_be_read_and_one_whose_outcome_is_
     gone = directory / "gone.json"
     gone.symlink_to(directory / "nowhere.json")
     consumed = directory / "consumed.json"
-    consumed.write_text(json.dumps({**json.loads(process.record.read_text()), "consumed": True}))
+    write_record(consumed, {**SERVICE.show(process.record), "consumed": True})
     _enter_live(supervise.restart_root(), "torn", "gone", "consumed")
 
     listed = supervise.records()
@@ -708,7 +710,7 @@ def test_a_stop_of_a_live_process_signals_its_whole_group_within_the_grace_bound
     assert process.stdout is not None
     grandchild = int(process.stdout.readline())
     assert process.stdout.readline() == b"ready\n"
-    pid = json.loads(process.record.read_text())["pid"]
+    pid = SERVICE.show(process.record)["pid"]
     signals, runs, trace = _Signals(), _Runs(), _Trace()
     record = supervise.Record.load(process.record, *_traced_reads(trace), kill=signals.kill, run=runs.run)
     grandchild_exit = _ExitWatch(grandchild)
@@ -727,9 +729,9 @@ def test_a_stop_of_a_live_process_signals_its_whole_group_within_the_grace_bound
 
 
 def test_a_stop_of_a_record_holding_its_end_sends_nothing(tmp_path: Path) -> None:
-    record_path = tmp_path / "ended.json"
+    record_path = tmp_path / "test" / "process" / "ended.json"
     # its process and supervisor are gone, so the stop has nothing to wait on once it sends nothing
-    record_path.write_text(json.dumps({"ended_at": "2026-11-24T00:00:00Z", "exit_code": 0}))
+    write_record(record_path, {"ended_at": "2026-11-24T00:00:00Z", "exit_code": 0})
     signals, runs = _Signals(), _Runs()
 
     with supervise.Record(record_path, "", supervise.Waiting(), "", "", kill=signals.kill, run=runs.run) as record:
@@ -740,7 +742,7 @@ def test_a_stop_of_a_record_holding_its_end_sends_nothing(tmp_path: Path) -> Non
 
 
 def test_a_stop_of_a_process_whose_start_time_at_first_read_is_not_the_records_sends_nothing(silent_child: "_SilentChild") -> None:
-    silent_child.record.write_text(json.dumps(_naming(silent_child.pid, "not-its-start-time")))
+    write_record(silent_child.record, _naming(silent_child.pid, "not-its-start-time"))
     signals, runs = _Signals(), _Runs()
 
     with supervise.Record(silent_child.record, "", supervise.Waiting(), "", "", kill=signals.kill, run=runs.run) as record:
@@ -786,8 +788,8 @@ def test_a_stop_whose_process_becomes_a_zombie_after_its_exit_is_read_returns_wi
     # macOS refuses a signal to a group whose only member is a zombie with EPERM, where the process exits between the read
     # of its registered exit and the signal (decision://serena/supervise_reader_wakeup/stop_eperm_and_grace_bound)
     child = os.posix_spawn("/bin/sleep", ["/bin/sleep", "300"], os.environ, setpgroup=0)
-    record_path = tmp_path / "zombie.json"
-    record_path.write_text(json.dumps(_naming(child)))
+    record_path = tmp_path / "test" / "process" / "zombie.json"
+    write_record(record_path, _naming(child))
     refused: list[OSError] = []
     record = supervise.Record.load(record_path, kill=_kill_once_a_zombie(child, refused))
     try:
@@ -941,7 +943,7 @@ def test_a_listing_of_records_whose_load_fails_closes_the_records_it_loaded() ->
 
 def test_a_record_never_read_closes_holding_nothing(tmp_path: Path) -> None:
     baseline = _open_descriptors()
-    record = supervise.Record(tmp_path / "unread.json", "", supervise.Waiting(), "", "")
+    record = supervise.Record(tmp_path / "test" / "process" / "unread.json", "", supervise.Waiting(), "", "")
 
     record.close()
     record.close()
@@ -1043,7 +1045,7 @@ def test_a_stop_signal_follows_brain_supervise_stop_case_by_case(
     # stop sends its terminate signal alone
     signals, runs = _Signals(send=False), _Answered()
     seams = {"watching": lambda *_: _EndedExits(), "kill": kill or signals.kill, "run": runs.run}
-    with _scripted(tmp_path / "record.json", content, first_read, registered, exited, **seams) as record:
+    with _scripted(tmp_path / "test" / "process" / "record.json", content, first_read, registered, exited, **seams) as record:
         record.stop(stop_seconds=0)
 
     assert signals.sent == sent
@@ -1078,9 +1080,11 @@ def test_a_stop_whose_signal_is_refused_as_its_process_starts_exiting_returns_on
         attempts.append((pid, signal_number))
         raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
 
-    (tmp_path / "record.json").write_text(json.dumps({"pid": 7, "start": "s"}))
+    (tmp_path / "test" / "process" / "record.json").write_text(json.dumps({"pid": 7, "start": "s"}))
     seams = {"watching": lambda *_: _EndedExits(), "kill": refuse, "registering": lambda: _ScriptedExits(holds, reports)}
-    with supervise.Record(tmp_path / "record.json", "", supervise.Waiting(), "", "", processes=_GivenStarts({7: "s"}), **seams) as record:
+    with supervise.Record(
+        tmp_path / "test" / "process" / "record.json", "", supervise.Waiting(), "", "", processes=_GivenStarts({7: "s"}), **seams
+    ) as record:
         outcome = record.stop(stop_seconds=0)
 
     assert attempts == [(7, signal.SIGTERM)]
@@ -1176,8 +1180,8 @@ def test_a_stop_waits_out_its_grace_then_kills_a_process_deaf_to_its_terminate_s
 def test_a_stop_of_a_record_naming_no_pid_leaves_its_signal_through_the_program(tmp_path: Path) -> None:
     # a record whose supervisor is still starting the process names no pid yet: it goes through the program, and no grace
     # bound is of it (decision://serena/supervise_reader_wakeup/stop_signal_first_read_exit_handle)
-    record_path = tmp_path / "starting.json"
-    record_path.write_text(json.dumps({"pid": 0, "start": ""}))
+    record_path = tmp_path / "test" / "process" / "starting.json"
+    write_record(record_path, {"pid": 0, "start": ""})
     signals = _Signals()
     asked: list[list[str]] = []
 
@@ -1207,7 +1211,7 @@ class _StandInSupervisor:
 
     def _write(self, **fields: Any) -> None:
         self._fields.update(fields)
-        self.record.write_text(json.dumps(self._fields))
+        write_record(self.record, self._fields)
 
     def _reap(self, pid: int) -> int:
         """:return: the wait status of a child of the stand-in's not yet reaped, reaped now."""
@@ -1262,7 +1266,7 @@ def test_a_stop_left_while_the_supervisor_starts_the_process_ends_it_once_its_pi
     # the real program leaves the stop of a record naming no pid for the supervisor, a stand-in here, which sends it once it
     # records the pid (decision://serena/supervise_reader_wakeup/stop_signal_pid_zero_keeps_program,
     # decision://serena/supervise_reader_wakeup/b3_stand_in_supervisor_and_reaped_kill_line)
-    stand_in, runs = _StandInSupervisor(tmp_path / "starting.json"), _ReturnsSignalled()
+    stand_in, runs = _StandInSupervisor(tmp_path / "test" / "process" / "starting.json"), _ReturnsSignalled()
     record = supervise.Record.load(stand_in.record, run=runs.run)
     outcomes: list[tuple[supervise.Outcome, bool]] = []
     stopper = threading.Thread(target=lambda: outcomes.append((record.stop(stop_seconds=60), stand_in.ended)), daemon=True)
@@ -1296,8 +1300,8 @@ class _Reused(supervise.Processes):
 
 def _unsupervised(silent_child: _SilentChild, tmp_path: Path) -> Path:
     """:return: a record naming the silent child as its process, with its start time, and naming no supervisor."""
-    path = tmp_path / "unsupervised.json"
-    path.write_text(json.dumps({"pid": silent_child.pid, "start": supervise.start_time(silent_child.pid)}))
+    path = tmp_path / "test" / "process" / "unsupervised.json"
+    write_record(path, {"pid": silent_child.pid, "start": supervise.start_time(silent_child.pid)})
     return path
 
 
@@ -1341,8 +1345,8 @@ def test_a_record_loaded_holding_its_end_returns_its_end_while_every_start_time_
     # a record that holds its end names no process whose liveness a wait reads, so its load and wait return however long
     # a start-time read would take (symptom://serena/supervise/test/deadline/bound/overrun: a load's start-time read spent
     # 0.65 s of a 0.5 s bound)
-    path = tmp_path / "ended.json"
-    path.write_text(json.dumps({**_naming(os.getpid()), "ended_at": "now", "exit_code": 3}))
+    path = tmp_path / "test" / "process" / "ended.json"
+    write_record(path, {**_naming(os.getpid()), "ended_at": "2026-12-07T00:00:00Z", "exit_code": 3})
     starts = _BlockingStarts()
     starts.armed = True
 
@@ -1360,7 +1364,7 @@ def test_a_record_loaded_holding_its_end_returns_its_end_while_every_start_time_
 
 def test_a_record_made_from_its_fields_reads_the_start_times_it_names_at_its_first_stop_and_at_no_later_wait() -> None:
     process = supervise.Popen(["/bin/sleep", "300"], keep=True)
-    named = json.loads(process.record.read_text())
+    named = SERVICE.show(process.record)
     starts = _CountedStarts()
     # a record made from its fields, not loaded, has read no process yet: its stop reads them while the process lives,
     # and the wait after it reads none
@@ -1375,8 +1379,8 @@ def test_a_record_made_from_its_fields_reads_the_start_times_it_names_at_its_fir
 
 
 def test_a_wait_on_a_record_that_holds_its_end_returns_that_end_at_once(tmp_path: Path) -> None:
-    path = tmp_path / "ended.json"
-    path.write_text(json.dumps({**_naming(os.getpid()), "ended_at": "now", "exit_code": 3}))
+    path = tmp_path / "test" / "process" / "ended.json"
+    write_record(path, {**_naming(os.getpid()), "ended_at": "2026-12-07T00:00:00Z", "exit_code": 3})
     trace = _Trace()
 
     started = time.monotonic()
@@ -1397,7 +1401,7 @@ def test_a_wait_returns_the_end_a_record_replaced_by_a_rename_holds(silent_child
     # the process lives and this test process stands in for its live supervisor, so only the record's replacement wakes the wait
     record = tmp_path / "renamed.json"
     fields = _supervised_by(silent_child.pid, os.getpid())
-    record.write_text(json.dumps(fields))
+    write_record(record, fields)
     outcomes: list[supervise.Outcome] = []
     waiter = threading.Thread(
         target=lambda: outcomes.append(_closing(supervise.Record.load(record, wakeups.watching), supervise.Record.wait)), daemon=True
@@ -1406,7 +1410,7 @@ def test_a_wait_returns_the_end_a_record_replaced_by_a_rename_holds(silent_child
     wakeups.next().await_blocked()
 
     replacement = tmp_path / ".renamed.json"
-    replacement.write_text(json.dumps({**fields, "ended_at": "now", "exit_code": 9}))
+    replacement.write_text(json.dumps({**fields, "ended_at": "2026-12-07T00:00:00Z", "exit_code": 9}))
     os.replace(replacement, record)
     renamed = time.monotonic()
     waiter.join(5)
@@ -1428,7 +1432,7 @@ def test_a_wait_on_a_record_read_torn_returns_the_end_the_write_that_completes_i
     waiter.start()
     wakeups.next().await_blocked()
 
-    path.write_text(json.dumps({"pid": 0, "start": "", "ended_at": "now", "exit_code": 4}))
+    write_record(path, {"pid": 0, "start": "", "ended_at": "2026-12-07T00:00:00Z", "exit_code": 4})
     written = time.monotonic()
     waiter.join(5)
 
@@ -1446,7 +1450,7 @@ def test_a_stop_whose_record_is_not_an_object_returns_the_end_the_record_comes_t
     wakeups.next().await_blocked()
 
     # written in place, so the stop may read it torn before it reads it whole
-    path.write_text(json.dumps({"pid": 0, "start": "", "ended_at": "now", "exit_code": 7}))
+    write_record(path, {"pid": 0, "start": "", "ended_at": "2026-12-07T00:00:00Z", "exit_code": 7})
     thread.join(5)
 
     assert outcomes == [supervise.Outcome(True, 7)]

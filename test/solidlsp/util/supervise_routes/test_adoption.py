@@ -3,7 +3,6 @@ The routes of :mod:`solidlsp.util.supervise.adoption` no other test takes, each 
 by BRAIN_SUPERVISE: the records startup adoption cannot take up or whose call it cannot answer.
 """
 
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -12,7 +11,7 @@ import pytest
 
 from serena.call_journal import CallJournal, CallResult
 from solidlsp.util import supervise
-from test.solidlsp.util.supervise_routes.support import _enter_live, _Go
+from test.solidlsp.util.supervise_routes.support import _enter_live, _Go, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -65,7 +64,7 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
     removed = _left(root, "removed", "echo", wait)
     callless = _left(root, "", "", wait)
     malformed = root / supervise.OWNER / "process" / "malformed.json"
-    malformed.write_text(json.dumps({"owner": supervise.OWNER, "id": "malformed", "pid": "not a pid", "start": "1.000000"}))
+    write_record(malformed, {"owner": supervise.OWNER, "id": "malformed", "pid": "not a pid", "start": "1.000000"})
     _enter_live(root, "malformed")
 
     watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()

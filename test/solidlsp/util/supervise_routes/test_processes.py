@@ -5,7 +5,6 @@ path, and the exits a record's first read registers.
 """
 
 import errno
-import json
 import os
 import signal
 import subprocess
@@ -18,7 +17,14 @@ import psutil
 import pytest
 
 from solidlsp.util import supervise
-from test.solidlsp.util.supervise_routes.support import _await_zombie, _naming, _open_descriptors, _returns_within, _SilentChild
+from test.solidlsp.util.supervise_routes.support import (
+    _await_zombie,
+    _naming,
+    _open_descriptors,
+    _returns_within,
+    _SilentChild,
+    write_record,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -279,7 +285,7 @@ def test_a_first_read_exit_of_a_process_gone_or_on_a_kernel_with_no_event_queue_
 def test_first_read_starts_whose_start_is_not_the_records_release_that_registration_at_once(silent_child: "_SilentChild") -> None:
     # the registration names a process that is not the record's, so it is released as soon as the start read shows it
     # (decision://serena/supervise_reader_wakeup/stop_gate_linux_pidfd_poll)
-    silent_child.record.write_text(json.dumps(_naming(silent_child.pid, "not-its-start-time")))
+    write_record(silent_child.record, _naming(silent_child.pid, "not-its-start-time"))
     exits = supervise._FirstReadExits()
     baseline = _open_descriptors()
 

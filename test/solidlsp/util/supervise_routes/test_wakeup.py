@@ -6,7 +6,6 @@ with no event queue, and descriptors run out.
 
 import ctypes
 import errno
-import json
 import os
 import select
 import signal
@@ -21,7 +20,15 @@ import pytest
 
 from solidlsp.util import supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
-from test.solidlsp.util.supervise_routes.support import _Flag, _naming, _replace_holding, _returns_within, _SilentChild, _Wakeups
+from test.solidlsp.util.supervise_routes.support import (
+    _Flag,
+    _naming,
+    _replace_holding,
+    _returns_within,
+    _SilentChild,
+    _Wakeups,
+    write_record,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -87,8 +94,8 @@ def _exhausted_watching(record: Path) -> Callable[[int | None, Path, supervise.P
 def test_a_reader_that_cannot_watch_its_record_or_process_for_want_of_descriptors_reports_the_exhaustion(tmp_path: Path) -> None:
     output = tmp_path / "silent.out"
     output.write_bytes(b"")
-    record = tmp_path / "silent.json"
-    record.write_text(json.dumps({"pid": os.getpid(), "start": supervise.start_time(os.getpid())}))
+    record = tmp_path / "test" / "process" / "silent.json"
+    write_record(record, {"pid": os.getpid(), "start": supervise.start_time(os.getpid())})
     responder = _CountingResponder()
     reader = supervise._Follow(output, record, lambda: False, watching=_exhausted_watching(record))
     DescriptorExhaustion.install(responder)
@@ -106,9 +113,9 @@ def test_a_wakeup_that_reports_the_record_replaced_with_the_exits_it_named_holds
     silent_child: _SilentChild, silent_supervisor: _SilentChild, tmp_path: Path
 ) -> None:
     supervisor = silent_supervisor
-    record = tmp_path / "named.json"
+    record = tmp_path / "test" / "process" / "named.json"
     process = {"pid": silent_child.pid, "start": supervise.start_time(silent_child.pid)}
-    record.write_text(json.dumps({**process, "supervisor_pid": supervisor.pid, "supervisor_start": supervise.start_time(supervisor.pid)}))
+    write_record(record, {**process, "supervisor_pid": supervisor.pid, "supervisor_start": supervise.start_time(supervisor.pid)})
     wakeup = supervise.Wakeup.watching(None, record)
     # the first wait reads the record; the record is then replaced by one naming no supervisor, and every process the
     # first named ends, all before the next wait, which reports the three together
@@ -131,8 +138,8 @@ def test_a_wakeup_that_reports_the_record_replaced_with_the_exits_it_named_holds
 def test_a_reader_where_the_kernel_has_no_event_queue_refuses_to_wait_and_names_the_platform(tmp_path: Path) -> None:
     output = tmp_path / "named.out"
     output.write_bytes(b"")
-    record = tmp_path / "named.json"
-    record.write_text(json.dumps(_naming(os.getpid())))
+    record = tmp_path / "test" / "process" / "named.json"
+    write_record(record, _naming(os.getpid()))
 
     # a kernel with neither kqueue nor epoll with pidfds
     def watching(descriptor: int | None, path: Path, processes: supervise.Processes) -> Any:
@@ -157,8 +164,8 @@ def test_a_reader_that_cannot_open_its_inotify_instance_for_want_of_descriptors_
 ) -> None:
     output = tmp_path / "named.out"
     output.write_bytes(b"")
-    record = tmp_path / "named.json"
-    record.write_text(json.dumps(_naming(os.getpid())))
+    record = tmp_path / "test" / "process" / "named.json"
+    write_record(record, _naming(os.getpid()))
     responder = _CountingResponder()
 
     def watching(descriptor: int | None, path: Path, processes: supervise.Processes) -> Any:

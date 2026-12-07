@@ -416,20 +416,19 @@ def records(load: Callable[[Path], Record] = Record.load) -> list[Record]:
     :param load: loads the record at a path, as :meth:`Record.load` does.
     :return: every record serena holds whose outcome no instance has consumed, oldest first. Serena discards a record
         once it has consumed the outcome, so this is every record but one another server marked consumed. The records are
-        those the index of live records names, each read by its path. The caller closes each.
+        the rows brain-supervise lists as unconsumed under serena's root, each read by the path that names it. The caller
+        closes each.
     """
-    owner = restart_root() / supervise.OWNER
+    root = restart_root()
     found: list[Record] = []
     try:
-        for identifier in LiveIndex(owner).ids():
-            path = owner / "process" / f"{identifier}.json"
+        for fields in sorted(SERVICE.list(root, supervise.OWNER), key=lambda listed: str(listed.get("id", ""))):
+            path = root / supervise.OWNER / "process" / f"{fields.get('id')}.json"
             try:
-                fields = _fields(path)
-            except (FileNotFoundError, ValueError):
-                # an id whose record is not yet written, or is torn
-                continue
-            if not fields.get("consumed"):
                 found.append(load(path))
+            except FileNotFoundError:
+                # a row forgotten since it was listed
+                continue
     except BaseException:
         for record in found:
             record.close()
@@ -589,6 +588,8 @@ def _discard(directory: Path, identifier: str) -> None:
         name a fresh start holds its FIFO by while its open waits goes too, which an instance that ended during that open
         left behind (decision://serena/supervise_reader_wakeup/audit_40ff44f8_rulings).
     """
-    for suffix in (".json", ".in", ".in.held", ".out", ".err"):
+    for suffix in (".in", ".in.held", ".out", ".err"):
         (directory / f"{identifier}{suffix}").unlink(missing_ok=True)
+    with contextlib.suppress(FileNotFoundError):
+        SERVICE.forget(directory / f"{identifier}.json")
     LiveIndex(directory.parent).forget(identifier)
