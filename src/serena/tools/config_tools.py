@@ -82,9 +82,7 @@ class ActivateProjectTool(Tool, ToolMarkerDoesNotRequireActiveProject):
         is_new_activation = self.agent.activate_project_from_path_or_name(project)
         mark_used(is_new_activation)
         result = self.agent.get_project_activation_message(self.agent.get_calling_session_id())
-        activated = self.agent.get_active_project()
-        if activated is not None:
-            record_call_root(activated.project_root)
+        record_call_root(self.get_project_root())
         return result
 
 

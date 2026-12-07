@@ -184,3 +184,24 @@ class TestCallRecordFunctions:
             assert _CALL_RECORD_VAR.get() is None
 
         contextvars.copy_context().run(outside)
+
+    def test_with_project_root_of_no_project_returns_the_result_unchanged_and_records_no_root(self) -> None:
+        call_record: dict[str, Any] = {}
+
+        def inside() -> str:
+            _CALL_RECORD_VAR.set(call_record)
+            return Tool._with_project_root("text", None)
+
+        assert contextvars.copy_context().run(inside) == "text"
+        assert call_record == {}
+
+    def test_with_project_root_of_a_project_opens_the_result_with_its_root_and_records_it(self, load_project: Any, root: Path) -> None:
+        project = load_project(root)
+        call_record: dict[str, Any] = {}
+
+        def inside() -> str:
+            _CALL_RECORD_VAR.set(call_record)
+            return Tool._with_project_root("text", project)
+
+        assert contextvars.copy_context().run(inside) == f"root: {project.project_root}\ntext"
+        assert call_record == {"root": project.project_root}
