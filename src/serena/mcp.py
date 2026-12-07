@@ -41,11 +41,12 @@ from serena.agent import (
 from serena.call_journal import CallJournal, CallJournalLayer, JournaledCallHandler, daemon_owner
 from serena.config.context_mode import SerenaAgentContext
 from serena.config.serena_config import AgentInterface, ModeSelectionDefinition, SerenaConfig
+from serena.call_record import CallRecord
 from serena.constants import DEFAULT_CONTEXT, SERENA_LOG_FORMAT
 from serena.daemon_pipe import CatalogProvider, FrameHandler, PipeListener
 from serena.language_backend import LanguageBackend
 from serena.tools import Tool
-from serena.tools.tools_base import _CALL_RECORD_VAR, AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
+from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
 from serena.util.exception import show_fatal_exception_safe
 from serena.util.logging import AppendingLogHandler, MemoryLogHandler
 from solidlsp.util import supervise
@@ -334,29 +335,25 @@ class SerenaFastMCPTool(FastMCPTool):
 
         session_token = _CALL_SESSION_ID_VAR.set(session_id)
         agent_token = _CALL_AGENT_ID_VAR.set(agent_id)
-        # the call's task runs in a copy of this context, which holds this same dict, so what the task records reaches here
-        call_record: dict[str, Any] = {}
-        record_token = _CALL_RECORD_VAR.set(call_record)
         try:
-            result = await super().run(arguments, context, convert_result)
+            with CallRecord.opened() as call_record:
+                result = await super().run(arguments, context, convert_result)
         finally:
-            _CALL_RECORD_VAR.reset(record_token)
             _CALL_AGENT_ID_VAR.reset(agent_token)
             _CALL_SESSION_ID_VAR.reset(session_token)
-        return self._with_call_record(result, call_record)
+        return self._with_call_record(result, call_record.fields())
 
     @staticmethod
-    def _with_call_record(result: Any, call_record: dict[str, Any]) -> Any:
+    def _with_call_record(result: Any, fields: dict[str, Any]) -> Any:
         """
         :param result: the call's result: its text, or the CallToolResult converted from it for the wire
-        :param call_record: the project root and cursors the call recorded
-        :return: the result, a CallToolResult among them carrying ``root`` and ``cursors`` beside ``result`` in its
-            structured content (task://issue_bin_closure_gate_cursor_path.2)
+        :param fields: the root and cursors the call recorded (task://issue_bin_closure_gate_cursor_path.2)
+        :return: the result, a CallToolResult carrying the fields beside ``result`` in its structured content
         """
-        if not call_record or not isinstance(result, CallToolResult):
+        if not fields or not isinstance(result, CallToolResult):
             return result
         text = "".join(getattr(block, "text", "") for block in result.content)
-        return result.model_copy(update={"structured_content": {**(result.structured_content or {"result": text}), **call_record}})
+        return result.model_copy(update={"structured_content": {**(result.structured_content or {"result": text}), **fields}})
 
 
 class _JournaledFastMCP(FastMCP):
@@ -930,8 +927,10 @@ class SerenaPipeFrameHandler(FrameHandler):
         if tool is None:
             raise ValueError(f"Unknown tool: {name!r}")
 
-        result = tool.apply_ex(log_call=True, catch_exceptions=True, mcp_ctx=None, **arguments)
-        return {"content": [{"type": "text", "text": result}]}
+        with CallRecord.opened() as call_record:
+            result = tool.apply_ex(log_call=True, catch_exceptions=True, mcp_ctx=None, **arguments)
+        # the root and cursors the call recorded travel beside the text (task://issue_bin_closure_gate_cursor_path.2)
+        return {"content": [{"type": "text", "text": result}], "structuredContent": {"result": result, **call_record.fields()}}
 
     @staticmethod
     def _error_response(frame_id: Any, code: int, message: str) -> dict[str, Any]:

@@ -17,10 +17,10 @@ import pytest
 from mcp.server.mcpserver.server import MCPServer
 
 from serena.agent import _PIPE_SESSION_ID_VAR, SerenaAgent
+from serena.call_record import CallRecord
 from serena.config.serena_config import SerenaConfig
 from serena.mcp import SerenaFastMCPTool
 from serena.tools import ActivateProjectTool, CursorGrepTool, CursorMoveTool, CursorStartTool, GetCurrentConfigTool, Tool
-from serena.tools.tools_base import _CALL_RECORD_VAR, record_call_cursor, record_call_root
 
 PACKAGE_FILE = "node_modules/@types/x/package.json"
 """a file whose path holds an '@', as a scoped npm package's does"""
@@ -148,60 +148,25 @@ class TestStructuredCursors:
         assert structured["cursors"] == dict.fromkeys(opened, SERVICES_FILE)
 
 
-class TestCallRecordFunctions:
-    def test_record_call_root_outside_an_mcp_call_records_nothing(self) -> None:
-        def outside() -> None:
-            record_call_root("/r")
-            assert _CALL_RECORD_VAR.get() is None
+class TestCallRecord:
+    def test_a_call_with_no_open_record_records_nothing(self) -> None:
+        CallRecord.record_root("/r")
+        CallRecord.record_cursor("c1", "a.py")
+        with CallRecord.opened() as record:
+            pass
+        assert record.fields() == {}
 
-        contextvars.copy_context().run(outside)
+    def test_an_open_record_holds_the_root_and_each_cursor_on_a_file(self) -> None:
+        with CallRecord.opened() as record:
+            CallRecord.record_root("/r")
+            CallRecord.record_cursor("c1", "a.py")
+            CallRecord.record_cursor("c2", None)
+            CallRecord.record_cursor("c3", "b.py")
+        assert record.fields() == {"root": "/r", "cursors": {"c1": "a.py", "c3": "b.py"}}
 
-    def test_record_call_root_inside_an_mcp_call_records_the_root(self) -> None:
-        call_record: dict[str, Any] = {}
-
-        def inside() -> None:
-            _CALL_RECORD_VAR.set(call_record)
-            record_call_root("/r")
-
-        contextvars.copy_context().run(inside)
-        assert call_record == {"root": "/r"}
-
-    def test_record_call_cursor_records_cursors_on_a_file_and_skips_one_on_none(self) -> None:
-        call_record: dict[str, Any] = {}
-
-        def inside() -> None:
-            _CALL_RECORD_VAR.set(call_record)
-            record_call_cursor("c1", "a.py")
-            record_call_cursor("c2", None)
-            record_call_cursor("c3", "b.py")
-
-        contextvars.copy_context().run(inside)
-        assert call_record == {"cursors": {"c1": "a.py", "c3": "b.py"}}
-
-    def test_record_call_cursor_outside_an_mcp_call_records_nothing(self) -> None:
-        def outside() -> None:
-            record_call_cursor("c1", "a.py")
-            assert _CALL_RECORD_VAR.get() is None
-
-        contextvars.copy_context().run(outside)
-
-    def test_with_project_root_of_no_project_returns_the_result_unchanged_and_records_no_root(self) -> None:
-        call_record: dict[str, Any] = {}
-
-        def inside() -> str:
-            _CALL_RECORD_VAR.set(call_record)
-            return Tool._with_project_root("text", None)
-
-        assert contextvars.copy_context().run(inside) == "text"
-        assert call_record == {}
-
-    def test_with_project_root_of_a_project_opens_the_result_with_its_root_and_records_it(self, load_project: Any, root: Path) -> None:
-        project = load_project(root)
-        call_record: dict[str, Any] = {}
-
-        def inside() -> str:
-            _CALL_RECORD_VAR.set(call_record)
-            return Tool._with_project_root("text", project)
-
-        assert contextvars.copy_context().run(inside) == f"root: {project.project_root}\ntext"
-        assert call_record == {"root": project.project_root}
+    def test_a_snapshot_does_not_change_when_the_record_does(self) -> None:
+        with CallRecord.opened() as record:
+            CallRecord.record_cursor("c1", "a.py")
+            snapshot = record.fields()
+            CallRecord.record_cursor("c2", "b.py")
+        assert snapshot == {"cursors": {"c1": "a.py"}}

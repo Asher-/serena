@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from serena.call_record import CallRecord
 from serena.ls_manager import LanguageUnavailableError
 from serena.project import Project
 from serena.symbol import LanguageServerSymbol, LanguageServerSymbolLocation, LanguageServerSymbolRetriever
@@ -336,6 +337,16 @@ class PlaintextCursorState:
 
 
 AnyCursorState = CursorState | StructuralCursorState | PlaintextCursorState
+
+
+def cursor_file(state: AnyCursorState) -> str | None:
+    """
+    :param state: a cursor of any of the three kinds
+    :return: the path of the file the cursor is on, as its anchor names it
+    """
+    if isinstance(state, StructuralCursorState | PlaintextCursorState):
+        return state.relative_path
+    return state.current_location.relative_path
 
 
 @dataclass(frozen=True)
@@ -689,6 +700,7 @@ class CursorManager:
         self._cursors[cursor_id] = state
         if len(self._cursors) > CursorManager.MAX_CURSORS:
             del self._cursors[next(iter(self._cursors))]
+        CallRecord.record_cursor(cursor_id, cursor_file(state))
 
     def _is_generated_id(self, cursor_id: str) -> bool:
         """
@@ -820,7 +832,18 @@ class CursorManager:
         self._hold_cursor(assigned_id, state)
         return assigned_id, state
 
-    def move_cursor(
+    def move_cursor(self, cursor_id: str, target_name: str, target_relative_path: str | None = None) -> CursorState:
+        """
+        Moves the cursor to a neighbouring symbol (:meth:`_move_cursor`) and records the move, with the file the cursor is
+        now on, for the call's structured content (task://issue_bin_closure_gate_cursor_path.2).
+
+        :return: updated cursor state
+        """
+        state = self._move_cursor(cursor_id=cursor_id, target_name=target_name, target_relative_path=target_relative_path)
+        CallRecord.record_cursor(cursor_id, cursor_file(state))
+        return state
+
+    def _move_cursor(
         self,
         cursor_id: str,
         target_name: str,

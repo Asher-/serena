@@ -14,26 +14,16 @@ from collections import defaultdict
 from collections.abc import Sequence
 
 from serena.code_editor import LandedEditError
-from serena.cursor import AnyCursorState, CursorManager, EdgeType, PlaintextCursorState, ReadRung, StructuralCursorState
+from serena.cursor import CursorManager, EdgeType, PlaintextCursorState, ReadRung, StructuralCursorState
 from serena.symbol import LanguageServerSymbol
 from serena.tools import SUCCESS_RESULT
-from serena.tools.tools_base import Tool, ToolMarkerNamesProjectRoot, ToolMarkerSymbolicEdit, ToolMarkerSymbolicRead, record_call_cursor
+from serena.tools.tools_base import Tool, ToolMarkerNamesProjectRoot, ToolMarkerSymbolicEdit, ToolMarkerSymbolicRead
 from serena.util.file_lifecycle import StaleWriteError
 from serena.util.line_numbers import to_display_line, to_internal_line
 from serena.util.staleness import UNCONDITIONAL, ExpectedVersion, check_stale, read_file_version
 from serena.util.text_utils import MatchedConsecutiveLines
 from solidlsp.ls_types import SymbolKind
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
-
-
-def _cursor_file(state: AnyCursorState) -> str | None:
-    """
-    :param state: a cursor's state, of any of the three kinds a cursor manager holds
-    :return: the path of the file the cursor is on, as its anchor names it
-    """
-    if isinstance(state, StructuralCursorState | PlaintextCursorState):
-        return state.relative_path
-    return state.current_location.relative_path
 
 
 def _parse_edge_types(edge_types: list[str]) -> frozenset[EdgeType]:
@@ -228,7 +218,6 @@ class CursorStartTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
         )
         # record the agent's stated goal so subsequent projections render it
         state.last_reasoning = because
-        record_call_cursor(cid, _cursor_file(state))
         # prefix the projection with the assigned cursor id so callers can
         # parse the handle without inspecting the projection body
         return (
@@ -287,9 +276,7 @@ class CursorMoveTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             target_relative_path=target_relative_path or None,
         )
         # update the cursor's reasoning to reflect the goal of this hop
-        moved = manager.get_cursor(cursor_id)
-        moved.last_reasoning = because
-        record_call_cursor(cursor_id, _cursor_file(moved))
+        manager.get_cursor(cursor_id).last_reasoning = because
         return manager.format_cursor_view(cursor_id)
 
 
@@ -548,7 +535,6 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             )
             # record the agent's stated goal on the started cursor
             state.last_reasoning = because
-            record_call_cursor(cid, _cursor_file(state))
             # honor include_body on the unique-match path: register_cursor_at_symbol creates
             # a cursor with include_body=False, so without this the documented include_body
             # flag was silently dropped for unique matches (the multi-candidate path below
@@ -736,7 +722,6 @@ class CursorGrepTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             cid, state = manager.register_cursor_at_symbol(sym)
             # record the agent's stated goal on every opened cursor
             state.last_reasoning = because
-            record_call_cursor(cid, _cursor_file(state))
             opened_cursors.append((cid, sym, hits))
 
         # header: total matched lines split into symbol-anchored vs file-level, plus how
