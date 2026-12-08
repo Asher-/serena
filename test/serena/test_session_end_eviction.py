@@ -749,7 +749,7 @@ class TestSessionStartRoute:
         tmp_path: Path,
     ) -> None:
         session, witness = _session_id(), _session_id()
-        handled = exits_handled(witness)
+        handled, replaced_handled = exits_handled(witness), exits_handled(session)
         for key in (f"session/{session}", f"session/{witness}"):
             agent._explicit_project_root_store.set(key, str(tmp_path))
         first, second = children(), children()
@@ -760,8 +760,9 @@ class TestSessionStartRoute:
 
         _end(first)
 
-        # the witness session, registered with the first process alone, shows when that process's exit has been handled
-        assert _ends(handled, witness), "the exit of the first process was never handled"
+        # the witness session, registered with the first process alone, ends by that process's exit
+        assert _ends(handled, witness), "the exit of the first process never ended the witness session"
+        assert replaced_handled.wait(_RECORD_END_SECONDS), "the exit of the replaced process was never handled"
         assert _records().get(f"session/{session}") == str(tmp_path), "the exit of a replaced process ended the session"
 
     @pytest.mark.parametrize(

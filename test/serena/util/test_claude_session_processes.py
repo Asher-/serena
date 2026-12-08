@@ -122,6 +122,26 @@ def processes(tmp_path: Path, ends: _Ends) -> Iterator[ClaudeSessionProcesses]:
     registrations.close()
 
 
+@pytest.fixture
+def handled(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], threading.Event]:
+    """
+    :return: given a session id, before its process's exit or registration is handled, the event set once the handling
+        of the end of that session's registered process has returned, whether or not it ended the session
+    """
+    events: dict[str, threading.Event] = {}
+    handle = ClaudeSessionProcesses._exited
+
+    def handle_and_announce(registrations: ClaudeSessionProcesses, process: ClaudeProcess) -> None:
+        try:
+            handle(registrations, process)
+        finally:
+            if (event := events.get(process.claude_session_id)) is not None:
+                event.set()
+
+    monkeypatch.setattr(ClaudeSessionProcesses, "_exited", handle_and_announce)
+    return lambda session_id: events.setdefault(session_id, threading.Event())
+
+
 class TestClaudeProcessOfFields:
     def test_the_fields_of_a_registration_name_its_process(self) -> None:
         fields = {"claude_session_id": "S", "pid": 7, "process_start": "Mon Dec  7 12:04:17 2026"}
@@ -202,17 +222,20 @@ class TestRegister:
         assert ended.wait(_GATE_TIMEOUT), "a registration of an exited process never ended its session"
 
     def test_the_exit_of_a_process_a_later_registration_replaced_ends_nothing(
-        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+        self,
+        processes: ClaudeSessionProcesses,
+        ends: _Ends,
+        handled: Callable[[str], threading.Event],
+        children: Callable[[], subprocess.Popen[bytes]],
     ) -> None:
         first, second = children(), children()
-        witness = ends.expect("W")
-        for process in (_process("S", first), _process("S", second), _process("W", first)):
-            processes.register(process)
+        exit_handled = handled("S")
+        processes.register(_process("S", first))
+        processes.register(_process("S", second))
         _end(first)
 
-        # the witness, registered with the first process alone, shows when that process's exit has been handled
-        assert witness.wait(_GATE_TIMEOUT), "the exit of the first process was never handled"
-        assert ends.ended == ["W"]
+        assert exit_handled.wait(_GATE_TIMEOUT), "the exit of the first process was never handled"
+        assert ends.ended == []
 
     def test_a_registration_that_cannot_be_recorded_is_dropped_with_a_notice(
         self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]], caplog: pytest.LogCaptureFixture
@@ -246,9 +269,14 @@ class TestRegister:
         assert ends.ended == ["after"]
 
     def test_an_end_that_raises_is_logged_and_later_exits_are_awaited(
-        self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]], caplog: pytest.LogCaptureFixture
+        self,
+        tmp_path: Path,
+        ends: _Ends,
+        handled: Callable[[str], threading.Event],
+        children: Callable[[], subprocess.Popen[bytes]],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        after = ends.expect("after")
+        failed, after = handled("raises"), ends.expect("after")
 
         def end(session_id: str) -> None:
             if session_id == "raises":
@@ -260,6 +288,7 @@ class TestRegister:
             with caplog.at_level(logging.ERROR):
                 registrations.register(_exited("raises", children))
                 registrations.register(_exited("after", children))
+                assert failed.wait(_GATE_TIMEOUT), "the failing end was never handled"
                 assert after.wait(_GATE_TIMEOUT), "a registration after a failed end was never handled"
         finally:
             registrations.close()
@@ -278,18 +307,21 @@ class TestRegister:
 
 class TestForget:
     def test_the_exit_of_a_forgotten_registrations_process_ends_nothing(
-        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+        self,
+        processes: ClaudeSessionProcesses,
+        ends: _Ends,
+        handled: Callable[[str], threading.Event],
+        children: Callable[[], subprocess.Popen[bytes]],
     ) -> None:
         child = children()
-        witness = ends.expect("W")
+        exit_handled = handled("S")
         processes.register(_process("S", child))
-        processes.register(_process("W", child))
 
         processes.forget("S")
         _end(child)
 
-        assert witness.wait(_GATE_TIMEOUT), "the exit of the process was never handled"
-        assert ends.ended == ["W"]
+        assert exit_handled.wait(_GATE_TIMEOUT), "the exit of the process was never handled"
+        assert ends.ended == []
 
     def test_a_registration_that_cannot_be_removed_is_left_with_a_notice(
         self, tmp_path: Path, ends: _Ends, caplog: pytest.LogCaptureFixture

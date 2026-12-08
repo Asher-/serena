@@ -201,7 +201,7 @@ class ClaudeSessionProcesses:
     SHA-256 of ``session/<id>`` and replaced by each later registration of the session. The exit of a registered process
     ends its session, but only while the session's file still names that process; so does a registration that names no
     running process, or a process of another start time. One thread, started at the first registration, waits on the
-    kernel's event queue for the exits.
+    kernel's event queue for the exits; each session it ends is ended on a thread of its own.
     """
 
     def __init__(self, directory: Path, end_session: Callable[[str], object]) -> None:
@@ -294,7 +294,7 @@ class ClaudeSessionProcesses:
             self._waiting.setdefault(process.pid, set()).add(process)
             if process.runs():
                 return
-        self._exited(process)
+        self._end_apart(process)
 
     def _start(self) -> None:
         """Starts the thread awaiting the exits, unless it has been started."""
@@ -330,8 +330,17 @@ class ClaudeSessionProcesses:
             self._take_arms()
             for pid in pids:
                 for process in self._waiting.pop(pid, set()):
-                    self._exited(process)
+                    self._end_apart(process)
         self._exits.close()
+
+    def _end_apart(self, process: ClaudeProcess) -> None:
+        """
+        Ends the session of a process that has exited, or that never ran, on a thread of its own, so the thread awaiting
+        the exits never waits on the end of a session.
+
+        :param process: the registered process
+        """
+        threading.Thread(target=self._exited, args=(process,), name="claude-session-end", daemon=True).start()
 
     def _exited(self, process: ClaudeProcess) -> None:
         """
