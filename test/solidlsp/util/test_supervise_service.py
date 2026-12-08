@@ -141,8 +141,11 @@ def test_each_thread_asks_through_a_program_of_its_own_that_ends_with_the_thread
     second = _served_in_a_thread(service, missing)
 
     assert len({own.pid, first.pid, second.pid}) == 3
-    # the ended thread's program, its input closed as the thread's locals were dropped, ends
-    assert first.wait(timeout=10) == 0 and second.wait(timeout=10) == 0
+    # the ended thread's program, its input closed as the thread's locals were dropped, ends and is reaped by a thread
+    # of the service's, so no zombie of it is left to this process
+    for reaper in [thread for thread in threading.enumerate() if thread.name == "record-service-reaper"]:
+        reaper.join(10)
+    assert first.returncode == 0 and second.returncode == 0
     assert own.poll() is None
 
 

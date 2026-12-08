@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import IO, Any, Protocol
@@ -220,8 +221,9 @@ class _Served:
 
     def end(self) -> None:
         """
-        Closes the program's input, so it ends, when this process started one. Nothing waits for it here: its exit is
-        reaped as :mod:`subprocess` reaps a process whose :class:`subprocess.Popen` was dropped before it ended.
+        Closes the program's input, so it ends, when this process started one, and reaps its exit on a thread of its own,
+        so neither the caller nor a finalizer that ends it waits on it. A program ended while the interpreter finalizes is
+        reaped with this process.
         """
         process, self.process = self.process, None
         if process is None or self._pid != os.getpid():
@@ -229,6 +231,8 @@ class _Served:
         for stream in (process.stdin, process.stdout):
             if stream is not None:
                 stream.close()
+        if not sys.is_finalizing():
+            threading.Thread(target=process.wait, name="record-service-reaper", daemon=True).start()
 
     def __del__(self) -> None:
         self.end()
