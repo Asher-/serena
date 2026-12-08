@@ -98,11 +98,12 @@ S = TypeVar("S", bound=KeptState)
 
 KEPT_ENTRIES_BOUND = 8192
 """
-The most entries one kind's directory of kept states holds: its command directories and their state files together. Each
-state names a row of its own in supervise_records, which holds at most 4096 rows under the restart root, and a command
-directory holding no state names none, so once every state naming no row and every command directory holding no state is
-removed at most 8192 are left. A write of a new state into a kind's directory at the bound removes those first; one still
-at the bound is refused.
+The most entries one kind's directory of kept states holds: its command directories and their state files together. A
+write of a new state into a kind's directory at the bound is refused. A state leaves when its process's outcome is consumed
+or it is removed, and a state naming a record no row has is removed when an instance claims it, as every instance does at
+its start (:meth:`KeptStates.hold_everywhere`); a command directory leaves with its last state. Each state left names a row
+of its own in supervise_records, which holds at most 4096 rows under the restart root, so 8192 holds every state and its
+command directory.
 """
 
 
@@ -313,43 +314,27 @@ class KeptStates(Generic[S]):
         :raises OSError: ENOSPC when the kind's directory is at its bound with every entry in use.
         """
         path = self.path_of(state)
-        if not path.exists():
-            self._make_room()
+        if not path.exists() and _entries(self.kind_directory()) >= KEPT_ENTRIES_BOUND:
+            raise OSError(errno.ENOSPC, f"{self.kind_directory()} holds {KEPT_ENTRIES_BOUND} kept states and directories")
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         while True:
             self._directory.mkdir(parents=True, exist_ok=True)
             try:
                 temporary.write_text(json.dumps(asdict(state)))
             except FileNotFoundError:
-                # another instance's eviction removed the command directory while it held no state
+                # another instance's removal of the command's last state removed the command directory
                 continue
             temporary.replace(path)
             return
 
-    def _make_room(self) -> None:
-        """
-        Holds the kind's directory below :data:`KEPT_ENTRIES_BOUND` for a new state: at the bound, removes every state
-        naming no row, which names no process, and every command directory left holding no state.
-
-        :raises OSError: ENOSPC when the directory is still at its bound.
-        """
-        if _entries(self.kind_directory()) < KEPT_ENTRIES_BOUND:
-            return
-        for states in self.everywhere():
-            for state in states._states():
-                if not _has_row(state.record):
-                    states.remove(state)
-            with contextlib.suppress(OSError):
-                states._directory.rmdir()
-        if _entries(self.kind_directory()) >= KEPT_ENTRIES_BOUND:
-            raise OSError(errno.ENOSPC, f"{self.kind_directory()} holds {KEPT_ENTRIES_BOUND} kept states and directories in use")
-
     def remove(self, state: S) -> None:
         """
-        :param state: the state of a process that is gone, removed with any release FIFO an ended watcher left beside it.
+        :param state: the state of a process that is gone, removed with any release FIFO an ended watcher left beside it,
+            and with the command directory once it holds nothing.
         """
         self.path_of(state).unlink(missing_ok=True)
         _unlink_hold_names(self.path_of(state))
+        _remove_if_empty(self._directory)
 
     def path_of(self, state: S) -> Path:
         """
@@ -440,9 +425,8 @@ class Holdings:
         state = states.load(path)
         if state is None or not self._ended(Path(state.record)):
             return state
-        # the state goes before the row: a crash between leaves a row no state names, whose supervisor ends its process
-        path.unlink(missing_ok=True)
-        self._discard(Path(state.record))
+        self._consume(path, Path(state.record))
+        _remove_if_empty(path.parent)
         return None
 
     @staticmethod
@@ -501,10 +485,20 @@ class Holdings:
         consumed = _won(release_path(path), "watch")
         if consumed is None:
             return
-        # the state goes before the row: a crash between leaves a row no state names, whose supervisor ends its process
+        self._consume(path, record)
+        consumed.unlink(missing_ok=True)
+        _remove_if_empty(path.parent)
+
+    def _consume(self, path: Path, record: Path) -> None:
+        """
+        Removes the state of a held process that has ended, then its record: a crash between leaves a row no state names,
+        whose supervisor ends its process.
+
+        :param path: the process's state file.
+        :param record: the process's record.
+        """
         path.unlink(missing_ok=True)
         self._discard(record)
-        consumed.unlink(missing_ok=True)
 
     def _discard(self, record: Path) -> None:
         """
@@ -538,13 +532,10 @@ def _entries(kind: Path) -> int:
     return sum(1 + len(list(directory.glob("*.json"))) for directory in directories)
 
 
-def _has_row(record: str) -> bool:
-    """:return: whether a row of supervise_records has the record."""
-    try:
-        with supervise.Record.load(Path(record)):
-            return True
-    except FileNotFoundError:
-        return False
+def _remove_if_empty(directory: Path) -> None:
+    """:param directory: a command directory, removed when it holds nothing; one holding an entry is left."""
+    with contextlib.suppress(OSError):
+        directory.rmdir()
 
 
 def release_path(state_file: Path) -> Path:

@@ -23,8 +23,8 @@ from typing import Any
 
 import pytest
 
-from solidlsp.ls_config import LanguageServerId
 from solidlsp import ls_survival
+from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, LanguageServerStates, _unlink_hold_names, release_path
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
@@ -540,8 +540,7 @@ def test_a_watcher_that_sees_an_end_after_a_first_use_took_the_state_leaves_the_
     hand_off = _HandOff()
     states, state, process = _held(tmp_path)
     holdings = _EndSeenHandOff(hand_off)
-    # the record's row, forgotten before the watcher starts, reads as gone at its first read, which ends its wait: a row
-    # reports no change, so one forgotten after that read would wake no watcher; it is back before the first use takes
+    # forgotten before the watcher's first read, which then ends its wait (a row reports no change); back before the take
     fields = SERVICE.show(process.record)
     SERVICE.forget(process.record)
     holdings.hold(states, state)
@@ -1427,21 +1426,76 @@ def _rowed(root: Path, identifier: str) -> Path:
     return record
 
 
-def test_a_new_state_at_the_bound_removes_each_state_naming_no_row_and_each_command_directory_it_empties(
+def test_a_new_state_at_the_bound_is_refused_and_a_state_naming_no_row_is_left_to_its_claim(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(ls_survival, "KEPT_ENTRIES_BOUND", 4)
     rowed = _rowed(root, "rowed")
-    kept, emptied, new = (LanguageServerStates([name], str(tmp_path)) for name in ("kept", "emptied", "new"))
+    kept, rowless, new = (LanguageServerStates([name], str(tmp_path)) for name in ("kept", "rowless", "new"))
     kept.save(LanguageServerState(record=str(rowed), instance_pid=0))
-    emptied.save(LanguageServerState(record=str(root / "rowless.json"), instance_pid=0))
+    rowless.save(LanguageServerState(record=str(root / "rowless.json"), instance_pid=0))
 
-    new.save(LanguageServerState(record=str(root / "new.json"), instance_pid=0))
+    with pytest.raises(OSError) as refused:
+        new.save(LanguageServerState(record=str(root / "new.json"), instance_pid=0))
 
-    assert [kept.load(path).record for path in kept.paths()] == [str(rowed)]  # type: ignore[union-attr]
-    assert not emptied._directory.exists()
-    assert [new.load(path).record for path in new.paths()] == [str(root / "new.json")]  # type: ignore[union-attr]
+    # no walk of the kind's states makes room: the state naming no row is removed when an instance claims it
+    assert refused.value.errno == errno.ENOSPC
+    assert new.paths() == [] and len(kept.paths()) == 1 and len(rowless.paths()) == 1
     SERVICE.forget(rowed)
+
+
+def test_the_command_directory_is_removed_with_its_last_state_and_kept_while_it_holds_one(tmp_path: Path) -> None:
+    states = LanguageServerStates(["emptied"], str(tmp_path))
+    first, second = (LanguageServerState(record=str(tmp_path / f"{name}.json"), instance_pid=0) for name in ("first", "second"))
+    states.save(first)
+    states.save(second)
+
+    states.remove(first)
+    kept = states._directory.is_dir()
+    states.remove(second)
+
+    assert kept
+    assert not states._directory.exists()
+
+
+def test_the_command_directory_is_removed_once_the_watcher_consumes_its_last_state(tmp_path: Path) -> None:
+    states, state, process = _held(tmp_path)
+    wait = _HeldWait()
+    holdings = Holdings(wait)
+    holdings.hold(states, state)
+    watcher = _watcher(state)
+    assert watcher is not None
+    wait.await_entered()
+    process.kill()
+    process.wait()
+
+    wait.release()
+    watcher.join(60)
+
+    assert not watcher.is_alive()
+    assert not has_row(process.record)
+    assert not states._directory.exists()
+
+
+def test_the_command_directory_is_removed_once_a_first_use_consumes_its_last_state(tmp_path: Path) -> None:
+    states, state, process = _held(tmp_path)
+    wait = _HeldWait()
+    holdings = Holdings(wait)
+    holdings.hold(states, state)
+    watcher = _watcher(state)
+    assert watcher is not None
+    wait.await_entered()
+    process.kill()
+    process.wait()
+
+    # the first use's rename wins while the watcher is held in its wait; it finds the process ended and consumes it
+    taken = holdings.take(states)
+    wait.release()
+    watcher.join(60)
+
+    assert taken is None
+    assert not has_row(process.record)
+    assert not states._directory.exists()
 
 
 def test_a_new_state_at_the_bound_with_every_entry_naming_a_row_is_refused_and_a_rewrite_is_not(
@@ -1462,7 +1516,7 @@ def test_a_new_state_at_the_bound_with_every_entry_naming_a_row_is_refused_and_a
     SERVICE.forget(rowed)
 
 
-def test_a_state_whose_command_directory_another_eviction_removes_is_written_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_state_whose_command_directory_another_removal_removes_is_written_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     states = LanguageServerStates(["raced"], str(tmp_path))
     write_text = Path.write_text
     raced: list[Path] = []
