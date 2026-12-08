@@ -86,13 +86,16 @@ def root(tmp_path: Path) -> Path:
     return project_root.resolve()
 
 
-def _call(agent: SerenaAgent, session_id: str, tool_class: type[Tool], **arguments: Any) -> tuple[str, dict[str, Any]]:
+def _call(
+    agent: SerenaAgent, session_id: str, tool_class: type[Tool], structured_output: bool | None = None, **arguments: Any
+) -> tuple[str, dict[str, Any]]:
     """
     :param session_id: the pipe session the call runs under
+    :param structured_output: the tool's structured-output setting; False is the claude-code context's
     :return: the text of one call of the tool through an MCP server, and the structured content it answered with
     """
     tool = agent.get_tool(tool_class)
-    server = MCPServer("test", tools=[SerenaFastMCPTool(tool, openai_tool_compatible=False, structured_output=None)])
+    server = MCPServer("test", tools=[SerenaFastMCPTool(tool, openai_tool_compatible=False, structured_output=structured_output)])
 
     # an in-memory server carries no request headers, so the call runs under a pipe session's key, as a pipe transport's does
     def run() -> Any:
@@ -155,6 +158,11 @@ class TestStructuredRoot:
         text, structured = _call(agent, pipe_session, StatTool, path=PACKAGE_FILE)
         assert PACKAGE_FILE in text and not text.startswith("Error"), text
         assert structured["root"] == str(root)
+
+    def test_a_tool_without_structured_output_still_reports_root(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
+        _call(agent, pipe_session, ActivateProjectTool, project=str(root))
+        text, structured = _call(agent, pipe_session, StatTool, structured_output=False, relative_path=PACKAGE_FILE)
+        assert structured == {"result": text, "root": str(root)}
 
     def test_call_resolving_against_no_project_reports_no_root(self, agent: SerenaAgent, pipe_session: str) -> None:
         _, structured = _call(agent, pipe_session, GetCurrentConfigTool)
@@ -234,7 +242,12 @@ class TestCallRecord:
 
 
 class TestPipeTransport:
-    """the pipe transport Claude Code's serena connection uses answers with the same structured content"""
+    """the daemon's pipe transport, which serves the MCP host that spawns src/serena/pipe.py, answers with the same structured content"""
+
+    def test_pipe_call_recording_nothing_answers_text_only(self, agent: SerenaAgent, pipe_session: str) -> None:
+        answer = _pipe_call(agent, pipe_session, "get_current_config", {})
+        assert "structuredContent" not in answer, answer
+        assert answer["content"][0]["text"]
 
     def test_pipe_activation_and_cursor_report_root_and_cursors(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
         activation = _pipe_call(agent, pipe_session, "activate_project", {"project": str(root)})

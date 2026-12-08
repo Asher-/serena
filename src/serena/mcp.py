@@ -921,7 +921,9 @@ class SerenaPipeFrameHandler(FrameHandler):
         tool, arguments = self._requested_tool(params)
         with CallRecord.opened() as call_record:
             result = tool.apply_ex(log_call=True, catch_exceptions=True, mcp_ctx=None, **arguments)
-        return {"content": [{"type": "text", "text": result}], "structuredContent": {"result": result, **call_record.fields()}}
+        fields = call_record.fields()
+        structured = {"structuredContent": {"result": result, **fields}} if fields else {}
+        return {"content": [{"type": "text", "text": result}], **structured}
 
     def _requested_tool(self, params: dict[str, Any]) -> tuple[Tool, dict[str, Any]]:
         """

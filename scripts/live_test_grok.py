@@ -992,8 +992,9 @@ class GrokLiveTest:
             problems.append("claude-code: probe tool call returned isError")
         if claude_schema is not None:
             problems.append("claude-code: unexpectedly advertises an outputSchema despite structured_tool_output=false")
-        if claude_result.get("structuredContent") is not None:
-            problems.append("claude-code: unexpectedly returns structuredContent despite structured_tool_output=false")
+        claude_structured = claude_result.get("structuredContent")
+        if claude_structured is not None and not set(claude_structured) <= {"result", "root", "cursors"}:
+            problems.append("claude-code: structuredContent carries more than the call's root and cursors beside its result")
 
         self._write_evidence(
             "M5.txt",
