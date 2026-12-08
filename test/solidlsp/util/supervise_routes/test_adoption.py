@@ -34,10 +34,14 @@ class _Echo(supervise.Continuation):
         return CallResult(str(error), True)
 
 
-def _left(root: Path, call_id: str, kind: str, command: str) -> supervise.Popen:
-    """:return: a process started for the call as an ended instance would have left it, its starter named as no live instance."""
-    process = supervise.Popen(["/bin/sh", "-c", command], call_id=call_id, waiting=supervise.Waiting(kind, None, 1, "1.000000"), keep=True)
-    return process
+def _left(root: Path, call_id: str, kind: str, command: str, held: bool = True) -> supervise.Popen:
+    """
+    :param held: whether the process's spec names a holder, as every process serena starts but the dashboard tray
+        manager's does.
+    :return: a process started for the call as an ended instance would have left it, its starter named as no live instance.
+    """
+    waiting = supervise.Waiting(kind, None, 1, "1.000000")
+    return supervise.Popen(["/bin/sh", "-c", command], call_id=call_id, waiting=waiting, keep=True, held=held)
 
 
 def _journal_of(*call_ids: str) -> CallJournal:
@@ -107,13 +111,42 @@ def _refusing_holds(monkeypatch: pytest.MonkeyPatch, refusal: OSError) -> None:
     monkeypatch.setattr(RecordService, "hold", refused)
 
 
-def test_startup_adoption_leaves_a_process_whose_spec_names_no_holder_untaken(
+def test_startup_adoption_waits_on_a_process_whose_spec_names_no_holder_and_discards_it(
+    root: Path, go: _Go, request: pytest.FixtureRequest
+) -> None:
+    # the dashboard tray manager's spec names no holder: it serves every instance and outlives the one that started it
+    journal = _journal_of()
+    request.addfinalizer(journal.close)  # the journal's owners end with the test
+    left = ended_with_test(request, _left(root, "", "", go.wait, held=False))
+
+    watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+    go.fire()
+    for watcher in watchers:
+        watcher.join(60)
+
+    assert len(watchers) == 1
+    assert not has_row(left.record)
+
+
+def test_startup_adoption_forgets_an_ended_process_whose_spec_names_no_holder(root: Path, go: _Go, request: pytest.FixtureRequest) -> None:
+    journal = _journal_of()
+    request.addfinalizer(journal.close)  # the journal's owners end with the test
+    left = ended_with_test(request, _left(root, "", "", "exit 3", held=False))
+    left.wait()
+
+    watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+
+    assert watchers == []
+    assert not has_row(left.record)
+
+
+def test_startup_adoption_does_not_take_up_a_process_whose_holder_cannot_be_recorded(
     root: Path, go: _Go, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    journal = _journal_of("unheld")
+    journal = _journal_of("unrecorded")
     request.addfinalizer(journal.close)  # the journal's owners end with the test
-    left = ended_with_test(request, _left(root, "unheld", "echo", go.wait))
-    _refusing_holds(monkeypatch, supervise.NotHeld(errno.EINVAL, "its spec names no holder"))
+    left = ended_with_test(request, _left(root, "unrecorded", "echo", go.wait))
+    _refusing_holds(monkeypatch, OSError(errno.EIO, "the program could not record the holder"))
 
     with caplog.at_level(logging.ERROR):
         watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
@@ -122,21 +155,3 @@ def test_startup_adoption_leaves_a_process_whose_spec_names_no_holder_untaken(
     assert watchers == []
     assert any("Could not take up the process of" in message for message in caplog.messages)
     assert has_row(left.record)
-
-
-def test_startup_adoption_takes_up_a_process_whose_holder_cannot_be_recorded_all_the_same(
-    root: Path, go: _Go, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    journal = _journal_of("unrecorded")
-    request.addfinalizer(journal.close)  # the journal's owners end with the test
-    ended_with_test(request, _left(root, "unrecorded", "echo", go.wait))
-    _refusing_holds(monkeypatch, OSError(errno.EIO, "the program could not record the holder"))
-
-    with caplog.at_level(logging.WARNING):
-        watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
-    go.fire()
-    for watcher in watchers:
-        watcher.join(60)
-
-    assert any("could not be named the holder of" in message for message in caplog.messages)
-    assert journal.resume("unrecorded") == CallResult("0", False)

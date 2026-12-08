@@ -97,8 +97,9 @@ class Adoption:
     (pg://brain/daemon/restart/readoption), but those of kept processes, whose own states take them over. A record naming
     a registered continuation has the continuation's result written to its call's entry once its process has ended; a
     record naming none is waited on and discarded, and its call, if it has one, is answered with the restart failure
-    (decision://brain/daemon_restart_survival/journal/continuation). Every process taken up names this instance its
-    holder before its call is answered for. A kept process no state names can never be taken over, so it is stopped.
+    (decision://brain/daemon_restart_survival/journal/continuation). Every live process taken up whose spec names a
+    holder names this instance its holder before its call is answered for; one whose holder could not be recorded is
+    left for a later instance. A kept process no state names can never be taken over, so it is stopped.
     Every record is discarded once its outcome has been consumed.
     """
 
@@ -168,14 +169,16 @@ class Adoption:
         """
         :param record: a record an ended instance left.
         :return: whether its process has ended.
-        :raises NotHeld: when the process's spec names no holder; its call is then not answered for here.
+        :raises OSError: when this instance could not be recorded the holder of its live process; its call is then not
+            answered for here, and a later instance takes it up.
         """
         # a kept process no state names: nothing can take it over
         if record.waiting.kind in self._kept_kinds:
             return record.stop().ended
 
-        # held by this instance, so its supervisor does not end it while this instance waits on it
-        _hold(record)
+        # a live process held by this instance, so its supervisor does not end it while this instance waits on it
+        if not record.outcome().ended:
+            _hold(record)
 
         # the call, claimed when a continuation answers it, and otherwise answered with the restart failure unless it holds a result
         if self._continuation(record) is not None:
@@ -211,15 +214,11 @@ class Adoption:
 
 def _hold(record: Record) -> None:
     """
-    Names this instance the holder of a process an ended instance started, so its supervisor does not end it while this
-    instance waits on it; a holder that could not be recorded is logged, and the supervisor then ends the process once
-    the grace passes.
+    Names this instance the holder of a live process an ended instance started, so its supervisor does not end it while
+    this instance waits on it. A process whose spec names no holder, as the dashboard tray manager's, which serves every
+    instance, has no holder its supervisor watches: it is waited on unheld.
 
-    :raises NotHeld: when the process's spec names no holder, which no process serena starts since the deploy does.
+    :raises OSError: when the program did not record the holder.
     """
-    try:
+    with contextlib.suppress(NotHeld):
         name_holder_where_watched(record.path, os.getpid(), own_start_time())
-    except NotHeld:
-        raise
-    except OSError as e:
-        log.warning("This instance could not be named the holder of %s, which it took up: %s", record.path, e)

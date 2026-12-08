@@ -1157,8 +1157,8 @@ class DashboardManager:
         """
         :param url: the dashboard's URL.
         :return: a live viewer of that URL an ended instance started, now this instance's, so that no second viewer is
-            started (pg://brain/daemon/restart/readoption), or None when there is none. A holder that could not be
-            recorded for it is logged, and the viewer is this instance's all the same.
+            started (pg://brain/daemon/restart/readoption), or None when there is none.
+        :raises OSError: when this instance could not be recorded the holder of that viewer.
         """
         found = supervise.records()
         try:
@@ -1176,31 +1176,20 @@ class DashboardManager:
     @staticmethod
     def _adopted_viewer(record: supervise.Record) -> supervise.Popen:
         """
-        :return: the live viewer the record names, taken over by this instance, which is named its holder.
-        :raises NotHeld: when the viewer's spec names no holder; this instance's handle on it is let go first.
+        :return: the live viewer the record names, taken over by this instance, which is named its holder, so its
+            supervisor does not end it while this instance lives.
+        :raises NotHeld: when the viewer's spec names no holder, which no viewer serena starts does; this instance's handle
+            on it is let go first.
+        :raises OSError: when the holder could not be recorded, so its supervisor would end it once the grace passes; this
+            instance's handle on it is let go first.
         """
         adopted = supervise.Popen.adopt(record.path)
         try:
-            DashboardManager._hold_adopted_viewer(record)
-        except supervise.NotHeld:
+            supervise.name_holder_where_watched(record.path, os.getpid(), supervise.own_start_time())
+        except OSError:
             adopted.close_streams()
             raise
         return adopted
-
-    @staticmethod
-    def _hold_adopted_viewer(record: supervise.Record) -> None:
-        """
-        Names this instance the holder of a viewer it took over, so its supervisor does not end it while this instance
-        lives; a holder that could not be recorded is logged, and the supervisor then ends the viewer once the grace passes.
-
-        :raises NotHeld: when the viewer's spec names no holder, which no viewer serena starts since the deploy does.
-        """
-        try:
-            supervise.name_holder_where_watched(record.path, os.getpid(), supervise.own_start_time())
-        except supervise.NotHeld:
-            raise
-        except OSError as e:
-            log.warning("This instance could not be named the holder of the dashboard viewer of %s: %s", record.path, e)
 
     @property
     def viewer_process(self) -> supervise.Popen | None:

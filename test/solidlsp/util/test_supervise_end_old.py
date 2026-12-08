@@ -11,6 +11,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+import types
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -89,13 +91,10 @@ def test_a_legacy_record_holding_no_end_has_its_group_ended_and_every_legacy_fil
     assert sorted(owner.rglob("*")) == [owner / "live", owner / end_old.ENDED_MARKER, owner / "process"]
 
 
-@pytest.mark.parametrize("named", ["an end", "another start"])
-def test_a_legacy_record_holding_an_end_or_naming_another_process_signals_nothing_and_is_removed(
-    root: Path, group: tuple, named: str
-) -> None:
+def test_a_legacy_record_naming_another_process_at_its_pid_signals_nothing_and_is_removed(root: Path, group: tuple) -> None:
+    # the pid names a live process of another start: the group is that process's, not the recorded leader's
     leader, _ = group
-    fields = _named(leader.pid, ended_at="2026-12-01T00:00:00Z") if named == "an end" else {**_named(leader.pid), "start": "1.000000"}
-    record = _legacy(root, "old", fields)
+    record = _legacy(root, "old", {**_named(leader.pid), "start": "1.000000"})
 
     end_old.main(root)
 
@@ -318,19 +317,177 @@ def test_no_launchd_job_is_read_where_there_is_no_launchctl(monkeypatch: pytest.
     assert end_old._launchd_pids() == set()
 
 
-def test_a_leader_gone_before_its_exit_is_awaited_still_has_its_group_sent_sigkill(group: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
-    # a leader reaped between the SIGTERM and the wait names no process to wait on; what is left of its group is ended
-    leader, child = group
+def _orphaned_group(request: pytest.FixtureRequest) -> tuple[int, int]:
+    """:return: the id of a group whose leader has exited and been reaped, and the pid of the sleep left in it."""
+    leader = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 300 & echo $!"], stdout=subprocess.PIPE, start_new_session=True)
+    assert leader.stdout is not None
+    member = int(leader.stdout.readline())
+    leader.stdout.close()
+    leader.wait()
+
+    def end() -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(member, signal.SIGKILL)
+
+    request.addfinalizer(end)
+    return leader.pid, member
+
+
+def _ends_within(pid: int, seconds: float) -> bool:
+    """:return: whether the process, which need not be this one's child, has ended within the seconds given."""
+    try:
+        psutil.Process(pid).wait(seconds)
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.TimeoutExpired:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_legacy_record_whose_leader_is_gone_has_what_is_left_of_its_group_ended(
+    root: Path, request: pytest.FixtureRequest, ended: bool
+) -> None:
+    # the PPID 1 orphan of bug://serena/supervise/language/server/orphan: a member outliving its leader, whatever the record says
+    pgid, member = _orphaned_group(request)
+    fields = {**_named(member), "pid": pgid, "start": "1.000000", **({"ended_at": "2026-12-01T00:00:00Z"} if ended else {})}
+    _legacy(root, "orphaned", fields)
+
+    end_old.main(root)
+
+    assert _ends_within(member, 5)
+
+
+@pytest.fixture
+def ignoring_term(request: pytest.FixtureRequest) -> tuple[subprocess.Popen[bytes], int]:
+    """A shell leading a group of its own, which SIGTERM ends, with a member that ignores SIGTERM, and that member's pid."""
+    script = "(trap '' TERM; exec /bin/sleep 300) & echo $!; wait"
+    leader = subprocess.Popen(["/bin/sh", "-c", script], stdout=subprocess.PIPE, start_new_session=True)
+    _ended_with_test(request, leader)
+    assert leader.stdout is not None
+    member = int(leader.stdout.readline())
+    leader.stdout.close()
+    return leader, member
+
+
+def test_what_is_left_of_a_group_gets_sigkill_no_sooner_than_ten_seconds_after_sigterm(
+    ignoring_term: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # plan://macos/zero_cleanup: SIGKILL only to a PID still alive 10 seconds after its SIGTERM, though its leader exits at once
+    leader, member = ignoring_term
     monkeypatch.setattr(end_old, "_launchd_pids", set)
-
-    def reaped(pid: int, seconds: float) -> None:
-        raise ProcessLookupError(pid)
-
-    monkeypatch.setattr(end_old, "_await_exit", reaped)
-    signals: list[int] = []
+    sent: list[tuple[int, float]] = []
     killpg = os.killpg
-    monkeypatch.setattr(end_old.os, "killpg", lambda pgid, signum: (signals.append(signum), killpg(pgid, signum)))
 
+    def recorded(pgid: int, signum: int) -> None:
+        sent.append((signum, time.monotonic()))
+        killpg(pgid, signum)
+
+    monkeypatch.setattr(end_old.os, "killpg", recorded)
     end_old.end_group(leader.pid, supervise.start_time(leader.pid))
 
-    assert signals == [signal.SIGTERM, signal.SIGKILL]
+    [(term, termed), (kill, killed)] = sent
+    assert (term, kill) == (signal.SIGTERM, signal.SIGKILL)
+    assert killed - termed >= 10
+    assert _ends_within(member, 5)
+
+
+def _no_walk() -> None:
+    raise AssertionError("the process table was walked")
+
+
+def test_the_members_of_a_group_are_its_own_and_none_else(group: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    leader, child = group
+    # the walk Linux reads them by, which runs on any platform with getpgid
+    assert sorted(end_old._linux_group_pids(leader.pid)) == sorted([leader.pid, child])
+    if sys.platform == "darwin":
+        # read from the group itself, not by walking every process
+        monkeypatch.setattr(end_old.psutil, "process_iter", _no_walk)
+
+    members = [member.pid for member in end_old._group_members(leader.pid)]
+
+    assert sorted(members) == sorted([leader.pid, child])
+    assert os.getpid() not in members
+
+
+def test_off_darwin_the_members_of_a_group_are_read_by_the_walk(group: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    leader, child = group
+    monkeypatch.setattr(end_old.sys, "platform", "linux")
+    monkeypatch.setattr(end_old, "_darwin_group_pids", _no_walk)
+
+    assert sorted(member.pid for member in end_old._group_members(leader.pid)) == sorted([leader.pid, child])
+
+
+def test_a_group_with_no_member_lists_none() -> None:
+    gone = subprocess.Popen(["/usr/bin/true"], start_new_session=True)
+    gone.wait()
+
+    assert end_old._group_members(gone.pid) == []
+
+
+def _gone_since_listed() -> psutil.Process:
+    """:return: a process read while it lived, which has since exited and been reaped."""
+    ended = subprocess.Popen(["/bin/sleep", "300"])
+    listed = psutil.Process(ended.pid)
+    ended.kill()
+    ended.wait()
+    return listed
+
+
+def test_a_process_gone_since_its_listing_is_passed_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    gone = _gone_since_listed()
+    monkeypatch.setattr(end_old.psutil, "process_iter", lambda: iter([gone]))
+    monkeypatch.setattr(end_old, "_darwin_group_pids", lambda pgid: [gone.pid])
+
+    assert end_old._linux_group_pids(gone.pid) == []
+    assert end_old._group_members(gone.pid) == []
+    monkeypatch.setattr(end_old, "_group_members", lambda pgid: [gone])
+    assert end_old._live_members(gone.pid) == []
+
+
+def test_a_group_listing_libproc_refuses_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(*arguments: object) -> int:
+        return -1
+
+    monkeypatch.setattr(end_old.ctypes, "CDLL", lambda *arguments, **options: types.SimpleNamespace(proc_listpids=refused))
+
+    with pytest.raises(OSError):
+        end_old._darwin_group_pids(1)
+
+
+def test_an_exit_awaited_of_a_process_already_gone_returns_at_once() -> None:
+    gone = subprocess.Popen(["/usr/bin/true"])
+    gone.wait()
+    started = time.monotonic()
+
+    end_old._await_any_exit([gone.pid], 5)
+
+    assert time.monotonic() - started < 1
+
+
+def test_where_there_is_no_kqueue_the_exit_is_awaited_on_a_pidfd_of_each_process_which_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the Linux route, its kernel calls stood in for by pipes, since darwin has no pidfd
+    opened: dict[int, int] = {}
+
+    def pidfd_open(pid: int) -> int:
+        read, write = os.pipe()
+        os.close(write)  # a closed write end reads as ready, as an exited process's pidfd does
+        opened[pid] = read
+        return read
+
+    waited: list[list[int]] = []
+    monkeypatch.setattr(end_old.os, "pidfd_open", pidfd_open, raising=False)
+    monkeypatch.setattr(end_old, "select", types.SimpleNamespace(select=lambda r, w, x, t: waited.append(list(r)) or (r, [], [])))
+
+    end_old._await_any_exit([11, 12], 5)
+
+    assert waited == [[opened[11], opened[12]]]
+    assert all(_closed(descriptor) for descriptor in opened.values())
+
+
+def _closed(descriptor: int) -> bool:
+    try:
+        os.fstat(descriptor)
+    except OSError:
+        return True
+    return False

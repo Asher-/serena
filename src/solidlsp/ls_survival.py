@@ -59,7 +59,7 @@ class KeptState:
         :param processes: the reader of this instance's start time.
         :raises OSError: when this instance's start time could not be read or the holder could not be recorded; the
             state then names no new holder. A record no longer stored names no process, so it has no holder to record.
-        :raises NotHeld: when the process's spec names no holder, which no process serena starts since the deploy does.
+        :raises NotHeld: when the process's spec names no holder, which no kept process serena starts does.
         """
         start = supervise.own_start_time(processes)
         supervise.name_holder_where_watched(self.record, os.getpid(), start)
@@ -79,19 +79,13 @@ class KeptState:
 
     def name_holder(self) -> None:
         """
-        Names the instance the state names as the holder its supervisor reads, once its take-over has won. A holder that
-        could not be recorded is logged, not raised: the state is this instance's whatever the row says, and the next
-        take-over of every other state goes on; the supervisor ends the process once the grace passes with no holder it
-        reads alive.
+        Names the instance the state names as the holder its supervisor reads, once its take-over has won.
 
-        :raises NotHeld: when the process's spec names no holder, which no process serena starts since the deploy does.
+        :raises NotHeld: when the process's spec names no holder, which no kept process serena starts does.
+        :raises OSError: when the holder could not be recorded; the supervisor would then end the process once the grace
+            passes with no holder it reads alive, so the state is not this instance's to keep.
         """
-        try:
-            supervise.name_holder_where_watched(self.record, self.instance_pid, self.instance_start)
-        except supervise.NotHeld:
-            raise
-        except OSError as e:
-            log.warning("This instance could not be named the holder of %s, which it took over: %s", self.record, e)
+        supervise.name_holder_where_watched(self.record, self.instance_pid, self.instance_start)
 
     def adoptable(self) -> bool:
         """
@@ -261,8 +255,24 @@ class KeptStates(Generic[S]):
         self.save(state)
         _unlink_hold_names(path)
         # named once this instance's rename has won, so an instance whose rename lost never names itself the holder
-        state.name_holder()
+        self._hold_or_give_up(state, path)
         return state
+
+    def _hold_or_give_up(self, state: S, ended: Path) -> None:
+        """
+        Names the state's instance the holder its supervisor reads, once its take-over has won. A holder that could not be
+        recorded gives the state back to the ended holder it was taken from, so a later instance takes it over.
+
+        :param state: the state taken over, at the name saying this instance holds it.
+        :param ended: its name before, naming the ended holder.
+        :raises OSError: when the holder could not be recorded.
+        """
+        try:
+            state.name_holder()
+        except OSError:
+            with contextlib.suppress(FileNotFoundError):
+                self.path_of(state).rename(ended)
+            raise
 
     def load(self, path: Path) -> S | None:
         """

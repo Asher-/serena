@@ -10,6 +10,7 @@ Run once the earlier instance has stopped and before the new one starts: ``pytho
 """
 
 import contextlib
+import ctypes
 import json
 import os
 import select
@@ -17,6 +18,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,28 +41,55 @@ while the record is absent, so the migration runs once.
 KEPT_KINDS = ("solidlsp.language_server", "solidlsp.structural_bridge", "serena.dashboard_viewer")
 """The waiting kinds of the processes serena keeps for its next instance: the only ones this module ends."""
 
-STOP_GRACE_SECONDS = 5.0
-"""How long a group has to end after SIGTERM before what is left of it gets SIGKILL: shared-core supervise/holder.go's holderStopGrace."""
+STOP_GRACE_SECONDS = 10.0
+"""How long a group has to end after SIGTERM before what is left of it gets SIGKILL: plan://macos/zero_cleanup's "send SIGKILL
+only to a PID still alive 10 seconds after its SIGTERM"."""
+
+_PROC_PGRP_ONLY = 2
+"""libproc's proc_listpids type that lists the members of one process group (sys/proc_info.h)."""
 
 
 def end_group(pid: Any, start: Any) -> None:
     """
-    Ends the process group the process leads, once its pid and start time name a live process: SIGTERM, then SIGKILL
-    once the leader has exited or the stop grace (that of shared-core supervise/holder.go, holderStopGrace) has passed.
-    Each signal is sent only while no member of the group is one plan://macos/zero_cleanup protects, since the group's
-    members can change between the two.
+    Ends the process group the process leads, once its pid and start time name a live process, or once that leader is
+    gone and members of its group are left: SIGTERM, then SIGKILL to what is left of the group once the stop grace has
+    passed. Each signal is sent only while no member of the group is one plan://macos/zero_cleanup protects, since the
+    group's members can change between the two.
 
     :param pid: the group's leader, as its record states it.
     :param start: the leader's kernel start time, as its record states it.
     """
-    if not isinstance(pid, int) or pid <= 0 or not start or not alive(pid, start):
+    if not isinstance(pid, int) or pid <= 0 or not start or not _group_of(pid, start):
         return
     if not _signal_unprotected(pid, signal.SIGTERM):
         return
-    # a leader that exited since the signal has nothing left to wait on
-    with contextlib.suppress(ProcessLookupError):
-        _await_exit(pid, STOP_GRACE_SECONDS)
-    _signal_unprotected(pid, signal.SIGKILL)
+    if not _await_group_exit(pid, STOP_GRACE_SECONDS):
+        _signal_unprotected(pid, signal.SIGKILL)
+
+
+def _group_of(pid: int, start: str) -> bool:
+    """
+    :return: whether the process group of the leader's pid is the leader's and has a live member: the leader lives, or
+        it is gone and no process has its pid, so the group's id cannot have been taken again and any member left is one
+        of the leader's group.
+    """
+    return alive(pid, start) or (not psutil.pid_exists(pid) and bool(_live_members(pid)))
+
+
+def _await_group_exit(pgid: int, seconds: float) -> bool:
+    """
+    Waits, for the seconds given at most, for every member of the process group to exit, woken by each exit the kernel
+    reports.
+
+    :return: whether no live member is left.
+    """
+    deadline = time.monotonic() + seconds
+    while members := _live_members(pgid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        _await_any_exit([member.pid for member in members], remaining)
+    return True
 
 
 def _signal_unprotected(pgid: int, signum: signal.Signals) -> bool:
@@ -95,12 +124,46 @@ def _protected_member(pgid: int) -> int | None:
 def _group_members(pgid: int) -> list[psutil.Process]:
     """:return: the processes of the process group."""
     members = []
-    for process in psutil.process_iter():
+    for pid in _darwin_group_pids(pgid) if sys.platform == "darwin" else _linux_group_pids(pgid):
         # a process that ended since the listing is passed over
+        with contextlib.suppress(psutil.NoSuchProcess):
+            members.append(psutil.Process(pid))
+    return members
+
+
+def _live_members(pgid: int) -> list[psutil.Process]:
+    """:return: the processes of the process group that have not exited: an exited one not yet reaped is no member any signal ends."""
+    live = []
+    for member in _group_members(pgid):
+        with contextlib.suppress(psutil.NoSuchProcess):
+            if member.status() != psutil.STATUS_ZOMBIE:
+                live.append(member)
+    return live
+
+
+def _darwin_group_pids(pgid: int) -> list[int]:
+    """:return: the pids of the process group, as the kernel lists the group's own members through libproc."""
+    libc = ctypes.CDLL(None, use_errno=True)  # libSystem, which holds libproc's calls
+    libc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    # the first call states a size the listing fits in, with room for members joining before the second
+    size = libc.proc_listpids(_PROC_PGRP_ONLY, pgid, None, 0)
+    if size < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    pids = (ctypes.c_int * (size // ctypes.sizeof(ctypes.c_int) + 64))()
+    filled = libc.proc_listpids(_PROC_PGRP_ONLY, pgid, pids, ctypes.sizeof(pids))
+    if filled < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    return [pid for pid in pids[: filled // ctypes.sizeof(ctypes.c_int)] if pid > 0]
+
+
+def _linux_group_pids(pgid: int) -> list[int]:
+    """:return: the pids of the process group. Linux keeps no index of a group's members to read, so every process is read."""
+    pids = []
+    for process in psutil.process_iter():
         with contextlib.suppress(psutil.NoSuchProcess, ProcessLookupError):
             if os.getpgid(process.pid) == pgid:
-                members.append(process)
-    return members
+                pids.append(process.pid)
+    return pids
 
 
 def _protected_program(process: psutil.Process) -> bool:
@@ -135,27 +198,33 @@ def _launchd_pids() -> set[int]:
     return {int(fields[0]) for fields in (line.split() for line in listed) if fields and fields[0].isdigit()}
 
 
-def _await_exit(pid: int, seconds: float) -> None:
-    """Waits for the exit of a process, as the kernel reports it, for the seconds given at most."""
+def _await_any_exit(pids: list[int], seconds: float) -> None:
+    """Waits for the exit of any of the processes, as the kernel reports it, for the seconds given at most; one already gone returns at once."""
     if hasattr(select, "kqueue"):
         queue = select.kqueue()
         try:
-            exit_event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
-            queue.control([exit_event], 1, seconds)
+            exits = [select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT) for pid in pids]
+            # a process gone before its registration is reported at once, as an error event or as the call's error
+            with contextlib.suppress(ProcessLookupError):
+                queue.control(exits, 1, seconds)
         finally:
             queue.close()
         return
-    pidfd = os.pidfd_open(pid)
-    try:
-        select.select([pidfd], [], [], seconds)
-    finally:
-        os.close(pidfd)
+    with contextlib.ExitStack() as opened:
+        pidfds = []
+        for pid in pids:
+            try:
+                pidfds.append(os.pidfd_open(pid))
+            except ProcessLookupError:
+                return
+            opened.callback(os.close, pidfds[-1])
+        select.select(pidfds, [], [], seconds)
 
 
 def end_legacy_records(owner: Path) -> list[str]:
     """
-    Ends the group of each process an owner's legacy record files name and hold no end for, then removes those files,
-    their streams and the owner's legacy live index.
+    Ends the group of each process an owner's legacy record files name, or what is left of it when its leader is gone
+    whether or not the file holds its end, then removes those files, their streams and the owner's legacy live index.
 
     :param owner: an owner's directory under the restart root.
     :return: the ids of the legacy records removed.
@@ -164,7 +233,7 @@ def end_legacy_records(owner: Path) -> list[str]:
     for record in sorted((owner / "process").glob("*.json")):
         with contextlib.suppress(FileNotFoundError, ValueError):
             fields = json.loads(record.read_text())
-            if isinstance(fields, dict) and not fields.get("ended_at") and _kept(fields):
+            if isinstance(fields, dict) and _kept(fields):
                 end_group(fields.get("pid"), fields.get("start"))
         record.unlink(missing_ok=True)
         _discard(record.parent, record.stem)

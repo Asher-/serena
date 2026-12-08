@@ -1,19 +1,22 @@
-"""The record service: a ``brain-supervise serve`` per thread, through which serena reads and changes record rows."""
+"""The record service: the one ``brain-supervise serve`` of a serena process, through which it reads and changes record rows."""
 
 import concurrent.futures
 import contextlib
 import fcntl
+import gc
 import json
 import os
+import queue
+import select
 import signal
 import subprocess
-import threading
+import weakref
 from pathlib import Path
 
 import pytest
 
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import RecordService, program
+from solidlsp.util.supervise.service import RecordService, _asked_alone, _call_if_alive, _Origin, _Served, _succeed, _write, program
 from test.solidlsp.util.supervise_routes.support import ROW_STATES, write_record
 
 _DSN = os.environ.get("STRONGAI_DATABASE_URL", "")
@@ -103,65 +106,46 @@ def test_a_service_whose_program_ended_is_started_again(tmp_path: Path) -> None:
     service = RecordService()
     with pytest.raises(FileNotFoundError):
         service.show(tmp_path / "test" / "process" / "missing.json")
-    served = service._served().process
-    assert served is not None
+    served = service._serving().process
     served.kill()
     served.wait()
     with pytest.raises(FileNotFoundError):
         service.show(tmp_path / "test" / "process" / "missing.json")
 
 
-def _served_in_a_thread(service: RecordService, record: Path) -> subprocess.Popen[bytes]:
-    """:return: the program a thread of its own asked the record's fields through, once that thread has ended."""
-    served: list[subprocess.Popen[bytes]] = []
-
-    def ask() -> None:
-        with pytest.raises(FileNotFoundError):
-            service.show(record)
-        process = service._served().process
-        assert process is not None
-        served.append(process)
-
-    thread = threading.Thread(target=ask)
-    thread.start()
-    thread.join()
-    assert len(served) == 1, "the thread asked nothing"
-    return served[0]
-
-
-def test_each_thread_asks_through_a_program_of_its_own_that_ends_with_the_thread(tmp_path: Path) -> None:
-    service = RecordService()
-    missing = tmp_path / "test" / "process" / "missing.json"
+def _refused_as_missing(service: RecordService, record: Path) -> None:
+    """Asks the record's fields, which no row holds."""
     with pytest.raises(FileNotFoundError):
-        service.show(missing)
-    own = service._served().process
-    assert own is not None
+        service.show(record)
 
-    first = _served_in_a_thread(service, missing)
-    second = _served_in_a_thread(service, missing)
 
-    assert len({own.pid, first.pid, second.pid}) == 3
-    # the ended thread's program, its input closed as the thread's locals were dropped, ends and is reaped by a thread
-    # of the service's, so no zombie of it is left to this process
-    for reaper in [thread for thread in threading.enumerate() if thread.name == "record-service-reaper"]:
-        reaper.join(10)
-    assert first.returncode == 0 and second.returncode == 0
-    assert own.poll() is None
+def test_every_thread_asks_through_the_one_program_of_this_process(tmp_path: Path) -> None:
+    started = tmp_path / "started"
+    service = RecordService(["/bin/sh", "-c", f'echo $$ >> {started}; exec "{program()}" serve'])
+    missing = tmp_path / "test" / "process" / "missing.json"
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for asked in [pool.submit(_refused_as_missing, service, missing) for _ in range(8)]:
+            asked.result(timeout=30)
+
+    assert len(started.read_text().split()) == 1
 
 
 def test_a_thread_is_answered_while_another_threads_request_is_unanswered(tmp_path: Path) -> None:
-    # the program holds a request naming "stall" unanswered until a line reaches the FIFO
+    # the program answers a request naming "stall" once a line reaches the FIFO, and every other at once
     fifo = tmp_path / "release"
     os.mkfifo(fifo)
-    answer = 'printf \'{"ok": true, "record": {"asked": "%s"}}\\n\' "$asked"'
-    script = f'while read line; do case "$line" in *stall*) asked=stall; read _ < {fifo};; *) asked=other;; esac; {answer}; done'
+    answer = 'printf \'{"id": %s, "ok": true, "record": {"asked": "%s"}}\\n\' "$id"'
+    take_id = "id=${line##*'\"id\": '}; id=${id%'}'}"
+    script = (
+        f'while read line; do {take_id}; case "$line" in *stall*) (read _ < {fifo}; {answer} stall) & ;; *) {answer} other;; esac; done'
+    )
     service = RecordService(["/bin/sh", "-c", script])
     stalled, other = concurrent.futures.ThreadPoolExecutor(1), concurrent.futures.ThreadPoolExecutor(1)
     held = stalled.submit(service.show, "/r/o/process/stall.json")
 
-    with open(fifo, "w") as release:  # opens once the stalled request's program reads the FIFO
-        answered = other.submit(service.show, "/r/o/process/other.json").result(timeout=10)
-        assert answered == {"asked": "other"}
+    with open(fifo, "w") as release:  # opens once the stalled request's answer reads the FIFO
+        assert other.submit(service.show, "/r/o/process/other.json").result(timeout=10) == {"asked": "other"}
         assert not held.done()
         release.write("go\n")
     assert held.result(timeout=10) == {"asked": "stall"}
@@ -169,11 +153,92 @@ def test_a_thread_is_answered_while_another_threads_request_is_unanswered(tmp_pa
     other.shutdown()
 
 
-def test_a_threads_program_is_held_on_descriptors_no_process_started_after_it_inherits(tmp_path: Path) -> None:
+def _missing_message(service: RecordService, record: Path) -> str:
+    """:return: the message of the refusal of a show of the record, which no row holds."""
+    with pytest.raises(FileNotFoundError) as refused:
+        service.show(record)
+    return str(refused.value)
+
+
+def test_requests_longer_than_one_atomic_pipe_write_are_each_answered_to_their_asker(tmp_path: Path) -> None:
     service = RecordService()
-    with pytest.raises(FileNotFoundError):
-        service.show(tmp_path / "test" / "process" / "missing.json")
-    served = service._served().process
+    long = "/".join(["x" * 100] * (select.PIPE_BUF // 50))
+    records = [tmp_path / long / "test" / "process" / f"{n}.json" for n in range(8)]
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        refusals = list(pool.map(_missing_message, [service] * len(records), records))
+
+    for record, refusal in zip(records, refusals, strict=True):
+        assert str(record) in refusal
+
+
+def test_every_request_a_program_ends_without_answering_is_an_os_error() -> None:
+    # the program reads two requests, then ends answering neither, so each request waits on its end
+    service = RecordService(["/bin/sh", "-c", "read _; read _"])
+    pool = concurrent.futures.ThreadPoolExecutor(2)
+    asked = [pool.submit(service.show, f"/r/o/process/{n}.json") for n in range(2)]
+
+    for each in asked:
+        with pytest.raises(OSError, match="ended without answering"):
+            each.result(timeout=10)
+    pool.shutdown()
+
+
+def _asked_in_a_child(service: RecordService, record: Path) -> bytes:
+    """:return: what a show of the record, which no row holds, raised in this forked child; it dies unanswered."""
+    signal.alarm(20)
+    try:
+        service.show(record)
+    except FileNotFoundError:
+        return b"missing"
+    except Exception as raised:
+        return repr(raised).encode()
+    return b"shown"
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # a fork of this process, which runs threads
+def test_a_forked_child_is_answered_and_its_parent_still_is(tmp_path: Path) -> None:
+    service = RecordService()
+    missing = tmp_path / "test" / "process" / "missing.json"
+    _refused_as_missing(service, missing)
+    read, write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(read)
+        os.write(write, _asked_in_a_child(service, missing))
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read, "rb") as answered:
+        assert answered.read() == b"missing"
+    assert os.waitpid(child, 0)[1] == 0
+    _refused_as_missing(service, missing)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # a fork of this process, which runs threads
+def test_a_dropped_services_program_ends_though_a_child_forked_after_it_lives(tmp_path: Path) -> None:
+    service = RecordService()
+    _refused_as_missing(service, tmp_path / "test" / "process" / "missing.json")
+    served = service._serving().process
+    held, hold = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(hold)
+        os.read(held, 1)
+        os._exit(0)
+    os.close(held)
+    del service
+    gc.collect()
+    try:
+        assert served.wait(timeout=10) == 0
+    finally:
+        os.close(hold)
+        os.waitpid(child, 0)
+
+
+def test_the_program_is_held_on_descriptors_no_process_started_after_it_inherits(tmp_path: Path) -> None:
+    service = RecordService()
+    _refused_as_missing(service, tmp_path / "test" / "process" / "missing.json")
+    served = service._serving().process
     assert served is not None and served.stdin is not None and served.stdout is not None
 
     held = [served.stdin.fileno(), served.stdout.fileno()]
@@ -228,5 +293,77 @@ def test_a_program_that_cannot_be_found_is_an_os_error_and_no_missing_record(mon
 
     with pytest.raises(OSError) as raised:
         RecordService().show("/r/o/process/x.json")
+
+    assert not isinstance(raised.value, FileNotFoundError)
+
+
+def test_a_request_put_to_a_program_already_ended_is_unanswered() -> None:
+    served = _Served()
+    served.ended.set()
+
+    assert served.ask({"op": "show", "record": "/r/o/process/x.json"}) is None
+
+
+def test_a_succession_another_thread_named_first_is_the_one_returned() -> None:
+    ended, named = _Origin(), _Served()
+    ended.successor["next"] = named
+
+    assert _succeed(ended, ["/usr/bin/true"]) is named
+    assert named.process is None  # started by the thread that named it, never by this one
+
+
+def test_the_program_a_succession_named_after_the_current_one_is_served(tmp_path: Path) -> None:
+    service = RecordService()
+    _refused_as_missing(service, tmp_path / "test" / "process" / "missing.json")
+    later = _succeed(service._serving(), None)  # as another thread that found it ended would
+
+    assert service._serving() is later
+
+
+def test_an_unstarted_program_abandons_no_pipe() -> None:
+    _Served().abandon()
+
+
+def test_a_fork_handler_of_a_dropped_service_calls_nothing() -> None:
+    called: list[bool] = []
+
+    class _Owner:
+        def forked(self) -> None:
+            called.append(True)
+
+    owner = _Owner()
+    method = weakref.WeakMethod(owner.forked)
+    _call_if_alive(method)
+    del owner
+    _call_if_alive(method)
+
+    assert called == [True]
+
+
+def test_the_writer_stops_at_a_write_the_program_end_broke_and_closes_its_input() -> None:
+    read, write = os.pipe()
+    os.close(read)
+    lines: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+    lines.put(b"{}\n")
+    with open(write, "wb", buffering=0) as stdin:
+        _write(stdin, lines)
+
+        assert stdin.closed
+
+
+def test_a_request_asked_alone_is_answered_by_a_program_started_for_it() -> None:
+    answering = ["/bin/sh", "-c", 'read line; printf \'{"ok": true, "asked": %s}\\n\' "$line"']
+
+    assert _asked_alone(answering, {"op": "show"}) == {"ok": True, "asked": {"op": "show"}}
+
+
+@pytest.mark.parametrize(
+    ("command", "refusal"),
+    [(["/nonexistent/brain-supervise"], "could not be started"), (["/usr/bin/true"], "ended without answering")],
+    ids=["not started", "unanswered"],
+)
+def test_a_request_asked_alone_of_no_answering_program_is_an_os_error_and_no_missing_record(command: list[str], refusal: str) -> None:
+    with pytest.raises(OSError, match=refusal) as raised:
+        _asked_alone(command, {"op": "show"})
 
     assert not isinstance(raised.value, FileNotFoundError)

@@ -8,7 +8,6 @@ the Python interpreter that would open a window.
 
 import errno
 import json
-import logging
 import os
 import shutil
 import signal
@@ -319,22 +318,26 @@ def test_where_the_platform_has_no_viewer_a_minimized_start_opens_nothing(
     assert _records() == []
 
 
-def test_a_viewer_taken_over_whose_holder_the_service_cannot_record_is_this_instance_s_all_the_same(
-    request: pytest.FixtureRequest, viewer: Path, root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_a_viewer_whose_holder_the_service_cannot_record_is_not_taken_over_and_its_streams_are_let_go(
+    request: pytest.FixtureRequest, viewer: Path, root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first = _viewer_of_an_ended_instance(request, viewer, root)
+    _viewer_of_an_ended_instance(request, viewer, root)
+    closed: list[supervise.Popen] = []
+    close_streams = supervise.Popen.close_streams
 
     def refused(self: RecordService, record: Path | str, pid: int, start: str) -> None:
         raise OSError(errno.EIO, "the program could not record the holder")
 
-    monkeypatch.setattr(RecordService, "hold", refused)
-    with caplog.at_level(logging.WARNING, logger="serena.agent"):
-        adopted = DashboardManager._adopt_dashboard_viewer(_URL)
-    if adopted is not None:
-        end_with_test(adopted.release)
+    def recorded(self: supervise.Popen) -> None:
+        closed.append(self)
+        close_streams(self)
 
-    assert adopted is not None and adopted.pid == first
-    assert any("could not be named the holder of the dashboard viewer" in message for message in caplog.messages)
+    monkeypatch.setattr(RecordService, "hold", refused)
+    monkeypatch.setattr(supervise.Popen, "close_streams", recorded)
+    with pytest.raises(OSError, match="could not record the holder"):
+        DashboardManager._adopt_dashboard_viewer(_URL)
+
+    assert len(closed) == 1
 
 
 def test_a_viewer_whose_spec_names_no_holder_is_not_taken_over_and_its_streams_are_let_go(

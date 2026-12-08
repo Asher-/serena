@@ -509,12 +509,11 @@ def name_holder(record: Path | str, pid: int, start: str, holding: RecordHolds =
 def name_holder_where_watched(record: Path | str, pid: int, start: str, holding: RecordHolds = SERVICE) -> None:
     """
     Names the holder as :func:`name_holder` does, of a process a stored record names: a record no longer stored names no
-    process, so there is no holder to name. Every process serena starts names a holder in its spec, and the deploy ended
-    every one the earlier code started (decision://macos/zero_leak_sources/t6_deploy_ends_old_kept_processes), so a
-    process whose spec names none is an error here.
+    process, so there is no holder to name.
 
     :param holding: what the hold goes through: this thread's record service.
-    :raises NotHeld: when the process's spec names no holder.
+    :raises NotHeld: when the process's spec names no holder: one serena started unheld, as the dashboard tray manager,
+        which serves every instance, or one the earlier code started.
     :raises OSError: when the program did not record the holder.
     """
     try:

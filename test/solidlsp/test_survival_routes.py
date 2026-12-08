@@ -1338,25 +1338,21 @@ def _refused_hold(service: RecordService, record: Path | str, pid: int, start: s
     raise OSError(errno.EIO, "the program could not record the holder")
 
 
-def test_a_take_over_whose_holder_the_service_cannot_record_is_this_instance_s_and_the_next_is_taken_over_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_a_take_over_whose_holder_the_service_cannot_record_raises_and_leaves_the_state_its_ended_holder_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ended = subprocess.Popen(["/bin/sleep", "60"])  # a live pid the states name with another start, as a reused pid
+    ended = subprocess.Popen(["/bin/sleep", "60"])  # a live pid the state names with another start, as a reused pid
     states = LanguageServerStates(["refused hold"], str(tmp_path))
-    for name in ("first", "second"):
-        record = tmp_path / "test" / "process" / f"{name}.json"
-        write_record(record, {"pid": 0, "start": "", **_HELD_BY_ANOTHER})
-        states.save(LanguageServerState(record=str(record), instance_pid=ended.pid, instance_start="dead"))
+    record = tmp_path / "test" / "process" / "refused.json"
+    write_record(record, {"pid": 0, "start": "", **_HELD_BY_ANOTHER})
+    states.save(LanguageServerState(record=str(record), instance_pid=ended.pid, instance_start="dead"))
     monkeypatch.setattr(RecordService, "hold", _refused_hold)
     try:
-        with caplog.at_level(logging.WARNING, logger="solidlsp.ls_survival"):
-            taken = [states.claim(), states.claim()]
+        with pytest.raises(OSError):
+            states.claim()
     finally:
         ended.kill()
         ended.wait()
 
-    assert sorted((Path(state.record).stem, state.instance_pid) for state in taken if state is not None) == [
-        ("first", os.getpid()),
-        ("second", os.getpid()),
-    ]
-    assert len([message for message in caplog.messages if "could not be named the holder" in message]) == 2
+    # the state is not this instance's: a later instance, whose hold may be recorded, takes it over
+    assert [path.name for path in states.paths()] == [f"refused@{ended.pid}@dead.json"]
