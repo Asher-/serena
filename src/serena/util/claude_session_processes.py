@@ -394,14 +394,16 @@ class ClaudeSessionProcesses:
         still later registration has been written since.
 
         :param process: the registered process
-        :return: whether the session's registration named the process and has been taken away
+        :return: whether the session ends: its registration named the process and has been taken away, or is gone, taken
+            by another process awaiting the same exit or removed by the session's end; False only when it names another
+            process
         """
         file = self._file(process.claude_session_id)
         taken = file.with_name(f".{file.name}.{secrets.token_hex(8)}.taken")
         try:
             os.rename(file, taken)
         except FileNotFoundError:
-            return False
+            return True
         try:
             if self._read(taken) == process:
                 return True

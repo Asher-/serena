@@ -303,23 +303,6 @@ class TestRegister:
 
 
 class TestForget:
-    def test_the_exit_of_a_forgotten_registrations_process_ends_nothing(
-        self,
-        processes: ClaudeSessionProcesses,
-        ends: _Ends,
-        handled: Callable[[str], threading.Event],
-        children: Callable[[], subprocess.Popen[bytes]],
-    ) -> None:
-        child = children()
-        exit_handled = handled("S")
-        processes.register(_process("S", child))
-
-        processes.forget("S")
-        _end(child)
-
-        assert exit_handled.wait(_GATE_TIMEOUT), "the exit of the process was never handled"
-        assert ends.ended == []
-
     def test_a_registration_that_cannot_be_removed_is_left_with_a_notice(
         self, tmp_path: Path, ends: _Ends, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -394,6 +377,33 @@ class TestRearm:
             restarted.close()
 
         assert ends.ended == ["exited"]
+
+
+class TestSharedRegistrations:
+    def test_the_exit_of_a_process_ends_its_session_in_every_registrations_awaiting_it(
+        self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        directory = tmp_path / "processes"
+        child = children()
+        ended = _Ends()
+        earlier = ClaudeSessionProcesses(directory, ends)
+        restarted = ClaudeSessionProcesses(directory, ended)
+        try:
+            earlier.register(_process("S", child))
+            restarted.rearm()
+            # the rearm is taken before this later registration, whose process never ran
+            ended.expect("T")
+            restarted.register(_exited("T", children))
+            assert ended.expect("T").wait(_GATE_TIMEOUT), "the restarted registrations never took the rearm"
+            ends.expect("S")
+            ended.expect("S")
+            _end(child)
+
+            assert ends.expect("S").wait(_GATE_TIMEOUT), "the registrations that took the file kept the session"
+            assert ended.expect("S").wait(_GATE_TIMEOUT), "the registrations that lost the file to another kept the session"
+        finally:
+            earlier.close()
+            restarted.close()
 
 
 def _exits_thread_ended(registrations: ClaudeSessionProcesses) -> bool:
