@@ -14,7 +14,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from serena.util.claude_session_processes import ClaudeProcess, ClaudeSessionProcesses
+from serena.util.claude_session_processes import ClaudeProcess, ClaudeSessionProcesses, _ExitQueue
 
 _GATE_TIMEOUT = 10.0
 """the seconds within which an announced end must arrive; reached only on failure"""
@@ -396,9 +396,50 @@ class TestRearm:
         assert ends.ended == ["exited"]
 
 
-class TestKernelQueue:
-    def test_a_kernel_with_neither_kqueue_nor_epoll_is_refused(self, tmp_path: Path, ends: _Ends, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("serena.util.claude_session_processes.EVENT_QUEUES", ())
+def _exits_thread_ended(registrations: ClaudeSessionProcesses) -> bool:
+    """:return: whether every thread awaiting exits has ended, once ``registrations`` are closed"""
+    registrations.close()
+    waiters = [thread for thread in threading.enumerate() if thread.name == _EXITS_THREAD]
+    for waiter in waiters:
+        waiter.join(_GATE_TIMEOUT)
+    return not any(waiter.is_alive() for waiter in waiters)
 
-        with pytest.raises(OSError, match="no kqueue, or epoll with pidfds"):
-            ClaudeSessionProcesses(tmp_path / "processes", ends)
+
+class TestKernelQueue:
+    def test_the_kernel_queue_is_opened_on_the_thread_awaiting_the_exits(
+        self, tmp_path: Path, ends: _Ends, monkeypatch: pytest.MonkeyPatch, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        opened_on: list[str] = []
+        of_kernel = _ExitQueue.of_kernel
+
+        def record_thread() -> _ExitQueue:
+            opened_on.append(threading.current_thread().name)
+            return of_kernel()
+
+        monkeypatch.setattr(_ExitQueue, "of_kernel", staticmethod(record_thread))
+        registrations = ClaudeSessionProcesses(tmp_path / "processes", ends)
+        assert opened_on == []
+
+        ended = ends.expect("S")
+        registrations.register(_exited("S", children))
+        assert ended.wait(_GATE_TIMEOUT), "the registration was never handled"
+        assert _exits_thread_ended(registrations)
+        assert opened_on == [_EXITS_THREAD]
+
+    def test_a_kernel_with_neither_kqueue_nor_epoll_awaits_no_exit_and_says_so(
+        self,
+        tmp_path: Path,
+        ends: _Ends,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        children: Callable[[], subprocess.Popen[bytes]],
+    ) -> None:
+        monkeypatch.setattr("serena.util.claude_session_processes.EVENT_QUEUES", ())
+        registrations = ClaudeSessionProcesses(tmp_path / "processes", ends)
+
+        with caplog.at_level(logging.ERROR):
+            registrations.register(_exited("S", children))
+            assert _exits_thread_ended(registrations)
+
+        assert "no kqueue, or epoll with pidfds" in caplog.text
+        assert ends.ended == []
