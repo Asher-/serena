@@ -15,7 +15,10 @@ import pytest
 from _pytest.mark import Mark, MarkDecorator
 from sensai.util.logging import configure
 
-SCRATCH_ROOT = Path(__file__).resolve().parents[1] / "build" / "test"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+"""The root of the serena repository."""
+
+SCRATCH_ROOT = REPOSITORY_ROOT / "build" / "test"
 """
 The directory under which every test keeps its files, in the repository's ``build/``, which ``.gitignore`` excludes, and
 never a system temp directory (convention://global/organization/script/project/temp).
