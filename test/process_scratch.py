@@ -10,6 +10,15 @@ import tempfile
 from pathlib import Path
 
 
+def scratch_base(default: Path) -> Path:
+    """
+    :param default: the scratch base when the environment names none
+    :return: the resolved directory under which the tests keep their files: the directory SERENA_TEST_SCRATCH_BASE names
+        when it is set and not blank, and the default otherwise
+    """
+    return Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or default).resolve()
+
+
 class ProcessScratch:
     """
     A directory of one process's own under the scratch base, which is the temp directory of the process and of every

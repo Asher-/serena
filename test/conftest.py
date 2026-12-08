@@ -15,12 +15,12 @@ import pytest
 from _pytest.mark import Mark, MarkDecorator
 from sensai.util.logging import configure
 
-from .process_scratch import ProcessScratch
+from .process_scratch import ProcessScratch, scratch_base
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 """The root of the serena repository."""
 
-SCRATCH_BASE = Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or REPOSITORY_ROOT / "build" / "test").resolve()
+SCRATCH_BASE = scratch_base(REPOSITORY_ROOT / "build" / "test")
 """
 The directory under which every test process keeps its scratch directory: the directory SERENA_TEST_SCRATCH_BASE names
 when it is set and not blank, and otherwise ``build/test`` in the repository, which ``.gitignore`` excludes; never a

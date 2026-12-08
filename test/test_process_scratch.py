@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test.process_scratch import ProcessScratch
+from test.process_scratch import ProcessScratch, scratch_base
 
 
 @pytest.fixture
@@ -90,3 +90,21 @@ def test_a_pytest_session_that_unconfigures_removes_its_processs_scratch_directo
     conftest.pytest_unconfigure(SimpleNamespace())  # type: ignore[arg-type]
 
     assert not scratch.directory.exists()
+
+
+def test_the_scratch_base_is_the_directory_the_environment_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SERENA_TEST_SCRATCH_BASE", f" {tmp_path / 'named'} ")
+
+    assert scratch_base(tmp_path / "default") == (tmp_path / "named").resolve()
+
+
+@pytest.mark.parametrize("named", [None, "", "  "])
+def test_the_scratch_base_is_the_default_when_the_environment_names_none(
+    named: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if named is None:
+        monkeypatch.delenv("SERENA_TEST_SCRATCH_BASE", raising=False)
+    else:
+        monkeypatch.setenv("SERENA_TEST_SCRATCH_BASE", named)
+
+    assert scratch_base(tmp_path / "default") == (tmp_path / "default").resolve()
