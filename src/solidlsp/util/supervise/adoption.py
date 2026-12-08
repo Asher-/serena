@@ -5,6 +5,7 @@ result of the call that waited on a process.
 
 import contextlib
 import logging
+import os
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Collection
@@ -12,7 +13,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
-from solidlsp.util.supervise.record import Record, records
+from solidlsp.util.supervise.processes import own_start_time
+from solidlsp.util.supervise.record import Record, name_holder_where_watched, records
+from solidlsp.util.supervise.service import NotHeld
 
 log = logging.getLogger(__name__)
 
@@ -94,8 +97,9 @@ class Adoption:
     (pg://brain/daemon/restart/readoption), but those of kept processes, whose own states take them over. A record naming
     a registered continuation has the continuation's result written to its call's entry once its process has ended; a
     record naming none is waited on and discarded, and its call, if it has one, is answered with the restart failure
-    (decision://brain/daemon_restart_survival/journal/continuation). A kept process no state names can never be taken
-    over, so it is stopped. Every record is discarded once its outcome has been consumed.
+    (decision://brain/daemon_restart_survival/journal/continuation). Every process taken up names this instance its
+    holder before its call is answered for. A kept process no state names can never be taken over, so it is stopped.
+    Every record is discarded once its outcome has been consumed.
     """
 
     def __init__(
@@ -164,10 +168,14 @@ class Adoption:
         """
         :param record: a record an ended instance left.
         :return: whether its process has ended.
+        :raises NotHeld: when the process's spec names no holder; its call is then not answered for here.
         """
         # a kept process no state names: nothing can take it over
         if record.waiting.kind in self._kept_kinds:
             return record.stop().ended
+
+        # held by this instance, so its supervisor does not end it while this instance waits on it
+        _hold(record)
 
         # the call, claimed when a continuation answers it, and otherwise answered with the restart failure unless it holds a result
         if self._continuation(record) is not None:
@@ -199,3 +207,19 @@ class Adoption:
 
     def _continuation(self, record: Record) -> Continuation | None:
         return self._continuations.get(record.waiting.kind) if record.call_id else None
+
+
+def _hold(record: Record) -> None:
+    """
+    Names this instance the holder of a process an ended instance started, so its supervisor does not end it while this
+    instance waits on it; a holder that could not be recorded is logged, and the supervisor then ends the process once
+    the grace passes.
+
+    :raises NotHeld: when the process's spec names no holder, which no process serena starts since the deploy does.
+    """
+    try:
+        name_holder_where_watched(record.path, os.getpid(), own_start_time())
+    except NotHeld:
+        raise
+    except OSError as e:
+        log.warning("This instance could not be named the holder of %s, which it took up: %s", record.path, e)

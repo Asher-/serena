@@ -1167,13 +1167,25 @@ class DashboardManager:
                 if waiting.kind != _DASHBOARD_VIEWER_KIND or waiting.state != {"url": url} or waiting.started_by_a_live_instance():
                     continue
                 if not record.outcome().ended:
-                    adopted = supervise.Popen.adopt(record.path)
-                    DashboardManager._hold_adopted_viewer(record)
-                    return adopted
+                    return DashboardManager._adopted_viewer(record)
             return None
         finally:
             for record in found:
                 record.close()
+
+    @staticmethod
+    def _adopted_viewer(record: supervise.Record) -> supervise.Popen:
+        """
+        :return: the live viewer the record names, taken over by this instance, which is named its holder.
+        :raises NotHeld: when the viewer's spec names no holder; this instance's handle on it is let go first.
+        """
+        adopted = supervise.Popen.adopt(record.path)
+        try:
+            DashboardManager._hold_adopted_viewer(record)
+        except supervise.NotHeld:
+            adopted.close_streams()
+            raise
+        return adopted
 
     @staticmethod
     def _hold_adopted_viewer(record: supervise.Record) -> None:

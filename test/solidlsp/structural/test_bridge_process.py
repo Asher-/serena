@@ -14,7 +14,6 @@ import sys
 import textwrap
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import psutil
@@ -25,7 +24,14 @@ from solidlsp.structural.bridge_process import BridgeState, BridgeStates, Struct
 from solidlsp.structural.errors import ParseError
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
-from test.solidlsp.util.supervise_routes.support import kill_unended, states_left_at_forget
+from test.solidlsp.util.supervise_routes.support import (
+    NOTING_STARTS,
+    STARTS_ENV,
+    noted_starts_killed_with_test,
+    pid_ended_with_test,
+    starts_killed_with_test,
+    states_left_at_forget,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -66,7 +72,7 @@ _STAND_IN = textwrap.dedent(
     """
 )
 
-_INSTANCE = textwrap.dedent(
+_INSTANCE = NOTING_STARTS + textwrap.dedent(
     """
     import json, sys, threading, time
     from solidlsp.structural.bridge_process import StructuralBridge
@@ -112,7 +118,8 @@ _FINALIZING_INSTANCE = textwrap.dedent(
 class _Instance:
     """A serena instance of its own, in a process group of its own so that the group can be killed as serena's is."""
 
-    def __init__(self, command: list[str], bridges: int = 1) -> None:
+    def __init__(self, request: pytest.FixtureRequest, command: list[str], bridges: int = 1) -> None:
+        """The instance, and its bridges by the root's notes of them, are ended after the test whatever it left running."""
         self._process = subprocess.Popen(
             [sys.executable, "-c", _INSTANCE, *command],
             stdin=subprocess.PIPE,
@@ -120,6 +127,7 @@ class _Instance:
             text=True,
             start_new_session=True,
         )
+        pid_ended_with_test(request, self._process.pid)
         assert self._process.stdin is not None and self._process.stdout is not None
         self._process.stdin.write(f"{bridges}\n")
         self._process.stdin.flush()
@@ -137,8 +145,11 @@ class _Instance:
 
 
 @pytest.fixture(autouse=True)
-def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def root(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The records' root; each process the test starts is ended after it whatever it left running."""
     monkeypatch.setenv(supervise.ROOT_ENV, str(tmp_path))
+    monkeypatch.setenv(STARTS_ENV, str(noted_starts_killed_with_test(request, tmp_path / "starts")))
+    starts_killed_with_test(request, monkeypatch)
     return tmp_path
 
 
@@ -148,12 +159,11 @@ def marker(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def command(tmp_path: Path, marker: Path) -> Iterator[list[str]]:
-    """The stand-in's command, whose bridges are stopped after the test whatever it left running."""
+def command(tmp_path: Path, marker: Path) -> list[str]:
+    """The stand-in's command."""
     script = tmp_path / "stand_in.py"
     script.write_text(_STAND_IN)
-    yield [sys.executable, str(script), str(marker)]
-    kill_unended(tmp_path)
+    return [sys.executable, str(script), str(marker)]
 
 
 def _running(pid: int) -> bool:
@@ -194,11 +204,14 @@ def test_a_released_bridge_keeps_running_and_a_second_release_and_a_close_stop_n
     assert not marker.exists()
 
 
-def test_a_bridge_closed_during_the_interpreters_finalization_is_stopped(command: list[str], marker: Path) -> None:
+def test_a_bridge_closed_during_the_interpreters_finalization_is_stopped(
+    request: pytest.FixtureRequest, command: list[str], marker: Path
+) -> None:
     instance = subprocess.run(
         [sys.executable, "-c", _FINALIZING_INSTANCE, *command], capture_output=True, text=True, timeout=10, check=False
     )
-    pid = int(instance.stdout.split()[0])
+    # noting its starts would change what its finalization runs, so its bridge is ended by the pid it reports
+    pid = pid_ended_with_test(request, int(instance.stdout.split()[0]))
 
     assert instance.returncode == 0, instance.stderr
     assert marker.read_text() == "terminated", instance.stderr
@@ -267,8 +280,10 @@ def test_a_bridge_that_ended_is_replaced_at_the_next_call(command: list[str]) ->
     bridge.close()
 
 
-def test_a_bridge_outlives_a_kill_of_its_instance_and_the_next_instance_adopts_it(command: list[str]) -> None:
-    instance = _Instance(command)
+def test_a_bridge_outlives_a_kill_of_its_instance_and_the_next_instance_adopts_it(
+    request: pytest.FixtureRequest, command: list[str]
+) -> None:
+    instance = _Instance(request, command)
     pid = instance.pids[0]
     instance.kill()
     assert _running(pid)
@@ -279,8 +294,10 @@ def test_a_bridge_outlives_a_kill_of_its_instance_and_the_next_instance_adopts_i
     bridge.close()
 
 
-def test_the_answer_to_a_request_in_flight_at_the_kill_is_not_taken_for_the_next_answer(command: list[str]) -> None:
-    instance = _Instance(command)
+def test_the_answer_to_a_request_in_flight_at_the_kill_is_not_taken_for_the_next_answer(
+    request: pytest.FixtureRequest, command: list[str]
+) -> None:
+    instance = _Instance(request, command)
     instance.tell(do="slow", seconds=0.6)
     instance.kill()
 
@@ -290,8 +307,8 @@ def test_the_answer_to_a_request_in_flight_at_the_kill_is_not_taken_for_the_next
     bridge.close()
 
 
-def test_each_of_several_bridges_of_one_command_is_adopted_once(command: list[str]) -> None:
-    instance = _Instance(command, bridges=2)
+def test_each_of_several_bridges_of_one_command_is_adopted_once(request: pytest.FixtureRequest, command: list[str]) -> None:
+    instance = _Instance(request, command, bridges=2)
     instance.kill()
 
     bridges = [StructuralBridge(command, "stand-in") for _ in range(3)]
@@ -303,8 +320,8 @@ def test_each_of_several_bridges_of_one_command_is_adopted_once(command: list[st
         bridge.close()
 
 
-def test_a_bridge_held_by_a_live_instance_is_not_adopted(command: list[str]) -> None:
-    instance = _Instance(command)
+def test_a_bridge_held_by_a_live_instance_is_not_adopted(request: pytest.FixtureRequest, command: list[str]) -> None:
+    instance = _Instance(request, command)
 
     bridge = StructuralBridge(command, "stand-in")
 
@@ -314,8 +331,10 @@ def test_a_bridge_held_by_a_live_instance_is_not_adopted(command: list[str]) -> 
     instance.kill()
 
 
-def test_a_bridge_a_request_left_half_written_is_stopped_and_replaced(command: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    instance = _Instance(command)
+def test_a_bridge_a_request_left_half_written_is_stopped_and_replaced(
+    request: pytest.FixtureRequest, command: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance = _Instance(request, command)
     instance.tell(do="torn")
     pid = instance.pids[0]
     instance.kill()
@@ -328,8 +347,10 @@ def test_a_bridge_a_request_left_half_written_is_stopped_and_replaced(command: l
     bridge.close()
 
 
-def test_a_bridge_that_ended_while_no_instance_ran_leaves_nothing_to_adopt(command: list[str], root: Path) -> None:
-    instance = _Instance(command)
+def test_a_bridge_that_ended_while_no_instance_ran_leaves_nothing_to_adopt(
+    request: pytest.FixtureRequest, command: list[str], root: Path
+) -> None:
+    instance = _Instance(request, command)
     pid = instance.pids[0]
     instance.kill()
     os.kill(pid, signal.SIGKILL)

@@ -22,7 +22,7 @@ from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
 from test.serena.test_restart_survival import _language_servers, _python_project_copy, _running, _Serena, _Started
-from test.solidlsp.util.supervise_routes.support import kill_unended, rows
+from test.solidlsp.util.supervise_routes.support import noted_starts_killed_with_test, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -48,16 +48,21 @@ def port() -> int:
 
 
 @pytest.fixture
-def root(scratch: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+def root(scratch: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Path:
     """
-    The instances' root, whose processes are stopped after the test whatever it left running. Its records are those of
-    the owner of a serena listening on the test's port, which this process's records name too.
+    The instances' root. Its records are those of the owner of a serena listening on the test's port, which this
+    process's records name too.
     """
     monkeypatch.setattr(supervise, "OWNER", daemon_owner(port))
     directory = scratch / "restart"
     directory.mkdir()
-    yield directory
-    kill_unended(directory)
+    return directory
+
+
+@pytest.fixture
+def starts(request: pytest.FixtureRequest, scratch: Path) -> Path:
+    """The file the test's instances note their starts in; each process noted is ended after the test whatever it left running."""
+    return noted_starts_killed_with_test(request, scratch / "starts")
 
 
 @pytest.fixture
@@ -68,12 +73,12 @@ def project(scratch: Path) -> Path:
 
 
 @pytest.fixture
-def instances(root: Path, port: int, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+def instances(root: Path, port: int, scratch: Path, starts: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     monkeypatch.setenv(supervise.ROOT_ENV, str(root))
     started: list[_Serena] = []
 
     def start() -> _Serena:
-        instance = _Serena(port, root, scratch / "serena.log")
+        instance = _Serena(port, root, scratch / "serena.log", starts=starts)
         started.append(instance)
         return instance
 

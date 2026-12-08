@@ -74,7 +74,10 @@ _HOLDING_INSTANCE = textwrap.dedent(
         server.start()
         print(server.process.record, flush=True)
     else:
-        process = supervise.Popen(["/bin/sh", "-c", "/bin/sleep 300 & echo $!; wait"], stdout=subprocess.PIPE, call_id="", keep=True, held=True)
+        if kind == "call":
+            supervise.CALL_ID.set("a-call")
+        options = {"call_id": "", "keep": True} if kind == "process" else {}
+        process = supervise.Popen(["/bin/sh", "-c", "/bin/sleep 300 & echo $!; wait"], stdout=subprocess.PIPE, **options)
         print(process.record, process.stdout.readline().decode().strip(), flush=True)
     if ending == "raised":
         raise RuntimeError("the instance fails")
@@ -83,8 +86,9 @@ _HOLDING_INSTANCE = textwrap.dedent(
     """
 )
 """
-An instance that starts a held process, a shell leading a group with a child of its own (whose pid it names) or a
-stand-in language server through serena's StdioLanguageServer, names its record, and then ends as the ending says: by
+An instance that starts a process, a shell leading a group with a child of its own (whose pid it names), kept or run
+inline for the call the instance serves, or a stand-in language server through serena's StdioLanguageServer, names its
+record, and then ends as the ending says: by
 returning, by an uncaught error, or by running on until the test kills it.
 """
 
@@ -100,9 +104,18 @@ _SERVER = textwrap.dedent(
 """A stand-in language server that starts a child of its own, names it on the FIFO given, and reads its input."""
 
 
-@pytest.mark.parametrize("held", [True, False])
-def test_the_spec_of_a_held_process_names_this_instance_its_holder_and_of_another_none(held: bool) -> None:
-    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=held)
+@pytest.mark.parametrize(
+    ("options", "held"),
+    [
+        ({"call_id": "", "keep": True}, True),
+        ({"call_id": "a-call"}, True),
+        ({"call_id": ""}, True),
+        ({"call_id": "", "held": False}, False),
+    ],
+    ids=["kept", "inline for a call", "waited on by none", "not held"],
+)
+def test_the_spec_of_a_process_names_this_instance_its_holder_unless_it_is_not_held(options: dict, held: bool) -> None:
+    process = supervise.Popen(["/bin/sleep", "300"], **options)
     try:
         named = SERVICE.show(process.record)
     finally:
@@ -217,7 +230,7 @@ def _await_exits(pids: list[int], deadline: float) -> list[int]:
 
 
 @pytest.mark.skipif(not hasattr(select, "kqueue"), reason="the exits are waited on through kqueue")
-@pytest.mark.parametrize("kind", ["process", "server"])
+@pytest.mark.parametrize("kind", ["process", "call", "server"])
 @pytest.mark.parametrize("ending", ["returned", "raised", "killed"])
 def test_no_descendant_of_a_held_process_survives_5_seconds_after_its_holder_ends(tmp_path: Path, kind: str, ending: str) -> None:
     record, child, ended = _held_by_an_ended_instance(tmp_path, kind, ending)

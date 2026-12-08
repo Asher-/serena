@@ -28,7 +28,14 @@ from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, LanguageServerStates
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
-from test.solidlsp.util.supervise_routes.support import has_row, kill_unended
+from test.solidlsp.util.supervise_routes.support import (
+    NOTING_STARTS,
+    STARTS_ENV,
+    has_row,
+    noted_starts_killed_with_test,
+    pid_ended_with_test,
+    starts_killed_with_test,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -67,7 +74,7 @@ SERVER = textwrap.dedent(
     """
 )
 
-FIRST_INSTANCE = textwrap.dedent(
+FIRST_INSTANCE = NOTING_STARTS + textwrap.dedent(
     """
     import json, logging, os, sys, threading, time
     from solidlsp.ls_config import LanguageServerId
@@ -103,12 +110,13 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[Path]:
 
 
 @pytest.fixture
-def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The instances' root, whose processes are killed after the test whatever it left running."""
+def root(request: pytest.FixtureRequest, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The instances' root; each process the test starts is ended after it whatever it left running."""
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
-    yield directory
-    kill_unended(directory)
+    monkeypatch.setenv(STARTS_ENV, str(noted_starts_killed_with_test(request, scratch / "starts")))
+    starts_killed_with_test(request, monkeypatch)
+    return directory
 
 
 def _command(scratch: Path, mode: str = "answers") -> list[str]:
@@ -117,22 +125,35 @@ def _command(scratch: Path, mode: str = "answers") -> list[str]:
     return [sys.executable, str(server), mode]
 
 
-def _first_instance(
-    scratch: Path, root: Path, command: list[str], servers: int = 1, big: int = 0, settled: Callable[[], bool] = lambda: True
-) -> list[int]:
-    """
-    Runs a first instance that starts the servers, and kills its whole group once it reports them and ``settled`` holds.
-
-    :return: the servers' pids.
-    """
+def _started_instance(scratch: Path, root: Path, command: list[str], servers: int, big: int) -> subprocess.Popen[str]:
+    """:return: a first instance, started in a session of its own, that starts the servers and reports them."""
     os.mkfifo(scratch / "saved")
-    instance = subprocess.Popen(
+    return subprocess.Popen(
         [sys.executable, "-c", FIRST_INSTANCE, json.dumps(command), str(scratch), str(servers), str(big), str(scratch / "saved")],
         env={**os.environ, supervise.ROOT_ENV: str(root)},
         stdout=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
+
+
+def _first_instance(
+    request: pytest.FixtureRequest,
+    scratch: Path,
+    root: Path,
+    command: list[str],
+    servers: int = 1,
+    big: int = 0,
+    settled: Callable[[], bool] = lambda: True,
+) -> list[int]:
+    """
+    Runs a first instance that starts the servers, and kills its whole group once it reports them and ``settled`` holds.
+    The instance, and the servers by the root's notes of them, are ended after the test whatever it left running.
+
+    :return: the servers' pids.
+    """
+    instance = _started_instance(scratch, root, command, servers, big)
+    pid_ended_with_test(request, instance.pid)
     assert instance.stdout is not None
     pids = json.loads(instance.stdout.readline())
     _await_settled(scratch / "saved", settled)
@@ -165,9 +186,11 @@ def _await_settled(saved: Path, settled: Callable[[], bool]) -> None:
         os.close(saves)
 
 
-def test_a_server_whose_instance_pid_the_kernel_gave_another_process_is_adopted(scratch: Path, root: Path) -> None:
+def test_a_server_whose_instance_pid_the_kernel_gave_another_process_is_adopted(
+    request: pytest.FixtureRequest, scratch: Path, root: Path
+) -> None:
     command = _command(scratch)
-    [pid] = _first_instance(scratch, root, command)
+    [pid] = _first_instance(request, scratch, root, command)
 
     # the ended instance's pid, now a live process's that started at another time, in the state and in its file's name
     [path] = _state_files(root)
@@ -183,9 +206,11 @@ def test_a_server_whose_instance_pid_the_kernel_gave_another_process_is_adopted(
     client.stop()
 
 
-def test_a_server_that_never_answered_initialize_is_stopped_and_not_adopted(scratch: Path, root: Path) -> None:
+def test_a_server_that_never_answered_initialize_is_stopped_and_not_adopted(
+    request: pytest.FixtureRequest, scratch: Path, root: Path
+) -> None:
     command = _command(scratch, "silent")
-    [pid] = _first_instance(scratch, root, command)
+    [pid] = _first_instance(request, scratch, root, command)
 
     client = _client(command, scratch)
     client.start()
@@ -196,9 +221,11 @@ def test_a_server_that_never_answered_initialize_is_stopped_and_not_adopted(scra
     client.stop()
 
 
-def test_two_servers_of_one_command_each_keep_their_state_and_are_each_adopted(scratch: Path, root: Path) -> None:
+def test_two_servers_of_one_command_each_keep_their_state_and_are_each_adopted(
+    request: pytest.FixtureRequest, scratch: Path, root: Path
+) -> None:
     command = _command(scratch)
-    pids = _first_instance(scratch, root, command, servers=2)
+    pids = _first_instance(request, scratch, root, command, servers=2)
 
     clients = [_client(command, scratch) for _ in range(2)]
     for client in clients:
@@ -209,9 +236,11 @@ def test_two_servers_of_one_command_each_keep_their_state_and_are_each_adopted(s
         client.stop()
 
 
-def test_every_live_server_is_owned_from_startup_and_one_that_ends_unused_has_its_outcome_consumed(scratch: Path, root: Path) -> None:
+def test_every_live_server_is_owned_from_startup_and_one_that_ends_unused_has_its_outcome_consumed(
+    request: pytest.FixtureRequest, scratch: Path, root: Path
+) -> None:
     command = _command(scratch)
-    [pid] = _first_instance(scratch, root, command)
+    [pid] = _first_instance(request, scratch, root, command)
     [path] = _state_files(root)
     record = Path(json.loads(path.read_text())["record"])
 
@@ -228,9 +257,11 @@ def test_every_live_server_is_owned_from_startup_and_one_that_ends_unused_has_it
     assert not supervise.start_time(pid)
 
 
-def test_the_first_use_of_a_command_attaches_to_the_server_held_since_startup(scratch: Path, root: Path) -> None:
+def test_the_first_use_of_a_command_attaches_to_the_server_held_since_startup(
+    request: pytest.FixtureRequest, scratch: Path, root: Path
+) -> None:
     command = _command(scratch)
-    [pid] = _first_instance(scratch, root, command)
+    [pid] = _first_instance(request, scratch, root, command)
     LanguageServerStates.hold_everywhere()
 
     client = _client(command, scratch)
@@ -250,10 +281,12 @@ def _offset_saved_through_stdout(root: Path) -> bool:
         return state["stdout_offset"] == os.stat(record.stdout).st_size
 
 
-def test_the_consumed_prefix_of_a_servers_stdout_is_freed_and_a_next_instance_reads_on_from_its_offset(scratch: Path, root: Path) -> None:
+def test_the_consumed_prefix_of_a_servers_stdout_is_freed_and_a_next_instance_reads_on_from_its_offset(
+    request: pytest.FixtureRequest, scratch: Path, root: Path
+) -> None:
     command = _command(scratch)
     # a caller has its answer before the reader saves the offset past it, so the instance is killed only once that is saved
-    [pid] = _first_instance(scratch, root, command, big=5, settled=lambda: _offset_saved_through_stdout(root))
+    [pid] = _first_instance(request, scratch, root, command, big=5, settled=lambda: _offset_saved_through_stdout(root))
     [path] = _state_files(root)
     state = json.loads(path.read_text())
     with supervise.Record.load(Path(state["record"])) as record:

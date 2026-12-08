@@ -219,3 +219,14 @@ def test_name_holder_asks_the_hold_of_the_service_given_and_raises_its_refusal(r
         supervise.name_holder("/r/o/process/x.json", 7, "1.000000", holds)
 
     assert holds.asked == [("/r/o/process/x.json", 7, "1.000000")]
+
+
+def test_a_program_that_cannot_be_found_is_an_os_error_and_no_missing_record(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # a missing program is no record's absence: a caller reading FileNotFoundError as "no row" must not see one
+    monkeypatch.setenv("BRAIN_SUPERVISE", "")
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    with pytest.raises(OSError) as raised:
+        RecordService().show("/r/o/process/x.json")
+
+    assert not isinstance(raised.value, FileNotFoundError)

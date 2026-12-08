@@ -29,7 +29,13 @@ from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
 from test.serena.ends import end_with_test
-from test.solidlsp.util.supervise_routes.support import kill_unended, rows
+from test.solidlsp.util.supervise_routes.support import (
+    NOTING_STARTS,
+    STARTS_ENV,
+    noted_starts_killed_with_test,
+    rows,
+    starts_killed_with_test,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -38,7 +44,7 @@ SCRATCH = SCRATCH_ROOT
 
 _DEADLINE_SECONDS = 60.0
 
-FIRST_INSTANCE = textwrap.dedent(
+FIRST_INSTANCE = NOTING_STARTS + textwrap.dedent(
     """
     import sys, time
     from serena.call_journal import CALL_ID_VAR, CallJournal
@@ -68,12 +74,16 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[Path]:
 
 
 @pytest.fixture
-def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The instances' root, whose processes are killed after the test whatever it left running."""
+def root(request: pytest.FixtureRequest, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """
+    The instances' root; each process the test starts, and each its instances note they started, is ended after it
+    whatever it left running.
+    """
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
-    yield directory
-    kill_unended(directory)
+    monkeypatch.setenv(STARTS_ENV, str(noted_starts_killed_with_test(request, scratch / "starts")))
+    starts_killed_with_test(request, monkeypatch)
+    return directory
 
 
 def _journal() -> CallJournal:
@@ -256,7 +266,7 @@ def test_a_process_a_live_instance_started_is_left_to_it(root: Path) -> None:
     process.release()
 
 
-_KEPT_STARTER = textwrap.dedent(
+_KEPT_STARTER = NOTING_STARTS + textwrap.dedent(
     """
     import sys, time
     from solidlsp.util import supervise

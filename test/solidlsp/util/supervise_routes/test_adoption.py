@@ -3,6 +3,8 @@ The routes of :mod:`solidlsp.util.supervise.adoption` no other test takes, each 
 by BRAIN_SUPERVISE: the records startup adoption cannot take up or whose call it cannot answer.
 """
 
+import errno
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -11,8 +13,8 @@ import pytest
 
 from serena.call_journal import CallJournal, CallResult
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import SERVICE
-from test.solidlsp.util.supervise_routes.support import _Go, has_row
+from solidlsp.util.supervise.service import SERVICE, RecordService
+from test.solidlsp.util.supervise_routes.support import ROW_STATES, _Go, ended_with_test, has_row
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -75,3 +77,66 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
     assert journal.resume("failing") == CallResult("no result", True)
     assert SERVICE.list(root, supervise.OWNER) == []
     assert all(not has_row(process.record) for process in (answered, failing, removed, callless))
+
+
+def test_startup_adoption_names_this_instance_the_holder_of_a_process_it_takes_up(
+    root: Path, go: _Go, request: pytest.FixtureRequest
+) -> None:
+    # the holder the ended instance left named, which would let the supervisor end the process once the grace passes
+    journal = _journal_of("held")
+    request.addfinalizer(journal.close)  # the journal's owners end with the test
+    left = ended_with_test(request, _left(root, "held", "echo", go.wait))
+    SERVICE.hold(left.record, 1, "1.000000")
+
+    watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+    holder = ROW_STATES.of(left.record)
+    go.fire()
+    for watcher in watchers:
+        watcher.join(60)
+
+    assert holder is not None and (holder["holder_pid"], holder["holder_start"]) == (os.getpid(), supervise.own_start_time())
+    assert journal.resume("held") == CallResult("0", False)
+
+
+def _refusing_holds(monkeypatch: pytest.MonkeyPatch, refusal: OSError) -> None:
+    """Makes every naming of a holder the record service is asked for raise the refusal."""
+
+    def refused(self: RecordService, record: Path | str, pid: int, start: str) -> None:
+        raise refusal
+
+    monkeypatch.setattr(RecordService, "hold", refused)
+
+
+def test_startup_adoption_leaves_a_process_whose_spec_names_no_holder_untaken(
+    root: Path, go: _Go, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    journal = _journal_of("unheld")
+    request.addfinalizer(journal.close)  # the journal's owners end with the test
+    left = ended_with_test(request, _left(root, "unheld", "echo", go.wait))
+    _refusing_holds(monkeypatch, supervise.NotHeld(errno.EINVAL, "its spec names no holder"))
+
+    with caplog.at_level(logging.ERROR):
+        watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+    go.fire()
+
+    assert watchers == []
+    assert any("Could not take up the process of" in message for message in caplog.messages)
+    assert has_row(left.record)
+
+
+def test_startup_adoption_takes_up_a_process_whose_holder_cannot_be_recorded_all_the_same(
+    root: Path, go: _Go, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    journal = _journal_of("unrecorded")
+    request.addfinalizer(journal.close)  # the journal's owners end with the test
+    ended_with_test(request, _left(root, "unrecorded", "echo", go.wait))
+    _refusing_holds(monkeypatch, OSError(errno.EIO, "the program could not record the holder"))
+
+    with caplog.at_level(logging.WARNING):
+        watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+    go.fire()
+    for watcher in watchers:
+        watcher.join(60)
+
+    assert any("could not be named the holder of" in message for message in caplog.messages)
+    assert journal.resume("unrecorded") == CallResult("0", False)

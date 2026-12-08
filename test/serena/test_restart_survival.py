@@ -27,7 +27,7 @@ from serena.call_journal import CALL_ID_HEADER, RESUME_METHOD, daemon_owner
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.conftest import get_repos_dir
-from test.solidlsp.util.supervise_routes.support import kill_unended, rows
+from test.solidlsp.util.supervise_routes.support import NOTING_STARTS, STARTS_ENV, noted_starts_killed_with_test, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -47,43 +47,47 @@ class _Started:
     start: str
 
 
+def _serena_command(port: int) -> list[str]:
+    """:return: the command of a serena listening on the port, which notes each process it starts as :data:`NOTING_STARTS` has it."""
+    serve = ["start-mcp-server", "--transport", "streamable-http", "--host", "127.0.0.1", "--port", str(port)]
+    dashboard = ["--enable-web-dashboard", "false", "--open-web-dashboard", "false"]
+    return [sys.executable, "-c", NOTING_STARTS + "from serena.cli import top_level; top_level()", *serve, *dashboard]
+
+
+def _serena_environment(root: Path, home: Path | None, starts: Path | None) -> dict[str, str]:
+    """:return: the environment of a serena keeping its records under the root, with the home and starts file given, if any."""
+    environment = {**os.environ, supervise.ROOT_ENV: str(root)}
+    if home is not None:
+        environment["SERENA_HOME"] = str(home)
+    if starts is not None:
+        environment[STARTS_ENV] = str(starts)
+    return environment
+
+
 class _Serena:
     """One instance of serena, in a process group of its own as launchd gives it one."""
 
-    def __init__(self, port: int, root: Path, log: Path, home: Path | None = None) -> None:
+    def __init__(self, port: int, root: Path, log: Path, home: Path | None = None, starts: Path | None = None) -> None:
         """
         :param port: the port serena listens on.
         :param root: the directory of the records serena keeps.
         :param log: the file serena's output is appended to.
         :param home: serena's home directory, holding the configuration it reads, in place of the user's.
+        :param starts: the file serena notes each process it starts in, as :data:`NOTING_STARTS` has it, or None for none.
         """
         self.port = port
         self.url = f"http://127.0.0.1:{port}/mcp"
         self._client = httpx.Client(timeout=_START_SECONDS, headers=_MCP_HEADERS)
         self._session: str | None = None
         self._next_id = 0
-        environment = {**os.environ, supervise.ROOT_ENV: str(root)}
-        if home is not None:
-            environment["SERENA_HOME"] = str(home)
-        command = [
-            sys.executable,
-            "-c",
-            "from serena.cli import top_level; top_level()",
-            "start-mcp-server",
-            "--transport",
-            "streamable-http",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--enable-web-dashboard",
-            "false",
-            "--open-web-dashboard",
-            "false",
-        ]
         with log.open("ab") as output:
             self.process = subprocess.Popen(
-                command, env=environment, stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True
+                _serena_command(port),
+                env=_serena_environment(root, home, starts),
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
             )
         self._initialize()
 
@@ -222,16 +226,21 @@ def _initialize_answers(started: _Started) -> int:
 
 
 @pytest.fixture
-def root(tmp_path: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+def root(tmp_path: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Path:
     """
-    The instances' root, whose processes are stopped after the test whatever it left running. Its records are those of
-    the owner of a serena listening on the test's port, which this process's records name too.
+    The instances' root. Its records are those of the owner of a serena listening on the test's port, which this
+    process's records name too.
     """
     monkeypatch.setattr(supervise, "OWNER", daemon_owner(port))
     directory = tmp_path / "restart"
     directory.mkdir()
-    yield directory
-    kill_unended(directory)
+    return directory
+
+
+@pytest.fixture
+def starts(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    """The file the test's instances note their starts in; each process noted is ended after the test whatever it left running."""
+    return noted_starts_killed_with_test(request, tmp_path / "starts")
 
 
 @pytest.fixture
@@ -247,12 +256,12 @@ def project(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def instances(port: int, root: Path, tmp_path: Path) -> Iterator[list[_Serena]]:
+def instances(port: int, root: Path, starts: Path, tmp_path: Path) -> Iterator[list[_Serena]]:
     started: list[_Serena] = []
 
     class Start(list):  # type: ignore[type-arg]
         def __call__(self, home: Path | None = None) -> _Serena:
-            instance = _Serena(port, root, tmp_path / "serena.log", home)
+            instance = _Serena(port, root, tmp_path / "serena.log", home, starts)
             started.append(instance)
             return instance
 

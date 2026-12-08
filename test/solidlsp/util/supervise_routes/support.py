@@ -587,12 +587,130 @@ def stopped_with_test(request: pytest.FixtureRequest, record: Path) -> None:
     request.addfinalizer(stop)
 
 
-def kill_unended(root: Path) -> None:
-    """Kills the process of every record serena owns under the root whose row holds no end, whatever a test left running."""
-    for fields in SERVICE.list(root, supervise.OWNER):
-        if "ended_at" not in fields:
-            path = root / supervise.OWNER / "process" / f"{fields['id']}.json"
-            subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
+STARTS_ENV = "SUPERVISE_TEST_STARTS"
+"""names the file a child whose code begins with :data:`NOTING_STARTS` notes its starts in."""
+
+NOTING_STARTS = textwrap.dedent(
+    """
+    def _note_starts():
+        import os
+        from solidlsp.util import supervise
+        place, start = supervise.Popen._place_record, supervise.Popen.__init__
+        def note(stage, record):
+            if os.environ.get("SUPERVISE_TEST_STARTS"):
+                with open(os.environ["SUPERVISE_TEST_STARTS"], "a") as noted:
+                    noted.write(f"{stage} {record}\\n")
+        def placed(process):
+            place(process)
+            note("placed", process.record)
+        def started(process, args, **options):
+            try:
+                start(process, args, **options)
+            finally:
+                if hasattr(process, "record"):
+                    note("started", process.record)
+        supervise.Popen._place_record, supervise.Popen.__init__ = placed, started
+    _note_starts()
+    del _note_starts
+    """
+)
+"""the start of a child's code by which it notes, in the file STARTS_ENV names when it names one, the record of each
+process it starts through :class:`supervise.Popen`: as ``placed`` when the record is named, before the start, so that a
+child killed while it starts a process has noted it, and as ``started`` once the start has returned or raised; it leaves
+no name in the child's module."""
+
+
+def _kill(record: Path) -> None:
+    """Kills the process group of the record's row, as the program checks it, unless the row holds its end or is gone."""
+    # a stop is best effort, as the program refuses one of a row that is gone
+    with contextlib.suppress(OSError):
+        SERVICE.stop(record, signal.SIGKILL)
+
+
+def killed_with_test(request: pytest.FixtureRequest, record: Path) -> Path:
+    """
+    :param request: the running test's request.
+    :param record: the record of a process the test started, or had an instance of its own start.
+    :return: the record, whose process the test's own cleanup kills, as its row names it, whatever the test left running.
+    """
+    request.addfinalizer(lambda: _kill(record))
+    return record
+
+
+def starts_killed_with_test(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    :param request: the running test's request.
+    Each process the test starts in this process through :class:`supervise.Popen` is killed by the test's own cleanup, as
+    :func:`killed_with_test` kills it; it is registered as its record is named, before the start, so that a start that
+    raises once the process runs is killed too.
+    """
+    place = supervise.Popen._place_record
+
+    def placed(process: supervise.Popen) -> None:
+        place(process)
+        killed_with_test(request, process.record)
+
+    monkeypatch.setattr(supervise.Popen, "_place_record", placed)
+
+
+def noted_starts_killed_with_test(request: pytest.FixtureRequest, noted: Path) -> Path:
+    """
+    :param request: the running test's request.
+    :param noted: the file the test's children, their code begun with :data:`NOTING_STARTS`, note their starts in.
+    :return: the file; the process of each record noted in it is killed by the test's own cleanup, as
+        :func:`killed_with_test` kills it; one whose start the child did not finish once a row has the record.
+    """
+
+    def kill() -> None:
+        notes = [line.split(" ", 1) for line in (noted.read_text().splitlines() if noted.exists() else [])]
+        started = {record for stage, record in notes if stage == "started"}
+        for record in (record for stage, record in notes if stage == "placed"):
+            if record in started:
+                _kill(Path(record))
+            else:
+                # a start the child did not finish, as when it was killed, may make the record's row after the test ends
+                _kill_once_rowed(Path(record))
+
+    request.addfinalizer(kill)
+    return noted
+
+
+_ROW_SECONDS = 2.0
+"""how long a record whose start a child did not finish may go without a row, the start left to finish."""
+
+
+def _kill_once_rowed(record: Path) -> None:
+    """Kills the process of the record as :func:`_kill` does, once a row has the record, for up to :data:`_ROW_SECONDS`."""
+    deadline = time.monotonic() + _ROW_SECONDS
+    while True:
+        try:
+            SERVICE.stop(record, signal.SIGKILL)
+            return
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.01)
+        except OSError:
+            return
+
+
+def pid_ended_with_test(request: pytest.FixtureRequest, pid: int) -> int:
+    """
+    :param request: the running test's request.
+    :param pid: a process the test started, or had an instance of its own start, the leader of a process group of its own.
+    :return: the pid, whose group the test's own cleanup kills while the live process of that pid is the one that had it
+        when the test registered it; a pid the kernel has since given another process is passed over.
+    """
+    start = supervise.start_time(pid)
+
+    def end() -> None:
+        if start and supervise.start_time(pid) == start:
+            # a group whose only member is exiting refuses the signal on macOS
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+
+    request.addfinalizer(end)
+    return pid
 
 
 def has_row(record: Path) -> bool:

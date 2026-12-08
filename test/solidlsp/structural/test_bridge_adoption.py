@@ -23,7 +23,14 @@ import pytest
 from solidlsp.structural.bridge_process import BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
-from test.solidlsp.util.supervise_routes.support import has_row, kill_unended
+from test.solidlsp.util.supervise_routes.support import (
+    NOTING_STARTS,
+    STARTS_ENV,
+    has_row,
+    noted_starts_killed_with_test,
+    pid_ended_with_test,
+    starts_killed_with_test,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -53,7 +60,7 @@ _STAND_IN = textwrap.dedent(
     """
 )
 
-_INSTANCE = textwrap.dedent(
+_INSTANCE = NOTING_STARTS + textwrap.dedent(
     """
     import sys, time
     from solidlsp.structural.bridge_process import StructuralBridge
@@ -75,12 +82,13 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[Path]:
 
 
 @pytest.fixture
-def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The instances' root, whose processes are killed after the test whatever it left running."""
+def root(request: pytest.FixtureRequest, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The instances' root; each process the test starts is ended after it whatever it left running."""
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
-    yield directory
-    kill_unended(directory)
+    monkeypatch.setenv(STARTS_ENV, str(noted_starts_killed_with_test(request, scratch / "starts")))
+    starts_killed_with_test(request, monkeypatch)
+    return directory
 
 
 @pytest.fixture
@@ -90,8 +98,13 @@ def command(scratch: Path) -> list[str]:
     return [sys.executable, str(script)]
 
 
-def _first_instance(root: Path, command: list[str], large_calls: int = 0) -> int:
-    """Runs a first instance whose bridge answers its calls, and kills its whole group; :return: the bridge's pid."""
+def _first_instance(request: pytest.FixtureRequest, root: Path, command: list[str], large_calls: int = 0) -> int:
+    """
+    Runs a first instance whose bridge answers its calls, and kills its whole group; the instance, and the bridge by the
+    root's notes of it, are ended after the test whatever it left running.
+
+    :return: the bridge's pid.
+    """
     instance = subprocess.Popen(
         [sys.executable, "-c", _INSTANCE, str(large_calls), *command],
         env={**os.environ, supervise.ROOT_ENV: str(root)},
@@ -99,6 +112,7 @@ def _first_instance(root: Path, command: list[str], large_calls: int = 0) -> int
         text=True,
         start_new_session=True,
     )
+    pid_ended_with_test(request, instance.pid)
     assert instance.stdout is not None
     pid = int(instance.stdout.readline())
     os.killpg(instance.pid, signal.SIGKILL)
@@ -117,8 +131,10 @@ def _await(condition: object, what: str) -> None:
         time.sleep(0.01)
 
 
-def test_a_bridge_whose_instance_pid_the_kernel_gave_another_process_is_adopted(root: Path, command: list[str]) -> None:
-    pid = _first_instance(root, command)
+def test_a_bridge_whose_instance_pid_the_kernel_gave_another_process_is_adopted(
+    request: pytest.FixtureRequest, root: Path, command: list[str]
+) -> None:
+    pid = _first_instance(request, root, command)
 
     # the ended instance's pid, now a live process's that started at another time
     [path] = _state_files()
@@ -129,8 +145,10 @@ def test_a_bridge_whose_instance_pid_the_kernel_gave_another_process_is_adopted(
     bridge.close()
 
 
-def test_every_live_bridge_is_owned_from_startup_and_its_first_use_attaches_to_it(root: Path, command: list[str]) -> None:
-    pid = _first_instance(root, command)
+def test_every_live_bridge_is_owned_from_startup_and_its_first_use_attaches_to_it(
+    request: pytest.FixtureRequest, root: Path, command: list[str]
+) -> None:
+    pid = _first_instance(request, root, command)
     [path] = _state_files()
 
     BridgeStates.hold_everywhere()
@@ -144,8 +162,10 @@ def test_every_live_bridge_is_owned_from_startup_and_its_first_use_attaches_to_i
     bridge.close()
 
 
-def test_a_bridge_held_since_startup_that_ends_unused_has_its_outcome_consumed(root: Path, command: list[str]) -> None:
-    pid = _first_instance(root, command)
+def test_a_bridge_held_since_startup_that_ends_unused_has_its_outcome_consumed(
+    request: pytest.FixtureRequest, root: Path, command: list[str]
+) -> None:
+    pid = _first_instance(request, root, command)
     [path] = _state_files()
     record = Path(json.loads(path.read_text())["record"])
     BridgeStates.hold_everywhere()
@@ -156,9 +176,9 @@ def test_a_bridge_held_since_startup_that_ends_unused_has_its_outcome_consumed(r
 
 
 def test_the_consumed_prefix_of_a_bridges_stdout_is_freed_and_a_next_instance_reads_on_from_a_frame_boundary(
-    root: Path, command: list[str]
+    request: pytest.FixtureRequest, root: Path, command: list[str]
 ) -> None:
-    pid = _first_instance(root, command, large_calls=40)
+    pid = _first_instance(request, root, command, large_calls=40)
     [path] = _state_files()
     state = json.loads(path.read_text())
     with supervise.Record.load(Path(state["record"])) as record:

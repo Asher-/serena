@@ -27,7 +27,7 @@ from solidlsp.ls_survival import LanguageServerStates
 from solidlsp.lsp_protocol_handler.lsp_types import ErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.util import supervise
-from test.solidlsp.util.supervise_routes.support import kill_unended
+from test.solidlsp.util.supervise_routes.support import starts_killed_with_test
 
 Answer = Callable[[dict], list[dict]]
 """the messages a peer sends in answer to a request"""
@@ -158,14 +158,14 @@ _STDIO_SERVER = textwrap.dedent(
 
 
 @pytest.fixture
-def supervised_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The records' root, under the test's directory; every process still live under it is killed as the test ends."""
+def supervised_root(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The records' root, under the test's directory; each process the test starts is ended as the test ends."""
     if not os.environ.get(supervise.PROGRAM_ENV):
         pytest.skip("BRAIN_SUPERVISE names no program")
     root = tmp_path / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(root))
-    yield root
-    kill_unended(root)
+    starts_killed_with_test(request, monkeypatch)
+    return root
 
 
 @pytest.fixture

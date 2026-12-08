@@ -210,8 +210,13 @@ class _Served:
     def _started(self) -> tuple[IO[bytes], IO[bytes]]:
         """:return: the standard input and output of the program, started now when none runs for this process."""
         if self.process is None or self._pid != os.getpid() or self.process.poll() is not None:
+            try:
+                command = self._command or [program(), "serve"]
+            except FileNotFoundError as missing:
+                # not the FileNotFoundError that means no row has a record's path
+                raise OSError(errno.EIO, str(missing)) from missing
             self.process = subprocess.Popen(
-                self._command or [program(), "serve"],
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

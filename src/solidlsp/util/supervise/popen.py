@@ -89,8 +89,10 @@ class PopenOptions(TypedDict, total=False):
     """whether the record and its streams stay once the process's outcome has been read, for a process serena's next
     instance takes over: :meth:`Popen.release` removes them."""
     held: bool
-    """whether this instance holds the process: its supervisor ends it once no holder of it has been alive for
-    brain-supervise's holder grace, and a next instance that takes it over names itself its holder (:func:`name_holder`)."""
+    """whether this instance holds the process, True when not given: its supervisor ends it once no holder of it has been
+    alive for brain-supervise's holder grace, and a next instance that takes it over names itself its holder
+    (:func:`name_holder`). False is for a process that bounds its own life and serves every instance, as the dashboard
+    tray manager does."""
     input_bytes: bytes | None
     """the bytes the process reads as its standard input, to their end."""
     read_only_stdin: bool
@@ -189,7 +191,7 @@ class Popen:
             "dir": os.fspath(cwd) if cwd is not None else "",
             "env": None if env is None else [f"{key}={value}" for key, value in env.items()],
         }
-        return spec | self._holder(options.get("held", False))
+        return spec | self._holder(options.get("held", True))
 
     def _holder(self, held: bool) -> dict[str, Any]:
         """:return: the spec's naming of this instance as the holder of the process, when it holds it."""

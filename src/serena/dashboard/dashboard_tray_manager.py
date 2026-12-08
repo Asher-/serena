@@ -1026,10 +1026,11 @@ class SerenaDashboardTrayManager:
 
         :param ready_port: the loopback port the manager reports its readiness on.
         """
-        # no call waits on it
+        # no call waits on it, and no instance holds it: it serves every instance and ends once none is held
         supervise.Popen(
             cls.command(ready_port, (os.getpid(), supervise.own_start_time())),
             call_id="",
+            held=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -29,7 +29,7 @@ from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates
 from solidlsp.util import supervise
 from test.conftest import SCRATCH_ROOT
 from test.serena.test_restart_survival import _language_servers, _python_project_copy, _running, _Started
-from test.solidlsp.util.supervise_routes.support import kill_unended, rows
+from test.solidlsp.util.supervise_routes.support import NOTING_STARTS, STARTS_ENV, noted_starts_killed_with_test, rows
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -132,17 +132,17 @@ def port() -> int:
 
 
 @pytest.fixture
-def root(scratch: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+def root(request: pytest.FixtureRequest, scratch: Path, port: int, monkeypatch: pytest.MonkeyPatch) -> Path:
     """
-    The root of serena's records, whose processes are stopped after the test whatever it left running. Its records are
-    those of the owner of a serena listening on the test's port, which this process's records name too.
+    The root of serena's records. Its records are those of the owner of a serena listening on the test's port, which this
+    process's records name too. Each process serena notes it started is ended after the test whatever it left running.
     """
     monkeypatch.setattr(supervise, "OWNER", daemon_owner(port))
     directory = scratch / "restart"
     directory.mkdir()
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
-    yield directory
-    kill_unended(directory)
+    monkeypatch.setenv(STARTS_ENV, str(noted_starts_killed_with_test(request, scratch / "starts")))
+    return directory
 
 
 @pytest.fixture
@@ -173,7 +173,7 @@ def listening() -> Future[bool]:
 @pytest.fixture
 def serena(port: int, root: Path, scratch: Path, listening: Future[bool]) -> Iterator[subprocess.Popen]:
     """``serena start-mcp-server`` over SSE, in a process group of its own as launchd gives it one."""
-    command = [sys.executable, "-c", "from serena.cli import top_level; top_level()", "start-mcp-server"]
+    command = [sys.executable, "-c", NOTING_STARTS + "from serena.cli import top_level; top_level()", "start-mcp-server"]
     command += ["--transport", "sse", "--host", "127.0.0.1", "--port", str(port)]
     command += ["--enable-web-dashboard", "false", "--open-web-dashboard", "false"]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)

@@ -58,9 +58,8 @@ class KeptState:
 
         :param processes: the reader of this instance's start time.
         :raises OSError: when this instance's start time could not be read or the holder could not be recorded; the
-            state then names no new holder. A record no longer stored names no process, and a process started by code
-            that names no holder is watched by no supervisor, so neither has a holder to record (see
-            :func:`name_holder_where_watched`).
+            state then names no new holder. A record no longer stored names no process, so it has no holder to record.
+        :raises NotHeld: when the process's spec names no holder, which no process serena starts since the deploy does.
         """
         start = supervise.own_start_time(processes)
         supervise.name_holder_where_watched(self.record, os.getpid(), start)
@@ -85,7 +84,7 @@ class KeptState:
         take-over of every other state goes on; the supervisor ends the process once the grace passes with no holder it
         reads alive.
 
-        :raises NotHeld: when the process's spec names no holder, which no process serena keeps since the deploy does.
+        :raises NotHeld: when the process's spec names no holder, which no process serena starts since the deploy does.
         """
         try:
             supervise.name_holder_where_watched(self.record, self.instance_pid, self.instance_start)

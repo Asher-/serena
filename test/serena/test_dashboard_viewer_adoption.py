@@ -30,7 +30,15 @@ from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
 from test.conftest import SCRATCH_ROOT
 from test.serena.ends import end_with_test
-from test.solidlsp.util.supervise_routes.support import ROW_STATES, kill_unended, rows
+from test.solidlsp.util.supervise_routes.support import (
+    NOTING_STARTS,
+    ROW_STATES,
+    STARTS_ENV,
+    noted_starts_killed_with_test,
+    pid_ended_with_test,
+    rows,
+    starts_killed_with_test,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -44,7 +52,7 @@ _VIEWER_KIND = "serena.dashboard_viewer"
 _PYTHON = sys.executable
 """The interpreter, which a test's agent replaces by the stand-in viewer."""
 
-FIRST_INSTANCE = textwrap.dedent(
+FIRST_INSTANCE = NOTING_STARTS + textwrap.dedent(
     """
     import sys, time
     import serena.agent
@@ -69,12 +77,13 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[Path]:
 
 
 @pytest.fixture
-def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The instances' root, whose processes are killed after the test whatever it left running."""
+def root(request: pytest.FixtureRequest, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The instances' root; each process the test starts is ended after it whatever it left running."""
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
-    yield directory
-    kill_unended(directory)
+    monkeypatch.setenv(STARTS_ENV, str(noted_starts_killed_with_test(request, scratch / "starts")))
+    starts_killed_with_test(request, monkeypatch)
+    return directory
 
 
 @pytest.fixture
@@ -192,10 +201,12 @@ def test_the_browser_is_opened_on_the_url_by_a_process_the_supervisor_started(
     assert any("webbrowser.open" in json.dumps(fields) for _, fields in rows(root))
 
 
-def _viewer_of_an_ended_instance(viewer: Path, root: Path) -> int:
+def _viewer_of_an_ended_instance(request: pytest.FixtureRequest, viewer: Path, root: Path) -> int:
     """
-    Runs an instance of serena that starts a viewer of the URL, then kills that instance, leaving its viewer running.
+    Runs an instance of serena that starts a viewer of the URL, then kills that instance, leaving its viewer running; the
+    instance, and the viewer by the root's notes of it, are ended after the test whatever it left running.
 
+    :param request: the running test's request.
     :param viewer: the stand-in viewer program the instance starts.
     :param root: the instances' root.
     :return: the pid of the viewer the ended instance started.
@@ -207,6 +218,7 @@ def _viewer_of_an_ended_instance(viewer: Path, root: Path) -> int:
         text=True,
         start_new_session=True,
     )
+    pid_ended_with_test(request, instance.pid)
     assert instance.stdout is not None
     first = int(instance.stdout.readline())
     os.killpg(instance.pid, signal.SIGKILL)
@@ -214,8 +226,10 @@ def _viewer_of_an_ended_instance(viewer: Path, root: Path) -> int:
     return first
 
 
-def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_started(agent: SerenaAgent, viewer: Path, root: Path) -> None:
-    first = _viewer_of_an_ended_instance(viewer, root)
+def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_started(
+    request: pytest.FixtureRequest, agent: SerenaAgent, viewer: Path, root: Path
+) -> None:
+    first = _viewer_of_an_ended_instance(request, viewer, root)
 
     _manager(agent).start()
     journal = CallJournal()
@@ -231,9 +245,9 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
 
 
 def test_a_live_viewer_an_ended_instance_started_is_waited_on_where_this_instance_holds_no_viewer(
-    agent: SerenaAgent, viewer: Path, root: Path
+    request: pytest.FixtureRequest, agent: SerenaAgent, viewer: Path, root: Path
 ) -> None:
-    _viewer_of_an_ended_instance(viewer, root)
+    _viewer_of_an_ended_instance(request, viewer, root)
     journal = CallJournal()
     end_with_test(journal.close)
 
@@ -306,9 +320,9 @@ def test_where_the_platform_has_no_viewer_a_minimized_start_opens_nothing(
 
 
 def test_a_viewer_taken_over_whose_holder_the_service_cannot_record_is_this_instance_s_all_the_same(
-    viewer: Path, root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    request: pytest.FixtureRequest, viewer: Path, root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    first = _viewer_of_an_ended_instance(viewer, root)
+    first = _viewer_of_an_ended_instance(request, viewer, root)
 
     def refused(self: RecordService, record: Path | str, pid: int, start: str) -> None:
         raise OSError(errno.EIO, "the program could not record the holder")
@@ -321,3 +335,25 @@ def test_a_viewer_taken_over_whose_holder_the_service_cannot_record_is_this_inst
 
     assert adopted is not None and adopted.pid == first
     assert any("could not be named the holder of the dashboard viewer" in message for message in caplog.messages)
+
+
+def test_a_viewer_whose_spec_names_no_holder_is_not_taken_over_and_its_streams_are_let_go(
+    request: pytest.FixtureRequest, viewer: Path, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _viewer_of_an_ended_instance(request, viewer, root)
+    closed: list[supervise.Popen] = []
+    close_streams = supervise.Popen.close_streams
+
+    def refused(self: RecordService, record: Path | str, pid: int, start: str) -> None:
+        raise supervise.NotHeld(errno.EINVAL, "its spec names no holder")
+
+    def recorded(self: supervise.Popen) -> None:
+        closed.append(self)
+        close_streams(self)
+
+    monkeypatch.setattr(RecordService, "hold", refused)
+    monkeypatch.setattr(supervise.Popen, "close_streams", recorded)
+    with pytest.raises(supervise.NotHeld):
+        DashboardManager._adopt_dashboard_viewer(_URL)
+
+    assert len(closed) == 1

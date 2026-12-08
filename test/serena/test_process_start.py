@@ -85,6 +85,7 @@ PID_BOOKKEEPING = {
     ("solidlsp/ls_survival.py", "hold"),
     ("solidlsp/ls_survival.py", "take"),
     ("solidlsp/util/supervise/popen.py", "_holder"),
+    ("solidlsp/util/supervise/adoption.py", "_hold"),
     ("solidlsp/util/supervise/service.py", "_started"),
     ("solidlsp/util/supervise/service.py", "end"),
     ("solidlsp/ls_survival.py", "_claimed"),

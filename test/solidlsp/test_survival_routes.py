@@ -29,7 +29,7 @@ from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, Langua
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
-from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, kill_unended, states_left_at_forget, write_record
+from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, starts_killed_with_test, states_left_at_forget, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -70,12 +70,12 @@ BRIDGE = textwrap.dedent(
 
 
 @pytest.fixture(autouse=True)
-def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The records' root, whose processes are killed after the test whatever it left running."""
+def root(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The records' root; each process the test starts is ended after it whatever it left running."""
     directory = tmp_path / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
-    yield directory
-    kill_unended(directory)
+    starts_killed_with_test(request, monkeypatch)
+    return directory
 
 
 def _readable(descriptor: int, seconds: float) -> bool:
