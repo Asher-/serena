@@ -18,7 +18,10 @@ def _config() -> SimpleNamespace:
     return SimpleNamespace(option=SimpleNamespace(basetemp=None), stash=pytest.Stash())
 
 
-def test_two_sessions_get_base_directories_of_their_own_and_each_removes_only_its_own() -> None:
+def test_two_sessions_get_base_directories_of_their_own_and_each_removes_only_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(conftest, "SERENA_HOME", tmp_path / "serena-home")
     first, second = _config(), _config()
 
     conftest.pytest_configure(first)  # type: ignore[arg-type]
@@ -37,7 +40,8 @@ def test_two_sessions_get_base_directories_of_their_own_and_each_removes_only_it
         conftest.pytest_unconfigure(second)  # type: ignore[arg-type]
 
 
-def test_a_session_given_a_base_directory_keeps_it_and_it_is_not_removed(tmp_path: Path) -> None:
+def test_a_session_given_a_base_directory_keeps_it_and_it_is_not_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conftest, "SERENA_HOME", tmp_path / "serena-home")
     given = _config()
     given.option.basetemp = str(tmp_path / "given")
 

@@ -495,6 +495,9 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     if session_basetemp is not None:
         _sh.rmtree(session_basetemp, ignore_errors=True)
 
+    # the serena home this process made at import goes with the process's session
+    _sh.rmtree(SERENA_HOME, ignore_errors=True)
+
 
 _SESSION_BASETEMP = pytest.StashKey[Path]()
 """the base directory of tmp_path that this session made for itself, if it made one"""
