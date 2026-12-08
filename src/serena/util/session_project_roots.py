@@ -202,19 +202,16 @@ class ExplicitProjectRootStore:
 
     def _adopt(self, key: str) -> dict[str, Any] | None:
         """
-        Moves the record of the given key that a store of the flat layout wrote into the store's directory itself into
-        its owner's directory.
+        Moves the key's record of the flat layout into its owner's directory, unless a record of the key is there already.
 
         :param key: a record key
-        :return: the record moved, or None when the flat layout holds no well-formed record of the key
+        :return: the record of the key, or None when the flat layout holds no well-formed record of the key
         """
-        flat = self._flat_path(key)
+        flat, target = self._flat_path(key), self._file_path(key)
         entry = self._read(flat)
         if entry is None or entry["key"] != key:
             return None
-        # the record is linked into place only where no record of the key is, so a newer record written since is kept; a
-        # file standing where the owner's directory belongs fails the link, not the creation of the directory
-        target = self._file_path(key)
+        # a file where the owner's directory belongs fails the link below, not this creation
         with contextlib.suppress(FileExistsError):
             target.parent.mkdir(parents=True)
         try:
