@@ -426,6 +426,27 @@ class TestKernelQueue:
         assert _exits_thread_ended(registrations)
         assert opened_on == [_EXITS_THREAD]
 
+    def test_a_close_before_the_queue_opens_leaves_no_queue_open(
+        self, tmp_path: Path, ends: _Ends, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        descriptors = psutil.Process().num_fds()
+        closed = threading.Event()
+        of_kernel = _ExitQueue.of_kernel
+
+        def open_after_the_close() -> _ExitQueue:
+            closed.wait(_GATE_TIMEOUT)
+            return of_kernel()
+
+        monkeypatch.setattr(_ExitQueue, "of_kernel", staticmethod(open_after_the_close))
+        registrations = ClaudeSessionProcesses(tmp_path / "processes", ends)
+        registrations.rearm()
+
+        registrations.close()
+        closed.set()
+
+        assert _exits_thread_ended(registrations)
+        assert psutil.Process().num_fds() == descriptors
+
     def test_a_kernel_with_neither_kqueue_nor_epoll_awaits_no_exit_and_says_so(
         self,
         tmp_path: Path,
