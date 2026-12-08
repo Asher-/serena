@@ -961,14 +961,10 @@ class GrokLiveTest:
 
     def _check_m5_structured_output(self) -> None:
         """
-        Verifies the structured-tool-output wire shape of the grok context (auto default) against the
-        claude-code context (explicit ``false`` workaround): for a string-returning tool, the grok
-        context must advertise an output schema and return ``structuredContent`` while claude-code
-        must serve plain text only.
-
-        This pins what Serena *serves* under each context; whether Grok Build unpacks
-        ``structuredContent`` client-side can only be observed in a real agent session, which is
-        out of scope for a zero-inference test.
+        Verifies the structured-output wire shape of grok (auto default) against claude-code (``false`` workaround) for a
+        string-returning tool: grok advertises an output schema and returns ``structuredContent``; claude-code advertises
+        none and returns structured content only for the call's ``root`` and ``cursors`` beside its ``result``
+        (task://issue_bin_closure_gate_cursor_path.2). Grok Build's client-side unpacking is out of scope here.
         """
         self._section("M5 — structured tool output over the wire (grok auto default vs claude-code workaround)")
         grok_probe = self._probe_tool_call("M5", "grok")
@@ -977,11 +973,23 @@ class GrokLiveTest:
         claude_probe = self._probe_tool_call("M5", "claude-code")
         if claude_probe is None:
             return
-        grok_schema, grok_result = grok_probe
-        claude_schema, claude_result = claude_probe
+        self._write_m5_evidence(grok_probe, claude_probe)
+        problems = self._m5_problems(grok_probe, claude_probe)
+        self._record(
+            "M5",
+            Status.FAIL if problems else Status.PASS,
+            "; ".join(problems)
+            or "grok serves outputSchema + "
+            "structuredContent({'result': str}); claude-code serves no outputSchema and structured content only for the "
+            "call's root and cursors (divergence verified on the wire)",
+        )
 
+    @staticmethod
+    def _m5_problems(grok_probe: tuple[object, dict], claude_probe: tuple[object, dict]) -> list[str]:
+        """:return: each way the two contexts' probe answers diverge from the wire shape M5 pins"""
+        (grok_schema, grok_result), (claude_schema, claude_result) = grok_probe, claude_probe
+        grok_structured, claude_structured = grok_result.get("structuredContent"), claude_result.get("structuredContent")
         problems = []
-        grok_structured = grok_result.get("structuredContent")
         if grok_result.get("isError"):
             problems.append("grok: probe tool call returned isError")
         if not isinstance(grok_schema, dict):
@@ -992,10 +1000,14 @@ class GrokLiveTest:
             problems.append("claude-code: probe tool call returned isError")
         if claude_schema is not None:
             problems.append("claude-code: unexpectedly advertises an outputSchema despite structured_tool_output=false")
-        claude_structured = claude_result.get("structuredContent")
         if claude_structured is not None and not set(claude_structured) <= {"result", "root", "cursors"}:
             problems.append("claude-code: structuredContent carries more than the call's root and cursors beside its result")
+        return problems
 
+    def _write_m5_evidence(self, grok_probe: tuple[object, dict], claude_probe: tuple[object, dict]) -> None:
+        """Writes the two contexts' advertised output schemas and served structured content as M5's evidence"""
+        (grok_schema, grok_result), (claude_schema, claude_result) = grok_probe, claude_probe
+        grok_structured = grok_result.get("structuredContent")
         self._write_evidence(
             "M5.txt",
             f"probe tool: {STRUCTURED_OUTPUT_PROBE_TOOL}\n"
@@ -1004,15 +1016,6 @@ class GrokLiveTest:
             f"claude-code outputSchema: {json.dumps(claude_schema)}\n"
             f"claude-code structuredContent: {claude_result.get('structuredContent')!r}\n",
         )
-        if problems:
-            self._record("M5", Status.FAIL, "; ".join(problems))
-        else:
-            self._record(
-                "M5",
-                Status.PASS,
-                "grok serves outputSchema + structuredContent({'result': str}); claude-code serves plain text only "
-                "(auto-default divergence verified on the wire)",
-            )
 
     # ------------------------------------------------------------------ phase D: hook discovery
 
