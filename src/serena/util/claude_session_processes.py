@@ -45,23 +45,22 @@ class ClaudeProcess:
     process_start: str
     """
     the process's start time in UTC, as Claude Code records it as ``procStart`` in ``~/.claude/sessions/<pid>.json``: the
-    text ``ps -o lstart`` prints under ``TZ=UTC`` (the brain's platform/claude/server/inbox.go formats the same field with
-    ``start.UTC()``)
+    text ``ps -o lstart`` prints under ``TZ=UTC``, compared to the second (pg://serena/session/start)
     """
 
     @classmethod
     def of_fields(cls, fields: Any) -> "ClaudeProcess | None":
         """
         :param fields: the fields of a registration, as read from JSON
-        :return: the process they name, or None unless they hold a non-empty string session id, a positive int pid and a
-            string start time
+        :return: the process they name, or None unless they hold a non-empty string session id, an int pid and a string
+            start time (pg://serena/session/start)
         """
         if not isinstance(fields, dict):
             return None
         session_id, pid, start = fields.get("claude_session_id"), fields.get("pid"), fields.get("process_start")
         if not (isinstance(session_id, str) and session_id and isinstance(start, str)):
             return None
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
+        if not isinstance(pid, int) or isinstance(pid, bool):
             return None
         return cls(session_id, pid, start)
 

@@ -108,6 +108,18 @@ class _Ends:
             event.set()
 
 
+class _FailingEnd:
+    """A session end that raises for one session and reports every other to an :class:`_Ends`."""
+
+    def __init__(self, failing: str, ends: _Ends) -> None:
+        self._failing, self._ends = failing, ends
+
+    def __call__(self, session_id: str) -> None:
+        if session_id == self._failing:
+            raise RuntimeError("the end failed")
+        self._ends(session_id)
+
+
 @pytest.fixture
 def ends() -> _Ends:
     """:return: the recorder of the ends of the test's registrations"""
@@ -158,20 +170,8 @@ class TestClaudeProcessOfFields:
             {"claude_session_id": "S", "pid": True, "process_start": "start"},
             {"claude_session_id": "S", "pid": 7, "process_start": 0},
             {"claude_session_id": "", "pid": 7, "process_start": "start"},
-            {"claude_session_id": "S", "pid": 0, "process_start": "start"},
-            {"claude_session_id": "S", "pid": -5, "process_start": "start"},
         ],
-        ids=[
-            "null",
-            "not_an_object",
-            "no_session_id",
-            "pid_a_string",
-            "pid_a_bool",
-            "start_not_a_string",
-            "session_id_empty",
-            "pid_zero",
-            "pid_negative",
-        ],
+        ids=["null", "not_an_object", "no_session_id", "pid_a_string", "pid_a_bool", "start_not_a_string", "session_id_empty"],
     )
     def test_malformed_fields_name_no_process(self, fields: object) -> None:
         assert ClaudeProcess.of_fields(fields) is None
@@ -277,13 +277,7 @@ class TestRegister:
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         failed, after = handled("raises"), ends.expect("after")
-
-        def end(session_id: str) -> None:
-            if session_id == "raises":
-                raise RuntimeError("the end failed")
-            ends(session_id)
-
-        registrations = ClaudeSessionProcesses(tmp_path / "processes", end)
+        registrations = ClaudeSessionProcesses(tmp_path / "processes", _FailingEnd("raises", ends))
         try:
             with caplog.at_level(logging.ERROR):
                 registrations.register(_exited("raises", children))

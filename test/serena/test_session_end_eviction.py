@@ -395,6 +395,38 @@ class TestEvictionOfAClaudeSession:
         assert all(psutil.pid_exists(pid) for pid in live_bridges)
 
 
+def _forwarded_caller(monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
+    """:return: a function applying a tool, made active, in a call under the forwarded session id it is given"""
+
+    def call(tool: Tool, forwarded: str, **arguments: str) -> str:
+        monkeypatch.setattr(tool, "is_active", lambda: True)
+        return tool.apply_ex(log_call=False, mcp_ctx=_forwarded_call_context(forwarded), **arguments)
+
+    return call
+
+
+def _restore_without_language_server(agent: SerenaAgent, project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Makes the agent's re-activation of the recorded root yield ``project``, starting no language server or usage record."""
+
+    def activate(root: str, **kwargs: object) -> bool:
+        recorded = {project.project_root: project}[root]
+        return agent._activate_project(recorded, update_active_modes=False, update_active_tools=False, record_explicit=False)
+
+    monkeypatch.setattr(agent, "activate_project_from_path_or_name", activate)
+    monkeypatch.setattr(agent, "record_tool_usage", lambda *args, **kwargs: None)
+
+
+def _open_cursors(call: Callable[..., str], agent: SerenaAgent, opened: tuple[tuple[str, str, dict[str, str]], ...]) -> None:
+    """
+    Opens each cursor of ``opened``, given as its id, the forwarded session id of its call and its caller's arguments, and
+    checks that the first is found under the second forwarded id.
+    """
+    for cursor_id, forwarded, caller in opened:
+        assert call(_CursorPlantingTool(agent), forwarded, cursor_id=cursor_id, **caller) == "planted"
+    first_id, _forwarded, first_caller = opened[0]
+    assert call(_CursorFindingTool(agent), opened[1][1], cursor_id=first_id, **first_caller) == "found"
+
+
 def _find_after_resuming(call: Callable[..., str], agent: SerenaAgent, project: Project, cursor_id: str, caller: dict[str, str]) -> str:
     """
     Resumes ``caller``'s session after its end under forwarded session id F3, which activates its project again
@@ -447,34 +479,19 @@ class TestSessionEndRouteForAClaudeSession:
     def test_ending_a_claude_session_leaves_no_cursor_its_calls_opened_under_any_forwarded_id(
         self, agent: SerenaAgent, listener: FastMCP, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """
-        Session S opens a cursor in a call under forwarded session id F1 and another under F2, and its agent A1 opens a third.
-        After a session end naming S, calls of S and of A1 under F3, which activate the project again, find none of them.
-        """
+        """After S ends, calls of S and its agent A1 resumed under F3 find none of the cursors they opened under F1 and F2."""
         session = {SESSION_ID_ARGUMENT: _CLAUDE_SESSION}
         of_agent = {SESSION_ID_ARGUMENT: _CLAUDE_SESSION, AGENT_ID_ARGUMENT: "A1"}
-
-        def call(tool: Tool, forwarded: str, **arguments: str) -> str:
-            monkeypatch.setattr(tool, "is_active", lambda: True)
-            return tool.apply_ex(log_call=False, mcp_ctx=_forwarded_call_context(forwarded), **arguments)
+        call = _forwarded_caller(monkeypatch)
 
         # session S and its agent A1 activate a project holding data.json and open cursors under F1 and F2
         (tmp_path / "data.json").write_text('{"key": 1}\n')
         project = _activatable_project_at(tmp_path, tmp_path.name)
         for caller in (session, of_agent):
             assert call(_RecordingActivationTool(agent, project), "F1", **caller) == "activated"
-
-        # re-activating the recorded root yields the test's project, so no language server is started
-        def activate(root: str, **kwargs: object) -> bool:
-            recorded = {project.project_root: project}[root]
-            return agent._activate_project(recorded, update_active_modes=False, update_active_tools=False, record_explicit=False)
-
-        monkeypatch.setattr(agent, "activate_project_from_path_or_name", activate)
-        monkeypatch.setattr(agent, "record_tool_usage", lambda *args, **kwargs: None)
+        _restore_without_language_server(agent, project, monkeypatch)
         opened = (("k1", "F1", session), ("k2", "F2", session), ("k3", "F2", of_agent))
-        for cursor_id, forwarded, caller in opened:
-            assert call(_CursorPlantingTool(agent), forwarded, cursor_id=cursor_id, **caller) == "planted"
-        assert call(_CursorFindingTool(agent), "F2", cursor_id="k1", **session) == "found"
+        _open_cursors(call, agent, opened)
 
         response = _client(listener).post(_SESSION_END_PATH, json={"claude_session_id": _CLAUDE_SESSION})
         assert response.status_code == 200, response.text
@@ -772,21 +789,10 @@ class TestSessionStartRoute:
             {"claude_session_id": 7, "pid": 1, "process_start": "Thu Jan  1 00:00:00 1970"},
             {"claude_session_id": "S", "pid": "1", "process_start": "Thu Jan  1 00:00:00 1970"},
             {"claude_session_id": "S", "pid": True, "process_start": "Thu Jan  1 00:00:00 1970"},
-            {"claude_session_id": "S", "pid": 0, "process_start": "Thu Jan  1 00:00:00 1970"},
-            {"claude_session_id": "S", "pid": -5, "process_start": "Thu Jan  1 00:00:00 1970"},
             {"claude_session_id": "S", "pid": 1, "process_start": 0},
             ["claude_session_id"],
         ],
-        ids=[
-            "no_session_id",
-            "session_id_not_a_string",
-            "pid_a_string",
-            "pid_a_bool",
-            "pid_zero",
-            "pid_negative",
-            "process_start_not_a_string",
-            "not_an_object",
-        ],
+        ids=["no_session_id", "session_id_not_a_string", "pid_a_string", "pid_a_bool", "process_start_not_a_string", "not_an_object"],
     )
     def test_a_malformed_body_is_refused(self, listener: FastMCP, body: object) -> None:
         response = _client(listener).post(_SESSION_START_PATH, json=body)

@@ -1108,8 +1108,8 @@ class SessionStartRoute:
         Answers a session-start notification.
 
         :param request: the POST to :attr:`PATH`
-        :return: 200 naming the registered session, or 400 when the body does not name a non-empty string session id, a
-            positive int pid and a string start time
+        :return: 200 naming the registered session, or 400 when the body does not name a non-empty string session id, an
+            int pid and a string start time
         """
         try:
             body = await request.json()
@@ -1118,7 +1118,7 @@ class SessionStartRoute:
         process = ClaudeProcess.of_fields(body)
         if process is None:
             log.warning(f"Refused a session-start notification whose body is malformed: {body!r}")
-            error = "the body must name a claude_session_id, a positive int pid and a process_start"
+            error = "the body must name a claude_session_id, an int pid and a process_start"
             return JSONResponse({"error": error}, status_code=400)
 
         # the registration reads the process's start time and may end the session at once, so it runs off the event loop
