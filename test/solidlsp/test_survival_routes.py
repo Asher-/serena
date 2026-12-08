@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 from solidlsp.ls_config import LanguageServerId
+from solidlsp import ls_survival
 from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, LanguageServerStates, _unlink_hold_names, release_path
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
@@ -1416,3 +1417,62 @@ def test_a_take_over_whose_holder_the_service_cannot_record_raises_and_leaves_th
 
     # the state is not this instance's: a later instance, whose hold may be recorded, takes it over
     assert [path.name for path in states.paths()] == [f"refused@{ended.pid}@dead.json"]
+
+
+def _rowed(root: Path, identifier: str) -> Path:
+    """:return: the record path of a row written under the root, which the test forgets at its end."""
+    record = root / supervise.OWNER / "process" / f"{identifier}.json"
+    write_record(record, {"pid": 0, "start": ""})
+    return record
+
+
+def test_a_new_state_at_the_bound_removes_each_state_naming_no_row_and_each_command_directory_it_empties(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ls_survival, "KEPT_ENTRIES_BOUND", 4)
+    rowed = _rowed(root, "rowed")
+    kept, emptied, new = (LanguageServerStates([name], str(tmp_path)) for name in ("kept", "emptied", "new"))
+    kept.save(LanguageServerState(record=str(rowed), instance_pid=0))
+    emptied.save(LanguageServerState(record=str(root / "rowless.json"), instance_pid=0))
+
+    new.save(LanguageServerState(record=str(root / "new.json"), instance_pid=0))
+
+    assert [kept.load(path).record for path in kept.paths()] == [str(rowed)]  # type: ignore[union-attr]
+    assert not emptied._directory.exists()
+    assert [new.load(path).record for path in new.paths()] == [str(root / "new.json")]  # type: ignore[union-attr]
+    SERVICE.forget(rowed)
+
+
+def test_a_new_state_at_the_bound_with_every_entry_naming_a_row_is_refused_and_a_rewrite_is_not(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ls_survival, "KEPT_ENTRIES_BOUND", 2)
+    rowed = _rowed(root, "rowed")
+    kept, new = LanguageServerStates(["kept"], str(tmp_path)), LanguageServerStates(["new"], str(tmp_path))
+    state = LanguageServerState(record=str(rowed), instance_pid=0)
+    kept.save(state)
+
+    with pytest.raises(OSError) as refused:
+        new.save(LanguageServerState(record=str(root / "new.json"), instance_pid=0))
+    kept.save(state)
+
+    assert refused.value.errno == errno.ENOSPC
+    assert new.paths() == [] and len(kept.paths()) == 1
+    SERVICE.forget(rowed)
+
+
+def test_a_state_whose_command_directory_another_eviction_removes_is_written_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    states = LanguageServerStates(["raced"], str(tmp_path))
+    write_text = Path.write_text
+    raced: list[Path] = []
+
+    def removed_first(path: Path, text: str) -> int:
+        if not raced:
+            raced.append(path)
+            path.parent.rmdir()
+        return write_text(path, text)
+
+    monkeypatch.setattr(Path, "write_text", removed_first)
+    states.save(LanguageServerState(record=str(tmp_path / "raced.json"), instance_pid=0))
+
+    assert len(raced) == 1 and len(states.paths()) == 1

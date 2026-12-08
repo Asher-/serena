@@ -234,11 +234,14 @@ def test_a_group_holding_a_process_zero_cleanup_protects_is_never_signalled(
 ) -> None:
     leader = subprocess.Popen([str(deployed), "300"], start_new_session=True)
     _ended_with_test(request, leader)
-    _legacy(root, "deployed", _named(leader.pid))
+    record = _legacy(root, "deployed", _named(leader.pid))
 
     end_old.main(root)
 
     assert leader.poll() is None
+    # the group is left, so what records it stays and the migration is not marked done
+    assert record.exists()
+    assert not (root / supervise.OWNER / end_old.ENDED_MARKER).exists()
 
 
 def test_a_group_a_protected_process_joins_after_sigterm_gets_no_sigkill(
@@ -251,11 +254,13 @@ def test_a_group_a_protected_process_joins_after_sigterm_gets_no_sigkill(
     _ended_with_test(request, leader)
     assert leader.stdout is not None and leader.stdout.readline() == b"ready\n"
     leader.stdout.close()
-    _legacy(root, "joined", _named(leader.pid))
+    record = _legacy(root, "joined", _named(leader.pid))
 
     end_old.main(root)
 
     assert leader.poll() is None
+    assert record.exists()
+    assert not (root / supervise.OWNER / end_old.ENDED_MARKER).exists()
 
 
 class _Program:
@@ -496,7 +501,7 @@ def _closed(descriptor: int) -> bool:
 def _ends_recorded(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, object]]:
     """:return: the pid and start of each group end_group is asked to end, which ends none."""
     ended: list[tuple[object, object]] = []
-    monkeypatch.setattr(end_old, "end_group", lambda pid, start: ended.append((pid, start)))
+    monkeypatch.setattr(end_old, "end_group", lambda pid, start: ended.append((pid, start)) or True)
     return ended
 
 
@@ -513,11 +518,13 @@ def test_the_legacy_records_are_removed_and_the_group_of_a_kept_one_alone_is_end
     (owner / "live" / "process").mkdir(parents=True)
     (owner / "live" / "process.json").write_text("[]")
 
-    removed = end_old.end_legacy_records(owner)
+    left = end_old.end_legacy_records(owner)
 
-    assert removed == ["a-kept", "b-call", "c-torn"]
+    # a record holding no whole record names no process to end, so it is left
+    assert left == ["c-torn"]
     assert ended == [(kept["pid"], kept["start"])]
-    assert sorted(owner.rglob("*")) == [owner / "live", owner / "process"]
+    torn = owner / "process" / "c-torn"
+    assert sorted(owner.rglob("*")) == [owner / "live", owner / "process", *(torn.with_suffix(s) for s in (".err", ".in", ".json", ".out"))]
 
 
 def test_the_group_of_an_unended_unheld_kept_row_alone_is_ended_and_its_row_forgotten(
@@ -536,9 +543,9 @@ def test_the_group_of_an_unended_unheld_kept_row_alone_is_ended_and_its_row_forg
     for identifier, fields in rows.items():
         write_record(process / f"{identifier}.json", fields)
 
-    forgotten = end_old.end_unheld_rows(root, supervise.OWNER)
+    left = end_old.end_unheld_rows(root, supervise.OWNER)
 
-    assert forgotten == ["unheld"]
+    assert left == []
     assert ended == [(rows["unheld"]["pid"], rows["unheld"]["start"])]
     assert [identifier for identifier in rows if not has_row(process / f"{identifier}.json")] == ["unheld"]
     for identifier in ("ended", "held", "call"):
@@ -588,3 +595,46 @@ def test_the_record_that_none_is_left_is_written_whole_where_no_directory_of_ser
     owner = tmp_path / supervise.OWNER
     assert list(owner.iterdir()) == [owner / end_old.ENDED_MARKER]
     assert "every kept process the earlier serena code started is ended" in (owner / end_old.ENDED_MARKER).read_text()
+
+
+def test_a_legacy_record_or_unheld_row_whose_group_is_left_is_kept_and_the_migration_not_marked_done(
+    root: Path, group: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leader, _ = group
+    monkeypatch.setattr(end_old, "end_group", lambda pid, start: False)
+    legacy = _legacy(root, "legacy", _named(leader.pid))
+    row = root / supervise.OWNER / "process" / "row.json"
+    write_record(row, _named(leader.pid))
+
+    end_old.main(root)
+
+    assert legacy.exists() and has_row(row)
+    assert not (root / supervise.OWNER / end_old.ENDED_MARKER).exists()
+    SERVICE.forget(row)
+
+
+def test_a_group_ended_is_answered_ended_and_one_left_or_outliving_sigkill_is_not(
+    group: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leader, _ = group
+    start = supervise.start_time(leader.pid)
+    monkeypatch.setattr(end_old, "_launchd_pids", set)
+    # the signals reach no process and no exit is awaited: the group outlives SIGKILL's grace
+    monkeypatch.setattr(end_old.os, "killpg", lambda pgid, signum: None)
+    monkeypatch.setattr(end_old, "_await_group_exit", lambda pgid, seconds: False)
+    outlived = end_old.end_group(leader.pid, start)
+    monkeypatch.setattr(end_old, "_protected_member", lambda pgid: leader.pid)
+    protected = end_old.end_group(leader.pid, start)
+    monkeypatch.undo()
+
+    ended = end_old.end_group(leader.pid, start)
+
+    assert (outlived, protected, ended, end_old.end_group(0, "")) == (False, False, True, True)
+
+
+def test_a_legacy_record_gone_once_listed_is_ended_and_one_holding_no_whole_record_is_not(root: Path) -> None:
+    torn = _legacy(root, "torn", {})
+    torn.write_text('{"pid": ')
+
+    assert end_old._legacy_ended(root / supervise.OWNER / "process" / "gone.json") is True
+    assert end_old._legacy_ended(torn) is False

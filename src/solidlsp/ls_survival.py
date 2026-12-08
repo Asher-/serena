@@ -96,6 +96,15 @@ class KeptState:
 
 S = TypeVar("S", bound=KeptState)
 
+KEPT_ENTRIES_BOUND = 8192
+"""
+The most entries one kind's directory of kept states holds: its command directories and their state files together. Each
+state names a row of its own in supervise_records, which holds at most 4096 rows under the restart root, and a command
+directory holding no state names none, so once every state naming no row and every command directory holding no state is
+removed at most 8192 are left. A write of a new state into a kind's directory at the bound removes those first; one still
+at the bound is refused.
+"""
+
 
 class KeptStates(Generic[S]):
     """
@@ -299,13 +308,41 @@ class KeptStates(Generic[S]):
 
     def save(self, state: S) -> None:
         """
-        :param state: the state to hold, written by rename so a reader sees one whole state.
+        :param state: the state to hold, written by rename so a reader sees one whole state. A new one is written only
+            within :data:`KEPT_ENTRIES_BOUND`.
+        :raises OSError: ENOSPC when the kind's directory is at its bound with every entry in use.
         """
-        self._directory.mkdir(parents=True, exist_ok=True)
         path = self.path_of(state)
+        if not path.exists():
+            self._make_room()
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(asdict(state)))
-        temporary.replace(path)
+        while True:
+            self._directory.mkdir(parents=True, exist_ok=True)
+            try:
+                temporary.write_text(json.dumps(asdict(state)))
+            except FileNotFoundError:
+                # another instance's eviction removed the command directory while it held no state
+                continue
+            temporary.replace(path)
+            return
+
+    def _make_room(self) -> None:
+        """
+        Holds the kind's directory below :data:`KEPT_ENTRIES_BOUND` for a new state: at the bound, removes every state
+        naming no row, which names no process, and every command directory left holding no state.
+
+        :raises OSError: ENOSPC when the directory is still at its bound.
+        """
+        if _entries(self.kind_directory()) < KEPT_ENTRIES_BOUND:
+            return
+        for states in self.everywhere():
+            for state in states._states():
+                if not _has_row(state.record):
+                    states.remove(state)
+            with contextlib.suppress(OSError):
+                states._directory.rmdir()
+        if _entries(self.kind_directory()) >= KEPT_ENTRIES_BOUND:
+            raise OSError(errno.ENOSPC, f"{self.kind_directory()} holds {KEPT_ENTRIES_BOUND} kept states and directories in use")
 
     def remove(self, state: S) -> None:
         """
@@ -493,6 +530,21 @@ class Holdings:
             return True
         except ValueError:
             return False
+
+
+def _entries(kind: Path) -> int:
+    """:return: the command directories under a kind's directory and the state files they hold, counted together."""
+    directories = [directory for directory in kind.iterdir() if directory.is_dir()] if kind.is_dir() else []
+    return sum(1 + len(list(directory.glob("*.json"))) for directory in directories)
+
+
+def _has_row(record: str) -> bool:
+    """:return: whether a row of supervise_records has the record."""
+    try:
+        with supervise.Record.load(Path(record)):
+            return True
+    except FileNotFoundError:
+        return False
 
 
 def release_path(state_file: Path) -> Path:

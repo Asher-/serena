@@ -4,7 +4,8 @@ The one-shot ending, at deploy, of every kept process serena's earlier code star
 or dashboard viewer) that a legacy record file under serena's own directory names, and each whose row's spec names no
 holder, neither of which any supervisor ends once no instance holds it. Each such
 process's group is ended and its record removed, and every kept state that names no row is removed, so a take-over
-after deploy meets no record of the earlier form. Its walk of the records is the migration itself.
+after deploy meets no record of the earlier form. A record whose process is not ended, or that cannot be read, is left
+in place, and the migration then runs again at the next deploy. Its walk of the records is the migration itself.
 
 Run once the earlier instance has stopped and before the new one starts: ``python -m solidlsp.util.supervise.end_old``.
 """
@@ -34,8 +35,8 @@ from solidlsp.util.supervise.service import SERVICE
 ENDED_MARKER = "old-kept-processes-ended"
 """
 The name, under serena's directory of the restart root, of the record that no process the earlier code started is left:
-written last, by rename, once every one is ended and what recorded it removed. deploy-serena.sh runs this module only
-while the record is absent, so the migration runs once.
+written last, by rename, once every one is ended and what recorded it removed, and never while a record is left.
+deploy-serena.sh runs this module only while the record is absent, so the migration runs until no record is left.
 """
 
 KEPT_KINDS = ("solidlsp.language_server", "solidlsp.structural_bridge", "serena.dashboard_viewer")
@@ -49,7 +50,7 @@ _PROC_PGRP_ONLY = 2
 """libproc's proc_listpids type that lists the members of one process group (sys/proc_info.h)."""
 
 
-def end_group(pid: Any, start: Any) -> None:
+def end_group(pid: Any, start: Any) -> bool:
     """
     Ends the process group the process leads, once its pid and start time name a live process, or once that leader is
     gone and members of its group are left: SIGTERM, then SIGKILL to what is left of the group once the stop grace has
@@ -58,13 +59,15 @@ def end_group(pid: Any, start: Any) -> None:
 
     :param pid: the group's leader, as its record states it.
     :param start: the leader's kernel start time, as its record states it.
+    :return: whether no process of the group is left: False for a group left with a live member, a protected one or one
+        that outlived SIGKILL's stop grace.
     """
     if not isinstance(pid, int) or pid <= 0 or not start or not _group_of(pid, start):
-        return
-    if not _signal_unprotected(pid, signal.SIGTERM):
-        return
-    if not _await_group_exit(pid, STOP_GRACE_SECONDS):
+        return True
+    if _signal_unprotected(pid, signal.SIGTERM) and not _await_group_exit(pid, STOP_GRACE_SECONDS):
         _signal_unprotected(pid, signal.SIGKILL)
+        return _await_group_exit(pid, STOP_GRACE_SECONDS)
+    return not _live_members(pid)
 
 
 def _group_of(pid: int, start: str) -> bool:
@@ -224,23 +227,33 @@ def _await_any_exit(pids: list[int], seconds: float) -> None:
 def end_legacy_records(owner: Path) -> list[str]:
     """
     Ends the group of each process an owner's legacy record files name, or what is left of it when its leader is gone
-    whether or not the file holds its end, then removes those files, their streams and the owner's legacy live index.
+    whether or not the file holds its end, then removes those files, their streams and the owner's legacy live index. A
+    file whose process's group is left, or that holds no whole record and so names no process to end, is left in place.
 
     :param owner: an owner's directory under the restart root.
-    :return: the ids of the legacy records removed.
+    :return: the ids of the legacy records left.
     """
-    removed = []
+    left = []
     for record in sorted((owner / "process").glob("*.json")):
-        with contextlib.suppress(FileNotFoundError, ValueError):
-            fields = json.loads(record.read_text())
-            if isinstance(fields, dict) and _kept(fields):
-                end_group(fields.get("pid"), fields.get("start"))
+        if not _legacy_ended(record):
+            left.append(record.stem)
+            continue
         record.unlink(missing_ok=True)
         _discard(record.parent, record.stem)
-        removed.append(record.stem)
     (owner / "live" / "process.json").unlink(missing_ok=True)
     shutil.rmtree(owner / "live" / "process", ignore_errors=True)
-    return removed
+    return left
+
+
+def _legacy_ended(record: Path) -> bool:
+    """:return: whether the legacy record file is gone, names no kept process, or names one whose group is ended."""
+    try:
+        fields = json.loads(record.read_text())
+    except FileNotFoundError:
+        return True
+    except ValueError:
+        return False
+    return not isinstance(fields, dict) or not _kept(fields) or end_group(fields.get("pid"), fields.get("start"))
 
 
 def _kept(fields: dict[str, Any]) -> bool:
@@ -251,20 +264,22 @@ def _kept(fields: dict[str, Any]) -> bool:
 
 def end_unheld_rows(root: Path, owner: str) -> list[str]:
     """
-    Ends the group of each process whose unended row's spec names no holder, then forgets that row.
+    Ends the group of each process whose unended row's spec names no holder, then forgets that row. A row whose
+    process's group is left is kept.
 
     :param root: the restart root.
     :param owner: an owner of rows under it.
-    :return: the ids of the rows forgotten.
+    :return: the ids of the rows kept with their groups left.
     """
-    forgotten = []
+    left = []
     for fields in SERVICE.list(root, owner):
         if fields.get("ended_at") or fields.get("holder_pid") or not _kept(fields):
             continue
-        end_group(fields.get("pid"), fields.get("start"))
+        if not end_group(fields.get("pid"), fields.get("start")):
+            left.append(str(fields["id"]))
+            continue
         _discard(root / owner / "process", str(fields["id"]))
-        forgotten.append(str(fields["id"]))
-    return forgotten
+    return left
 
 
 def remove_states_of_old_processes(kinds: tuple[type[KeptStates], ...] = (LanguageServerStates, BridgeStates)) -> int:
@@ -299,15 +314,17 @@ def main(root: Path | None = None) -> int:
     Ends every kept process the earlier code started under the restart root and removes what recorded them.
 
     :param root: the restart root; None is the one :func:`restart_root` names.
-    :return: the exit code, 0; an error the program could not answer is raised.
+    :return: the exit code, 0, whether or not a record is left; an error the program could not answer is raised.
     """
     root = root or restart_root()
     # the states go first, then the records they name, and the record that none is left last
     print(f"removed {remove_states_of_old_processes()} kept states of the earlier code's processes", flush=True)
     # serena's own records alone: the root is shared with every other owner's
-    print(f"removed legacy records {end_legacy_records(root / supervise.OWNER)}", flush=True)
-    print(f"forgot unheld rows {end_unheld_rows(root, supervise.OWNER)}", flush=True)
-    _mark_ended(root)
+    left = end_legacy_records(root / supervise.OWNER) + end_unheld_rows(root, supervise.OWNER)
+    if left:
+        print(f"left the records {left}, whose processes are not ended; the next deploy runs this again", flush=True)
+    else:
+        _mark_ended(root)
     return 0
 
 
