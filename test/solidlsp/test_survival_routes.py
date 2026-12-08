@@ -540,12 +540,13 @@ def test_a_watcher_that_sees_an_end_after_a_first_use_took_the_state_leaves_the_
     hand_off = _HandOff()
     states, state, process = _held(tmp_path)
     holdings = _EndSeenHandOff(hand_off)
+    # the record's row, forgotten before the watcher starts, reads as gone at its first read, which ends its wait: a row
+    # reports no change, so one forgotten after that read would wake no watcher; it is back before the first use takes
+    fields = SERVICE.show(process.record)
+    SERVICE.forget(process.record)
     holdings.hold(states, state)
     watcher = _watcher(state)
     assert watcher is not None
-    # the record's row forgotten reads as gone, which ends the watcher's wait; it is back before the first use takes
-    fields = SERVICE.show(process.record)
-    SERVICE.forget(process.record)
     hand_off.await_entered()
     write_record(process.record, fields)
     taken = holdings.take(states)
