@@ -81,7 +81,8 @@ def test_a_legacy_record_holding_no_end_has_its_group_ended_and_every_legacy_fil
 
     assert leader.wait(10) == -signal.SIGTERM
     assert _gone(child)
-    assert sorted((root / supervise.OWNER).rglob("*")) == [root / supervise.OWNER / "live", root / supervise.OWNER / "process"]
+    owner = root / supervise.OWNER
+    assert sorted(owner.rglob("*")) == [owner / "live", owner / end_old.ENDED_MARKER, owner / "process"]
 
 
 @pytest.mark.parametrize("named", ["an end", "another start"])
@@ -152,3 +153,32 @@ def test_the_state_of_an_unheld_row_is_removed_before_the_row_is_forgotten(
 
     assert forgets == [False]
     assert not has_row(record)
+
+
+def test_the_record_that_none_is_left_is_written_once_every_old_process_is_ended_and_its_files_removed(root: Path, group: tuple) -> None:
+    leader, child = group
+    _legacy(root, "old", _named(leader.pid))
+    marker = root / supervise.OWNER / end_old.ENDED_MARKER
+
+    end_old.main(root)
+
+    assert marker.exists()
+    assert leader.wait(10) == -signal.SIGTERM and _gone(child)
+    assert list((root / supervise.OWNER / "process").iterdir()) == []
+
+
+def test_no_record_that_none_is_left_is_written_when_ending_an_old_process_fails(
+    root: Path, group: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leader, _ = group
+    record = _legacy(root, "old", _named(leader.pid))
+
+    def refused(pid: object, start: object) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(end_old, "end_group", refused)
+    with pytest.raises(PermissionError):
+        end_old.main(root)
+
+    assert not (root / supervise.OWNER / end_old.ENDED_MARKER).exists()
+    assert record.exists()

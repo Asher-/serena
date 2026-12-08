@@ -20,9 +20,17 @@ from typing import Any
 
 from solidlsp.ls_survival import KeptStates, LanguageServerStates
 from solidlsp.structural.bridge_process import BridgeStates
+from solidlsp.util import supervise
 from solidlsp.util.supervise.processes import alive, restart_root
 from solidlsp.util.supervise.record import _discard
 from solidlsp.util.supervise.service import SERVICE
+
+ENDED_MARKER = "old-kept-processes-ended"
+"""
+The name, under serena's directory of the restart root, of the record that no process the earlier code started is left:
+written last, by rename, once every one is ended and what recorded it removed. deploy-serena.sh runs this module only
+while the record is absent, so the migration runs once.
+"""
 
 STOP_GRACE_SECONDS = 5.0
 """How long a group has to end after SIGTERM before what is left of it gets SIGKILL, as brain-supervise's endGroup gives it."""
@@ -138,12 +146,22 @@ def main(root: Path | None = None) -> int:
     :return: the exit code, 0; an error the program could not answer is raised.
     """
     root = root or restart_root()
-    # the states go first, then the records they name
+    # the states go first, then the records they name, and the record that none is left last
     print(f"removed {remove_states_of_old_processes()} kept states of the earlier code's processes", flush=True)
     for owner in sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []:
         print(f"{owner.name}: removed legacy records {end_legacy_records(owner)}", flush=True)
         print(f"{owner.name}: forgot unheld rows {end_unheld_rows(root, owner.name)}", flush=True)
+    _mark_ended(root)
     return 0
+
+
+def _mark_ended(root: Path) -> None:
+    """Writes, by rename, the record under serena's directory of the root that no old-code process is left."""
+    marker = root / supervise.OWNER / ENDED_MARKER
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    written = marker.with_name(f"{ENDED_MARKER}.{os.getpid()}.tmp")
+    written.write_text("every kept process the earlier serena code started is ended, and what recorded it removed\n")
+    written.replace(marker)
 
 
 if __name__ == "__main__":
