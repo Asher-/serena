@@ -65,7 +65,8 @@ def test_the_records_held_after_concurrent_starts_and_ends_are_exactly_those_of_
 def _live_record(directory: Path, index: int, start: str) -> Path:
     """:return: a record of a live process, which is this test's own, whose kernel start time is the one given."""
     path = directory / "test" / "process" / f"20261120T000000-{index:04d}.json"
-    write_record(path, {"pid": os.getpid(), "start": start})
+    # held, as every kept process serena starts is: its spec names this instance holder
+    write_record(path, {"pid": os.getpid(), "start": start, "holder_pid": os.getpid(), "holder_start": start})
     return path
 
 
