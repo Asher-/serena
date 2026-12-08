@@ -1,0 +1,80 @@
+"""
+A process's scratch directory lies inside the one it inherits under the scratch base, or directly under the base, and
+only the process that made it removes it.
+"""
+
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from test.process_scratch import ProcessScratch
+
+
+@pytest.fixture
+def base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """
+    :return: a scratch base of the test's own; the temp directory of this process is restored after the test
+    """
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    monkeypatch.setenv("TMPDIR", os.environ.get("TMPDIR", ""))
+    return (tmp_path / "base").resolve()
+
+
+def test_a_process_that_inherits_no_scratch_directory_under_the_base_makes_its_own_directly_under_the_base(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    scratch = ProcessScratch(base)
+
+    assert scratch.directory.parent == base
+    assert scratch.directory.is_dir()
+    assert os.environ["TMPDIR"] == str(scratch.directory)
+    assert tempfile.gettempdir() == str(scratch.directory)
+
+
+def test_a_process_that_inherits_a_scratch_directory_under_the_base_makes_its_own_inside_it(
+    base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inherited = base / "inherited"
+    inherited.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(inherited))
+
+    scratch = ProcessScratch(base)
+
+    assert scratch.directory.parent == inherited
+
+
+def test_a_process_whose_inherited_scratch_directory_is_gone_makes_its_own_directly_under_the_base(
+    base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(base / "gone"))
+
+    scratch = ProcessScratch(base)
+
+    assert scratch.directory.parent == base
+
+
+def test_the_process_that_made_the_directory_removes_it_with_all_it_holds(base: Path) -> None:
+    scratch = ProcessScratch(base)
+    (scratch.directory / "held").mkdir()
+    (scratch.directory / "held" / "file").write_text("content")
+
+    scratch.remove()
+
+    assert not scratch.directory.exists()
+
+
+def test_a_process_forked_from_the_one_that_made_the_directory_leaves_it_in_place(base: Path) -> None:
+    scratch = ProcessScratch(base)
+
+    child = os.fork()
+    if child == 0:
+        scratch.remove()
+        os._exit(0)
+    _, status = os.waitpid(child, 0)
+
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert scratch.directory.is_dir()
