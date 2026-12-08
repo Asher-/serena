@@ -11,9 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from test.conftest import SCRATCH_ROOT
-
-_REPOSITORY_ROOT = SCRATCH_ROOT.parents[1]
+from test.conftest import REPOSITORY_ROOT
 
 
 def _start_probe(tmp_path: Path, name: str, pytestconfig: pytest.Config, *options: str) -> tuple[subprocess.Popen[str], Path]:
@@ -34,7 +32,7 @@ def _start_probe(tmp_path: Path, name: str, pytestconfig: pytest.Config, *option
     process = subprocess.Popen(
         [sys.executable, "-m", "pytest", "-c", str(pytestconfig.inipath), "--rootdir", str(tmp_path), "-p", "no:cacheprovider"]
         + ["-p", "test.conftest", "-q", *options, str(probe)],
-        cwd=_REPOSITORY_ROOT,
+        cwd=REPOSITORY_ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

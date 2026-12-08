@@ -18,10 +18,11 @@ from sensai.util.logging import configure
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 """The root of the serena repository."""
 
-SCRATCH_ROOT = REPOSITORY_ROOT / "build" / "test"
+SCRATCH_ROOT = Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or REPOSITORY_ROOT / "build" / "test").resolve()
 """
-The directory under which every test keeps its files, in the repository's ``build/``, which ``.gitignore`` excludes, and
-never a system temp directory (convention://global/organization/script/project/temp).
+The directory under which every test keeps its files: the directory SERENA_TEST_SCRATCH_BASE names when it is set and not
+blank, and otherwise ``build/test`` in the repository, which ``.gitignore`` excludes; never a system temp directory
+(convention://global/organization/script/project/temp).
 """
 
 # the temp directory of this process and of every process a test starts: tempfile and pytest's tmp_path and

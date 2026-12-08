@@ -8,7 +8,7 @@ import pytest
 from serena.config.serena_paths import SerenaPaths
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.util import supervise
-from test.conftest import SCRATCH_ROOT, get_repo_path, get_repos_dir
+from test.conftest import REPOSITORY_ROOT, SCRATCH_ROOT, get_repo_path, get_repos_dir
 from test.fixture_repositories import FixtureRepositories
 from test.language_server_installation import TestLanguageServerInstallation
 
@@ -181,7 +181,7 @@ class TestRestartRoot:
         :return: what the child printed.
         """
         environment = {**os.environ, supervise.ROOT_ENV: given} if given is not None else None
-        repository = SCRATCH_ROOT.parents[1]
+        repository = REPOSITORY_ROOT
         child = subprocess.run(
             [sys.executable, "-c", program, str(SCRATCH_ROOT)],
             capture_output=True,
@@ -208,7 +208,7 @@ class TestRestartRoot:
 
     def test_a_relative_root_under_build_test_a_process_is_given_is_kept_as_an_absolute_path(self, tmp_path: Path) -> None:
         given = tmp_path / "restart"
-        relative = os.path.relpath(given, SCRATCH_ROOT.parents[1])
+        relative = os.path.relpath(given, REPOSITORY_ROOT)
 
         assert Path(self._child_output(self._ISOLATING_CHILD, relative)) == given
 
