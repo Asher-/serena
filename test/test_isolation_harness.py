@@ -8,7 +8,7 @@ import pytest
 from serena.config.serena_paths import SerenaPaths
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.util import supervise
-from test.conftest import REPOSITORY_ROOT, SCRATCH_ROOT, get_repo_path, get_repos_dir
+from test.conftest import REPOSITORY_ROOT, SCRATCH_BASE, SCRATCH_ROOT, get_repo_path, get_repos_dir
 from test.fixture_repositories import FixtureRepositories
 from test.language_server_installation import TestLanguageServerInstallation
 
@@ -168,22 +168,22 @@ class TestRestartRoot:
 
     _ISOLATING_CHILD = (
         "import sys; from pathlib import Path; from solidlsp.util import supervise; "
-        "from test.restart_root import isolate_restart_root; isolate_restart_root(Path(sys.argv[1])); "
+        "from test.restart_root import isolate_restart_root; isolate_restart_root(Path(sys.argv[1]), Path(sys.argv[2])); "
         "print(supervise.restart_root())"
     )
-    """a program that isolates its restart root under the scratch root it is given and prints the root it then has."""
+    """a program that isolates its restart root under the scratch base and directory it is given and prints the root it then has."""
 
     @staticmethod
     def _child_output(program: str, given: str | None = None) -> str:
         """
-        :param program: the program a child Python runs from the repository root, passed SCRATCH_ROOT as its argument.
+        :param program: the program a child Python runs from the repository root, passed SCRATCH_BASE and SCRATCH_ROOT as its arguments.
         :param given: the restart root the child is given, or None for the one the test process has.
         :return: what the child printed.
         """
         environment = {**os.environ, supervise.ROOT_ENV: given} if given is not None else None
         repository = REPOSITORY_ROOT
         child = subprocess.run(
-            [sys.executable, "-c", program, str(SCRATCH_ROOT)],
+            [sys.executable, "-c", program, str(SCRATCH_BASE), str(SCRATCH_ROOT)],
             capture_output=True,
             text=True,
             timeout=60,
@@ -194,12 +194,12 @@ class TestRestartRoot:
         return child.stdout.strip()
 
     def test_the_tests_run_under_a_restart_root_of_their_own(self) -> None:
-        assert supervise.restart_root().resolve().is_relative_to(SCRATCH_ROOT)
+        assert supervise.restart_root().resolve().is_relative_to(SCRATCH_BASE)
 
     def test_a_process_a_test_starts_runs_under_the_tests_restart_root(self) -> None:
         inherited = self._child_output(f"import os; print(os.environ[{supervise.ROOT_ENV!r}])")
 
-        assert Path(inherited).resolve().is_relative_to(SCRATCH_ROOT)
+        assert Path(inherited).resolve().is_relative_to(SCRATCH_BASE)
 
     def test_a_root_under_build_test_a_process_is_given_is_kept(self, tmp_path: Path) -> None:
         given = tmp_path / "restart"
@@ -215,24 +215,24 @@ class TestRestartRoot:
     def test_a_process_given_the_daemons_root_runs_under_one_of_the_tests(self) -> None:
         isolated = Path(self._child_output(self._ISOLATING_CHILD, str(self._DAEMONS_ROOT)))
 
-        assert isolated.resolve().is_relative_to(SCRATCH_ROOT)
+        assert isolated.resolve().is_relative_to(SCRATCH_BASE)
 
     def test_a_process_given_a_root_that_leaves_build_test_by_parent_steps_runs_under_one_of_the_tests(self) -> None:
         given = SCRATCH_ROOT / Path(*[".."] * len(SCRATCH_ROOT.parts)) / self._DAEMONS_ROOT.relative_to("/")
 
-        assert Path(self._child_output(self._ISOLATING_CHILD, str(given))).resolve().is_relative_to(SCRATCH_ROOT)
+        assert Path(self._child_output(self._ISOLATING_CHILD, str(given))).resolve().is_relative_to(SCRATCH_BASE)
 
     def test_a_process_given_a_link_under_build_test_onto_the_daemons_root_runs_under_one_of_the_tests(self, tmp_path: Path) -> None:
         given = tmp_path / "restart"
         given.symlink_to(self._DAEMONS_ROOT, target_is_directory=True)
 
-        assert Path(self._child_output(self._ISOLATING_CHILD, str(given))).resolve().is_relative_to(SCRATCH_ROOT)
+        assert Path(self._child_output(self._ISOLATING_CHILD, str(given))).resolve().is_relative_to(SCRATCH_BASE)
 
     @pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
     def test_a_supervised_process_a_test_starts_is_recorded_under_the_tests_restart_root(self) -> None:
         process = supervise.Popen(["/bin/sleep", "300"], keep=True)
         try:
-            assert process.record.resolve().is_relative_to(SCRATCH_ROOT)
+            assert process.record.resolve().is_relative_to(SCRATCH_BASE)
         finally:
             process.kill()
             process.wait()

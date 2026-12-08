@@ -12,7 +12,7 @@ from serena.agent import SerenaAgent
 from serena.config.serena_config import ProjectConfig, ProjectRegistry, RegisteredProject, SerenaConfig, SerenaPaths
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
-from test.conftest import get_repo_path, language_tests_enabled, shut_down_agent
+from test.conftest import SCRATCH_ROOT, get_repo_path, language_tests_enabled, shut_down_agent
 from test.serena.ends import run_test_ends
 
 
@@ -43,20 +43,15 @@ def _isolate_explicit_project_root_store(tmp_path_factory: pytest.TempPathFactor
         yield
 
 
-_WORK_DIR_ROOT = Path(__file__).resolve().parents[2] / "build" / "test"
-"""the root of the tests' own directories, under the repository's ``build/``, which ``.gitignore`` excludes"""
-
-
 @pytest.fixture
 def work_dir(request: pytest.FixtureRequest) -> Iterator[Path]:
     """
-    :return: a directory of the requesting test's own under the repository's ignored ``build/test/``, unique to this run
-        so that concurrent runs never collide, and removed when the test ends. It stands in for ``tmp_path``, whose
-        directory lies under the system temp directory that convention://global/organization/script/project/temp forbids.
+    :return: a directory of the requesting test's own under this process's scratch directory, removed when the test
+        ends. It stands in for ``tmp_path``, whose directory lies under the system temp directory that
+        convention://global/organization/script/project/temp forbids.
     """
     # the test's own directory, named after the test so that a leftover one can be traced to it
-    _WORK_DIR_ROOT.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix=re.sub(r"[^\w.-]", "_", request.node.name) + "-", dir=_WORK_DIR_ROOT))
+    directory = Path(tempfile.mkdtemp(prefix=re.sub(r"[^\w.-]", "_", request.node.name) + "-", dir=SCRATCH_ROOT))
     yield directory
 
     # the directory, with everything the test left in it

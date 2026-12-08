@@ -33,7 +33,7 @@ def _run_probe(tmp_path: Path, pytestconfig: pytest.Config, probe_body: str, *op
     records.mkdir()
     probe = tmp_path / "test_probe.py"
     probe.write_text(
-        "import os\nimport pathlib\nimport subprocess\nimport sys\nimport tempfile\n\nimport pytest\n\n\n"
+        "import os\nimport pathlib\nimport signal\nimport subprocess\nimport sys\nimport tempfile\n\nimport pytest\n\n\n"
         f"def record(name, path):\n    pathlib.Path({str(records)!r}, name).write_text(str(path))\n\n\n{probe_body}"
     )
 
@@ -47,6 +47,7 @@ def _run_probe(tmp_path: Path, pytestconfig: pytest.Config, probe_body: str, *op
         stderr=subprocess.STDOUT,
         text=True,
         timeout=600,
+        check=False,
     )
     assert process.returncode == 0, process.stdout
 
@@ -77,6 +78,11 @@ def test_a_pytest_run_with_workers_and_a_language_server_leaves_nothing_under_it
         "    program = 'import os, tempfile; handle, path = tempfile.mkstemp(); os.close(handle); print(path)'\n"
         "    child = subprocess.run([sys.executable, '-c', program], capture_output=True, text=True, check=True)\n"
         "    record('child_temp_file', child.stdout.strip())\n\n\n"
+        "def test_killed_child():\n"
+        "    program = 'import os, signal, tempfile, test.conftest; print(tempfile.gettempdir(), flush=True); os.kill(os.getpid(), signal.SIGKILL)'\n"
+        "    child = subprocess.run([sys.executable, '-c', program], capture_output=True, text=True)\n"
+        "    assert child.returncode == -signal.SIGKILL, child.stderr\n"
+        "    record('killed_child', child.stdout.strip())\n\n\n"
         "def test_fixture_repository():\n"
         "    from solidlsp.ls_config import LanguageServerId\n"
         "    from test.conftest import get_repo_path\n\n"
@@ -94,7 +100,7 @@ def test_a_pytest_run_with_workers_and_a_language_server_leaves_nothing_under_it
     )
 
     # what the probe's tests made or took, the language server's only where a supervisor runs it
-    expected = {"temp_directory", "child_temp_file", "fixture_repository"}
+    expected = {"temp_directory", "child_temp_file", "killed_child", "fixture_repository"}
     if os.environ.get(supervise.PROGRAM_ENV):
         expected.add("language_server")
     assert set(recorded) == expected

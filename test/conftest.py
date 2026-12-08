@@ -15,22 +15,27 @@ import pytest
 from _pytest.mark import Mark, MarkDecorator
 from sensai.util.logging import configure
 
+from .process_scratch import ProcessScratch
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 """The root of the serena repository."""
 
-SCRATCH_ROOT = Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or REPOSITORY_ROOT / "build" / "test").resolve()
+SCRATCH_BASE = Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or REPOSITORY_ROOT / "build" / "test").resolve()
 """
-The directory under which every test keeps its files: the directory SERENA_TEST_SCRATCH_BASE names when it is set and not
-blank, and otherwise ``build/test`` in the repository, which ``.gitignore`` excludes; never a system temp directory
-(convention://global/organization/script/project/temp).
+The directory under which every test process keeps its scratch directory: the directory SERENA_TEST_SCRATCH_BASE names
+when it is set and not blank, and otherwise ``build/test`` in the repository, which ``.gitignore`` excludes; never a
+system temp directory (convention://global/organization/script/project/temp).
 """
 
-# the temp directory of this process and of every process a test starts: tempfile and pytest's tmp_path and
-# tmp_path_factory, whose numbered base directory pytest takes from tempfile, all make their files under SCRATCH_ROOT
-SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
-tempfile.tempdir = str(SCRATCH_ROOT)
-os.environ["TMPDIR"] = str(SCRATCH_ROOT)
+_PROCESS_SCRATCH = ProcessScratch(SCRATCH_BASE)
+"""
+the scratch directory of this process, the temp directory of this process and of every process a test starts: tempfile
+and pytest's tmp_path and tmp_path_factory, whose numbered base directory pytest takes from tempfile, all make their
+files in it
+"""
 
+SCRATCH_ROOT = _PROCESS_SCRATCH.directory
+"""The directory under which every test of this process keeps its files, removed with them when the process ends."""
 # the serena home of this process and of every process a test starts, so that no test reads or writes the developer's
 # configuration (bug://serena/config/file/write/atomicity) or installs a language server into the developer's home.
 # It is set before any serena module is imported: importing serena.agent instantiates the SerenaPaths singleton, which
@@ -58,7 +63,7 @@ from .solidlsp.erlang import ERLANG_UNAVAILABLE
 
 # the restart root of this process and of every process a test starts, so that no supervised process a test starts, such
 # as a language server, is recorded under the daemon's restart root
-isolate_restart_root(SCRATCH_ROOT)
+isolate_restart_root(SCRATCH_BASE, SCRATCH_ROOT)
 
 configure(level=logging.INFO)
 
@@ -486,25 +491,10 @@ def pytest_configure(config: pytest.Config) -> None:
     if os.getenv("PYCHARM_HOSTED") == "1":
         config.option.patch_pycharm_diff = True
 
-    # a base directory of tmp_path of this session's own: pytest's numbered base directories under SCRATCH_ROOT are
-    # removed by whichever session starts later, including those of a session still running in the same checkout
-    if config.option.basetemp is None and not hasattr(config, "workerinput"):
-        config.option.basetemp = tempfile.mkdtemp(prefix="pytest-session-", dir=SCRATCH_ROOT)
-        config.stash[_SESSION_BASETEMP] = Path(config.option.basetemp)
-
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    # the base directory this session made for itself goes with the session
-    session_basetemp = config.stash.get(_SESSION_BASETEMP, None)
-    if session_basetemp is not None:
-        _sh.rmtree(session_basetemp, ignore_errors=True)
-
-    # the serena home this process made at import goes with the process's session
-    _sh.rmtree(SERENA_HOME, ignore_errors=True)
-
-
-_SESSION_BASETEMP = pytest.StashKey[Path]()
-"""the base directory of tmp_path that this session made for itself, if it made one"""
+    # the scratch directory of this process, with everything its tests and the processes they started made there
+    _PROCESS_SCRATCH.remove()
 
 
 @pytest.fixture(autouse=True)
