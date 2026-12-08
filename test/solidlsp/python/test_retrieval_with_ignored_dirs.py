@@ -71,9 +71,12 @@ def test_workspace_symbols_leave_out_the_build_directory(tmp_path: Path) -> None
     # a repository holding one source file and a file under each excluded directory
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "kept.py").write_text("class KeptMarker:\n    pass\n")
-    for excluded in ("build", ".hidden", "node_modules/package"):
-        (tmp_path / excluded).mkdir(parents=True)
-        (tmp_path / excluded / "dropped.py").write_text("class DroppedMarker:\n    pass\n")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "dropped.py").write_text("class DroppedMarker:\n    pass\n")
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "dropped.py").write_text("class DroppedMarker:\n    pass\n")
+    (tmp_path / "node_modules" / "package").mkdir(parents=True)
+    (tmp_path / "node_modules" / "package" / "dropped.py").write_text("class DroppedMarker:\n    pass\n")
 
     with start_ls_context(ls_id=LanguageServerId.PYTHON, repo_path=str(tmp_path)) as ls:
         kept = ls.request_workspace_symbol("KeptMarker") or []

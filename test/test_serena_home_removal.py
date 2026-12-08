@@ -28,7 +28,9 @@ def _start_probe(tmp_path: Path, name: str, pytestconfig: pytest.Config, *option
     """
     record = tmp_path / f"{name}.home"
     probe = tmp_path / f"test_{name}.py"
-    probe.write_text(f'import os\n\n\ndef test_probe():\n    open({str(record)!r}, "w").write(os.environ["SERENA_HOME"])\n')
+    probe.write_text(
+        f'import os\nimport pathlib\n\n\ndef test_probe():\n    pathlib.Path({str(record)!r}).write_text(os.environ["SERENA_HOME"])\n'
+    )
     process = subprocess.Popen(
         [sys.executable, "-m", "pytest", "-c", str(pytestconfig.inipath), "--rootdir", str(tmp_path), "-p", "no:cacheprovider"]
         + ["-p", "test.conftest", "-q", *options, str(probe)],
