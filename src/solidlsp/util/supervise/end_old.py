@@ -15,6 +15,7 @@ import select
 import shutil
 import signal
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -159,9 +160,10 @@ def _mark_ended(root: Path) -> None:
     """Writes, by rename, the record under serena's directory of the root that no old-code process is left."""
     marker = root / supervise.OWNER / ENDED_MARKER
     marker.parent.mkdir(parents=True, exist_ok=True)
-    written = marker.with_name(f"{ENDED_MARKER}.{os.getpid()}.tmp")
-    written.write_text("every kept process the earlier serena code started is ended, and what recorded it removed\n")
-    written.replace(marker)
+    descriptor, written = tempfile.mkstemp(prefix=f"{ENDED_MARKER}.", dir=marker.parent)
+    with os.fdopen(descriptor, "w") as text:
+        text.write("every kept process the earlier serena code started is ended, and what recorded it removed\n")
+    os.replace(written, marker)
 
 
 if __name__ == "__main__":
