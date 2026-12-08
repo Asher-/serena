@@ -212,12 +212,20 @@ class ExplicitProjectRootStore:
         entry = self._read(flat)
         if entry is None or entry["key"] != key:
             return None
+        # the record is linked into place only where no record of the key is, so a newer record written since is kept; a
+        # file standing where the owner's directory belongs fails the link, not the creation of the directory
         target = self._file_path(key)
+        with contextlib.suppress(FileExistsError):
+            target.parent.mkdir(parents=True)
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(flat, target)
+            os.link(flat, target)
+        except FileExistsError:
+            entry = self._read(target)
         except OSError as e:
             log.warning(f"Could not move the explicit-activation record of {key!r} into its owner's directory: {e}")
+            return entry
+        with contextlib.suppress(OSError):
+            flat.unlink()
         return entry
 
     @staticmethod
@@ -227,19 +235,25 @@ class ExplicitProjectRootStore:
     def _replace(self, key: str, root: str) -> None:
         """
         Replaces the record of the given key by one written now, and ends the record of the key a store of the flat
-        layout wrote, which would otherwise outlive the discard of its owner.
+        layout wrote, which would otherwise outlive the discard of its owner. A discard that removes the owner's directory
+        while the record is being written is ordered before the write, which is made again in a directory created anew.
 
         :param key: the record key
         :param root: the root the record holds
         """
-        try:
-            RecordFile(self._file_path(key)).replace(self._format(key, root, time.time()))
-            RecordFile(self._flat_path(key)).remove()
-        except OSError as e:
-            log.warning(
-                f"Could not write the explicit-activation store at {str(self._directory)!r}: {e}. "
-                f"This session's project binding will not survive a daemon restart."
-            )
+        while True:
+            try:
+                RecordFile(self._file_path(key)).replace(self._format(key, root, time.time()))
+                RecordFile(self._flat_path(key)).remove()
+                return
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                log.warning(
+                    f"Could not write the explicit-activation store at {str(self._directory)!r}: {e}. "
+                    f"This session's project binding will not survive a daemon restart."
+                )
+                return
 
     def _read(self, path: Path) -> dict[str, Any] | None:
         """

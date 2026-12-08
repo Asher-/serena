@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from serena.config.config_records import RecordFile
 from serena.config.serena_config import SerenaPaths
 from serena.util import session_project_roots
 from serena.util.session_project_roots import ExplicitProjectRootStore
@@ -253,6 +255,47 @@ class TestFlatLayout:
             assert _store(tmp_path).get("session/S1") == _root(tmp_path, "project-a")
 
         assert "Could not move the explicit-activation record of 'session/S1' into its owner's directory" in caplog.text
+
+
+class TestRacesWithAnEnd:
+    """A record is never lost to, nor overwritten by, another operation on its owner's directory running beside it."""
+
+    def test_a_flat_record_never_replaces_a_record_of_its_key_written_while_it_is_adopted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        flat, newer = _directory(tmp_path) / f"{_sha256('session/S1')}.json", _record_file(tmp_path, "session/S1")
+        flat.parent.mkdir(parents=True)
+        flat.write_text(json.dumps({"key": "session/S1", "root": _root(tmp_path, "project-a"), "updated_at": time.time()}))
+        read = ExplicitProjectRootStore._read
+
+        # a set of the key writes its record while the flat record is being read for adoption
+        def read_while_a_set_writes(store: ExplicitProjectRootStore, path: Path) -> dict[str, object] | None:
+            entry = read(store, path)
+            if path == flat:
+                newer.parent.mkdir(exist_ok=True)
+                newer.write_text(json.dumps({"key": "session/S1", "root": _root(tmp_path, "project-b"), "updated_at": time.time()}))
+            return entry
+
+        monkeypatch.setattr(ExplicitProjectRootStore, "_read", read_while_a_set_writes)
+        _store(tmp_path).get("session/S1")
+        monkeypatch.undo()
+
+        assert _store(tmp_path).get("session/S1") == _root(tmp_path, "project-b")
+
+    def test_a_write_whose_owner_directory_an_end_removes_is_made_again(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        store, owner_directory = _store(tmp_path), _record_file(tmp_path, "session/S1").parent
+        write, ends = RecordFile._write, [owner_directory]
+
+        # an end removes the owner's directory once, after the write created it and before the record's file is opened
+        def write_after_an_end(candidate: Path, text: str) -> None:
+            while ends:
+                shutil.rmtree(ends.pop())
+            write(candidate, text)
+
+        monkeypatch.setattr(RecordFile, "_write", staticmethod(write_after_an_end))
+        store.set("session/S1", _root(tmp_path, "project-a"))
+
+        assert _store(tmp_path).get("session/S1") == _root(tmp_path, "project-a")
 
 
 class TestFlatLayoutEnds:
