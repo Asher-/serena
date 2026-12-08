@@ -130,12 +130,12 @@ class _Holds:
     [
         (None, None, ""),
         (FileNotFoundError(2, "no row"), None, ""),
-        (supervise.NotHeld(1, "no holder in the spec"), None, "names no holder"),
+        (supervise.NotHeld(1, "no holder in the spec"), supervise.NotHeld, ""),
         (OSError(5, "not recorded"), OSError, ""),
     ],
     ids=["named", "no record", "unheld", "refused"],
 )
-def test_a_holder_is_named_where_its_process_is_watched_and_a_refusal_raised_only_for_a_watched_one(
+def test_a_holder_is_named_where_its_record_is_stored_and_every_other_refusal_raised(
     refusal: OSError | None, raised: type[BaseException] | None, logged: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     holds = _Holds(refusal)

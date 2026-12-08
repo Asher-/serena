@@ -159,7 +159,7 @@ def _held(
     :return: the states of a command and the state of a live process of it, held by this instance.
     """
     states = LanguageServerStates(["held"], str(tmp_path), processes)
-    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True)
+    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
     state = LanguageServerState(record=str(process.record), instance_pid=0)
     state.hold()
     states.save(state)
@@ -210,7 +210,7 @@ def test_a_held_process_a_first_use_takes_is_left_by_its_watcher(tmp_path: Path)
 
 def test_a_state_whose_holder_ended_is_taken_over_under_a_name_that_says_this_instance_holds_it(tmp_path: Path) -> None:
     states = LanguageServerStates(["ended holder"], str(tmp_path))
-    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True)
+    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
     state = LanguageServerState(record=str(process.record), instance_pid=0, initialize_result={})
     states.save(state)
 
@@ -225,7 +225,7 @@ def test_a_state_whose_holder_ended_is_taken_over_under_a_name_that_says_this_in
 
 def test_a_state_file_an_earlier_serena_named_is_renamed_taken_over_and_held_for_a_first_use(tmp_path: Path) -> None:
     states = LanguageServerStates(["unnamed"], str(tmp_path))
-    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True)
+    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
     state = LanguageServerState(record=str(process.record), instance_pid=1, instance_start="1.000000", initialize_result={})
     states.save(state)
     # the name an earlier serena gave it: the record's stem alone
@@ -632,7 +632,7 @@ def _held_unrecorded_end(tmp_path: Path) -> tuple[LanguageServerStates, Language
     states = LanguageServerStates(["consumed"], str(tmp_path))
     record = tmp_path / "test" / "process" / "ended.json"
     pids = {"pid": _ended_pid(), "start": "1.000000", "supervisor_pid": _ended_pid(), "supervisor_start": "1.000000"}
-    write_record(record, {"owner": supervise.OWNER, "id": "ended", **pids})
+    write_record(record, {"owner": supervise.OWNER, "id": "ended", **pids, **_HELD_BY_ANOTHER})
     state = LanguageServerState(record=str(record), instance_pid=0)
     state.hold()
     states.save(state)
@@ -791,9 +791,10 @@ def silent_child() -> Iterator[int]:
 
 
 def _naming_itself(child: int) -> dict[str, Any]:
-    """:return: the fields of a record naming the child as its process and as its own supervisor."""
+    """:return: the fields of a record naming the child as its process and as its own supervisor, held by this instance."""
     start = supervise.start_time(child)
-    return {"pid": child, "start": start, "supervisor_pid": child, "supervisor_start": start}
+    holder = {"holder_pid": os.getpid(), "holder_start": supervise.own_start_time()}
+    return {"pid": child, "start": start, "supervisor_pid": child, "supervisor_start": start, **holder}
 
 
 def _watched_past_its_first_wait(
@@ -951,7 +952,7 @@ def test_a_state_whose_process_ended_while_no_instance_held_it_has_its_outcome_c
     tmp_path: Path,
 ) -> None:
     states = LanguageServerStates(["ended"], str(tmp_path))
-    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True)
+    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
     process.kill()
     process.wait()
     states.save(LanguageServerState(record=str(process.record), instance_pid=0, initialize_result={}))
@@ -962,14 +963,15 @@ def test_a_state_whose_process_ended_while_no_instance_held_it_has_its_outcome_c
     assert _left(states) == []
 
 
-def test_a_state_whose_record_is_gone_is_removed_and_nothing_is_taken_over(tmp_path: Path) -> None:
+def test_a_state_whose_record_no_row_has_is_an_error_at_take_over_and_is_left_as_it_was(tmp_path: Path) -> None:
+    # the deploy removes every state naming no row (decision://macos/zero_leak_sources/t6_deploy_ends_old_kept_processes)
     states = LanguageServerStates(["recordless"], str(tmp_path))
     states.save(LanguageServerState(record=str(tmp_path / "absent.json"), instance_pid=1, instance_start="1.000000"))
-    (states.kind_directory() / "stray").write_text("not a command directory")
 
-    LanguageServerStates.hold_everywhere()
+    with pytest.raises(FileNotFoundError):
+        states.take_over()
 
-    assert [path.name for path in states.kind_directory().rglob("*.json")] == []
+    assert len(states.paths()) == 1
 
 
 def test_a_client_keeps_the_documents_a_server_holds_as_it_opens_changes_and_closes_them(tmp_path: Path) -> None:
@@ -1118,6 +1120,7 @@ def _held_server_that_closed_its_stdin(tmp_path: Path) -> tuple[Path, list[str],
         call_id="",
         waiting=supervise.Waiting.of("solidlsp.language_server"),
         keep=True,
+        held=True,
     )
     assert server.stdin is not None and server.stdout is not None
     server.stdin.write(b"written\n")
@@ -1251,21 +1254,18 @@ _HELD_BY_ANOTHER = {"holder_pid": 1, "holder_start": "1.000000"}
 """Spec fields naming a holder other than this instance, so the supervisor watches a holder a hold may name in its place."""
 
 
-def test_a_hold_of_a_state_whose_process_names_no_holder_names_this_instance_and_records_no_holder(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    # a process started by code that named no holder is watched by no supervisor, so it is taken over with none named
+def test_a_hold_of_a_state_whose_process_names_no_holder_is_refused_as_not_held_and_records_no_holder(tmp_path: Path) -> None:
+    # the deploy ended every process the earlier code started with no holder named, so one is an error now
     record = tmp_path / "test" / "process" / "unheld.json"
     write_record(record, {"pid": 0, "start": ""})
     state = LanguageServerState(record=str(record), instance_pid=0)
 
-    with caplog.at_level(logging.INFO, logger="solidlsp.util.supervise.record"):
+    with pytest.raises(supervise.NotHeld):
         state.hold()
 
-    assert (state.instance_pid, state.instance_start) == (os.getpid(), supervise.own_start_time())
+    assert state.instance_pid == 0
     row = ROW_STATES.of(record)
     assert row is not None and "holder_pid" not in row
-    assert any("names no holder" in message for message in caplog.messages)
 
 
 def test_a_hold_of_a_state_names_this_instance_the_holder_its_row_holds(tmp_path: Path) -> None:

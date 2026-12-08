@@ -84,9 +84,13 @@ class KeptState:
         could not be recorded is logged, not raised: the state is this instance's whatever the row says, and the next
         take-over of every other state goes on; the supervisor ends the process once the grace passes with no holder it
         reads alive.
+
+        :raises NotHeld: when the process's spec names no holder, which no process serena keeps since the deploy does.
         """
         try:
             supervise.name_holder_where_watched(self.record, self.instance_pid, self.instance_start)
+        except supervise.NotHeld:
+            raise
         except OSError as e:
             log.warning("This instance could not be named the holder of %s, which it took over: %s", self.record, e)
 
@@ -209,15 +213,12 @@ class KeptStates(Generic[S]):
         :return: the state of a live process an ended instance held, now this instance's, or None when there is none. On
             the way, each such process that has ended has its outcome consumed, and each that cannot be taken over is
             stopped.
+        :raises FileNotFoundError: when a claimed state names a record no row has: the deploy removes every such state
+            (decision://macos/zero_leak_sources/t6_deploy_ends_old_kept_processes).
         """
         while (state := self.claim()) is not None:
-            try:
-                record = supervise.Record.load(Path(state.record))
-            except FileNotFoundError:
-                # no row has the path: the process's record was forgotten
-                self.remove(state)
-                continue
-            with record:
+            # a state naming a record no row has is one the deploy's migration missed: an error, not passed over
+            with supervise.Record.load(Path(state.record)) as record:
                 if not record.outcome().ended and not state.adoptable():
                     log.info("Stopping %s, which no instance can take over", state.record)
                     record.stop()

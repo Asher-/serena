@@ -40,7 +40,7 @@ from solidlsp.util.supervise.processes import (
     read_outcome,
     restart_root,
 )
-from solidlsp.util.supervise.service import SERVICE, NotHeld, RecordHolds, RecordStops
+from solidlsp.util.supervise.service import SERVICE, RecordHolds, RecordStops
 from solidlsp.util.supervise.wakeup import Wakeup, _await_on, _Watching, await_end
 
 log = logging.getLogger(__name__)
@@ -508,19 +508,19 @@ def name_holder(record: Path | str, pid: int, start: str, holding: RecordHolds =
 
 def name_holder_where_watched(record: Path | str, pid: int, start: str, holding: RecordHolds = SERVICE) -> None:
     """
-    Names the holder as :func:`name_holder` does, of a process its supervisor watches: a record no longer stored names
-    no process, and a process started by code that names no holder in its spec, as older serena and brain-supervise
-    did, is watched by no supervisor, so neither has a holder to name.
+    Names the holder as :func:`name_holder` does, of a process a stored record names: a record no longer stored names no
+    process, so there is no holder to name. Every process serena starts names a holder in its spec, and the deploy ended
+    every one the earlier code started (decision://macos/zero_leak_sources/t6_deploy_ends_old_kept_processes), so a
+    process whose spec names none is an error here.
 
     :param holding: what the hold goes through: this thread's record service.
-    :raises OSError: when the program did not record the holder of a watched process.
+    :raises NotHeld: when the process's spec names no holder.
+    :raises OSError: when the program did not record the holder.
     """
     try:
         name_holder(record, pid, start, holding)
     except FileNotFoundError:
         log.debug("No record has %s, so there is no process to hold", record)
-    except NotHeld:
-        log.info("The process of %s was started by code that names no holder, so no supervisor watches it", record)
 
 
 def _signal(record: Path, signal_number: int, stopping: RecordStops = SERVICE) -> None:

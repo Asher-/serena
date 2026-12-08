@@ -1180,9 +1180,13 @@ class DashboardManager:
         """
         Names this instance the holder of a viewer it took over, so its supervisor does not end it while this instance
         lives; a holder that could not be recorded is logged, and the supervisor then ends the viewer once the grace passes.
+
+        :raises NotHeld: when the viewer's spec names no holder, which no viewer serena starts since the deploy does.
         """
         try:
             supervise.name_holder_where_watched(record.path, os.getpid(), supervise.own_start_time())
+        except supervise.NotHeld:
+            raise
         except OSError as e:
             log.warning("This instance could not be named the holder of the dashboard viewer of %s: %s", record.path, e)
 
