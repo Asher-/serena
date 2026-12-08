@@ -107,6 +107,14 @@ command directory.
 """
 
 
+SAVE_ATTEMPTS = 3
+"""
+The most writes :meth:`KeptStates.save` makes of one state. A write fails only when another instance, removing the
+command's last state, removed the command directory between this write's making of it and its writing into it; each
+attempt makes the directory again, and a state that fails every attempt is refused with EAGAIN, said to its caller.
+"""
+
+
 class KeptStates(Generic[S]):
     """
     The state files of the kept processes one command runs, one file per process named by its record, under a directory
@@ -311,13 +319,15 @@ class KeptStates(Generic[S]):
         """
         :param state: the state to hold, written by rename so a reader sees one whole state. A new one is written only
             within :data:`KEPT_ENTRIES_BOUND`.
-        :raises OSError: ENOSPC when the kind's directory is at its bound with every entry in use.
+        :raises OSError: ENOSPC when the kind's directory is at its bound with every entry in use; EAGAIN when another
+            instance's removal of the command directory's last state removed the directory under each of
+            :data:`SAVE_ATTEMPTS` writes.
         """
         path = self.path_of(state)
         if not path.exists() and _entries(self.kind_directory()) >= KEPT_ENTRIES_BOUND:
             raise OSError(errno.ENOSPC, f"{self.kind_directory()} holds {KEPT_ENTRIES_BOUND} kept states and directories")
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        while True:
+        for _ in range(SAVE_ATTEMPTS):
             self._directory.mkdir(parents=True, exist_ok=True)
             try:
                 temporary.write_text(json.dumps(asdict(state)))
@@ -326,6 +336,7 @@ class KeptStates(Generic[S]):
                 continue
             temporary.replace(path)
             return
+        raise OSError(errno.EAGAIN, f"{self._directory} was removed under each of {SAVE_ATTEMPTS} writes of a state")
 
     def remove(self, state: S) -> None:
         """

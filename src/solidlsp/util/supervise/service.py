@@ -233,6 +233,11 @@ class _Served:
     thread puts its line on, so that no two lines interleave at any length; a reader thread hands each reply line to
     the thread waiting on its id, and, once the program's output ends, wakes every thread still waiting with no reply.
     Neither thread holds this object, so dropping it ends the program.
+
+    Its stores are bounded by the threads asking at once, as each asking thread blocks until its reply: ``_waiting`` holds
+    one entry per such thread, put by :meth:`ask` and removed by the reply to it or by the program's end; ``_lines``
+    holds at most one line per such thread, removed as the writer writes it, and the end :meth:`end` puts; ``successor``
+    holds at most the one program that succeeds this one.
     """
 
     def __init__(self) -> None:

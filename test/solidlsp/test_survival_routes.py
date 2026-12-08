@@ -1531,3 +1531,24 @@ def test_a_state_whose_command_directory_another_removal_removes_is_written_agai
     states.save(LanguageServerState(record=str(tmp_path / "raced.json"), instance_pid=0))
 
     assert len(raced) == 1 and len(states.paths()) == 1
+
+
+def test_a_state_whose_command_directory_is_removed_under_each_attempt_is_refused_and_one_raced_fewer_times_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    states = LanguageServerStates(["raced"], str(tmp_path))
+    write_text = Path.write_text
+    raced: list[Path] = []
+
+    def removed_before(path: Path, text: str) -> int:
+        if len(raced) < ls_survival.SAVE_ATTEMPTS:
+            raced.append(path)
+            path.parent.rmdir()
+        return write_text(path, text)
+
+    monkeypatch.setattr(Path, "write_text", removed_before)
+    with pytest.raises(OSError) as refused:
+        states.save(LanguageServerState(record=str(tmp_path / "raced.json"), instance_pid=0))
+    assert refused.value.errno == errno.EAGAIN and len(raced) == ls_survival.SAVE_ATTEMPTS and states.paths() == []
+    states.save(LanguageServerState(record=str(tmp_path / "raced.json"), instance_pid=0))
+    assert len(states.paths()) == 1

@@ -131,8 +131,11 @@ def test_every_thread_asks_through_the_one_program_of_this_process(tmp_path: Pat
     assert len(started.read_text().split()) == 1
 
 
-def test_a_thread_is_answered_while_another_threads_request_is_unanswered(tmp_path: Path) -> None:
-    # the program answers a request naming "stall" once a line reaches the FIFO, and every other at once
+def _stalling_service(tmp_path: Path) -> tuple[RecordService, Path]:
+    """
+    :return: a service whose program answers a request naming "stall" once a line reaches the returned FIFO, and every
+        other at once; and that FIFO.
+    """
     fifo = tmp_path / "release"
     os.mkfifo(fifo)
     answer = 'printf \'{"id": %s, "ok": true, "record": {"asked": "%s"}}\\n\' "$id"'
@@ -140,7 +143,11 @@ def test_a_thread_is_answered_while_another_threads_request_is_unanswered(tmp_pa
     script = (
         f'while read line; do {take_id}; case "$line" in *stall*) (read _ < {fifo}; {answer} stall) & ;; *) {answer} other;; esac; done'
     )
-    service = RecordService(["/bin/sh", "-c", script])
+    return RecordService(["/bin/sh", "-c", script]), fifo
+
+
+def test_a_thread_is_answered_while_another_threads_request_is_unanswered(tmp_path: Path) -> None:
+    service, fifo = _stalling_service(tmp_path)
     stalled, other = concurrent.futures.ThreadPoolExecutor(1), concurrent.futures.ThreadPoolExecutor(1)
     held = stalled.submit(service.show, "/r/o/process/stall.json")
 
@@ -151,6 +158,21 @@ def test_a_thread_is_answered_while_another_threads_request_is_unanswered(tmp_pa
     assert held.result(timeout=10) == {"asked": "stall"}
     stalled.shutdown()
     other.shutdown()
+
+
+def test_the_program_holds_one_waiter_and_line_per_thread_asking_and_none_once_each_is_answered(tmp_path: Path) -> None:
+    service, fifo = _stalling_service(tmp_path)
+    stalled = concurrent.futures.ThreadPoolExecutor(1)
+    held = stalled.submit(service.show, "/r/o/process/stall.json")
+
+    with open(fifo, "w") as release:  # opens once the stalled request's answer reads the FIFO
+        assert service.show("/r/o/process/other.json") == {"asked": "other"}
+        served = service._serving()
+        assert list(served._waiting) == [1] and served._lines.empty()
+        release.write("go\n")
+    assert held.result(timeout=10) == {"asked": "stall"}
+    assert served._waiting == {} and served._lines.empty()
+    stalled.shutdown()
 
 
 def _missing_message(service: RecordService, record: Path) -> str:

@@ -592,6 +592,8 @@ STARTS_ENV = "SUPERVISE_TEST_STARTS"
 
 NOTING_STARTS = textwrap.dedent(
     """
+    import threading as _threading
+    _REPORTING = _threading.local()
     def _note_starts():
         import os
         from solidlsp.util import supervise
@@ -603,6 +605,7 @@ NOTING_STARTS = textwrap.dedent(
         def placed(process):
             place(process)
             note("placed", process.record)
+            _REPORTING.record = process.record
         def started(process, args, **options):
             try:
                 start(process, args, **options)
@@ -612,12 +615,34 @@ NOTING_STARTS = textwrap.dedent(
         supervise.Popen._place_record, supervise.Popen.__init__ = placed, started
     _note_starts()
     del _note_starts
+    def _report_supervisors():
+        import os, subprocess, types
+        from solidlsp.util.supervise import popen
+        def supervising(args, **options):
+            record, _REPORTING.record = getattr(_REPORTING, "record", None), None
+            if record is None or not os.environ.get("SUPERVISE_TEST_STARTS"):
+                return subprocess.Popen(args, **options)
+            fifo = f"{os.environ['SUPERVISE_TEST_STARTS']}.{os.path.basename(record)}.reported"
+            os.mkfifo(fifo)
+            # the supervisor's stderr, which it closes once it has reported the start or ended
+            reported = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                return subprocess.Popen(args, **{**options, "stderr": reported})
+            finally:
+                os.close(reported)
+        shim = types.ModuleType("subprocess")
+        shim.__getattr__, shim.Popen = lambda name: getattr(subprocess, name), supervising
+        popen.subprocess = shim
+    _report_supervisors()
+    del _report_supervisors
     """
 )
 """the start of a child's code by which it notes, in the file STARTS_ENV names when it names one, the record of each
 process it starts through :class:`supervise.Popen`: as ``placed`` when the record is named, before the start, so that a
-child killed while it starts a process has noted it, and as ``started`` once the start has returned or raised; it leaves
-no name in the child's module."""
+child killed while it starts a process has noted it, and as ``started`` once the start has returned or raised. The
+supervisor of each start writes its stderr to the FIFO :func:`_reported_fifo` names, which reads to its end once the
+supervisor has reported the start or ended. It leaves no name in the child's module but ``_REPORTING`` and
+``_threading``."""
 
 
 def _kill(record: Path) -> None:
@@ -669,29 +694,27 @@ def noted_starts_killed_with_test(request: pytest.FixtureRequest, noted: Path) -
                 _kill(Path(record))
             else:
                 # a start the child did not finish, as when it was killed, may make the record's row after the test ends
-                _kill_once_rowed(Path(record))
+                _kill_once_reported(Path(record), _reported_fifo(noted, record))
 
     request.addfinalizer(kill)
     return noted
 
 
-_ROW_SECONDS = 2.0
-"""how long a record whose start a child did not finish may go without a row, the start left to finish."""
+def _reported_fifo(noted: Path, record: str) -> Path:
+    """:return: the FIFO the supervisor of the record's start, by a child noting its starts in noted, has as its stderr."""
+    return noted.with_name(f"{noted.name}.{Path(record).name}.reported")
 
 
-def _kill_once_rowed(record: Path) -> None:
-    """Kills the process of the record as :func:`_kill` does, once a row has the record, for up to :data:`_ROW_SECONDS`."""
-    deadline = time.monotonic() + _ROW_SECONDS
-    while True:
-        try:
-            SERVICE.stop(record, signal.SIGKILL)
-            return
-        except FileNotFoundError:
-            if time.monotonic() >= deadline:
-                return
-            time.sleep(0.01)
-        except OSError:
-            return
+def _kill_once_reported(record: Path, fifo: Path) -> None:
+    """
+    Kills the process of the record as :func:`_kill` does, once the supervisor started for it has reported the start or
+    ended, which closes the FIFO, its stderr: its row then has the record, or never will.
+    """
+    if fifo.exists():
+        with open(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), "rb") as reported:
+            os.set_blocking(reported.fileno(), True)
+            reported.read()
+    _kill(record)
 
 
 def pid_ended_with_test(request: pytest.FixtureRequest, pid: int) -> int:
