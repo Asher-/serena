@@ -223,8 +223,9 @@ class KeptStates(Generic[S]):
                     log.info("Stopping %s, which no instance can take over", state.record)
                     record.stop()
                 if record.outcome().ended:
-                    record.discard()
+                    # the state goes before the row, so a crash between leaves no state naming no row
                     self.remove(state)
+                    record.discard()
                     continue
             return state
         return None
@@ -380,8 +381,9 @@ class Holdings:
         state = states.load(path)
         if state is None or not self._ended(Path(state.record)):
             return state
-        self._discard(Path(state.record))
+        # the state goes before the row: a crash between leaves a row no state names, whose supervisor ends its process
         path.unlink(missing_ok=True)
+        self._discard(Path(state.record))
         return None
 
     @staticmethod
@@ -440,8 +442,9 @@ class Holdings:
         consumed = _won(release_path(path), "watch")
         if consumed is None:
             return
-        self._discard(record)
+        # the state goes before the row: a crash between leaves a row no state names, whose supervisor ends its process
         path.unlink(missing_ok=True)
+        self._discard(record)
         consumed.unlink(missing_ok=True)
 
     def _discard(self, record: Path) -> None:

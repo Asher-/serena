@@ -4,6 +4,7 @@ changes the records brain-supervise keeps as rows of supervise_records (task://z
 program run per read.
 """
 
+import contextlib
 import errno
 import json
 import os
@@ -229,8 +230,10 @@ class _Served:
         if process is None or self._pid != os.getpid():
             return
         for stream in (process.stdin, process.stdout):
+            # a close flushes what a write the program's end broke left buffered, and that flush breaks too
             if stream is not None:
-                stream.close()
+                with contextlib.suppress(BrokenPipeError):
+                    stream.close()
         if not sys.is_finalizing():
             threading.Thread(target=process.wait, name="record-service-reaper", daemon=True).start()
 

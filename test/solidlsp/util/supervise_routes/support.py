@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import SERVICE
+from solidlsp.util.supervise.service import SERVICE, RecordService
 
 
 class _Signalling:
@@ -543,6 +543,23 @@ def rows(root: Path) -> list[tuple[Path, dict[str, Any]]]:
     """:return: the path and fields of every record serena owns under the root whose outcome is unconsumed, by id."""
     found = [(root / supervise.OWNER / "process" / f"{fields['id']}.json", fields) for fields in SERVICE.list(root, supervise.OWNER)]
     return sorted(found, key=lambda row: row[0])
+
+
+def states_left_at_forget(monkeypatch: pytest.MonkeyPatch, states_left: Callable[[], bool]) -> list[bool]:
+    """
+    :param states_left: answers whether a kept state of the process is still there.
+    :return: for each forget the record service is asked, on any thread, whether a kept state was still there then,
+        the forget then made: a state goes before its row, so a crash between never leaves a state naming no row.
+    """
+    seen: list[bool] = []
+    forget = RecordService.forget
+
+    def observed(service: RecordService, record: Path | str) -> None:
+        seen.append(states_left())
+        forget(service, record)
+
+    monkeypatch.setattr(RecordService, "forget", observed)
+    return seen
 
 
 def ended_with_test(request: pytest.FixtureRequest, process: supervise.Popen) -> supervise.Popen:

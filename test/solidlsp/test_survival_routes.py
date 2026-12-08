@@ -29,7 +29,7 @@ from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, Langua
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
-from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, kill_unended, write_record
+from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, kill_unended, states_left_at_forget, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -841,8 +841,11 @@ def test_a_held_record_whose_end_is_written_before_its_supervisor_exits_is_consu
     assert _left(states) == []
 
 
-def test_a_held_process_that_ends_unattached_has_its_outcome_consumed_by_its_watcher_once_it_ends(tmp_path: Path) -> None:
+def test_a_held_process_that_ends_unattached_has_its_outcome_consumed_by_its_watcher_once_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     states, state, process = _held(tmp_path)
+    forgets = states_left_at_forget(monkeypatch, lambda: bool(states.paths()))
     wait = _HeldWait()
     holdings = Holdings(wait)
     holdings.hold(states, state)
@@ -860,6 +863,7 @@ def test_a_held_process_that_ends_unattached_has_its_outcome_consumed_by_its_wat
     assert not has_row(process.record)
     assert list(states.kind_directory().rglob("*.json")) == []
     assert holdings.take(states) is None
+    assert forgets == [False]
 
 
 def test_a_held_process_whose_record_is_discarded_is_taken_by_no_first_use_and_its_watcher_leaves_it(tmp_path: Path) -> None:
@@ -882,9 +886,10 @@ def test_a_held_process_whose_record_is_discarded_is_taken_by_no_first_use_and_i
 
 
 def test_a_held_process_that_ended_before_its_watcher_looked_again_is_taken_by_no_first_use_and_its_record_discarded(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     states, state, process = _held(tmp_path)
+    forgets = states_left_at_forget(monkeypatch, lambda: bool(states.paths()))
     wait = _HeldWait()
     holdings = Holdings(wait)
     holdings.hold(states, state)
@@ -901,6 +906,7 @@ def test_a_held_process_that_ended_before_its_watcher_looked_again_is_taken_by_n
     assert taken is None
     assert not record_left
     assert states_left == []
+    assert forgets == [False]
 
 
 class _RivalFirst(supervise.Processes):
@@ -949,9 +955,10 @@ def test_no_state_is_found_anywhere_before_any_state_of_the_kind_was_saved() -> 
 
 
 def test_a_state_whose_process_ended_while_no_instance_held_it_has_its_outcome_consumed_and_nothing_is_taken_over(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     states = LanguageServerStates(["ended"], str(tmp_path))
+    forgets = states_left_at_forget(monkeypatch, lambda: bool(states.paths()))
     process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
     process.kill()
     process.wait()
@@ -961,6 +968,7 @@ def test_a_state_whose_process_ended_while_no_instance_held_it_has_its_outcome_c
 
     assert not has_row(process.record)
     assert _left(states) == []
+    assert forgets == [False]
 
 
 def test_a_state_whose_record_no_row_has_is_an_error_at_take_over_and_is_left_as_it_was(tmp_path: Path) -> None:

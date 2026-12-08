@@ -29,7 +29,7 @@ from solidlsp.ls_survival import LanguageServerStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
 from test.conftest import _create_ls, get_repo_path
-from test.solidlsp.util.supervise_routes.support import ROW_STATES
+from test.solidlsp.util.supervise_routes.support import ROW_STATES, states_left_at_forget
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -394,3 +394,15 @@ def test_a_server_that_ended_as_it_started_raises_naming_its_code_and_stderr_and
 
     with pytest.raises(RuntimeError, match="terminated immediately with code 3. Error: no project"):
         StdioLanguageServer._raise_if_ended(cast(supervise.Popen, _Ended(3, b"no project")))
+
+
+def test_a_stop_removes_the_server_s_state_before_its_row_is_forgotten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    command = _stand_in_command(tmp_path)
+    states = LanguageServerStates(command, str(tmp_path))
+    forgets = states_left_at_forget(monkeypatch, lambda: bool(states.paths()))
+    process = StdioLanguageServer(ProcessLaunchInfo(cmd=command, cwd=str(tmp_path)), LanguageServerId.PYTHON, lambda _: logging.INFO)
+    process.start()
+
+    process.stop()
+
+    assert forgets == [False]

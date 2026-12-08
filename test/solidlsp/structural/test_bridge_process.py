@@ -25,7 +25,7 @@ from solidlsp.structural.bridge_process import BridgeState, BridgeStates, Struct
 from solidlsp.structural.errors import ParseError
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
-from test.solidlsp.util.supervise_routes.support import kill_unended
+from test.solidlsp.util.supervise_routes.support import kill_unended, states_left_at_forget
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -231,6 +231,16 @@ def test_a_started_bridge_is_held_by_this_instance_through_its_spec_alone(comman
 
     assert (named["holder_pid"], named["holder_start"]) == (os.getpid(), supervise.own_start_time())
     assert holds == []
+
+
+def test_a_close_removes_the_bridge_s_state_before_its_row_is_forgotten(command: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    forgets = states_left_at_forget(monkeypatch, lambda: bool(BridgeStates(command).paths()))
+    bridge = StructuralBridge(command, "stand-in")
+    bridge.call("echo", value="one")
+
+    bridge.close()
+
+    assert forgets == [False]
 
 
 def test_close_stops_the_bridge_by_its_terminate_signal_and_leaves_nothing_behind(command: list[str], marker: Path, root: Path) -> None:

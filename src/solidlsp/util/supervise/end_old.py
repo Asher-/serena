@@ -103,18 +103,31 @@ def end_unheld_rows(root: Path, owner: str) -> list[str]:
     return forgotten
 
 
-def remove_states_naming_no_row(kinds: tuple[type[KeptStates], ...] = (LanguageServerStates, BridgeStates)) -> int:
-    """:return: how many kept states naming a record no row has were removed, with their release FIFOs' names."""
+def remove_states_of_old_processes(kinds: tuple[type[KeptStates], ...] = (LanguageServerStates, BridgeStates)) -> int:
+    """
+    Removes every kept state, with its release FIFO's names, that names a record no row has (a legacy record file's, or
+    one forgotten) or an unended row whose spec names no holder: the processes this module ends. It runs before their
+    rows are forgotten, so a crash between leaves a row no state names, which a run again ends, never a state naming no row.
+
+    :return: how many states were removed.
+    """
     removed = 0
     for kind in kinds:
         for states in kind.everywhere():
             for state in [loaded for path in states.paths() if (loaded := states.load(path)) is not None]:
-                try:
-                    SERVICE.show(state.record)
-                except FileNotFoundError:
+                if not _held_row(state.record):
                     states.remove(state)
                     removed += 1
     return removed
+
+
+def _held_row(record: str) -> bool:
+    """:return: whether a row has the record and either holds an end or names a holder in its spec."""
+    try:
+        fields = SERVICE.show(record)
+    except FileNotFoundError:
+        return False
+    return bool(fields.get("ended_at") or fields.get("holder_pid"))
 
 
 def main(root: Path | None = None) -> int:
@@ -125,10 +138,11 @@ def main(root: Path | None = None) -> int:
     :return: the exit code, 0; an error the program could not answer is raised.
     """
     root = root or restart_root()
+    # the states go first, then the records they name
+    print(f"removed {remove_states_of_old_processes()} kept states of the earlier code's processes", flush=True)
     for owner in sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []:
         print(f"{owner.name}: removed legacy records {end_legacy_records(owner)}", flush=True)
         print(f"{owner.name}: forgot unheld rows {end_unheld_rows(root, owner.name)}", flush=True)
-    print(f"removed {remove_states_naming_no_row()} kept states naming no row", flush=True)
     return 0
 
 

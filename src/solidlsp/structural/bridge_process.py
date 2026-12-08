@@ -252,8 +252,9 @@ class StructuralBridge:
             process.kill()
             process.wait()
         process.close_streams()
-        process.release()
+        # the state goes before the row: a crash between leaves a row no state names, whose supervisor ends its process
         self._states.remove(state)
+        process.release()
 
     @staticmethod
     def _send(process: supervise.Popen, request: dict[str, Any]) -> None:

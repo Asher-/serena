@@ -20,7 +20,7 @@ from solidlsp.ls_survival import LanguageServerState, LanguageServerStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise import end_old
 from solidlsp.util.supervise.service import SERVICE
-from test.solidlsp.util.supervise_routes.support import has_row, write_record
+from test.solidlsp.util.supervise_routes.support import has_row, states_left_at_forget, write_record
 
 _DSN = os.environ.get("STRONGAI_DATABASE_URL", "")
 
@@ -45,7 +45,8 @@ def group(request: pytest.FixtureRequest) -> Iterator[tuple[subprocess.Popen[byt
     assert leader.stdout is not None
     child = int(leader.stdout.readline())
     yield leader, child
-    with contextlib.suppress(ProcessLookupError):
+    # a group left with no member but its exited leader, not yet reaped, refuses the signal
+    with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(leader.pid, signal.SIGKILL)
     leader.wait()
     leader.stdout.close()
@@ -135,3 +136,19 @@ def test_the_entry_point_run_as_a_module_ends_what_a_legacy_record_names(root: P
 
     assert ran.returncode == 0, ran.stderr
     assert leader.wait(10) == -signal.SIGTERM and _gone(child)
+
+
+def test_the_state_of_an_unheld_row_is_removed_before_the_row_is_forgotten(
+    root: Path, group: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leader, _ = group
+    record = root / supervise.OWNER / "process" / "row.json"
+    write_record(record, _named(leader.pid))
+    states = LanguageServerStates(["kept"], str(root))
+    states.save(LanguageServerState(record=str(record), instance_pid=0))
+    forgets = states_left_at_forget(monkeypatch, lambda: bool(states.paths()))
+
+    end_old.main(root)
+
+    assert forgets == [False]
+    assert not has_row(record)

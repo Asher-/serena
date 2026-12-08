@@ -762,17 +762,18 @@ class StdioLanguageServer(LanguageServerInterface):
         try:
             super().stop(timeout)
         finally:
-            # a server that had already ended is released here as well
+            # a server that had already ended is released here as well; its state goes before its row, so a crash
+            # between leaves a row no state names, whose supervisor ends its process once no holder of it lives
             process = self._process
             self._process = None
+            if self._states is not None and self._state is not None:
+                self._states.remove(self._state)
+            self._state = None
             try:
                 if process is not None:
                     self._release_process(process)
             finally:
                 self._readers = ()
-                if self._states is not None and self._state is not None:
-                    self._states.remove(self._state)
-                self._state = None
                 # the owner ends with the server, once the readers that post to it have read the server's end
                 self._end_owner()
 
