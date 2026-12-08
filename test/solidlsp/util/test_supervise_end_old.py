@@ -491,3 +491,100 @@ def _closed(descriptor: int) -> bool:
     except OSError:
         return True
     return False
+
+
+def _ends_recorded(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, object]]:
+    """:return: the pid and start of each group end_group is asked to end, which ends none."""
+    ended: list[tuple[object, object]] = []
+    monkeypatch.setattr(end_old, "end_group", lambda pid, start: ended.append((pid, start)))
+    return ended
+
+
+def test_the_legacy_records_are_removed_and_the_group_of_a_kept_one_alone_is_ended(
+    root: Path, group: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leader, _ = group
+    ended = _ends_recorded(monkeypatch)
+    kept = _named(leader.pid)
+    _legacy(root, "a-kept", kept)
+    _legacy(root, "b-call", _named(leader.pid, kind="serena.shell_command"))
+    _legacy(root, "c-torn", {}).write_text('{"pid": ')
+    owner = root / supervise.OWNER
+    (owner / "live" / "process").mkdir(parents=True)
+    (owner / "live" / "process.json").write_text("[]")
+
+    removed = end_old.end_legacy_records(owner)
+
+    assert removed == ["a-kept", "b-call", "c-torn"]
+    assert ended == [(kept["pid"], kept["start"])]
+    assert sorted(owner.rglob("*")) == [owner / "live", owner / "process"]
+
+
+def test_the_group_of_an_unended_unheld_kept_row_alone_is_ended_and_its_row_forgotten(
+    root: Path, group: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leader, _ = group
+    ended = _ends_recorded(monkeypatch)
+    process = root / supervise.OWNER / "process"
+    holder = {"holder_pid": os.getpid(), "holder_start": supervise.own_start_time()}
+    rows = {
+        "ended": _named(leader.pid, ended_at="2026-12-08T00:00:00Z", exit_code=0),
+        "held": _named(leader.pid, **holder),
+        "call": _named(leader.pid, kind="serena.shell_command"),
+        "unheld": _named(leader.pid),
+    }
+    for identifier, fields in rows.items():
+        write_record(process / f"{identifier}.json", fields)
+
+    forgotten = end_old.end_unheld_rows(root, supervise.OWNER)
+
+    assert forgotten == ["unheld"]
+    assert ended == [(rows["unheld"]["pid"], rows["unheld"]["start"])]
+    assert [identifier for identifier in rows if not has_row(process / f"{identifier}.json")] == ["unheld"]
+    for identifier in ("ended", "held", "call"):
+        SERVICE.forget(process / f"{identifier}.json")
+
+
+def test_the_kept_states_naming_no_row_or_an_unheld_unended_one_are_removed_and_the_rest_left(root: Path, group: tuple) -> None:
+    leader, _ = group
+    process = root / supervise.OWNER / "process"
+    write_record(process / "held.json", _named(leader.pid, holder_pid=os.getpid(), holder_start=supervise.own_start_time()))
+    write_record(process / "ended.json", _named(leader.pid, ended_at="2026-12-08T00:00:00Z", exit_code=0))
+    write_record(process / "unheld.json", _named(leader.pid))
+    states = LanguageServerStates(["kept"], str(root))
+    for identifier in ("held", "ended", "unheld", "gone"):
+        states.save(LanguageServerState(record=str(process / f"{identifier}.json"), instance_pid=0))
+    torn = states.paths()[0].with_name("torn.json")
+    torn.write_text('{"record": ')
+
+    removed = end_old.remove_states_of_old_processes((LanguageServerStates,))
+
+    assert removed == 2
+    left = [states.load(path) for path in states.paths()]
+    assert sorted(state.record for state in left if state is not None) == [str(process / "ended.json"), str(process / "held.json")]
+    assert torn.exists()
+    for identifier in ("held", "ended", "unheld"):
+        SERVICE.forget(process / f"{identifier}.json")
+
+
+def test_a_row_is_held_when_it_holds_an_end_or_names_a_holder_and_not_when_it_is_gone_or_unheld(root: Path, group: tuple) -> None:
+    leader, _ = group
+    process = root / supervise.OWNER / "process"
+    write_record(process / "held.json", _named(leader.pid, holder_pid=os.getpid(), holder_start=supervise.own_start_time()))
+    write_record(process / "ended.json", _named(leader.pid, ended_at="2026-12-08T00:00:00Z", exit_code=0))
+    write_record(process / "unheld.json", _named(leader.pid))
+
+    held = {identifier: end_old._held_row(str(process / f"{identifier}.json")) for identifier in ("held", "ended", "unheld", "gone")}
+
+    assert held == {"held": True, "ended": True, "unheld": False, "gone": False}
+    for identifier in ("held", "ended", "unheld"):
+        SERVICE.forget(process / f"{identifier}.json")
+
+
+def test_the_record_that_none_is_left_is_written_whole_where_no_directory_of_serena_s_was(tmp_path: Path) -> None:
+    end_old._mark_ended(tmp_path)
+    end_old._mark_ended(tmp_path)
+
+    owner = tmp_path / supervise.OWNER
+    assert list(owner.iterdir()) == [owner / end_old.ENDED_MARKER]
+    assert "every kept process the earlier serena code started is ended" in (owner / end_old.ENDED_MARKER).read_text()

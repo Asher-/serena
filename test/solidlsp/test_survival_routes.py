@@ -971,15 +971,75 @@ def test_a_state_whose_process_ended_while_no_instance_held_it_has_its_outcome_c
     assert forgets == [False]
 
 
-def test_a_state_whose_record_no_row_has_is_an_error_at_take_over_and_is_left_as_it_was(tmp_path: Path) -> None:
-    # the deploy removes every state naming no row (decision://macos/zero_leak_sources/t6_deploy_ends_old_kept_processes)
-    states = LanguageServerStates(["recordless"], str(tmp_path))
-    states.save(LanguageServerState(record=str(tmp_path / "absent.json"), instance_pid=1, instance_start="1.000000"))
+def _rowless_state(states: LanguageServerStates | BridgeStates, directory: Path) -> Path:
+    """
+    :param states: the state files of a command.
+    :param directory: a directory no record is in.
+    :return: the path of a state saved there, held by an ended instance, naming a record no row has: one whose row a
+        write under its root evicted once its process had ended. Its name sorts before any record serena names.
+    """
+    state_type = LanguageServerState if isinstance(states, LanguageServerStates) else BridgeState
+    state = state_type(record=str(directory / "0-rowless.json"), instance_pid=1, instance_start="1.000000")
+    states.save(state)  # type: ignore[arg-type]
+    return states.path_of(state)  # type: ignore[arg-type]
 
-    with pytest.raises(FileNotFoundError):
-        states.take_over()
 
-    assert len(states.paths()) == 1
+def test_a_state_whose_record_no_row_has_is_removed_at_take_over_and_nothing_is_taken_over(tmp_path: Path) -> None:
+    states = LanguageServerStates(["rowless"], str(tmp_path))
+    _rowless_state(states, tmp_path)
+
+    assert states.take_over() is None
+
+    assert states.paths() == []
+
+
+def test_a_take_over_removes_a_state_whose_record_no_row_has_and_takes_over_the_next(tmp_path: Path) -> None:
+    states = LanguageServerStates(["rowless then live"], str(tmp_path))
+    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
+    live = LanguageServerState(record=str(process.record), instance_pid=0, initialize_result={})
+    states.save(live)
+    rowless = _rowless_state(states, tmp_path)
+    assert states.paths()[0] == rowless
+
+    taken = states.take_over()
+
+    assert taken is not None and taken.record == live.record
+    assert states.paths() == [states.path_of(taken)]
+    process.kill()
+    process.wait()
+
+
+def test_a_language_server_starts_with_a_state_whose_record_no_row_has_present(tmp_path: Path) -> None:
+    server = tmp_path / "server.py"
+    server.write_text(SERVER)
+    command = [sys.executable, str(server), str(tmp_path / "journal")]
+    _rowless_state(LanguageServerStates(command, str(tmp_path)), tmp_path)
+    client = StdioLanguageServer(ProcessLaunchInfo(cmd=command, cwd=str(tmp_path)), LanguageServerId.PYTHON, lambda _: logging.INFO)
+
+    client.start()
+    try:
+        assert client.is_running() and not client.adopted
+        assert [path.name for path in LanguageServerStates(command, str(tmp_path)).paths()] == [
+            LanguageServerStates(command, str(tmp_path)).path_of(client._state).name  # type: ignore[arg-type]
+        ]
+    finally:
+        # the server is stopped however the test ends, so none outlives it
+        client.stop()
+
+
+def test_a_bridge_starts_with_a_state_whose_record_no_row_has_present(tmp_path: Path) -> None:
+    script = tmp_path / "bridge.py"
+    script.write_text(BRIDGE)
+    command = [sys.executable, str(script)]
+    rowless = _rowless_state(BridgeStates(command), tmp_path)
+    bridge = StructuralBridge(command, "rowless")
+
+    try:
+        assert bridge.call("echo", value="one")["value"] == "one"
+        assert not rowless.exists()
+    finally:
+        # the bridge is closed however the test ends, so none outlives it
+        bridge.close()
 
 
 def test_a_client_keeps_the_documents_a_server_holds_as_it_opens_changes_and_closes_them(tmp_path: Path) -> None:

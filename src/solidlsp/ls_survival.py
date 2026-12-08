@@ -204,24 +204,37 @@ class KeptStates(Generic[S]):
     def take_over(self) -> S | None:
         """
         :return: the state of a live process an ended instance held, now this instance's, or None when there is none. On
-            the way, each such process that has ended has its outcome consumed, and each that cannot be taken over is
-            stopped.
-        :raises FileNotFoundError: when a claimed state names a record no row has: the deploy removes every such state
-            (decision://macos/zero_leak_sources/t6_deploy_ends_old_kept_processes).
+            the way, each such process that has ended has its outcome consumed, each that cannot be taken over is
+            stopped, and each state naming a record no row has is removed.
         """
         while (state := self.claim()) is not None:
-            # a state naming a record no row has is one the deploy's migration missed: an error, not passed over
-            with supervise.Record.load(Path(state.record)) as record:
-                if not record.outcome().ended and not state.adoptable():
-                    log.info("Stopping %s, which no instance can take over", state.record)
-                    record.stop()
-                if record.outcome().ended:
-                    # the state goes before the row, so a crash between leaves no state naming no row
-                    self.remove(state)
-                    record.discard()
-                    continue
-            return state
+            if not self._gone(state):
+                return state
         return None
+
+    def _gone(self, state: S) -> bool:
+        """
+        :param state: a state this instance has claimed.
+        :return: whether its process is gone, its state then removed: one that has ended has its outcome consumed, and one
+            that cannot be taken over is stopped first. A record no row has names no process: a row is deleted only once
+            its outcome is consumed, or once its process has ended and a write under its root needs its room.
+        """
+        try:
+            record = supervise.Record.load(Path(state.record))
+        except FileNotFoundError:
+            log.info("Removing the state of %s, which no row has", state.record)
+            self.remove(state)
+            return True
+        with record:
+            if not record.outcome().ended and not state.adoptable():
+                log.info("Stopping %s, which no instance can take over", state.record)
+                record.stop()
+            if not record.outcome().ended:
+                return False
+            # the state goes before the row, so a crash between leaves no state naming no row
+            self.remove(state)
+            record.discard()
+            return True
 
     def claim(self) -> S | None:
         """
