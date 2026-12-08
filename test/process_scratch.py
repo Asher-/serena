@@ -12,11 +12,16 @@ from pathlib import Path
 
 def scratch_base(default: Path) -> Path:
     """
+    Determines the scratch base and names it, absolute, in SERENA_TEST_SCRATCH_BASE, so that every process this one starts
+    takes the same base whatever its working directory.
+
     :param default: the scratch base when the environment names none
     :return: the resolved directory under which the tests keep their files: the directory SERENA_TEST_SCRATCH_BASE names
         when it is set and not blank, and the default otherwise
     """
-    return Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or default).resolve()
+    base = Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or default).resolve()
+    os.environ["SERENA_TEST_SCRATCH_BASE"] = str(base)
+    return base
 
 
 class ProcessScratch:

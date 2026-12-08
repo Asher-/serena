@@ -47,8 +47,7 @@ def _isolate_explicit_project_root_store(tmp_path_factory: pytest.TempPathFactor
 def work_dir(request: pytest.FixtureRequest) -> Iterator[Path]:
     """
     :return: a directory of the requesting test's own under this process's scratch directory, removed when the test
-        ends. It stands in for ``tmp_path``, whose directory lies under the system temp directory that
-        convention://global/organization/script/project/temp forbids.
+        ends.
     """
     # the test's own directory, named after the test so that a leftover one can be traced to it
     directory = Path(tempfile.mkdtemp(prefix=re.sub(r"[^\w.-]", "_", request.node.name) + "-", dir=SCRATCH_ROOT))

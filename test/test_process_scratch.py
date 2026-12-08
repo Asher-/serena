@@ -108,3 +108,15 @@ def test_the_scratch_base_is_the_default_when_the_environment_names_none(
         monkeypatch.setenv("SERENA_TEST_SCRATCH_BASE", named)
 
     assert scratch_base(tmp_path / "default") == (tmp_path / "default").resolve()
+
+
+def test_a_relative_scratch_base_is_named_absolute_for_the_processes_this_one_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SERENA_TEST_SCRATCH_BASE", "relative")
+
+    base = scratch_base(tmp_path / "default")
+
+    assert base == (tmp_path / "relative").resolve()
+    assert os.environ["SERENA_TEST_SCRATCH_BASE"] == str(base)

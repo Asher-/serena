@@ -6,12 +6,12 @@ process's home.
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
 from test.conftest import REPOSITORY_ROOT
+from test.probe_session import probe_session_command
 
 
 def _start_probe(tmp_path: Path, name: str, pytestconfig: pytest.Config, *options: str) -> tuple[subprocess.Popen[str], Path]:
@@ -30,8 +30,7 @@ def _start_probe(tmp_path: Path, name: str, pytestconfig: pytest.Config, *option
         f'import os\nimport pathlib\n\n\ndef test_probe():\n    pathlib.Path({str(record)!r}).write_text(os.environ["SERENA_HOME"])\n'
     )
     process = subprocess.Popen(
-        [sys.executable, "-m", "pytest", "-c", str(pytestconfig.inipath), "--rootdir", str(tmp_path), "-p", "no:cacheprovider"]
-        + ["-p", "test.conftest", "-q", *options, str(probe)],
+        probe_session_command(pytestconfig, tmp_path, "-p", "test.conftest", *options, str(probe)),
         cwd=REPOSITORY_ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
