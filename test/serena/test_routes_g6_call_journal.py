@@ -59,6 +59,15 @@ def test_an_answer_with_structured_content_is_recorded_with_it(journal: CallJour
     assert journal.resume("a") == CallResult("answer", False, {"root": "/the/root"})
 
 
+def test_an_answer_settles_the_resume_awaiting_it_with_its_structured_content(journal: CallJournal, owner: _Owner) -> None:
+    journal._write({"id": "a"})
+    ending: Future[CallResult] = Future()
+    owner.open["a"] = ending
+    journal._answer(owner, "a", CallResult("answer", False, {"root": "/the/root"}))
+    assert "a" not in owner.open
+    assert ending.result() == CallResult("answer", False, {"root": "/the/root"})
+
+
 def test_an_answer_to_a_resume_already_answered_leaves_that_answer(journal: CallJournal, owner: _Owner) -> None:
     journal._write({"id": "a"})
     ending: Future[CallResult] = Future()
@@ -88,3 +97,8 @@ def test_a_tenancy_is_taken_over_from_an_instance_that_ended_while_taking_it_ove
 def test_the_loss_of_a_call_that_holds_an_answer_is_that_answer(journal: CallJournal, owner: _Owner) -> None:
     journal._write({"id": "a", "result": {"text": "answer", "is_error": True}})
     assert journal._lose(owner, "a") == CallResult("answer", True)
+
+
+def test_the_loss_of_a_call_that_holds_a_structured_answer_is_that_answer(journal: CallJournal, owner: _Owner) -> None:
+    journal._write({"id": "a", "result": {"text": "answer", "is_error": False, "structured": {"root": "/the/root"}}})
+    assert journal._lose(owner, "a") == CallResult("answer", False, {"root": "/the/root"})

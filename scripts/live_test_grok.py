@@ -980,8 +980,8 @@ class GrokLiveTest:
             Status.FAIL if problems else Status.PASS,
             "; ".join(problems)
             or "grok serves outputSchema + "
-            "structuredContent({'result': str}); claude-code serves no outputSchema and structured content only for the "
-            "call's root and cursors (divergence verified on the wire)",
+            "structuredContent({'result': str}); claude-code serves no outputSchema and structured content holding "
+            "no key beyond result, root and cursors (divergence verified on the wire)",
         )
 
     @staticmethod
