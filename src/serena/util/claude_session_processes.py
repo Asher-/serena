@@ -215,12 +215,16 @@ class ClaudeSessionProcesses:
         """the registered processes whose exits are awaited, by pid; read and written by the exits thread alone"""
         self._arms: queue.SimpleQueue[ClaudeProcess] = queue.SimpleQueue()
         """the registrations handed to the exits thread, which awaits each"""
-        self._unstarted: list[threading.Thread] = [threading.Thread(target=self._run, name="claude-session-exits", daemon=True)]
-        """the thread awaiting the exits, until its start: whoever pops it starts it, so it is started once"""
-        self._rearming: list[bool] = []
-        """holds a token from :meth:`rearm` until the exits thread, which reads the registrations, takes it"""
-        self._open: list[bool] = [True]
-        """holds a token until the registrations are closed: whoever pops it closes them, so they are closed once"""
+        self._thread = threading.Thread(target=self._run, name="claude-session-exits", daemon=True)
+        """the thread awaiting the exits"""
+        self._lock = threading.Lock()
+        """guards the three flags below, and orders each wake of the queue before its close"""
+        self._started = False
+        """whether the thread awaiting the exits has been started, or can no longer be, the registrations being closed"""
+        self._rearming = False
+        """whether a rearm asked the thread awaiting the exits to read the registrations, until that thread takes it"""
+        self._open = True
+        """whether the registrations are open, until they are closed"""
 
     def register(self, process: ClaudeProcess) -> None:
         """
@@ -234,17 +238,20 @@ class ClaudeSessionProcesses:
             log.warning(f"Could not record the Claude Code process of session {process.claude_session_id!r}: {e}")
             return
         self._arms.put(process)
-        self._start()
-        if self._open:
-            self._exits.wake()
+        with self._lock:
+            if self._open:
+                self._start()
+                self._exits.wake()
 
     def rearm(self) -> None:
         """
         Awaits the exit of each process the directory records, as at the start of a daemon, which waits on none yet. The
         registrations are read on the thread awaiting the exits, not on the calling thread.
         """
-        self._rearming.append(True)
-        self._start()
+        with self._lock:
+            if self._open:
+                self._rearming = True
+                self._start()
 
     def _rearm_recorded(self) -> None:
         """Awaits the exit of each process the directory records."""
@@ -271,16 +278,15 @@ class ClaudeSessionProcesses:
 
     def close(self) -> None:
         """Stops awaiting exits and releases the kernel's event queue. Idempotent."""
-        try:
-            self._open.pop()
-        except IndexError:
-            return
-        try:
-            self._unstarted.pop()
-        except IndexError:
-            self._exits.wake_to_close()
-        else:
-            self._exits.close()
+        with self._lock:
+            if not self._open:
+                return
+            self._open = False
+            if self._started:
+                self._exits.wake_to_close()
+            else:
+                self._started = True
+                self._exits.close()
 
     def _await(self, process: ClaudeProcess) -> None:
         """
@@ -296,17 +302,16 @@ class ClaudeSessionProcesses:
         self._end_apart(process)
 
     def _start(self) -> None:
-        """Starts the thread awaiting the exits, unless it has been started."""
-        try:
-            thread = self._unstarted.pop()
-        except IndexError:
-            return
-        thread.start()
+        """Starts the thread awaiting the exits, unless it has been started; called holding :attr:`_lock`."""
+        if not self._started:
+            self._started = True
+            self._thread.start()
 
     def _run(self) -> None:
         """Awaits the recorded registrations, if a rearm asked for them, then the exits, until the queue is closed."""
-        while self._rearming:
-            self._rearming.pop()
+        with self._lock:
+            rearming, self._rearming = self._rearming, False
+        if rearming:
             self._rearm_recorded()
         self._take_arms()
         self._await_exits()
