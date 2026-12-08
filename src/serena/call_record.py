@@ -13,11 +13,11 @@ from typing import Any
 
 class CallRecord:
     """
-    The root and cursors one call reports. Two parts, each written by one thread and read by the transport only when no
-    write to it can run: the call's task records the root and cursors, which the transport reads once the task has
-    finished; when the transport answers without the task's outcome, the task may still run, so the transport records the
-    abandonment and the root on its own thread and reads only those. No read overlaps a write, so the record needs no
-    synchronization.
+    The root and cursors one call reports, in two parts, each with its own single writer. The call's task writes the root
+    and cursors, and the transport reads them only once the task has finished. When the transport answers without the
+    task's outcome (at the deadline or on the task's cancellation) the task may still be writing its part, so the transport
+    writes the abandonment and its root into the other part, on its own thread, and from then on reads only that part.
+    The transport thus never reads a part its writer can still write.
     """
 
     _current: ContextVar["CallRecord | None"] = ContextVar("serena_call_record", default=None)

@@ -2161,8 +2161,7 @@ class SerenaAgent:
         outside any session, the legacy fallback slot is updated. The in-flight ContextVar is also updated
         so any reads within the current call observe the new project immediately. Within a tool call, the call's hold
         moves onto the new project, and the project it leaves is released if nothing else holds it; a stop of the new
-        project's language servers for idleness that is under way finishes before the call goes on. The root of a project bound
-        within a call is recorded for the call's structured content (task://issue_bin_closure_gate_cursor_path.2).
+        project's language servers for idleness that is under way finishes before the call goes on.
         """
         session_key = _SESSION_KEY_VAR.get(None)
         call_hold = _CALL_HOLD_VAR.get()
