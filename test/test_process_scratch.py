@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from test.conftest import REPOSITORY_ROOT
 from test.process_scratch import ProcessScratch, scratch_base
 
 
@@ -120,3 +121,18 @@ def test_a_relative_scratch_base_is_named_absolute_for_the_processes_this_one_st
 
     assert base == (tmp_path / "relative").resolve()
     assert os.environ["SERENA_TEST_SCRATCH_BASE"] == str(base)
+
+
+@pytest.mark.parametrize("named", ["/tmp/x", "/private/tmp/x", "/var/tmp/x", "/var/folders/xy/scratch"])
+def test_a_scratch_base_in_a_system_temp_directory_is_refused(named: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SERENA_TEST_SCRATCH_BASE", named)
+
+    with pytest.raises(ValueError, match="system temp directory"):
+        scratch_base(tmp_path / "default")
+
+
+def test_a_scratch_base_under_the_repositorys_build_directory_is_taken(monkeypatch: pytest.MonkeyPatch) -> None:
+    named = REPOSITORY_ROOT / "build" / "test" / "named"
+    monkeypatch.setenv("SERENA_TEST_SCRATCH_BASE", str(named))
+
+    assert scratch_base(REPOSITORY_ROOT / "build" / "test") == named.resolve()

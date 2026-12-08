@@ -9,6 +9,9 @@ import shutil
 import tempfile
 from pathlib import Path
 
+_SYSTEM_TEMP_DIRECTORIES = tuple(Path(prefix, directory) for prefix in ("/", "/private") for directory in ("tmp", "var/tmp", "var/folders"))
+"""the system temp directories, in which no scratch base may lie (convention://global/organization/script/project/temp)"""
+
 
 def scratch_base(default: Path) -> Path:
     """
@@ -18,8 +21,11 @@ def scratch_base(default: Path) -> Path:
     :param default: the scratch base when the environment names none
     :return: the resolved directory under which the tests keep their files: the directory SERENA_TEST_SCRATCH_BASE names
         when it is set and not blank, and the default otherwise
+    :raises ValueError: when that directory lies in a system temp directory
     """
     base = Path(os.environ.get("SERENA_TEST_SCRATCH_BASE", "").strip() or default).resolve()
+    if any(base.is_relative_to(directory) for directory in _SYSTEM_TEMP_DIRECTORIES):
+        raise ValueError(f"the scratch base {base} lies in a system temp directory")
     os.environ["SERENA_TEST_SCRATCH_BASE"] = str(base)
     return base
 
