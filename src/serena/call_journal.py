@@ -97,6 +97,8 @@ class CallResult:
     """the text of the answer."""
     is_error: bool = False
     """whether the answer is a failure."""
+    structured: dict[str, Any] | None = None
+    """the structured content of the answer, which carries the call's root and cursors (task://issue_bin_closure_gate_cursor_path.2)."""
 
 
 @dataclass(frozen=True)
@@ -447,7 +449,9 @@ class CallJournal:
         if ending is not None:
             del owner.open[call_id]
             if not ending.done():
-                ending.set_result(CallResult(entry["result"]["text"], entry["result"].get("is_error", False)))
+                ending.set_result(
+                    CallResult(entry["result"]["text"], entry["result"].get("is_error", False), entry["result"].get("structured"))
+                )
 
     def _record_answer(self, call_id: str, result: CallResult) -> dict[str, Any]:
         """
@@ -457,7 +461,7 @@ class CallJournal:
         """
         entry = json.loads(self._path(call_id).read_text())
         if "result" not in entry:
-            entry["result"] = {"text": result.text, "is_error": result.is_error}
+            entry["result"] = {"text": result.text, "is_error": result.is_error, "structured": result.structured}
             entry["finished"] = datetime.now(UTC).isoformat()
             self._write(entry)
         return entry
@@ -481,7 +485,7 @@ class CallJournal:
                 # the answer, or else, for work that ran only in an instance that is gone, the restart
                 entry = self._entry(call_id)
                 if entry.get("result"):
-                    return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
+                    return CallResult(entry["result"]["text"], entry["result"].get("is_error", False), entry["result"].get("structured"))
                 lost = self._on_owner(call_id, lambda owner: self._lose(owner, call_id))
                 if lost is not None:
                     return lost
@@ -509,7 +513,7 @@ class CallJournal:
             return None
         entry = self._entry(call_id)
         if entry.get("result"):
-            return CallResult(entry["result"]["text"], entry["result"].get("is_error", False))
+            return CallResult(entry["result"]["text"], entry["result"].get("is_error", False), entry["result"].get("structured"))
         text = f"Error: serena restarted while call {call_id} ({entry.get('tool', '')}) ran; its work was lost"
         entry["result"] = {"text": text, "is_error": True}
         entry["finished"] = datetime.now(UTC).isoformat()
@@ -644,8 +648,10 @@ class CallJournalLayer:
             error = {"code": NO_CALL_CODE, "message": f"the journal of serena holds no call {call_id}"}
             await _respond(send, {"jsonrpc": "2.0", "id": request_id, "error": error})
             return
-        content = [{"type": "text", "text": result.text}]
-        await _respond(send, {"jsonrpc": "2.0", "id": request_id, "result": {"content": content, "isError": result.is_error}})
+        answer: dict[str, Any] = {"content": [{"type": "text", "text": result.text}], "isError": result.is_error}
+        if result.structured is not None:
+            answer["structuredContent"] = result.structured
+        await _respond(send, {"jsonrpc": "2.0", "id": request_id, "result": answer})
 
     async def _answer_retire(self, message: dict[str, Any], send: Send) -> None:
         """
@@ -686,7 +692,7 @@ def _journaled(response: CallToolResult) -> CallResult:
     :return: the answer as the journal keeps it: the text of its content and whether it is a failure.
     """
     text = "".join(getattr(item, "text", "") for item in getattr(response, "content", []))
-    return CallResult(text, bool(getattr(response, "is_error", False)))
+    return CallResult(text, bool(getattr(response, "is_error", False)), getattr(response, "structured_content", None))
 
 
 def _tool_result(result: CallResult) -> CallToolResult:
@@ -694,7 +700,9 @@ def _tool_result(result: CallResult) -> CallToolResult:
     :param result: an answer the journal keeps.
     :return: the answer as a ``tools/call`` result.
     """
-    return CallToolResult(content=[TextContent(type="text", text=result.text)], is_error=result.is_error)
+    return CallToolResult(
+        content=[TextContent(type="text", text=result.text)], structured_content=result.structured, is_error=result.is_error
+    )
 
 
 def _decode(body: bytes) -> dict[str, Any]:
