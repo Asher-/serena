@@ -236,6 +236,9 @@ class TestRegister:
 
         assert exit_handled.wait(_GATE_TIMEOUT), "the exit of the first process was never handled"
         assert ends.ended == []
+        ended = ends.expect("S")
+        _end(second)
+        assert ended.wait(_GATE_TIMEOUT), "the exit of the first process lost the later registration"
 
     def test_a_registration_that_cannot_be_recorded_is_dropped_with_a_notice(
         self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]], caplog: pytest.LogCaptureFixture

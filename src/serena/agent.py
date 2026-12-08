@@ -1671,7 +1671,7 @@ class SerenaAgent:
             :meth:`evict_claude_session`; ``__init__`` re-arms those made before this process started once the agent can
             end their sessions
         """
-        return ClaudeSessionProcesses(Path(SerenaPaths().explicit_project_roots_dir) / "processes", self.evict_claude_session)
+        return ClaudeSessionProcesses(Path(SerenaPaths().explicit_project_roots_dir) / "processes", self._end_claude_session)
 
     def _create_dashboard(self, get_memory_log_handler: Callable[[], MemoryLogHandler], tool_names: list[str]) -> None:
         """
@@ -3262,9 +3262,20 @@ class SerenaAgent:
         :return: the evicted session keys
         """
         # the keys indexed under the session id, followed by nothing or by "/"
+        evicted = self._end_claude_session(claude_session_id)
+        self._claude_session_processes.forget(claude_session_id)
+        return evicted
+
+    def _end_claude_session(self, claude_session_id: str) -> list[str]:
+        """
+        Evicts the slots carrying a Claude Code session and removes every record the session owns, leaving the
+        registration of its Claude Code process, which the exit of that process has already taken.
+
+        :param claude_session_id: the id of the ended session
+        :return: the evicted session keys
+        """
         evicted = self._evict_ended(("claude", claude_session_id))
         self._explicit_project_root_store.discard_owner(f"session/{claude_session_id}")
-        self._claude_session_processes.forget(claude_session_id)
         return evicted
 
     def register_claude_process(self, claude_session_id: str, pid: int, process_start: str) -> None:

@@ -9,11 +9,13 @@ processes. A process is its pid with its start time, so the exit of a process wh
 session (plan://serena/explicit_activation_record_events).
 """
 
+import contextlib
 import errno
 import hashlib
 import json
 import os
 import queue
+import secrets
 import select
 import threading
 import time
@@ -352,13 +354,37 @@ class ClaudeSessionProcesses:
 
         :param process: the registered process
         """
-        if self._read(self._file(process.claude_session_id)) != process:
+        if not self._take(process):
             return
         log.info(f"The Claude Code process {process.pid} of session {process.claude_session_id} has ended; ending the session")
         try:
             self._end_session(process.claude_session_id)
         except Exception as e:
             log.error(f"Could not end session {process.claude_session_id} on the exit of its process: {e}", exc_info=e)
+
+    def _take(self, process: ClaudeProcess) -> bool:
+        """
+        Takes the registration of the process's session away, if it names the process: the file is first moved aside,
+        so a later registration written meanwhile is never lost, and is put back when it names another process, unless a
+        still later registration has been written since.
+
+        :param process: the registered process
+        :return: whether the session's registration named the process and has been taken away
+        """
+        file = self._file(process.claude_session_id)
+        taken = file.with_name(f".{file.name}.{secrets.token_hex(8)}.taken")
+        try:
+            os.rename(file, taken)
+        except FileNotFoundError:
+            return False
+        try:
+            if self._read(taken) == process:
+                return True
+            with contextlib.suppress(FileExistsError):
+                os.link(taken, file)
+            return False
+        finally:
+            taken.unlink(missing_ok=True)
 
     def _file(self, claude_session_id: str) -> Path:
         """:return: the file of the registration of the session of the given id"""
