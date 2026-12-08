@@ -52,6 +52,13 @@ def test_an_answer_no_resume_awaits_is_recorded(journal: CallJournal, owner: _Ow
     assert journal._entry("a")["result"] == {"text": "answer", "is_error": False}
 
 
+def test_an_answer_with_structured_content_is_recorded_with_it(journal: CallJournal, owner: _Owner) -> None:
+    journal._write({"id": "a"})
+    journal._answer(owner, "a", CallResult("answer", False, {"root": "/the/root"}))
+    assert journal._entry("a")["result"] == {"text": "answer", "is_error": False, "structured": {"root": "/the/root"}}
+    assert journal.resume("a") == CallResult("answer", False, {"root": "/the/root"})
+
+
 def test_an_answer_to_a_resume_already_answered_leaves_that_answer(journal: CallJournal, owner: _Owner) -> None:
     journal._write({"id": "a"})
     ending: Future[CallResult] = Future()

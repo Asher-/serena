@@ -461,7 +461,9 @@ class CallJournal:
         """
         entry = json.loads(self._path(call_id).read_text())
         if "result" not in entry:
-            entry["result"] = {"text": result.text, "is_error": result.is_error, "structured": result.structured}
+            entry["result"] = {"text": result.text, "is_error": result.is_error}
+            if result.structured is not None:
+                entry["result"]["structured"] = result.structured
             entry["finished"] = datetime.now(UTC).isoformat()
             self._write(entry)
         return entry
@@ -689,7 +691,7 @@ def _call_id(ctx: ServerRequestContext) -> str:
 def _journaled(response: CallToolResult) -> CallResult:
     """
     :param response: the answer FastMCP's handler gave a ``tools/call``.
-    :return: the answer as the journal keeps it: the text of its content and whether it is a failure.
+    :return: the answer as the journal keeps it: the text of its content, whether it is a failure, and its structured content.
     """
     text = "".join(getattr(item, "text", "") for item in getattr(response, "content", []))
     return CallResult(text, bool(getattr(response, "is_error", False)), getattr(response, "structured_content", None))

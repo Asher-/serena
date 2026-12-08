@@ -2169,9 +2169,8 @@ class SerenaAgent:
         self._post_release_decision(left_project)
         if hold_moved and project is not None:
             self._language_server_idle_stop.wait_for_stop(project)
-        # update the in-flight var only if it has been set on this call's context; otherwise leave the
-        # default unset so callers without contextvar scoping (CLI/dashboard) keep falling through to
-        # the per-session / legacy lookup in the getter.
+        # update the in-flight var only if set on this call's context; otherwise callers without contextvar scoping
+        # (CLI/dashboard) keep falling through to the per-session / legacy lookup in the getter.
         if _ACTIVE_PROJECT_VAR.get(_UNSET) is not _UNSET or session_key is not None:
             _ACTIVE_PROJECT_VAR.set(project)
         if project is not None:

@@ -136,11 +136,11 @@ class _Holder:
             self._pid = None
 
 
-def _ended_instance(calls: dict[str, str | None]) -> None:
+def _ended_instance(calls: dict[str, str | CallResult | None]) -> None:
     """
     Runs an instance to its end: a process that receives each call and answers those given an answer.
 
-    :param calls: each call id, with the text of its answer or None for a call left unanswered.
+    :param calls: each call id, with its answer, the text of its answer, or None for a call left unanswered.
     """
 
     def run() -> None:
@@ -148,7 +148,7 @@ def _ended_instance(calls: dict[str, str | None]) -> None:
         for call_id, answer in calls.items():
             journal.receive(call_id, "the_tool", {})
             if answer is not None:
-                journal.finish(call_id, CallResult(answer))
+                journal.finish(call_id, answer if isinstance(answer, CallResult) else CallResult(answer))
 
     assert _end_status(_fork(run)) == 0
 
@@ -308,6 +308,14 @@ def test_resume_answers_a_call_of_the_ended_instance_in_the_form_of_a_tool_resul
     assert answer == {"jsonrpc": "2.0", "id": 9, "result": {"content": [{"type": "text", "text": "the answer"}], "isError": False}}
 
 
+def test_resume_answers_a_call_of_the_ended_instance_with_its_structured_content() -> None:
+    _ended_instance({"call-1": CallResult("the answer", False, {"root": "/the/root", "cursors": {"c1": "a@b.py"}})})
+
+    answer = _resume(_layer(_Listener(b"never reached")), {"call_id": "call-1"})
+
+    assert answer["result"]["structuredContent"] == {"root": "/the/root", "cursors": {"c1": "a@b.py"}}
+
+
 def test_resume_answers_a_call_lost_with_its_instance_with_the_restart() -> None:
     _ended_instance({"call-1": None})
 
@@ -426,7 +434,7 @@ def _serve(journal: CallJournal, tools: _Tools) -> TestClient:
 def _text(answer: dict[str, Any]) -> CallResult:
     """:return: a call's answer as the journal keeps it."""
     result = answer["result"]
-    return CallResult("".join(item["text"] for item in result["content"]), result["isError"])
+    return CallResult("".join(item["text"] for item in result["content"]), result["isError"], result.get("structuredContent"))
 
 
 def test_a_journaled_call_is_answered_and_its_answer_journaled(tools: _Tools) -> None:
@@ -435,8 +443,8 @@ def test_a_journaled_call_is_answered_and_its_answer_journaled(tools: _Tools) ->
     with _serve(journal, tools) as client:
         answer = _Server(client).call("held", {"text": "x"}, "call-1")
 
-    assert _text(answer) == CallResult("answered x")
-    assert journal.resume("call-1") == CallResult("answered x")
+    assert _text(answer).text == "answered x"
+    assert journal.resume("call-1") == _text(answer)
 
 
 def test_a_failed_call_is_journaled_as_the_failure_it_answered(tools: _Tools) -> None:
@@ -463,7 +471,7 @@ def test_a_call_that_names_no_call_id_is_not_journaled(tools: _Tools, root: Path
     with _serve(journal, tools) as client:
         answer = _Server(client).call("held", {"text": "x"})
 
-    assert _text(answer) == CallResult("answered x")
+    assert _text(answer) == CallResult("answered x", False, {"result": "answered x"})
     assert not _entries_written_or_removed(root, before)
 
 
@@ -497,7 +505,7 @@ def test_the_call_id_is_set_for_the_calls_work(tools: _Tools) -> None:
     with _serve(_journal(), tools) as client:
         answer = _Server(client).call("call_id", {}, "call-1")
 
-    assert _text(answer) == CallResult("call-1")
+    assert _text(answer) == CallResult("call-1", False, {"result": "call-1"})
 
 
 def test_a_repeated_call_id_is_answered_with_the_journaled_answer_and_run_once(tools: _Tools) -> None:
@@ -508,7 +516,7 @@ def test_a_repeated_call_id_is_answered_with_the_journaled_answer_and_run_once(t
         repeated = server.call("held", {"text": "repeated"}, "call-1", request_id=8)
 
     assert tools.runs == 1
-    assert _text(repeated) == _text(first) == CallResult("answered first")
+    assert _text(repeated) == _text(first) == CallResult("answered first", False, {"result": "answered first"})
 
 
 def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_runs_once(
@@ -533,7 +541,11 @@ def test_a_repeated_call_id_of_a_call_still_running_waits_for_its_answer_and_run
         repeated.join()
 
     assert tools.runs == 1
-    assert [_text(answer) for answer in repeated.answers] == [_text(answer) for answer in first.answers] == [CallResult("answered first")]
+    assert (
+        [_text(answer) for answer in repeated.answers]
+        == [_text(answer) for answer in first.answers]
+        == [CallResult("answered first", False, {"result": "answered first"})]
+    )
 
 
 def test_a_repeated_call_id_an_ended_instance_answered_is_answered_from_the_journal_without_running(tools: _Tools) -> None:

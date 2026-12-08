@@ -70,6 +70,6 @@ class CallRecord:
         """:return: a copy of the recorded fields: 'root' and 'cursors', each only when recorded"""
         root = self._abandoned_root if self._abandoned else self._root
         snapshot: dict[str, Any] = {} if root is None else {"root": root}
-        if self._cursors and not self._abandoned:
+        if not self._abandoned and self._cursors:
             snapshot["cursors"] = dict(self._cursors)
         return snapshot
