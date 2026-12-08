@@ -233,12 +233,13 @@ class ExplicitProjectRootStore:
         """
         Replaces the record of the given key by one written now, and ends the record of the key a store of the flat
         layout wrote, which would otherwise outlive the discard of its owner. A discard that removes the owner's directory
-        while the record is being written is ordered before the write, which is made again in a directory created anew.
+        while the record is being written is ordered before the write, which is made once more in a directory created anew;
+        a second such discard, during that write, ends the record with its owner.
 
         :param key: the record key
         :param root: the root the record holds
         """
-        while True:
+        for _ in range(2):
             try:
                 RecordFile(self._file_path(key)).replace(self._format(key, root, time.time()))
                 RecordFile(self._flat_path(key)).remove()
@@ -251,6 +252,7 @@ class ExplicitProjectRootStore:
                     f"This session's project binding will not survive a daemon restart."
                 )
                 return
+        log.info(f"The explicit-activation record of {key!r} ended with its owner, discarded twice while it was written")
 
     def _read(self, path: Path) -> dict[str, Any] | None:
         """
