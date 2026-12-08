@@ -1126,3 +1126,16 @@ class SessionStartRoute:
         await asyncio.to_thread(self._agent.register_claude_process, session_id, pid, start)
         log.info(f"Session start of claude_session_id {session_id} registered its Claude Code process {pid}")
         return JSONResponse({"registered": session_id})
+
+
+def register_session_routes(agent: SerenaAgent, server: FastMCP) -> None:
+    """
+    Adds the session routes of ``agent`` to the HTTP listener ``server`` serves: the multiplexer reports each ended
+    forwarded session on :class:`SessionEndRoute` (pg://serena/session/eviction), and the brain SessionStart hook registers
+    each session's Claude Code process, whose exit ends the session, on :class:`SessionStartRoute`.
+
+    :param agent: the agent the routes end sessions of and register processes with
+    :param server: the server whose streamable-http listener serves the routes
+    """
+    SessionEndRoute(agent).register(server)
+    SessionStartRoute(agent).register(server)

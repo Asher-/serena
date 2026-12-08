@@ -16,7 +16,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -39,6 +38,7 @@ from serena.mcp import SessionEndRoute
 from serena.project import Project
 from serena.tools import Tool
 from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
+from serena.util.claude_session_processes import ClaudeProcess, ClaudeSessionProcesses
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerId
 from test.serena.ends import registered_with_test
@@ -395,6 +395,18 @@ class TestEvictionOfAClaudeSession:
         assert all(psutil.pid_exists(pid) for pid in live_bridges)
 
 
+def _find_after_resuming(call: Callable[..., str], agent: SerenaAgent, project: Project, cursor_id: str, caller: dict[str, str]) -> str:
+    """
+    Resumes ``caller``'s session after its end under forwarded session id F3, which activates its project again
+    (decision://serena/explicit_activation_record_events/plan_ratification_four_points_user_ruled), and looks for a cursor.
+
+    :param call: applies a tool in a call under the forwarded session id given
+    :return: the answer to finding the cursor of ``cursor_id``
+    """
+    assert call(_RecordingActivationTool(agent, project), "F3", **caller) == "activated"
+    return call(_CursorFindingTool(agent), "F3", cursor_id=cursor_id, **caller)
+
+
 class TestSessionEndRouteForAClaudeSession:
     """verifies the answer of the /sessions/end route to a body naming a Claude Code session id."""
 
@@ -467,11 +479,8 @@ class TestSessionEndRouteForAClaudeSession:
         response = _client(listener).post(_SESSION_END_PATH, json={"claude_session_id": _CLAUDE_SESSION})
         assert response.status_code == 200, response.text
 
-        # a session resumed after its end activates its project again (decision://serena/explicit_activation_record_events/plan_ratification_four_points_user_ruled)
-        for caller in (session, of_agent):
-            assert call(_RecordingActivationTool(agent, project), "F3", **caller) == "activated"
         for cursor_id, _forwarded, caller in opened:
-            answer = call(_CursorFindingTool(agent), "F3", cursor_id=cursor_id, **caller)
+            answer = _find_after_resuming(call, agent, project, cursor_id, caller)
             assert f"No cursor with id '{cursor_id}'" in answer, f"cursor {cursor_id} outlived the end of its session: {answer!r}"
 
     def test_a_body_naming_both_a_forwarded_and_a_claude_session_is_refused_and_evicts_nothing(
@@ -510,18 +519,33 @@ def _session_id() -> str:
     return uuid.uuid4().hex
 
 
-def _removed_within(key: str, seconds: float) -> bool:
+@pytest.fixture
+def exits_handled(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], threading.Event]:
     """
-    :param key: the key of a record
-    :param seconds: the longest to wait for its removal
-    :return: whether the record of the key reads as absent within the given time
+    :return: given a session id, before its process's exit or registration is handled, the event set once any agent's
+        handling of the end of that session's registered process has returned
     """
-    deadline = time.monotonic() + seconds
-    while _records().get(key) is not None:
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.01)
-    return True
+    events: dict[str, threading.Event] = {}
+    handle = ClaudeSessionProcesses._exited
+
+    def handle_and_announce(processes: ClaudeSessionProcesses, process: ClaudeProcess) -> None:
+        try:
+            handle(processes, process)
+        finally:
+            if (event := events.get(process.claude_session_id)) is not None:
+                event.set()
+
+    monkeypatch.setattr(ClaudeSessionProcesses, "_exited", handle_and_announce)
+    return lambda session_id: events.setdefault(session_id, threading.Event())
+
+
+def _ends(handled: threading.Event, session_id: str) -> bool:
+    """
+    :param handled: the event the end of the session's registered process sets, from ``exits_handled``
+    :param session_id: the session
+    :return: whether that end is handled within the plan's bound and leaves no record of the session
+    """
+    return handled.wait(_RECORD_END_SECONDS) and _records().get(f"session/{session_id}") is None
 
 
 @pytest.fixture
@@ -630,9 +654,11 @@ class TestSessionStartRoute:
         agent: SerenaAgent,
         listener: FastMCP,
         children: Callable[[], subprocess.Popen[bytes]],
+        exits_handled: Callable[[str], threading.Event],
         tmp_path: Path,
     ) -> None:
         session = _session_id()
+        handled = exits_handled(session)
         agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
         child = children()
 
@@ -641,16 +667,18 @@ class TestSessionStartRoute:
         assert _records().get(f"session/{session}") == str(tmp_path), "registering the process removed the record"
         _end(child)
 
-        assert _removed_within(f"session/{session}", _RECORD_END_SECONDS), "the record outlived the exit of its session's process"
+        assert _ends(handled, session), "the record outlived the exit of its session's process"
 
     def test_a_restarted_daemon_awaits_the_exit_of_a_process_registered_before_it_started(
         self,
         agent: SerenaAgent,
         listener: FastMCP,
         children: Callable[[], subprocess.Popen[bytes]],
+        exits_handled: Callable[[str], threading.Event],
         tmp_path: Path,
     ) -> None:
         session = _session_id()
+        handled = exits_handled(session)
         agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
         child = children()
         response = _client(listener).post(_SESSION_START_PATH, json=_start_body(session, child))
@@ -660,7 +688,7 @@ class TestSessionStartRoute:
         restarted = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
         try:
             _end(child)
-            assert _removed_within(f"session/{session}", _RECORD_END_SECONDS), "the restarted daemon missed the exit"
+            assert _ends(handled, session), "the restarted daemon missed the exit"
         finally:
             restarted.on_shutdown(timeout=0.1)
 
@@ -669,9 +697,11 @@ class TestSessionStartRoute:
         agent: SerenaAgent,
         listener: FastMCP,
         children: Callable[[], subprocess.Popen[bytes]],
+        exits_handled: Callable[[str], threading.Event],
         tmp_path: Path,
     ) -> None:
         session = _session_id()
+        handled = exits_handled(session)
         agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
         child = children()
         response = _client(listener).post(_SESSION_START_PATH, json=_start_body(session, child))
@@ -681,7 +711,7 @@ class TestSessionStartRoute:
 
         restarted = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
         try:
-            assert _removed_within(f"session/{session}", _RECORD_END_SECONDS), "the restarted daemon kept an exited process's session"
+            assert _ends(handled, session), "the restarted daemon kept an exited process's session"
         finally:
             restarted.on_shutdown(timeout=0.1)
 
@@ -691,10 +721,12 @@ class TestSessionStartRoute:
         agent: SerenaAgent,
         listener: FastMCP,
         children: Callable[[], subprocess.Popen[bytes]],
+        exits_handled: Callable[[str], threading.Event],
         tmp_path: Path,
         registered: str,
     ) -> None:
         session = _session_id()
+        handled = exits_handled(session)
         agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
         child = children()
         if registered == "exited_process":
@@ -706,16 +738,18 @@ class TestSessionStartRoute:
         response = _client(listener).post(_SESSION_START_PATH, json=body)
 
         assert response.status_code == 200, response.text
-        assert _removed_within(f"session/{session}", _RECORD_END_SECONDS), "the record outlived a registration of no live process"
+        assert _ends(handled, session), "the record outlived a registration of no live process"
 
     def test_the_exit_of_a_process_a_later_registration_replaced_leaves_the_record(
         self,
         agent: SerenaAgent,
         listener: FastMCP,
         children: Callable[[], subprocess.Popen[bytes]],
+        exits_handled: Callable[[str], threading.Event],
         tmp_path: Path,
     ) -> None:
         session, witness = _session_id(), _session_id()
+        handled = exits_handled(witness)
         for key in (f"session/{session}", f"session/{witness}"):
             agent._explicit_project_root_store.set(key, str(tmp_path))
         first, second = children(), children()
@@ -727,7 +761,7 @@ class TestSessionStartRoute:
         _end(first)
 
         # the witness session, registered with the first process alone, shows when that process's exit has been handled
-        assert _removed_within(f"session/{witness}", _RECORD_END_SECONDS), "the exit of the first process was never handled"
+        assert _ends(handled, witness), "the exit of the first process was never handled"
         assert _records().get(f"session/{session}") == str(tmp_path), "the exit of a replaced process ended the session"
 
     @pytest.mark.parametrize(

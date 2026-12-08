@@ -1478,11 +1478,7 @@ class SerenaAgent:
         # consulted by the self-heal when the in-memory record misses, so the binding outlives the
         # process. Swap this attribute to redirect the store (tests).
         self._explicit_project_root_store = ExplicitProjectRootStore(SerenaPaths().explicit_project_roots_dir)
-        # the Claude Code process of each session, whose exit ends the session; a registration made before this
-        # process started is awaited again
-        self._claude_session_processes = ClaudeSessionProcesses(
-            Path(SerenaPaths().explicit_project_roots_dir) / "processes", self.evict_claude_session
-        )
+        self._claude_session_processes = self._new_claude_session_processes()
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
@@ -1665,10 +1661,17 @@ class SerenaAgent:
 
         DescriptorExhaustion.install(self._descriptor_exhaustion_responder)
 
-        # the registrations made before this process started are awaited again, once the agent can end their sessions
         self._claude_session_processes.rearm()
 
         self._send_usage_info()
+
+    def _new_claude_session_processes(self) -> ClaudeSessionProcesses:
+        """
+        :return: the registrations of the Claude Code process of each session, whose exit ends the session through
+            :meth:`evict_claude_session`; ``__init__`` re-arms those made before this process started once the agent can
+            end their sessions
+        """
+        return ClaudeSessionProcesses(Path(SerenaPaths().explicit_project_roots_dir) / "processes", self.evict_claude_session)
 
     def _create_dashboard(self, get_memory_log_handler: Callable[[], MemoryLogHandler], tool_names: list[str]) -> None:
         """

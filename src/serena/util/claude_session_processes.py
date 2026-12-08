@@ -214,9 +214,9 @@ class ClaudeSessionProcesses:
         self._arms: queue.SimpleQueue[ClaudeProcess] = queue.SimpleQueue()
         """the registrations handed to the exits thread, which awaits each"""
         self._unstarted: list[threading.Thread] = [threading.Thread(target=self._run, name="claude-session-exits", daemon=True)]
+        """the thread awaiting the exits, until its start: whoever pops it starts it, so it is started once"""
         self._rearming: list[bool] = []
         """holds a token from :meth:`rearm` until the exits thread, which reads the registrations, takes it"""
-        """the thread awaiting the exits, until its start: whoever pops it starts it, so it is started once"""
         self._open: list[bool] = [True]
         """holds a token until the registrations are closed: whoever pops it closes them, so they are closed once"""
 
