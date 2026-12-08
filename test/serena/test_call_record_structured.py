@@ -12,6 +12,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -42,14 +43,23 @@ HOLD_BOUND_SECONDS = 30.0
 """how long a test waits for a held call to start or end before it fails"""
 
 
+@contextmanager
+def _new_agent() -> Iterator[SerenaAgent]:
+    """:return: an agent holding no project, shut down when the block ends; a second one stands for a restarted daemon"""
+    serena_agent = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    serena_agent.record_tool_usage = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    try:
+        yield serena_agent
+    finally:
+        serena_agent.on_shutdown(timeout=0.1)
+        serena_agent.serena_config.projects.close().result(timeout=5)
+
+
 @pytest.fixture
 def agent() -> Iterator[SerenaAgent]:
     """An agent holding no project"""
-    serena_agent = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
-    serena_agent.record_tool_usage = lambda *args, **kwargs: None  # type: ignore[method-assign]
-    yield serena_agent
-    serena_agent.on_shutdown(timeout=0.1)
-    serena_agent.serena_config.projects.close().result(timeout=5)
+    with _new_agent() as serena_agent:
+        yield serena_agent
 
 
 @pytest.fixture
@@ -92,6 +102,14 @@ def _call(agent: SerenaAgent, session_id: str, tool_class: type[Tool], **argumen
     result = contextvars.copy_context().run(run)
     text = "".join(block.text for block in result.content if block.type == "text")
     return text, dict(result.structured_content or {})
+
+
+def _pipe_call(agent: SerenaAgent, session_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """:return: the result of one tools/call frame dispatched through the pipe handler, as the daemon dispatches it"""
+    frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    response = asyncio.run(SerenaPipeFrameHandler(agent).handle(session_id, frame))
+    assert response is not None and "result" in response, response
+    return response["result"]
 
 
 def _python_root(agent: SerenaAgent) -> str:
@@ -218,19 +236,11 @@ class TestCallRecord:
 class TestPipeTransport:
     """the pipe transport Claude Code's serena connection uses answers with the same structured content"""
 
-    @staticmethod
-    def _pipe_call(agent: SerenaAgent, session_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """:return: the result of one tools/call frame dispatched through the pipe handler, as the daemon dispatches it"""
-        frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
-        response = asyncio.run(SerenaPipeFrameHandler(agent).handle(session_id, frame))
-        assert response is not None and "result" in response, response
-        return response["result"]
-
     def test_pipe_activation_and_cursor_report_root_and_cursors(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
-        activation = self._pipe_call(agent, pipe_session, "activate_project", {"project": str(root)})
+        activation = _pipe_call(agent, pipe_session, "activate_project", {"project": str(root)})
         assert activation["structuredContent"]["root"] == str(root)
         assert activation["structuredContent"]["result"] == activation["content"][0]["text"]
-        start = self._pipe_call(
+        start = _pipe_call(
             agent,
             pipe_session,
             "cursor_start",
@@ -238,6 +248,17 @@ class TestPipeTransport:
         )
         assert start["structuredContent"]["root"] == str(root)
         assert start["structuredContent"]["cursors"] == {"p1": PACKAGE_FILE}
+
+
+class TestRestoredProject:
+    """a call that restores its session's project after a daemon restart reports that project's root"""
+
+    def test_a_call_restoring_its_session_project_reports_root(self, agent: SerenaAgent, root: Path, pipe_session: str) -> None:
+        _call(agent, pipe_session, ActivateProjectTool, project=str(root))
+        with _new_agent() as restarted:
+            text, structured = _call(restarted, pipe_session, StatTool, relative_path=PACKAGE_FILE)
+        assert PACKAGE_FILE in text and not text.startswith("Error"), text
+        assert structured["root"] == str(root)
 
 
 class _HeldReadTool(Tool):
@@ -254,6 +275,19 @@ class _HeldReadTool(Tool):
         self.release.wait()
         return "read"
 
+    @contextmanager
+    def holding(self, session_id: str) -> Iterator[None]:
+        """Runs a call of this tool under the session for the block, so a call of the session issued in it waits"""
+        context = contextvars.copy_context()
+        context.run(_PIPE_SESSION_ID_VAR.set, session_id)
+        held = context.run(self._issue_call, False, True, None)
+        try:
+            assert self.entered.wait(HOLD_BOUND_SECONDS), "the holding call never started"
+            yield
+        finally:
+            self.release.set()
+        held.future.result(timeout=HOLD_BOUND_SECONDS)
+
 
 class TestAbandonedCall:
     """a call abandoned at its deadline, before its task ever ran, still reports the root of its session's project"""
@@ -262,24 +296,11 @@ class TestAbandonedCall:
         self, agent: SerenaAgent, root: Path, pipe_session: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _call(agent, pipe_session, ActivateProjectTool, project=str(root))
-        holder, queued = _HeldReadTool(agent), _HeldReadTool(agent)
-        for tool in (holder, queued):
-            monkeypatch.setattr(tool, "is_active", lambda: True)
-
-        def abandon_queued_call() -> tuple[str, dict[str, Any]]:
-            _PIPE_SESSION_ID_VAR.set(pipe_session)
-            held = holder._issue_call(False, True, None)
-            try:
-                assert holder.entered.wait(HOLD_BOUND_SECONDS), "the holding call never started"
-                with CallRecord.opened() as record:
-                    answer = queued._timeout_result(queued._issue_call(False, True, None), 1.0)
-            finally:
-                holder.release.set()
-                queued.release.set()
-            held.future.result(timeout=HOLD_BOUND_SECONDS)
-            return answer, record.fields()
-
-        answer, fields = contextvars.copy_context().run(abandon_queued_call)
-        assert "timed out" in answer, answer
-        assert not queued.entered.is_set(), "the abandoned call's task ran"
-        assert fields == {"root": str(root)}
+        holder = _HeldReadTool(agent)
+        monkeypatch.setattr(holder, "is_active", lambda: True)
+        with holder.holding(pipe_session):
+            # the deadline is shortened only once the holding call runs, which keeps the deadline it was issued with
+            monkeypatch.setattr(agent.serena_config, "tool_timeout", 1.0)
+            answer = _pipe_call(agent, pipe_session, "stat", {"relative_path": PACKAGE_FILE})
+        assert "timed out" in answer["content"][0]["text"], answer
+        assert answer["structuredContent"]["root"] == str(root)

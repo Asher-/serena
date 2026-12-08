@@ -610,8 +610,6 @@ class Tool(Component):
                 _CALL_HOLD_VAR.set(call_hold)
                 if call_hold.project is not None:
                     _ACTIVE_PROJECT_VAR.set(call_hold.project)
-                    # the root every call resolving against a project reports in its structured content
-                    CallRecord.record_root(call_hold.project.project_root)
             try:
                 return apply_call()
             finally:

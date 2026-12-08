@@ -227,7 +227,9 @@ class CursorState:
 
         Stores the symbol-side metadata (name + kind) of the position
         being left so the trail rendering can show a ``name :Kind`` handle
-        for each prior hop without re-querying the language server.
+        for each prior hop without re-querying the language server, and
+        records the move, with the file the cursor is now on, for the call's
+        structured content (task://issue_bin_closure_gate_cursor_path.2).
         """
         # snapshot the position we are leaving as a self-describing trail entry
         self.trail.append(
@@ -241,6 +243,7 @@ class CursorState:
         )
         self.current_symbol = new_symbol
         self.current_location = new_location
+        CallRecord.record_cursor(self.cursor_id, new_location.relative_path)
 
 
 @dataclass
@@ -833,18 +836,7 @@ class CursorManager:
         self._hold_cursor(assigned_id, state)
         return assigned_id, state
 
-    def move_cursor(self, cursor_id: str, target_name: str, target_relative_path: str | None = None) -> CursorState:
-        """
-        Moves the cursor to a neighbouring symbol (:meth:`_move_cursor`) and records the move, with the file the cursor is
-        now on, for the call's structured content (task://issue_bin_closure_gate_cursor_path.2).
-
-        :return: updated cursor state
-        """
-        state = self._move_cursor(cursor_id=cursor_id, target_name=target_name, target_relative_path=target_relative_path)
-        CallRecord.record_cursor(cursor_id, cursor_file(state))
-        return state
-
-    def _move_cursor(
+    def move_cursor(
         self,
         cursor_id: str,
         target_name: str,

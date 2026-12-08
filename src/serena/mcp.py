@@ -908,7 +908,7 @@ class SerenaPipeFrameHandler(FrameHandler):
         }
 
     def _handle_tools_call(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Look up the named Serena tool and invoke ``apply_ex`` with the request arguments.
+        """Invoke the requested Serena tool's ``apply_ex`` with the request arguments.
 
         ``mcp_ctx=None`` is passed deliberately: the pipe transport supplies the session
         identity via ``_PIPE_SESSION_ID_VAR`` (set by :meth:`handle`), and the SDK's
@@ -916,7 +916,18 @@ class SerenaPipeFrameHandler(FrameHandler):
         are caught by :meth:`Tool.apply_ex` itself (with ``catch_exceptions=True``); the
         method returns the tool's stringified output, which we wrap in the standard MCP
         text-content shape, with the root and cursors the call recorded beside the text in
-        ``structuredContent``.
+        ``structuredContent`` (task://issue_bin_closure_gate_cursor_path.2).
+        """
+        tool, arguments = self._requested_tool(params)
+        with CallRecord.opened() as call_record:
+            result = tool.apply_ex(log_call=True, catch_exceptions=True, mcp_ctx=None, **arguments)
+        return {"content": [{"type": "text", "text": result}], "structuredContent": {"result": result, **call_record.fields()}}
+
+    def _requested_tool(self, params: dict[str, Any]) -> tuple[Tool, dict[str, Any]]:
+        """
+        :param params: the tools/call params
+        :return: the exposed tool the request names, and the request's arguments
+        :raises ValueError: for a name that is not a string, arguments that are not an object, or a name no exposed tool carries
         """
         name = params.get("name")
         if not isinstance(name, str):
@@ -925,19 +936,13 @@ class SerenaPipeFrameHandler(FrameHandler):
         if not isinstance(arguments, dict):
             raise ValueError("tools/call params.arguments must be an object")
 
-        # exposed-tools lookup -- the catalog (advertised at handshake) is keyed off the
-        # same list, so any name the host can issue must resolve here. An unknown name is
-        # a contract violation by the host (or an indication the daemon catalog drifted
-        # from the pipe's cached catalog) and surfaces as a tools-call-level error rather
-        # than a JSON-RPC method-not-found, which is reserved for unknown JSON-RPC methods.
+        # exposed-tools lookup -- the catalog (advertised at handshake) is keyed off the same list, so any name the host can
+        # issue must resolve here; an unknown name is a contract violation by the host (or catalog drift) and surfaces as a
+        # tools-call-level error rather than a JSON-RPC method-not-found, which is reserved for unknown JSON-RPC methods
         tool = next((t for t in self._agent.get_exposed_tool_instances() if t.get_name() == name), None)
         if tool is None:
             raise ValueError(f"Unknown tool: {name!r}")
-
-        with CallRecord.opened() as call_record:
-            result = tool.apply_ex(log_call=True, catch_exceptions=True, mcp_ctx=None, **arguments)
-        # the root and cursors the call recorded travel beside the text (task://issue_bin_closure_gate_cursor_path.2)
-        return {"content": [{"type": "text", "text": result}], "structuredContent": {"result": result, **call_record.fields()}}
+        return tool, arguments
 
     @staticmethod
     def _error_response(frame_id: Any, code: int, message: str) -> dict[str, Any]:

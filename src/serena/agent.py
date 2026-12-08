@@ -33,6 +33,7 @@ import serena.util.shell  # noqa: F401 -- registers the continuation of a shell 
 from interprompt.jinja_template import JinjaTemplate
 from serena import serena_version
 from serena.analytics import RegisteredTokenCountEstimator, ToolUsageStats
+from serena.call_record import CallRecord
 from serena.config.context_mode import SerenaAgentContext, SerenaAgentMode
 from serena.config.serena_config import (
     AgentInterface,
@@ -2160,7 +2161,8 @@ class SerenaAgent:
         outside any session, the legacy fallback slot is updated. The in-flight ContextVar is also updated
         so any reads within the current call observe the new project immediately. Within a tool call, the call's hold
         moves onto the new project, and the project it leaves is released if nothing else holds it; a stop of the new
-        project's language servers for idleness that is under way finishes before the call goes on.
+        project's language servers for idleness that is under way finishes before the call goes on. The root of a project bound
+        within a call is recorded for the call's structured content (task://issue_bin_closure_gate_cursor_path.2).
         """
         session_key = _SESSION_KEY_VAR.get(None)
         call_hold = _CALL_HOLD_VAR.get()
@@ -2173,6 +2175,8 @@ class SerenaAgent:
         # the per-session / legacy lookup in the getter.
         if _ACTIVE_PROJECT_VAR.get(_UNSET) is not _UNSET or session_key is not None:
             _ACTIVE_PROJECT_VAR.set(project)
+        if project is not None:
+            CallRecord.record_root(project.project_root)
 
     def _bind_slot(self, session_key: int | None, call_hold: _CallHold | None, project: "Project | None") -> "tuple[Project | None, bool]":
         """
@@ -2776,7 +2780,8 @@ class SerenaAgent:
         call as a holder of that project until :meth:`_unpin_project_for_call`, so that no release stops the project's
         language servers while the call runs on it (pg://serena/session/project/instance/shutdown). While the call runs,
         its hold follows the session's slot: a rebinding of the slot by the call moves the hold (see the
-        :attr:`_active_project` setter).
+        :attr:`_active_project` setter). The root of the project the call holds is recorded for the call's structured content
+        (task://issue_bin_closure_gate_cursor_path.2).
 
         :param session_key: the key of the calling session
         :return: the call's hold, on the project the session holds, or on none if it holds none
@@ -2787,6 +2792,7 @@ class SerenaAgent:
         # flight (see _LanguageServerIdleStop._begin_stop), so that one of the two sees the other
         if call_hold.project is not None:
             self._language_server_idle_stop.wait_for_stop(call_hold.project)
+            CallRecord.record_root(call_hold.project.project_root)
         return call_hold
 
     def _pin(self, session_key: str | int | None, owner: SerialExecutor) -> _CallHold:
