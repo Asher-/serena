@@ -510,6 +510,22 @@ class TestActivationMessageDoesNotWaitForLsInit:
         assert "Language servers that failed to start" in msg
         assert "scala: metals crashed" in msg
 
+    def test_the_activation_statement_of_a_built_manager_names_its_active_and_failed_servers(self, inactive_agent: _InactiveAgent) -> None:
+        inactive_agent.project.language_server_manager = manager_closed_with_test(
+            LanguageServerManager.from_languages(
+                [LanguageServerId.PYTHON, LanguageServerId.SCALA],
+                _ScriptedLanguageServerFactory(failures={LanguageServerId.SCALA: RuntimeError("metals crashed")}),
+                project=None,
+            )
+        )
+
+        assert BuiltinLanguageBackend.LSP.get_instance().get_project_activation_statement(inactive_agent.project) == (
+            "Programming languages: python, scala.\n"
+            "Active language servers: python.\n"
+            "Language servers that failed to start: scala: metals crashed. Tools that target these languages will raise a "
+            "LanguageUnavailableError until the servers are restarted (use restart_language_server).\n"
+        )
+
     @pytest.fixture
     def held_start_agent(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[_InactiveAgent]:
         """
