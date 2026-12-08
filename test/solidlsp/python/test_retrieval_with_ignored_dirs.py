@@ -64,12 +64,16 @@ def test_refs_and_symbols_with_glob_patterns(repo_path: Path) -> None:
 
 
 def test_workspace_symbols_leave_out_the_build_directory(tmp_path: Path) -> None:
-    """Tests that pyright analyses no file under build/ (bug://serena/language_server/pyright/heap/exhaustion)."""
-    # a repository holding one source file and one file under build/
+    """
+    Tests that pyright analyses no file under build/ (bug://serena/language_server/pyright/heap/exhaustion), nor under
+    the directories pyright itself excludes when the client supplies no exclude list: dot-directories and node_modules.
+    """
+    # a repository holding one source file and a file under each excluded directory
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "kept.py").write_text("class KeptMarker:\n    pass\n")
-    (tmp_path / "build").mkdir()
-    (tmp_path / "build" / "dropped.py").write_text("class DroppedMarker:\n    pass\n")
+    for excluded in ("build", ".hidden", "node_modules/package"):
+        (tmp_path / excluded).mkdir(parents=True)
+        (tmp_path / excluded / "dropped.py").write_text("class DroppedMarker:\n    pass\n")
 
     with start_ls_context(ls_id=LanguageServerId.PYTHON, repo_path=str(tmp_path)) as ls:
         kept = ls.request_workspace_symbol("KeptMarker") or []

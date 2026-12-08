@@ -27,6 +27,12 @@ class PyrightServer(SolidLanguageServer):
 
     _TIMEOUT_FOR_INITIAL_ANALYSIS = 60.0
 
+    _EXCLUDE = ["**/node_modules", "**/.*", "**/__pycache__", "**/build", "**/dist"]
+    """
+    the glob patterns of the paths pyright analyses no file under. Pyright applies its own default excludes only when
+    the client supplies none, so they are repeated here.
+    """
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a PyrightServer instance. This class is not meant to be instantiated directly.
@@ -43,6 +49,15 @@ class PyrightServer(SolidLanguageServer):
         # Event to signal when initial workspace analysis is complete
         self.analysis_complete = threading.Event()
         self.found_source_files = False
+
+        self.server.on_request("workspace/configuration", self._workspace_configuration_handler)
+
+    def _workspace_configuration_handler(self, params: dict) -> list[dict | None]:
+        """
+        Answers pyright's workspace/configuration request item by item, in order: the "python.analysis" section with
+        an object whose exclude key holds :attr:`_EXCLUDE`, every other section with null.
+        """
+        return [{"exclude": self._EXCLUDE} if item.get("section") == "python.analysis" else None for item in params.get("items", [])]
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return LanguageServerDependencyProviderUvx(
@@ -123,14 +138,6 @@ class PyrightServer(SolidLanguageServer):
         def do_nothing(params: dict) -> None:
             return
 
-        def workspace_configuration_handler(params: dict) -> list[dict | None]:
-            """
-            Answers pyright's workspace/configuration request: the "python.analysis" section carries the exclude list,
-            which pyright reads from no other client-supplied channel; every other section is answered with null.
-            """
-            exclude = ["**/__pycache__", "**/.venv", "**/.env", "**/build", "**/dist", "**/.pixi"]
-            return [{"exclude": exclude} if item.get("section") == "python.analysis" else None for item in params.get("items", [])]
-
         def window_log_message(msg: dict) -> None:
             """
             Monitor Pyright's log messages to detect when initial analysis is complete.
@@ -204,7 +211,6 @@ class PyrightServer(SolidLanguageServer):
 
         # Set up notification handlers
         self.server.on_request("client/registerCapability", do_nothing)
-        self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("language/status", do_nothing)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
