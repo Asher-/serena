@@ -6,7 +6,9 @@ program is a stand-in that records the arguments it was given, run through the r
 the Python interpreter that would open a window.
 """
 
+import errno
 import json
+import logging
 import os
 import shutil
 import signal
@@ -25,7 +27,7 @@ from serena.agent import DashboardManager, SerenaAgent
 from serena.call_journal import CallJournal
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import SERVICE
+from solidlsp.util.supervise.service import SERVICE, RecordService
 from test.conftest import SCRATCH_ROOT
 from test.serena.ends import end_with_test
 from test.solidlsp.util.supervise_routes.support import ROW_STATES, kill_unended, rows
@@ -301,3 +303,21 @@ def test_where_the_platform_has_no_viewer_a_minimized_start_opens_nothing(
 
     assert _manager(agent)._start_dashboard_viewer(minimized=True) is None
     assert _records() == []
+
+
+def test_a_viewer_taken_over_whose_holder_the_service_cannot_record_is_this_instance_s_all_the_same(
+    viewer: Path, root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    first = _viewer_of_an_ended_instance(viewer, root)
+
+    def refused(self: RecordService, record: Path | str, pid: int, start: str) -> None:
+        raise OSError(errno.EIO, "the program could not record the holder")
+
+    monkeypatch.setattr(RecordService, "hold", refused)
+    with caplog.at_level(logging.WARNING, logger="serena.agent"):
+        adopted = DashboardManager._adopt_dashboard_viewer(_URL)
+    if adopted is not None:
+        end_with_test(adopted.release)
+
+    assert adopted is not None and adopted.pid == first
+    assert any("could not be named the holder of the dashboard viewer" in message for message in caplog.messages)

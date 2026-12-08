@@ -19,7 +19,7 @@ import pytest
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
-from test.solidlsp.util.supervise_routes.support import has_row, kill_unended, write_record
+from test.solidlsp.util.supervise_routes.support import ended_with_test, has_row, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -37,11 +37,10 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[Path]:
 
 @pytest.fixture
 def root(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The records' root, whose processes are killed after the test whatever it left running."""
+    """The records' root; each test ends what it starts there."""
     directory = scratch / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    kill_unended(directory)
 
 
 def _listed(records: list[supervise.Record]) -> list[Path]:
@@ -134,8 +133,8 @@ def test_a_stop_of_a_record_that_is_gone_signals_nothing_and_returns_an_end_no_o
     assert (outcome, sent) == (supervise.Outcome(True, -1), [])
 
 
-def test_a_record_whose_process_runs_is_read_as_not_ended(root: Path) -> None:
-    process = supervise.Popen(["/bin/sleep", "300"], keep=True)
+def test_a_record_whose_process_runs_is_read_as_not_ended(root: Path, request: pytest.FixtureRequest) -> None:
+    process = ended_with_test(request, supervise.Popen(["/bin/sleep", "300"], keep=True))
 
     outcome = supervise.read_outcome(process.record)
     process.kill()
@@ -160,8 +159,8 @@ def test_a_reused_pid_is_not_taken_for_the_process_or_its_supervisor(root: Path)
     assert supervise.read_outcome(record) == supervise.Outcome(True, -1)
 
 
-def test_the_start_time_is_the_one_the_supervisor_records(root: Path) -> None:
-    process = supervise.Popen(["/bin/sleep", "300"], keep=True)
+def test_the_start_time_is_the_one_the_supervisor_records(root: Path, request: pytest.FixtureRequest) -> None:
+    process = ended_with_test(request, supervise.Popen(["/bin/sleep", "300"], keep=True))
     fields = SERVICE.show(process.record)
 
     assert supervise.start_time(fields["pid"]) == fields["start"]
@@ -201,11 +200,11 @@ def test_a_timed_out_run_leaves_no_record_or_stream(root: Path) -> None:
     assert list((root / supervise.OWNER / "process").iterdir()) == []
 
 
-def test_a_process_started_while_a_call_is_served_names_the_call_and_the_inline_kind(root: Path) -> None:
+def test_a_process_started_while_a_call_is_served_names_the_call_and_the_inline_kind(root: Path, request: pytest.FixtureRequest) -> None:
     token = supervise.CALL_ID.set("call-1")
     try:
-        process = supervise.Popen(["/bin/sleep", "300"], keep=True)
-        unnamed = supervise.Popen(["/bin/sleep", "300"], keep=True, call_id="")
+        process = ended_with_test(request, supervise.Popen(["/bin/sleep", "300"], keep=True))
+        unnamed = ended_with_test(request, supervise.Popen(["/bin/sleep", "300"], keep=True, call_id=""))
     finally:
         supervise.CALL_ID.reset(token)
 
@@ -231,8 +230,10 @@ PATTERNED_STDOUT = textwrap.dedent(
 """A script that writes three megabytes and a little more of a known byte pattern to its stdout."""
 
 
-def test_the_consumed_prefix_of_a_stream_file_is_freed_and_every_offset_keeps_its_byte(root: Path, scratch: Path) -> None:
-    process = supervise.Popen([sys.executable, "-c", PATTERNED_STDOUT], stdout=subprocess.PIPE, keep=True)
+def test_the_consumed_prefix_of_a_stream_file_is_freed_and_every_offset_keeps_its_byte(
+    root: Path, scratch: Path, request: pytest.FixtureRequest
+) -> None:
+    process = ended_with_test(request, supervise.Popen([sys.executable, "-c", PATTERNED_STDOUT], stdout=subprocess.PIPE, keep=True))
     assert process.wait() == 0
     with supervise.Record.load(process.record) as record:
         stdout = Path(record.stdout)
@@ -347,12 +348,15 @@ class _Unanswering(supervise.Continuation):
         raise AssertionError(f"the continuation fails with {error}")
 
 
-def test_an_adoption_interrupted_while_it_takes_up_a_record_closes_every_record_it_listed(root: Path) -> None:
+def test_an_adoption_interrupted_while_it_takes_up_a_record_closes_every_record_it_listed(
+    root: Path, request: pytest.FixtureRequest
+) -> None:
     continuations = supervise.Continuations()
     continuations.register("answering", _Unanswering())
     # each started by an instance that is gone, so each is taken up and its call claimed
+    waiting = supervise.Waiting("answering", None, 1, "1.000000")
     left = [
-        supervise.Popen(["/bin/sleep", "300"], call_id=call_id, waiting=supervise.Waiting("answering", None, 1, "1.000000"), keep=True)
+        ended_with_test(request, supervise.Popen(["/bin/sleep", "300"], call_id=call_id, waiting=waiting, keep=True))
         for call_id in ("first", "second")
     ]
     descriptors = psutil.Process().num_fds()

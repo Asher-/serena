@@ -7,10 +7,12 @@ import contextlib
 import json
 import logging
 import os
+import select
 import signal
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,6 @@ import solidlsp
 from solidlsp.util import supervise
 from solidlsp.util.supervise import record as record_module
 from solidlsp.util.supervise.service import SERVICE
-from test.solidlsp.util.supervise_routes.support import _ExitObserver
 
 _DSN = os.environ.get("STRONGAI_DATABASE_URL", "")
 
@@ -28,29 +29,53 @@ pytestmark = pytest.mark.skipif(
     reason="BRAIN_SUPERVISE names no program, or STRONGAI_DATABASE_URL names no test database",
 )
 
-_GRACE_SECONDS = 3
-"""The holder grace the held instance's spec names: serena names none, so a supervisor waits the default 10 min."""
+_GRACE_SECONDS = 1
+"""
+The holder grace the test's stand-in program names in a held process's spec: serena names none, so a supervisor waits
+the default 10 min.
+"""
+
+_SURVIVAL_SECONDS = 5
+"""How long after its holder ends no descendant of a held process may survive (plan://macos/zero_leak_sources)."""
+
+_GRACING_PROGRAM = textwrap.dedent(
+    """\
+    #!{python} -I -S
+    import json, os, sys
+    # brain-supervise, as BRAIN_SUPERVISE names it to serena, handed each run's spec with a short holder grace in it
+    program, grace, spec_file = {program!r}, {grace}, {spec_file!r}
+    if sys.argv[1:2] == ["run"]:
+        spec = json.loads(sys.stdin.buffer.read())
+        spec["holder_grace"] = grace
+        with open(spec_file, "w") as written:
+            json.dump(spec, written)
+        reading = os.open(spec_file, os.O_RDONLY)
+        os.dup2(reading, 0)
+        os.close(reading)
+    os.execv(program, [program, *sys.argv[1:]])
+    """
+)
+"""
+A stand-in for the brain-supervise program, found where serena finds it (BRAIN_SUPERVISE): it runs the real program,
+handing each run the spec serena wrote with a holder grace added, the one field of the spec serena never writes.
+"""
 
 _HOLDING_INSTANCE = textwrap.dedent(
     """
     import json, logging, subprocess, sys, time
     from solidlsp.util import supervise
-    from solidlsp.util.supervise.popen import Popen
 
-    grace, ending, kind = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-    # the spec serena builds, with the short holder grace the test sets beside the holder it names
-    named = Popen._holder
-    Popen._holder = lambda self, held: {**named(self, held), "holder_grace": grace * 1_000_000_000}
+    ending, kind = sys.argv[1], sys.argv[2]
     if kind == "server":
         from solidlsp.ls_config import LanguageServerId
         from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
-        launch = ProcessLaunchInfo(cmd=json.loads(sys.argv[4]), cwd=sys.argv[5])
+        launch = ProcessLaunchInfo(cmd=json.loads(sys.argv[3]), cwd=sys.argv[4])
         server = StdioLanguageServer(launch, LanguageServerId.PYTHON, lambda _: logging.INFO)
         server.start()
-        record = server.process.record
+        print(server.process.record, flush=True)
     else:
-        record = supervise.Popen(["/bin/sh", "-c", "/bin/sleep 300 & wait"], call_id="", keep=True, held=True).record
-    print(record, flush=True)
+        process = supervise.Popen(["/bin/sh", "-c", "/bin/sleep 300 & echo $!; wait"], stdout=subprocess.PIPE, call_id="", keep=True, held=True)
+        print(process.record, process.stdout.readline().decode().strip(), flush=True)
     if ending == "raised":
         raise RuntimeError("the instance fails")
     if ending == "killed":
@@ -58,18 +83,21 @@ _HOLDING_INSTANCE = textwrap.dedent(
     """
 )
 """
-An instance that starts a held process, a shell leading a group with a child of its own or a stand-in language server
-through serena's StdioLanguageServer, names its record, and then ends as the ending says: by returning, by an uncaught
-error, or by running on until the test kills it.
+An instance that starts a held process, a shell leading a group with a child of its own (whose pid it names) or a
+stand-in language server through serena's StdioLanguageServer, names its record, and then ends as the ending says: by
+returning, by an uncaught error, or by running on until the test kills it.
 """
 
 _SERVER = textwrap.dedent(
     """
-    import sys, time
+    import subprocess, sys
+    child = subprocess.Popen(["/bin/sleep", "300"])
+    with open(sys.argv[1], "w") as named:
+        named.write(str(child.pid))
     sys.stdin.read()
     """
 )
-"""A stand-in language server that reads its input to its end, which a held server's FIFO never gives it."""
+"""A stand-in language server that starts a child of its own, names it on the FIFO given, and reads its input."""
 
 
 @pytest.mark.parametrize("held", [True, False])
@@ -119,40 +147,87 @@ def test_a_holder_is_named_where_its_process_is_watched_and_a_refusal_raised_onl
     assert logged in " ".join(caplog.messages)
 
 
-def _record_of_an_ended_instance(root: Path, kind: str, ending: str) -> str:
-    """:return: the record of the held process an instance started under the root, once that instance has ended so."""
-    environment = {**os.environ, supervise.ROOT_ENV: str(root), "PYTHONPATH": str(Path(solidlsp.__file__).parents[1])}
-    server = root / "server.py"
+def _gracing_program(directory: Path) -> Path:
+    """:return: the stand-in program, written under the directory, that hands each run the test's holder grace."""
+    program = directory / "brain-supervise"
+    spec_file = str(directory / "spec.json")
+    grace = _GRACE_SECONDS * 1_000_000_000
+    program.write_text(_GRACING_PROGRAM.format(python=sys.executable, program=supervise.program(), grace=grace, spec_file=spec_file))
+    program.chmod(0o755)
+    return program
+
+
+def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str, int, float]:
+    """
+    :return: the record of the held process an instance started under the root, the child that process started, and
+        the time.monotonic() at which the instance ended as the ending says.
+    """
+    environment = {**os.environ, supervise.PROGRAM_ENV: str(_gracing_program(root)), supervise.ROOT_ENV: str(root)}
+    environment["PYTHONPATH"] = str(Path(solidlsp.__file__).parents[1])
+    server, child_fifo = root / "server.py", root / "child"
     server.write_text(_SERVER)
-    arguments = [str(_GRACE_SECONDS), ending, kind, json.dumps([sys.executable, str(server)]), str(root)]
+    os.mkfifo(child_fifo)
+    arguments = [ending, kind, json.dumps([sys.executable, str(server), str(child_fifo)]), str(root)]
     instance = subprocess.Popen([sys.executable, "-c", _HOLDING_INSTANCE, *arguments], env=environment, stdout=subprocess.PIPE, text=True)
     assert instance.stdout is not None
-    record = instance.stdout.readline().strip()
+    record, *named = instance.stdout.readline().split()
     if ending == "killed":
         instance.kill()
     assert instance.wait(60) == {"returned": 0, "raised": 1, "killed": -signal.SIGKILL}[ending]
-    return record
+    ended = time.monotonic()
+    # a server names its child on the FIFO, whose read waits for the server's write
+    child = int(named[0]) if named else int(child_fifo.read_text())
+    return record, child, ended
 
 
-def _members(group: int) -> list[int]:
-    """:return: every process in the process group, as ps lists them."""
-    listed = subprocess.run(["ps", "-axo", "pid=,pgid="], capture_output=True, text=True, check=True).stdout.split()
-    return [int(pid) for pid, pgid in zip(listed[::2], listed[1::2], strict=True) if int(pgid) == group]
+def _descendants(pid: int) -> list[int]:
+    """:return: the process and every live descendant of it, as ps lists them now."""
+    listed = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True).stdout.split()
+    parents = {int(child): int(parent) for child, parent in zip(listed[::2], listed[1::2], strict=True)}
+    found, frontier = {pid}, [pid]
+    while frontier:
+        parent = frontier.pop()
+        for child in [child for child, of in parents.items() if of == parent and child not in found]:
+            found.add(child)
+            frontier.append(child)
+    return sorted(pid for pid in found if pid in parents)
 
 
+def _alive(pids: list[int]) -> list[int]:
+    """:return: those of the pids ps lists now as a process that has not exited (a zombie has)."""
+    listed = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, pids))], capture_output=True, text=True, check=False)
+    return [int(pid) for pid, stat in zip(listed.stdout.split()[::2], listed.stdout.split()[1::2], strict=True) if not stat.startswith("Z")]
+
+
+def _await_exits(pids: list[int], deadline: float) -> list[int]:
+    """:return: those of the pids whose exit the kernel had not reported by the deadline, waited on as it reports them."""
+    queue = select.kqueue()
+    try:
+        pending = set()
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)], 0)
+                pending.add(pid)
+        while pending and (remaining := deadline - time.monotonic()) > 0:
+            for event in queue.control(None, len(pending), remaining):
+                pending.discard(event.ident)
+        return sorted(pending)
+    finally:
+        queue.close()
+
+
+@pytest.mark.skipif(not hasattr(select, "kqueue"), reason="the exits are waited on through kqueue")
 @pytest.mark.parametrize("kind", ["process", "server"])
 @pytest.mark.parametrize("ending", ["returned", "raised", "killed"])
-def test_a_held_group_leaves_no_process_once_its_holder_has_been_gone_for_the_grace(tmp_path: Path, kind: str, ending: str) -> None:
-    record = _record_of_an_ended_instance(tmp_path, kind, ending)
-    fields = SERVICE.show(record)
+def test_no_descendant_of_a_held_process_survives_5_seconds_after_its_holder_ends(tmp_path: Path, kind: str, ending: str) -> None:
+    record, child, ended = _held_by_an_ended_instance(tmp_path, kind, ending)
+    descendants = _descendants(SERVICE.show(record)["pid"])
     try:
-        if supervise.start_time(fields["supervisor_pid"]):
-            supervisor = _ExitObserver(fields["supervisor_pid"])
-            assert supervisor.exits_within(_GRACE_SECONDS + 30), "the supervisor never exited"
-            supervisor.exited_at()
-        # the supervisor sends SIGKILL to what is left of the group 5 s after SIGTERM, and exits after that
+        assert child in descendants, f"the held process's own child {child} is not among its descendants {descendants}"
+        # each descendant's exit is reported within 5 s of the holder's end; ps, asked after, lists none of them
+        assert _await_exits(descendants, ended + _SURVIVAL_SECONDS) == []
+        assert _alive(descendants) == []
         assert SERVICE.show(record).get("ended_at")
-        assert _members(fields["pid"]) == []
     finally:
         # what this test started, should the supervisor have left it
         SERVICE.stop(record, signal.SIGKILL)

@@ -6,6 +6,7 @@ end on its terminate signal, or that is closed before it ever started.
 """
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -27,7 +28,7 @@ from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
 from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, LanguageServerStates, _unlink_hold_names, release_path
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
-from solidlsp.util.supervise.service import SERVICE
+from solidlsp.util.supervise.service import SERVICE, RecordService
 from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, kill_unended, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -1322,3 +1323,32 @@ def test_after_a_contested_take_over_the_row_names_the_instance_whose_claim_won(
     assert won is not None and lost == [None]
     held = ROW_STATES.of(record)
     assert held is not None and (held["holder_pid"], held["holder_start"]) == (os.getpid(), "1.000000")
+
+
+def _refused_hold(service: RecordService, record: Path | str, pid: int, start: str) -> None:
+    """A hold the record service's program refuses."""
+    raise OSError(errno.EIO, "the program could not record the holder")
+
+
+def test_a_take_over_whose_holder_the_service_cannot_record_is_this_instance_s_and_the_next_is_taken_over_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ended = subprocess.Popen(["/bin/sleep", "60"])  # a live pid the states name with another start, as a reused pid
+    states = LanguageServerStates(["refused hold"], str(tmp_path))
+    for name in ("first", "second"):
+        record = tmp_path / "test" / "process" / f"{name}.json"
+        write_record(record, {"pid": 0, "start": "", **_HELD_BY_ANOTHER})
+        states.save(LanguageServerState(record=str(record), instance_pid=ended.pid, instance_start="dead"))
+    monkeypatch.setattr(RecordService, "hold", _refused_hold)
+    try:
+        with caplog.at_level(logging.WARNING, logger="solidlsp.ls_survival"):
+            taken = [states.claim(), states.claim()]
+    finally:
+        ended.kill()
+        ended.wait()
+
+    assert sorted((Path(state.record).stem, state.instance_pid) for state in taken if state is not None) == [
+        ("first", os.getpid()),
+        ("second", os.getpid()),
+    ]
+    assert len([message for message in caplog.messages if "could not be named the holder" in message]) == 2

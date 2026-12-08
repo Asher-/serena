@@ -27,6 +27,7 @@ from solidlsp.util.supervise.service import SERVICE
 from test.serena.test_call_journal import _Holder
 from test.serena.test_restart_survival import _python_project_copy, _Serena
 from test.serena.test_startup_adoption import _first_instance_killed_while, _records
+from test.solidlsp.util.supervise_routes.support import stopped_with_test
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -100,17 +101,11 @@ class _StdioSerena:
 
 @pytest.fixture
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The serenas' root, whose processes, of whichever owner, are stopped after the test whatever it left running."""
+    """The serenas' root; each test ends what it starts there."""
     directory = tmp_path / "restart"
     directory.mkdir()
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    # each owner's rows, named by the process directory its streams are kept in
-    for owner in [path.parent.name for path in directory.glob("*/process")]:
-        for fields in SERVICE.list(directory, owner):
-            if "ended_at" not in fields:
-                path = directory / owner / "process" / f"{fields['id']}.json"
-                subprocess.run([supervise.program(), "stop", "-signal", "SIGKILL", str(path)], check=False, stderr=subprocess.DEVNULL)
 
 
 @pytest.fixture
@@ -165,10 +160,13 @@ def test_a_stdio_serena_starts_beside_a_live_daemon(daemon: _Holder, stdio: Any)
     assert serena.process.poll() is None
 
 
-def test_a_stdio_serena_leaves_the_records_of_an_ended_instance_alone(root: Path, stdio: Any) -> None:
+def test_a_stdio_serena_leaves_the_records_of_an_ended_instance_alone(root: Path, stdio: Any, request: pytest.FixtureRequest) -> None:
     _first_instance_killed_while(root, "left", "inline", "/bin/sleep 300")
     entry = root / SERVER / "entry" / "left.json"
     record_before = [(record.path, record.call_id) for record in _records(root)]
+    # the command the killed instance started runs on, so the test ends it
+    for path, _ in record_before:
+        stopped_with_test(request, path)
     entry_before = entry.read_bytes()
 
     stdio().initialize()
@@ -178,7 +176,7 @@ def test_a_stdio_serena_leaves_the_records_of_an_ended_instance_alone(root: Path
 
 
 def test_the_language_server_of_a_stdio_serena_is_recorded_under_serena_and_left_to_it_by_the_daemons_startup_adoption(
-    root: Path, stdio: Any, tmp_path: Path
+    root: Path, stdio: Any, tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
     project = _python_project_copy(tmp_path / "project")
     serena = stdio()
@@ -186,6 +184,9 @@ def test_the_language_server_of_a_stdio_serena_is_recorded_under_serena_and_left
     serena.call("activate_project", {"project": str(project)})
     serena.call("cursor_overview", {"relative_path": _DOCUMENT, "because": "to start the language server"})
     servers = [record for record in _records(root) if record.waiting.kind == LANGUAGE_SERVER_KIND]
+    # the servers outlive the stdio serena, so the test ends them
+    for server in servers:
+        stopped_with_test(request, server.path)
     assert servers, "serena started no language server"
 
     # the daemon's startup adoption, under the journal the stdio serena never opened, with no state naming the server

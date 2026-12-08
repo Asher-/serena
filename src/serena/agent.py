@@ -1157,8 +1157,8 @@ class DashboardManager:
         """
         :param url: the dashboard's URL.
         :return: a live viewer of that URL an ended instance started, now this instance's, so that no second viewer is
-            started (pg://brain/daemon/restart/readoption), or None when there is none.
-        :raises OSError: when this instance could not be named the holder of the viewer it takes over.
+            started (pg://brain/daemon/restart/readoption), or None when there is none. A holder that could not be
+            recorded for it is logged, and the viewer is this instance's all the same.
         """
         found = supervise.records()
         try:
@@ -1168,13 +1168,23 @@ class DashboardManager:
                     continue
                 if not record.outcome().ended:
                     adopted = supervise.Popen.adopt(record.path)
-                    # this instance holds it now, so its supervisor does not end it while this instance lives
-                    supervise.name_holder_where_watched(record.path, os.getpid(), supervise.own_start_time())
+                    DashboardManager._hold_adopted_viewer(record)
                     return adopted
             return None
         finally:
             for record in found:
                 record.close()
+
+    @staticmethod
+    def _hold_adopted_viewer(record: supervise.Record) -> None:
+        """
+        Names this instance the holder of a viewer it took over, so its supervisor does not end it while this instance
+        lives; a holder that could not be recorded is logged, and the supervisor then ends the viewer once the grace passes.
+        """
+        try:
+            supervise.name_holder_where_watched(record.path, os.getpid(), supervise.own_start_time())
+        except OSError as e:
+            log.warning("This instance could not be named the holder of the dashboard viewer of %s: %s", record.path, e)
 
     @property
     def viewer_process(self) -> supervise.Popen | None:

@@ -15,6 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 
@@ -541,6 +543,31 @@ def rows(root: Path) -> list[tuple[Path, dict[str, Any]]]:
     """:return: the path and fields of every record serena owns under the root whose outcome is unconsumed, by id."""
     found = [(root / supervise.OWNER / "process" / f"{fields['id']}.json", fields) for fields in SERVICE.list(root, supervise.OWNER)]
     return sorted(found, key=lambda row: row[0])
+
+
+def ended_with_test(request: pytest.FixtureRequest, process: supervise.Popen) -> supervise.Popen:
+    """
+    :param request: the running test's request.
+    :param process: a process the test started.
+    :return: the process, which the test's own cleanup releases, stopping it and waiting for its end if it still runs, by
+        the test's return or failure alike (as decision://macos/zero_leak_sources/t3_per_test_cli_cleanup rules for t3).
+    """
+    request.addfinalizer(process.release)
+    return process
+
+
+def stopped_with_test(request: pytest.FixtureRequest, record: Path) -> None:
+    """
+    :param request: the running test's request.
+    :param record: the record of a process the test caused to be started, as by an instance of its own.
+    The test's own cleanup stops that process's group and waits for its end; a record no row has any more is passed over.
+    """
+
+    def stop() -> None:
+        with contextlib.suppress(FileNotFoundError), supervise.Record.load(record) as loaded:
+            loaded.stop()
+
+    request.addfinalizer(stop)
 
 
 def kill_unended(root: Path) -> None:

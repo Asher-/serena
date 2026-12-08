@@ -80,12 +80,15 @@ class KeptState:
 
     def name_holder(self) -> None:
         """
-        Names the instance the state names as the holder its supervisor reads.
-
-        :raises OSError: when the holder of a process its supervisor watches could not be recorded (see
-            :func:`name_holder_where_watched`).
+        Names the instance the state names as the holder its supervisor reads, once its take-over has won. A holder that
+        could not be recorded is logged, not raised: the state is this instance's whatever the row says, and the next
+        take-over of every other state goes on; the supervisor ends the process once the grace passes with no holder it
+        reads alive.
         """
-        supervise.name_holder_where_watched(self.record, self.instance_pid, self.instance_start)
+        try:
+            supervise.name_holder_where_watched(self.record, self.instance_pid, self.instance_start)
+        except OSError as e:
+            log.warning("This instance could not be named the holder of %s, which it took over: %s", self.record, e)
 
     def adoptable(self) -> bool:
         """

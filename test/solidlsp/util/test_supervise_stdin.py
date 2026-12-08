@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from solidlsp.util import supervise
-from test.solidlsp.util.supervise_routes.support import kill_unended
+from test.solidlsp.util.supervise_routes.support import ended_with_test
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -27,11 +27,10 @@ _MESSAGE_BYTES = 50_000
 
 @pytest.fixture(autouse=True)
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The records' root, whose processes are killed after the test whatever it left running."""
+    """The records' root; each test ends what it starts there."""
     directory = tmp_path / "restart"
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    kill_unended(directory)
 
 
 def _write_within(stream: Any, data: bytes | str, seconds: float) -> BaseException | None:
@@ -56,8 +55,11 @@ def _write_within(stream: Any, data: bytes | str, seconds: float) -> BaseExcepti
 
 
 @pytest.mark.parametrize("stream_mode", [{"bufsize": 0}, {}, {"text": True}], ids=["unbuffered", "buffered", "text"])
-def test_a_process_reads_a_message_larger_than_its_fifo_holds_in_each_stream_mode(stream_mode: dict[str, Any]) -> None:
-    process = supervise.Popen(["/usr/bin/head", "-c", str(_MESSAGE_BYTES)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, **stream_mode)
+def test_a_process_reads_a_message_larger_than_its_fifo_holds_in_each_stream_mode(
+    stream_mode: dict[str, Any], request: pytest.FixtureRequest
+) -> None:
+    command = ["/usr/bin/head", "-c", str(_MESSAGE_BYTES)]
+    process = ended_with_test(request, supervise.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **stream_mode))
     assert process.stdin is not None and process.stdout is not None
     message = "x" * _MESSAGE_BYTES if stream_mode.get("text") else b"x" * _MESSAGE_BYTES
 
@@ -68,9 +70,9 @@ def test_a_process_reads_a_message_larger_than_its_fifo_holds_in_each_stream_mod
 
 
 @pytest.mark.skipif(_NODE is None, reason="no node on the path")
-def test_a_node_process_reads_a_message_larger_than_its_fifo_holds() -> None:
+def test_a_node_process_reads_a_message_larger_than_its_fifo_holds(request: pytest.FixtureRequest) -> None:
     script = f"let n=0;process.stdin.on('data',d=>{{n+=d.length;if(n>={_MESSAGE_BYTES}){{console.log(n);process.exit(0)}}}})"
-    process = supervise.Popen([_NODE, "-e", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    process = ended_with_test(request, supervise.Popen([_NODE, "-e", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
     assert process.stdin is not None and process.stdout is not None
 
     assert _write_within(process.stdin, b"x" * _MESSAGE_BYTES, 30) is None
@@ -79,8 +81,8 @@ def test_a_node_process_reads_a_message_larger_than_its_fifo_holds() -> None:
     process.close_streams()
 
 
-def test_a_write_to_an_adopted_process_that_has_ended_raises_a_broken_pipe() -> None:
-    process = supervise.Popen(["/bin/sh", "-c", "read line"], stdin=subprocess.PIPE, keep=True)
+def test_a_write_to_an_adopted_process_that_has_ended_raises_a_broken_pipe(request: pytest.FixtureRequest) -> None:
+    process = ended_with_test(request, supervise.Popen(["/bin/sh", "-c", "read line"], stdin=subprocess.PIPE, keep=True))
     assert process.stdin is not None
     process.stdin.write(b"line\n")
     process.stdin.flush()
@@ -94,8 +96,8 @@ def test_a_write_to_an_adopted_process_that_has_ended_raises_a_broken_pipe() -> 
     adopted.release()
 
 
-def test_a_write_to_a_stdin_closed_once_or_twice_raises_a_value_error() -> None:
-    process = supervise.Popen(["/bin/sleep", "300"], stdin=subprocess.PIPE, bufsize=0)
+def test_a_write_to_a_stdin_closed_once_or_twice_raises_a_value_error(request: pytest.FixtureRequest) -> None:
+    process = ended_with_test(request, supervise.Popen(["/bin/sleep", "300"], stdin=subprocess.PIPE, bufsize=0))
     assert process.stdin is not None
     process.stdin.close()
     process.stdin.close()

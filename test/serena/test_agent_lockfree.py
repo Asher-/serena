@@ -42,9 +42,9 @@ from solidlsp.util import supervise
 from solidlsp.util.serial_executor import SerialExecutor
 from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
+from test.serena.ends import end_with_test
 from test.serena.session_owners import await_release_decisions, run_on_session_owners
 from test.serena.test_restart_survival import _running, _Started
-from test.solidlsp.util.supervise_routes.support import kill_unended
 
 T = TypeVar("T")
 _SESSION_COUNT = 12
@@ -1107,16 +1107,21 @@ class _BridgeClosingCursorManager:
         self.closed.set()
 
 
+def _stopped(record: Path) -> None:
+    """Stops the process of the record and waits for its end."""
+    with supervise.Record.load(record) as loaded:
+        loaded.stop()
+
+
 @pytest.fixture
 def supervised_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """The root of the processes a test starts through supervise; whatever they left running is stopped after the test."""
+    """The root of the processes a test starts through supervise; each test ends what it starts there."""
     if not os.environ.get(supervise.PROGRAM_ENV):
         pytest.skip("BRAIN_SUPERVISE names no program")
     directory = SCRATCH_ROOT / f"ending-{token_hex(4)}"
     directory.mkdir(parents=True)
     monkeypatch.setenv(supervise.ROOT_ENV, str(directory))
     yield directory
-    kill_unended(directory)
     shutil.rmtree(directory, ignore_errors=True)
 
 
@@ -1130,6 +1135,8 @@ class TestEvictionWhileTheProcessEnds:
         assert bridge.call("ping") == {"op": "ping"}
         (state,) = BridgeStates.kind_directory().rglob("*.json")
         record = Path(json.loads(state.read_text())["record"])
+        # the eviction leaves the bridge running, so the test ends it
+        end_with_test(lambda: _stopped(record))
         fields = SERVICE.show(record)
         started = _Started(record, fields["pid"], fields["start"])
         manager = _BridgeClosingCursorManager(_bare_project("p"), bridge)
