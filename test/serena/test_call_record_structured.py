@@ -87,14 +87,15 @@ def root(tmp_path: Path) -> Path:
 
 
 def _call(
-    agent: SerenaAgent, session_id: str, tool_class: type[Tool], structured_output: bool | None = None, **arguments: Any
+    agent: SerenaAgent, session_id: str, tool_class: type[Tool] | Tool, structured_output: bool | None = None, **arguments: Any
 ) -> tuple[str, dict[str, Any]]:
     """
     :param session_id: the pipe session the call runs under
+    :param tool_class: the agent's tool of this class, or this tool
     :param structured_output: the tool's structured-output setting; False is the claude-code context's
     :return: the text of one call of the tool through an MCP server, and the structured content it answered with
     """
-    tool = agent.get_tool(tool_class)
+    tool = tool_class if isinstance(tool_class, Tool) else agent.get_tool(tool_class)
     server = MCPServer("test", tools=[SerenaFastMCPTool(tool, openai_tool_compatible=False, structured_output=structured_output)])
 
     # an in-memory server carries no request headers, so the call runs under a pipe session's key, as a pipe transport's does
@@ -240,6 +241,20 @@ class TestCallRecord:
             CallRecord.record_cursor("c2", "b.py")
         assert snapshot == {"cursors": {"c1": "a.py"}}
 
+    def test_an_abandoned_record_reports_the_abandonment_root_alone(self) -> None:
+        CallRecord.record_abandonment("/unrecorded")
+        with CallRecord.opened() as record:
+            CallRecord.record_root("/task")
+            CallRecord.record_cursor("c1", "a.py")
+            CallRecord.record_abandonment("/r")
+        assert record.fields() == {"root": "/r"}
+
+    def test_a_record_abandoned_with_no_root_reports_nothing(self) -> None:
+        with CallRecord.opened() as record:
+            CallRecord.record_root("/task")
+            CallRecord.record_abandonment(None)
+        assert record.fields() == {}
+
 
 class TestPipeTransport:
     """the daemon's pipe transport, which serves the MCP host that spawns src/serena/pipe.py, answers with the same structured content"""
@@ -317,3 +332,36 @@ class TestAbandonedCall:
             answer = _pipe_call(agent, pipe_session, "stat", {"relative_path": PACKAGE_FILE})
         assert "timed out" in answer["content"][0]["text"], answer
         assert answer["structuredContent"]["root"] == str(root)
+
+
+class _RecordingHeldTool(_HeldReadTool):
+    """A read that records a cursor, holds until released, and records another: a task that runs on past its deadline"""
+
+    def __init__(self, agent: SerenaAgent) -> None:
+        super().__init__(agent)
+        self.recorded = threading.Event()
+
+    def apply(self) -> str:
+        """:return: a fixed text, once the test releases the call"""
+        CallRecord.record_cursor("early", PACKAGE_FILE)
+        result = super().apply()
+        CallRecord.record_cursor("late", PACKAGE_FILE)
+        self.recorded.set()
+        return result
+
+
+class TestCallAbandonedWhileRunning:
+    """a call abandoned at its deadline while its task runs reports its root alone, never what the running task records"""
+
+    def test_a_call_abandoned_while_its_task_runs_reports_root_alone(
+        self, agent: SerenaAgent, root: Path, pipe_session: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _call(agent, pipe_session, ActivateProjectTool, project=str(root))
+        running = _RecordingHeldTool(agent)
+        monkeypatch.setattr(running, "is_active", lambda: True)
+        monkeypatch.setattr(agent.serena_config, "tool_timeout", 1.0)
+        text, structured = _call(agent, pipe_session, running)
+        running.release.set()
+        assert running.recorded.wait(HOLD_BOUND_SECONDS), "the abandoned task never ran on"
+        assert "timed out" in text, text
+        assert structured == {"result": text, "root": str(root)}

@@ -13,9 +13,11 @@ from typing import Any
 
 class CallRecord:
     """
-    The root and cursors one call reports. The call's task records into it, or, for a call abandoned before its task ran,
-    the transport; the transport reads it once the task has finished or was abandoned unstarted, so no read runs alongside a
-    record and the record needs no synchronization.
+    The root and cursors one call reports. Two parts, each written by one thread and read by the transport only when no
+    write to it can run: the call's task records the root and cursors, which the transport reads once the task has
+    finished; when the transport answers without the task's outcome, the task may still run, so the transport records the
+    abandonment and the root on its own thread and reads only those. No read overlaps a write, so the record needs no
+    synchronization.
     """
 
     _current: ContextVar["CallRecord | None"] = ContextVar("serena_call_record", default=None)
@@ -23,6 +25,8 @@ class CallRecord:
     def __init__(self) -> None:
         self._root: str | None = None
         self._cursors: dict[str, str] = {}
+        self._abandoned = False
+        self._abandoned_root: str | None = None
 
     @classmethod
     @contextmanager
@@ -49,9 +53,23 @@ class CallRecord:
         if record is not None and path:
             record._cursors[cursor_id] = path
 
+    @classmethod
+    def record_abandonment(cls, root: str | None) -> None:
+        """
+        Records, on the transport's thread, that the transport answers the call without its task's outcome (at its deadline
+        or on its task's cancellation): the record then reports this root alone and never reads what the task records.
+
+        :param root: the root of the call's project, or None if it has none
+        """
+        record = cls._current.get()
+        if record is not None:
+            record._abandoned = True
+            record._abandoned_root = root
+
     def fields(self) -> dict[str, Any]:
         """:return: a copy of the recorded fields: 'root' and 'cursors', each only when recorded"""
-        snapshot: dict[str, Any] = {} if self._root is None else {"root": self._root}
-        if self._cursors:
+        root = self._abandoned_root if self._abandoned else self._root
+        snapshot: dict[str, Any] = {} if root is None else {"root": root}
+        if self._cursors and not self._abandoned:
             snapshot["cursors"] = dict(self._cursors)
         return snapshot

@@ -649,6 +649,7 @@ class Tool(Component):
         except TimeoutError:
             return self._timeout_result(task_exec, deadline)
         except Exception as e:  # cancellation; exceptions of the tool itself are caught in the task
+            self._abandon(task_exec)
             return self._error_result(e)
 
     async def apply_ex_async(self, log_call: bool = True, catch_exceptions: bool = True, mcp_ctx: Context | None = None, **kwargs) -> str:  # type: ignore
@@ -682,6 +683,7 @@ class Tool(Component):
             current_task = asyncio.current_task()
             if current_task is not None and current_task.cancelling() > 0:
                 raise
+            self._abandon(task_exec)
             return self._error_result(e)
         except Exception as e:  # the task's exception, under catch_exceptions=False
             return self._error_result(e)
@@ -708,11 +710,21 @@ class Tool(Component):
             return task_exec.future.result() if exception is None else self._error_result(exception)
         timeout = ToolCallTimeout(tool_name=self.get_name_from_cls(), deadline_seconds=deadline)
         log.error(timeout.render())
-        # read in the task's context: this thread holds none of the call's bindings, so it could name another project
-        project = task_exec.run_in_context(self.agent.get_active_project)
-        if project is not None:
-            CallRecord.record_root(project.project_root)
+        project = self._abandon(task_exec)
         return self._with_project_root(timeout.render(), project) if isinstance(self, ToolMarkerCanEdit) else timeout.render()
+
+    def _abandon(self, task_exec: "TaskExecutor.Task[str]") -> "Project | None":
+        """
+        Records that the call is answered without its task's outcome, whose body may still run, with the root of the call's
+        project for its structured content (task://issue_bin_closure_gate_cursor_path.2).
+
+        :param task_exec: the call's task
+        :return: the call's project, read in the task's context: this thread holds none of the call's bindings, so it could
+            name another project
+        """
+        project = task_exec.run_in_context(self.agent.get_active_project)
+        CallRecord.record_abandonment(None if project is None else project.project_root)
+        return project
 
     def _refuse_relative_path_outside_root(self, arguments: dict[str, Any]) -> None:
         """
