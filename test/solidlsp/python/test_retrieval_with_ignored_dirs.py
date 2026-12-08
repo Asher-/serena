@@ -61,3 +61,19 @@ def test_refs_and_symbols_with_glob_patterns(repo_path: Path) -> None:
 
         references = ls.request_references(definition_file, definition_line, definition_col)
         assert not any("scripts" in ref["relativePath"] for ref in references)
+
+
+def test_workspace_symbols_leave_out_the_build_directory(tmp_path: Path) -> None:
+    """Tests that pyright analyses no file under build/ (bug://serena/language_server/pyright/heap/exhaustion)."""
+    # a repository holding one source file and one file under build/
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "kept.py").write_text("class KeptMarker:\n    pass\n")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "dropped.py").write_text("class DroppedMarker:\n    pass\n")
+
+    with start_ls_context(ls_id=LanguageServerId.PYTHON, repo_path=str(tmp_path)) as ls:
+        kept = ls.request_workspace_symbol("KeptMarker") or []
+        dropped = ls.request_workspace_symbol("DroppedMarker") or []
+
+    assert [symbol["location"]["uri"].endswith("src/kept.py") for symbol in kept if symbol["name"] == "KeptMarker"] == [True]
+    assert [symbol for symbol in dropped if symbol["name"] == "DroppedMarker"] == []

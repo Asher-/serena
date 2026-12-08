@@ -62,18 +62,11 @@ class PyrightServer(SolidLanguageServer):
     def _create_base_initialize_params(self) -> dict:
         initialize_params = {
             "initializationOptions": {
-                "exclude": [
-                    "**/__pycache__",
-                    "**/.venv",
-                    "**/.env",
-                    "**/build",
-                    "**/dist",
-                    "**/.pixi",
-                ],
                 "reportMissingImports": "error",
             },
             "capabilities": {
                 "workspace": {
+                    "configuration": True,
                     "workspaceEdit": {"documentChanges": True},
                     "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
@@ -129,6 +122,14 @@ class PyrightServer(SolidLanguageServer):
 
         def do_nothing(params: dict) -> None:
             return
+
+        def workspace_configuration_handler(params: dict) -> list[dict | None]:
+            """
+            Answers pyright's workspace/configuration request: the "python.analysis" section carries the exclude list,
+            which pyright reads from no other client-supplied channel; every other section is answered with null.
+            """
+            exclude = ["**/__pycache__", "**/.venv", "**/.env", "**/build", "**/dist", "**/.pixi"]
+            return [{"exclude": exclude} if item.get("section") == "python.analysis" else None for item in params.get("items", [])]
 
         def window_log_message(msg: dict) -> None:
             """
@@ -203,6 +204,7 @@ class PyrightServer(SolidLanguageServer):
 
         # Set up notification handlers
         self.server.on_request("client/registerCapability", do_nothing)
+        self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("language/status", do_nothing)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)
