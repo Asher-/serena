@@ -6,6 +6,7 @@ only the process that made it removes it.
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -78,3 +79,14 @@ def test_a_process_forked_from_the_one_that_made_the_directory_leaves_it_in_plac
 
     assert os.waitstatus_to_exitcode(status) == 0
     assert scratch.directory.is_dir()
+
+
+def test_a_pytest_session_that_unconfigures_removes_its_processs_scratch_directory(base: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test import conftest
+
+    scratch = ProcessScratch(base)
+    monkeypatch.setattr(conftest, "_PROCESS_SCRATCH", scratch)
+
+    conftest.pytest_unconfigure(SimpleNamespace())  # type: ignore[arg-type]
+
+    assert not scratch.directory.exists()
