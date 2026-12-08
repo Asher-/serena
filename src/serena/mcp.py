@@ -47,6 +47,7 @@ from serena.daemon_pipe import CatalogProvider, FrameHandler, PipeListener
 from serena.language_backend import LanguageBackend
 from serena.tools import Tool
 from serena.tools.tools_base import AGENT_ID_ARGUMENT, SESSION_ID_ARGUMENT
+from serena.util.claude_session_processes import ClaudeProcess
 from serena.util.exception import show_fatal_exception_safe
 from serena.util.logging import AppendingLogHandler, MemoryLogHandler
 from solidlsp.util import supervise
@@ -1107,23 +1108,22 @@ class SessionStartRoute:
         Answers a session-start notification.
 
         :param request: the POST to :attr:`PATH`
-        :return: 200 naming the registered session, or 400 when the body does not name a non-empty string session id, an
-            int pid and a string start time
+        :return: 200 naming the registered session, or 400 when the body does not name a non-empty string session id, a
+            positive int pid and a string start time
         """
         try:
             body = await request.json()
         except ValueError:
             body = None
-        fields = body if isinstance(body, dict) else {}
-        session_id, pid, start = fields.get("claude_session_id"), fields.get("pid"), fields.get("process_start")
-        if not (
-            isinstance(session_id, str) and session_id and isinstance(pid, int) and not isinstance(pid, bool) and isinstance(start, str)
-        ):
+        process = ClaudeProcess.of_fields(body)
+        if process is None:
             log.warning(f"Refused a session-start notification whose body is malformed: {body!r}")
-            return JSONResponse({"error": "the body must name a claude_session_id, an int pid and a process_start"}, status_code=400)
+            error = "the body must name a claude_session_id, a positive int pid and a process_start"
+            return JSONResponse({"error": error}, status_code=400)
 
         # the registration reads the process's start time and may end the session at once, so it runs off the event loop
-        await asyncio.to_thread(self._agent.register_claude_process, session_id, pid, start)
+        session_id, pid = process.claude_session_id, process.pid
+        await asyncio.to_thread(self._agent.register_claude_process, session_id, pid, process.process_start)
         log.info(f"Session start of claude_session_id {session_id} registered its Claude Code process {pid}")
         return JSONResponse({"registered": session_id})
 

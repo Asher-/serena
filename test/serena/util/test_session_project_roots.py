@@ -241,6 +241,19 @@ class TestFlatLayout:
         _store(tmp_path).discard_owner("session/S1")
         assert _store(tmp_path).get("session/S1/agent/A1") is None
 
+    def test_a_flat_record_that_cannot_be_moved_into_its_owners_directory_reads_back_its_root_with_a_notice(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        flat = _directory(tmp_path) / f"{_sha256('session/S1')}.json"
+        flat.parent.mkdir(parents=True)
+        flat.write_text(json.dumps({"key": "session/S1", "root": _root(tmp_path, "project-a"), "updated_at": time.time()}))
+        (_directory(tmp_path) / _sha256("session/S1")).write_text("a file where the owner's directory belongs")
+
+        with caplog.at_level(logging.WARNING):
+            assert _store(tmp_path).get("session/S1") == _root(tmp_path, "project-a")
+
+        assert "Could not move the explicit-activation record of 'session/S1' into its owner's directory" in caplog.text
+
 
 class TestFlatLayoutEnds:
     """A record of the flat layout ends with the discard of its key, or of its owner, even before any read adopted it."""
@@ -264,6 +277,14 @@ class TestFlatLayoutEnds:
 
         assert _store(tmp_path).get("session/S1") is None
 
+    def test_a_root_set_over_an_unread_flat_record_ends_it(self, tmp_path: Path) -> None:
+        self._write_flat(tmp_path, "session/S1/agent/A1")
+
+        _store(tmp_path).set("session/S1/agent/A1", _root(tmp_path, "project-b"))
+        _store(tmp_path).discard_owner("session/S1")
+
+        assert _store(tmp_path).get("session/S1/agent/A1") is None
+
 
 class TestDiscardOwner:
     """The end of an owner's session removes every record the owner holds, and no other owner's."""
@@ -280,6 +301,17 @@ class TestDiscardOwner:
         assert reloaded.get("session/S1/agent/A1") is None
         assert reloaded.get("session/S2") == _root(tmp_path, "project-a")
         assert reloaded.get("F1/agent/A1") == _root(tmp_path, "project-a")
+
+    def test_a_pipe_sessions_record_is_its_own_owner(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        pipe_root = _root(tmp_path, "project-a")
+        for key in (pipe_root, "session/S1"):
+            store.set(key, pipe_root)
+
+        store.discard_owner(pipe_root)
+
+        assert _store(tmp_path).get(pipe_root) is None
+        assert _store(tmp_path).get("session/S1") == pipe_root
 
     def test_discarding_an_owner_with_no_record_is_a_noop(self, tmp_path: Path) -> None:
         store = _store(tmp_path)

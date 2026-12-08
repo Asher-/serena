@@ -1,8 +1,336 @@
-"""Tests for :class:`ClaudeSessionProcesses` at the start of a daemon (plan://serena/explicit_activation_record_events)."""
+"""Tests for :mod:`serena.util.claude_session_processes` (plan://serena/explicit_activation_record_events)."""
 
+import ctypes
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from serena.util.claude_session_processes import ClaudeSessionProcesses
+import psutil
+import pytest
+
+from serena.util.claude_session_processes import ClaudeProcess, ClaudeSessionProcesses
+
+_GATE_TIMEOUT = 10.0
+"""the seconds within which an announced end must arrive; reached only on failure"""
+
+_NEVER_STARTED = "Thu Jan  1 00:00:00 1970"
+"""a start time no process of the tests has"""
+
+_EXITS_THREAD = "claude-session-exits"
+"""the name of the thread awaiting the exits"""
+
+
+@pytest.fixture
+def children() -> Iterator[Callable[[], subprocess.Popen[bytes]]]:
+    """
+    :return: a factory starting a child process that runs until its standard input is closed; each is ended and reaped
+        when the test ends
+    """
+    started: list[subprocess.Popen[bytes]] = []
+
+    def start() -> subprocess.Popen[bytes]:
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        started.append(child)
+        return child
+
+    yield start
+    for child in started:
+        _end(child)
+
+
+def _end(child: subprocess.Popen[bytes]) -> None:
+    """Ends a child the ``children`` factory started, and reaps it."""
+    if child.stdin is not None and not child.stdin.closed:
+        child.stdin.close()
+    child.wait(timeout=_GATE_TIMEOUT)
+
+
+def _exit_unreaped(child: subprocess.Popen[bytes]) -> None:
+    """
+    Ends a child the ``children`` factory started and waits until it can be reaped, without reaping it, which leaves it a
+    zombie.
+    """
+    assert child.stdin is not None
+    child.stdin.close()
+    if hasattr(os, "waitid"):
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        return
+
+    # macOS's libc has waitid where Python's os does not; P_PID, WEXITED and WNOWAIT as its sys/wait.h defines them
+    libc = ctypes.CDLL(None, use_errno=True)
+    siginfo = ctypes.create_string_buffer(128)
+    assert libc.waitid(1, child.pid, siginfo, 0x4 | 0x20) == 0, os.strerror(ctypes.get_errno())
+
+
+def _process_start(pid: int) -> str:
+    """:return: the start time of the live process of the pid, in UTC, as ``ps -o lstart`` prints it"""
+    utc = {**os.environ, "TZ": "UTC"}
+    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=True, env=utc).stdout.strip()
+
+
+def _process(session_id: str, child: subprocess.Popen[bytes]) -> ClaudeProcess:
+    """:return: ``child`` as the Claude Code process of the session, with its start time"""
+    return ClaudeProcess(session_id, child.pid, _process_start(child.pid))
+
+
+def _exited(session_id: str, children: Callable[[], subprocess.Popen[bytes]]) -> ClaudeProcess:
+    """:return: a process of the session that has exited and been reaped"""
+    child = children()
+    _end(child)
+    return ClaudeProcess(session_id, child.pid, _NEVER_STARTED)
+
+
+def _registration_file(directory: Path, session_id: str) -> Path:
+    """:return: the file of the registration of the session in the directory"""
+    return directory / f"{hashlib.sha256(f'session/{session_id}'.encode()).hexdigest()}.json"
+
+
+class _Ends:
+    """The session ends registrations report, each announced by an event."""
+
+    def __init__(self) -> None:
+        self.ended: list[str] = []
+        self._events: dict[str, threading.Event] = {}
+
+    def expect(self, session_id: str) -> threading.Event:
+        """:return: the event set once the end of the session is reported; taken before the end can be reported"""
+        return self._events.setdefault(session_id, threading.Event())
+
+    def __call__(self, session_id: str) -> None:
+        self.ended.append(session_id)
+        if (event := self._events.get(session_id)) is not None:
+            event.set()
+
+
+@pytest.fixture
+def ends() -> _Ends:
+    """:return: the recorder of the ends of the test's registrations"""
+    return _Ends()
+
+
+@pytest.fixture
+def processes(tmp_path: Path, ends: _Ends) -> Iterator[ClaudeSessionProcesses]:
+    """:return: registrations in a directory of the test's own, reporting each session end to ``ends``; closed at the end"""
+    registrations = ClaudeSessionProcesses(tmp_path / "processes", ends)
+    yield registrations
+    registrations.close()
+
+
+class TestClaudeProcessOfFields:
+    def test_the_fields_of_a_registration_name_its_process(self) -> None:
+        fields = {"claude_session_id": "S", "pid": 7, "process_start": "Mon Dec  7 12:04:17 2026"}
+
+        assert ClaudeProcess.of_fields(fields) == ClaudeProcess("S", 7, "Mon Dec  7 12:04:17 2026")
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            None,
+            ["S", 7, "start"],
+            {"pid": 7, "process_start": "start"},
+            {"claude_session_id": "S", "pid": "7", "process_start": "start"},
+            {"claude_session_id": "S", "pid": True, "process_start": "start"},
+            {"claude_session_id": "S", "pid": 7, "process_start": 0},
+            {"claude_session_id": "", "pid": 7, "process_start": "start"},
+            {"claude_session_id": "S", "pid": 0, "process_start": "start"},
+            {"claude_session_id": "S", "pid": -5, "process_start": "start"},
+        ],
+        ids=[
+            "null",
+            "not_an_object",
+            "no_session_id",
+            "pid_a_string",
+            "pid_a_bool",
+            "start_not_a_string",
+            "session_id_empty",
+            "pid_zero",
+            "pid_negative",
+        ],
+    )
+    def test_malformed_fields_name_no_process(self, fields: object) -> None:
+        assert ClaudeProcess.of_fields(fields) is None
+
+
+class TestClaudeProcessRuns:
+    def test_a_live_process_of_its_start_time_runs(self, children: Callable[[], subprocess.Popen[bytes]]) -> None:
+        assert _process("S", children()).runs()
+
+    def test_a_live_process_of_another_start_time_does_not_run(self, children: Callable[[], subprocess.Popen[bytes]]) -> None:
+        assert not ClaudeProcess("S", children().pid, _NEVER_STARTED).runs()
+
+    def test_an_exited_process_does_not_run(self, children: Callable[[], subprocess.Popen[bytes]]) -> None:
+        child = children()
+        process = _process("S", child)
+        _end(child)
+
+        assert not process.runs()
+
+    def test_a_process_that_exited_unreaped_does_not_run(self, children: Callable[[], subprocess.Popen[bytes]]) -> None:
+        child = children()
+        process = _process("S", child)
+        _exit_unreaped(child)
+
+        assert psutil.Process(child.pid).status() == psutil.STATUS_ZOMBIE
+        assert not process.runs()
+
+
+class TestRegister:
+    def test_the_exit_of_a_registered_process_ends_its_session(
+        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        child = children()
+        ended = ends.expect("S")
+        processes.register(_process("S", child))
+        _end(child)
+
+        assert ended.wait(_GATE_TIMEOUT), "the exit of the registered process never ended its session"
+        assert ends.ended == ["S"]
+
+    def test_registering_a_process_that_is_not_running_ends_its_session(
+        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        ended = ends.expect("S")
+
+        processes.register(_exited("S", children))
+
+        assert ended.wait(_GATE_TIMEOUT), "a registration of an exited process never ended its session"
+
+    def test_the_exit_of_a_process_a_later_registration_replaced_ends_nothing(
+        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        first, second = children(), children()
+        witness = ends.expect("W")
+        for process in (_process("S", first), _process("S", second), _process("W", first)):
+            processes.register(process)
+        _end(first)
+
+        # the witness, registered with the first process alone, shows when that process's exit has been handled
+        assert witness.wait(_GATE_TIMEOUT), "the exit of the first process was never handled"
+        assert ends.ended == ["W"]
+
+    def test_a_registration_that_cannot_be_recorded_is_dropped_with_a_notice(
+        self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        directory = tmp_path / "processes"
+        directory.write_text("a file where the directory belongs")
+        registrations = ClaudeSessionProcesses(directory, ends)
+        try:
+            with caplog.at_level(logging.WARNING):
+                registrations.register(_exited("S", children))
+        finally:
+            registrations.close()
+
+        assert "Could not record the Claude Code process of session 'S'" in caplog.text
+        assert ends.ended == []
+
+    def test_a_process_whose_exit_cannot_be_awaited_is_dropped_with_a_notice_and_later_ones_are_awaited(
+        self,
+        processes: ClaudeSessionProcesses,
+        ends: _Ends,
+        children: Callable[[], subprocess.Popen[bytes]],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        after = ends.expect("after")
+        with caplog.at_level(logging.WARNING):
+            processes.register(ClaudeProcess("refused", -5, _NEVER_STARTED))
+            processes.register(_exited("after", children))
+            assert after.wait(_GATE_TIMEOUT), "a registration after a refused one was never handled"
+
+        assert "Could not await the Claude Code process of session 'refused'" in caplog.text
+        assert ends.ended == ["after"]
+
+    def test_an_end_that_raises_is_logged_and_later_exits_are_awaited(
+        self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        after = ends.expect("after")
+
+        def end(session_id: str) -> None:
+            if session_id == "raises":
+                raise RuntimeError("the end failed")
+            ends(session_id)
+
+        registrations = ClaudeSessionProcesses(tmp_path / "processes", end)
+        try:
+            with caplog.at_level(logging.ERROR):
+                registrations.register(_exited("raises", children))
+                registrations.register(_exited("after", children))
+                assert after.wait(_GATE_TIMEOUT), "a registration after a failed end was never handled"
+        finally:
+            registrations.close()
+
+        assert "Could not end session raises on the exit of its process" in caplog.text
+
+    def test_a_registration_after_the_close_ends_nothing_and_raises_nothing(
+        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        processes.close()
+
+        processes.register(_exited("S", children))
+
+        assert ends.ended == []
+
+
+class TestForget:
+    def test_the_exit_of_a_forgotten_registrations_process_ends_nothing(
+        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        child = children()
+        witness = ends.expect("W")
+        processes.register(_process("S", child))
+        processes.register(_process("W", child))
+
+        processes.forget("S")
+        _end(child)
+
+        assert witness.wait(_GATE_TIMEOUT), "the exit of the process was never handled"
+        assert ends.ended == ["W"]
+
+    def test_a_registration_that_cannot_be_removed_is_left_with_a_notice(
+        self, tmp_path: Path, ends: _Ends, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        directory = tmp_path / "processes"
+        _registration_file(directory, "S").mkdir(parents=True)
+        registrations = ClaudeSessionProcesses(directory, ends)
+        try:
+            with caplog.at_level(logging.WARNING):
+                registrations.forget("S")
+        finally:
+            registrations.close()
+
+        assert "Could not remove the Claude Code process of session 'S'" in caplog.text
+
+
+class TestClose:
+    def test_closing_registrations_that_awaited_nothing_releases_their_descriptors(self, tmp_path: Path, ends: _Ends) -> None:
+        descriptors = psutil.Process().num_fds()
+        registrations = ClaudeSessionProcesses(tmp_path / "processes", ends)
+
+        registrations.close()
+        registrations.close()
+
+        assert psutil.Process().num_fds() == descriptors
+
+    def test_closing_registrations_ends_the_thread_awaiting_their_exits(
+        self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        registrations = ClaudeSessionProcesses(tmp_path / "processes", ends)
+        ended = ends.expect("S")
+        registrations.register(_exited("S", children))
+        assert ended.wait(_GATE_TIMEOUT), "the registration was never handled"
+        waiters = [thread for thread in threading.enumerate() if thread.name == _EXITS_THREAD]
+
+        registrations.close()
+        registrations.close()
+
+        for waiter in waiters:
+            waiter.join(_GATE_TIMEOUT)
+        assert not any(waiter.is_alive() for waiter in waiters), "the thread awaiting the exits outlived the close"
 
 
 class TestRearm:
@@ -15,3 +343,33 @@ class TestRearm:
             processes.close()
 
         assert ended == []
+
+    def test_a_daemon_starting_ends_each_recorded_session_whose_process_has_exited_and_no_other(
+        self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        directory = tmp_path / "processes"
+        earlier = ClaudeSessionProcesses(directory, _Ends())
+        earlier.register(_process("live", children()))
+        earlier.register(_exited("exited", children))
+        earlier.close()
+        candidate = {"claude_session_id": "candidate", "pid": _exited("candidate", children).pid, "process_start": _NEVER_STARTED}
+        (directory / ".candidate").write_text(json.dumps(candidate))
+        (directory / "malformed.json").write_text("{")
+        ended = ends.expect("exited")
+
+        restarted = ClaudeSessionProcesses(directory, ends)
+        try:
+            restarted.rearm()
+            assert ended.wait(_GATE_TIMEOUT), "the restarted registrations kept the session of an exited process"
+        finally:
+            restarted.close()
+
+        assert ends.ended == ["exited"]
+
+
+class TestKernelQueue:
+    def test_a_kernel_with_neither_kqueue_nor_epoll_is_refused(self, tmp_path: Path, ends: _Ends, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("serena.util.claude_session_processes.EVENT_QUEUES", ())
+
+        with pytest.raises(OSError, match="no kqueue, or epoll with pidfds"):
+            ClaudeSessionProcesses(tmp_path / "processes", ends)

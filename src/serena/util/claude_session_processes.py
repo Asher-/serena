@@ -53,12 +53,15 @@ class ClaudeProcess:
     def of_fields(cls, fields: Any) -> "ClaudeProcess | None":
         """
         :param fields: the fields of a registration, as read from JSON
-        :return: the process they name, or None unless they hold a string session id, an int pid and a string start time
+        :return: the process they name, or None unless they hold a non-empty string session id, a positive int pid and a
+            string start time
         """
         if not isinstance(fields, dict):
             return None
         session_id, pid, start = fields.get("claude_session_id"), fields.get("pid"), fields.get("process_start")
-        if not isinstance(session_id, str) or not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(start, str):
+        if not (isinstance(session_id, str) and session_id and isinstance(start, str)):
+            return None
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
             return None
         return cls(session_id, pid, start)
 
@@ -318,7 +321,7 @@ class ClaudeSessionProcesses:
                 return
             try:
                 self._await(process)
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, OverflowError) as e:
                 log.warning(f"Could not await the Claude Code process of session {process.claude_session_id!r}: {e}")
 
     def _await_exits(self) -> None:

@@ -226,13 +226,15 @@ class ExplicitProjectRootStore:
 
     def _replace(self, key: str, root: str) -> None:
         """
-        Replaces the record of the given key by one written now.
+        Replaces the record of the given key by one written now, and ends the record of the key a store of the flat
+        layout wrote, which would otherwise outlive the discard of its owner.
 
         :param key: the record key
         :param root: the root the record holds
         """
         try:
             RecordFile(self._file_path(key)).replace(self._format(key, root, time.time()))
+            RecordFile(self._flat_path(key)).remove()
         except OSError as e:
             log.warning(
                 f"Could not write the explicit-activation store at {str(self._directory)!r}: {e}. "

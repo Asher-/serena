@@ -771,10 +771,21 @@ class TestSessionStartRoute:
             {"claude_session_id": 7, "pid": 1, "process_start": "Thu Jan  1 00:00:00 1970"},
             {"claude_session_id": "S", "pid": "1", "process_start": "Thu Jan  1 00:00:00 1970"},
             {"claude_session_id": "S", "pid": True, "process_start": "Thu Jan  1 00:00:00 1970"},
+            {"claude_session_id": "S", "pid": 0, "process_start": "Thu Jan  1 00:00:00 1970"},
+            {"claude_session_id": "S", "pid": -5, "process_start": "Thu Jan  1 00:00:00 1970"},
             {"claude_session_id": "S", "pid": 1, "process_start": 0},
             ["claude_session_id"],
         ],
-        ids=["no_session_id", "session_id_not_a_string", "pid_a_string", "pid_a_bool", "process_start_not_a_string", "not_an_object"],
+        ids=[
+            "no_session_id",
+            "session_id_not_a_string",
+            "pid_a_string",
+            "pid_a_bool",
+            "pid_zero",
+            "pid_negative",
+            "process_start_not_a_string",
+            "not_an_object",
+        ],
     )
     def test_a_malformed_body_is_refused(self, listener: FastMCP, body: object) -> None:
         response = _client(listener).post(_SESSION_START_PATH, json=body)
