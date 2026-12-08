@@ -19,6 +19,7 @@ import secrets
 import select
 import threading
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -88,6 +89,8 @@ class _ExitQueue(ABC):
 
     def __init__(self) -> None:
         self._wake_read, self._wake_write = os.pipe()
+        # the write end outlives the close until no waker holds the queue, so no wake ever writes to a reused descriptor
+        weakref.finalize(self, os.close, self._wake_write)
 
     @staticmethod
     def of_kernel() -> "_ExitQueue":
@@ -117,21 +120,22 @@ class _ExitQueue(ABC):
         """
 
     def wake(self) -> None:
-        """Wakes the waiter, whose wait then answers with no exit."""
-        os.write(self._wake_write, b"a")
+        """Wakes the waiter, whose wait then answers with no exit; a wake of a closed queue does nothing."""
+        with contextlib.suppress(BrokenPipeError):
+            os.write(self._wake_write, b"a")
 
     def wake_to_close(self) -> None:
-        """Wakes the waiter, whose wait then answers that the queue is to close."""
-        os.write(self._wake_write, b"c")
+        """Wakes the waiter, whose wait then answers that the queue is to close; a wake of a closed queue does nothing."""
+        with contextlib.suppress(BrokenPipeError):
+            os.write(self._wake_write, b"c")
 
     def _closing(self) -> bool:
         """:return: whether the wakes waiting on the queue's pipe, which this reads, include one to close"""
         return b"c" in os.read(self._wake_read, 4096)
 
     def close(self) -> None:
-        """Releases the queue's descriptors."""
+        """Releases the queue's descriptors, but for the write end of its pipe, released once the queue is unreachable."""
         os.close(self._wake_read)
-        os.close(self._wake_write)
 
 
 class _KqueueExits(_ExitQueue):
@@ -201,8 +205,9 @@ class ClaudeSessionProcesses:
     The registered Claude Code process of each session, one file per session in a directory of its own, named by the
     SHA-256 of ``session/<id>`` and replaced by each later registration of the session. The exit of a registered process
     ends its session, but only while the session's file still names that process; so does a registration that names no
-    running process, or a process of another start time. One thread, started at the first registration or rearm, opens
-    the kernel's event queue and waits on it for the exits; each session it ends is ended on a thread of its own.
+    running process, or a process of another start time. One thread, started with the registrations, takes each
+    registration, rearm and close handed to it in order; at the first it opens the kernel's event queue and then waits on
+    it for the exits. Each session it ends is ended on a thread of its own.
     """
 
     def __init__(self, directory: Path, end_session: Callable[[str], object]) -> None:
@@ -213,21 +218,14 @@ class ClaudeSessionProcesses:
         self._directory = directory
         self._end_session = end_session
         self._exits: _ExitQueue | None = None
-        """the kernel's event queue for the exits, opened by the thread awaiting them; None until then"""
+        """the kernel's event queue for the exits, published by the thread awaiting them once open; None before and after"""
         self._waiting: dict[int, set[ClaudeProcess]] = {}
         """the registered processes whose exits are awaited, by pid; read and written by the exits thread alone"""
-        self._arms: queue.SimpleQueue[ClaudeProcess] = queue.SimpleQueue()
-        """the registrations handed to the exits thread, which awaits each"""
+        self._arms: queue.SimpleQueue[ClaudeProcess | str] = queue.SimpleQueue()
+        """the registrations handed to the exits thread, which awaits each, with ``"rearm"`` and ``"close"`` for each rearm and close"""
         self._thread = threading.Thread(target=self._run, name="claude-session-exits", daemon=True)
         """the thread awaiting the exits"""
-        self._lock = threading.Lock()
-        """guards the queue's publication and the three flags below, and orders each wake of the queue before its close"""
-        self._started = False
-        """whether the thread awaiting the exits has been started, or can no longer be, the registrations being closed"""
-        self._rearming = False
-        """whether a rearm asked the thread awaiting the exits to read the registrations, until that thread takes it"""
-        self._open = True
-        """whether the registrations are open, until they are closed"""
+        self._thread.start()
 
     def register(self, process: ClaudeProcess) -> None:
         """
@@ -241,22 +239,21 @@ class ClaudeSessionProcesses:
             log.warning(f"Could not record the Claude Code process of session {process.claude_session_id!r}: {e}")
             return
         self._arms.put(process)
-        with self._lock:
-            if self._open:
-                self._start()
-                # a queue not yet opened takes this registration once it opens
-                if self._exits is not None:
-                    self._exits.wake()
+
+        # a queue not yet published takes this registration once published
+        exits = self._exits
+        if exits is not None:
+            exits.wake()
 
     def rearm(self) -> None:
         """
         Awaits the exit of each process the directory records, as at the start of a daemon, which waits on none yet. The
         registrations are read on the thread awaiting the exits, not on the calling thread.
         """
-        with self._lock:
-            if self._open:
-                self._rearming = True
-                self._start()
+        self._arms.put("rearm")
+        exits = self._exits
+        if exits is not None:
+            exits.wake()
 
     def _rearm_recorded(self, exits: "_ExitQueue") -> None:
         """
@@ -287,14 +284,10 @@ class ClaudeSessionProcesses:
 
     def close(self) -> None:
         """Stops awaiting exits; the thread awaiting them releases the kernel's event queue. Idempotent."""
-        with self._lock:
-            if not self._open:
-                return
-            self._open = False
-            # a thread not yet started can no longer be; one that has not yet opened the queue never opens it
-            self._started = True
-            if self._exits is not None:
-                self._exits.wake_to_close()
+        self._arms.put("close")
+        exits = self._exits
+        if exits is not None:
+            exits.wake_to_close()
 
     def _await(self, exits: "_ExitQueue", process: ClaudeProcess) -> None:
         """
@@ -310,59 +303,55 @@ class ClaudeSessionProcesses:
                 return
         self._end_apart(process)
 
-    def _start(self) -> None:
-        """Starts the thread awaiting the exits, unless it has been started; called holding :attr:`_lock`."""
-        if not self._started:
-            self._started = True
-            self._thread.start()
-
     def _run(self) -> None:
         """
-        Opens the kernel's event queue for the exits, then awaits the recorded registrations, if a rearm asked for them,
-        and those handed over, then the exits, until the registrations are closed.
+        Waits for the first registration, rearm or close handed over; unless it is the close, opens the kernel's event
+        queue for the exits, publishes it for the wakes of later ones and takes those handed over, then awaits the exits,
+        until the registrations are closed. The queue is withdrawn and released once closed.
         """
-        exits = self._open_exits()
+        first = self._arms.get()
+        exits = None if first == "close" else self._open_exits()
         if exits is None:
             return
-        with self._lock:
-            rearming, self._rearming = self._rearming, False
-        if rearming:
-            self._rearm_recorded(exits)
-        self._take_arms(exits)
-        self._await_exits(exits)
 
-    def _open_exits(self) -> "_ExitQueue | None":
-        """
-        :return: the kernel's event queue for the exits, published for the wakes of later registrations and of the close;
-            None when the registrations were closed first, or the kernel offers no such queue
-        """
+        # published before the registrations are taken, so one handed over unseen by a waker is taken here
+        self._exits = exits
+        if self._take_arms(exits, first):
+            self._await_exits(exits)
+        self._exits = None
+        exits.close()
+
+    @staticmethod
+    def _open_exits() -> "_ExitQueue | None":
+        """:return: the kernel's event queue for the exits; None when the kernel offers no such queue"""
         try:
-            exits = _ExitQueue.of_kernel()
+            return _ExitQueue.of_kernel()
         except OSError as e:
             log.error(f"Could not await the exits of Claude Code processes: {e}")
             return None
-        with self._lock:
-            if self._open:
-                self._exits = exits
-                return exits
-        exits.close()
-        return None
 
-    def _take_arms(self, exits: "_ExitQueue") -> None:
+    def _take_arms(self, exits: "_ExitQueue", taken: ClaudeProcess | str | None = None) -> bool:
         """
-        Awaits each registration handed to the exits thread, which this runs on.
+        Awaits ``taken`` and each registration handed to the exits thread, which this runs on, and reads the recorded ones
+        on each rearm handed over.
 
         :param exits: the kernel's event queue for the exits
+        :param taken: a registration, rearm or close already taken from those handed over
+        :return: False once a close is handed over
         """
-        while True:
-            try:
-                process = self._arms.get_nowait()
-            except queue.Empty:
-                return
+        while taken is not None or not self._arms.empty():
+            process = self._arms.get_nowait() if taken is None else taken
+            taken = None
+            if process == "close":
+                return False
+            if not isinstance(process, ClaudeProcess):
+                self._rearm_recorded(exits)
+                continue
             try:
                 self._await(exits, process)
             except (OSError, ValueError, OverflowError) as e:
                 log.warning(f"Could not await the Claude Code process of session {process.claude_session_id!r}: {e}")
+        return True
 
     def _await_exits(self, exits: "_ExitQueue") -> None:
         """
@@ -370,12 +359,10 @@ class ClaudeSessionProcesses:
 
         :param exits: the kernel's event queue for the exits
         """
-        while (pids := exits.wait()) is not None:
-            self._take_arms(exits)
+        while (pids := exits.wait()) is not None and self._take_arms(exits):
             for pid in pids:
                 for process in self._waiting.pop(pid, set()):
                     self._end_apart(process)
-        exits.close()
 
     def _end_apart(self, process: ClaudeProcess) -> None:
         """
