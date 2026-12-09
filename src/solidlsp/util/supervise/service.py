@@ -256,9 +256,8 @@ class _Served:
         :raises OSError: when it could not be started; it is ended, and every request put to it is woken with no reply.
         """
         try:
-            self.process = subprocess.Popen(
-                _serve_command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
-            )
+            # what the program says on stderr (a request it could not read) goes to this process's, as it ends with this process
+            self.process = subprocess.Popen(_serve_command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         except OSError as failed:
             self.ended.set()
             _wake_all(self._waiting)
@@ -301,7 +300,7 @@ def _asked_alone(command: list[str] | None, request: dict[str, Any]) -> dict[str
     """
     try:
         line = json.dumps(request).encode() + b"\n"
-        with subprocess.Popen(_serve_command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as alone:
+        with subprocess.Popen(_serve_command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as alone:
             answered, _ = alone.communicate(line)
     except OSError as failed:
         # not the FileNotFoundError that means no row has a record's path

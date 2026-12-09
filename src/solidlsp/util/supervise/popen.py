@@ -209,6 +209,7 @@ class Popen:
             self._place_stdin(spec, stdin, input_bytes, handed)
             self._place_output(spec, "stdout", stdout, handed)
             self._place_output(spec, "stderr", stderr, handed)
+            self._place_diagnostics(spec, handed)
             report = self._start(spec, handed)
             if report.get("errno") or report.get("error"):
                 raise OSError(report["errno"], report["error"]) if report.get("errno") else OSError(report["error"])
@@ -281,6 +282,15 @@ class Popen:
                 spec[name] = str(self._directory / f"{self.identifier}.{name[3:]}")
             else:
                 spec[f"{name}_fd"] = self._hand(descriptor, handed)
+
+    def _place_diagnostics(self, spec: dict, handed: list[int]) -> None:
+        """
+        Hands the supervisor this instance's stderr for what it says once it has reported the start (a parked holder
+        watch, a holder exit it cannot wait on), unless that is a pipe or a socket: a supervisor outliving this instance
+        must not keep the other end's reader waiting.
+        """
+        if not _is_pipe_or_socket(2):
+            spec["diagnostic_fd"] = self._hand(2, handed)
 
     @staticmethod
     def _hand(fd: int, handed: list[int]) -> int:

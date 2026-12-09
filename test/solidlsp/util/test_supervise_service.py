@@ -389,3 +389,14 @@ def test_a_request_asked_alone_of_no_answering_program_is_an_os_error_and_no_mis
         _asked_alone(command, {"op": "show"})
 
     assert not isinstance(raised.value, FileNotFoundError)
+
+
+def test_what_the_program_says_on_its_stderr_reaches_this_processs_stderr(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    speaking = ["/bin/sh", "-c", f'echo "the program speaks" >&2; exec "{program()}" serve']
+    answering = ["/bin/sh", "-c", 'echo "the lone program speaks" >&2; read line; echo \'{"ok": true}\'']
+
+    _refused_as_missing(RecordService(speaking), tmp_path / "test" / "process" / "missing.json")
+    _asked_alone(answering, {"op": "show"})
+
+    said = capfd.readouterr().err
+    assert "the program speaks" in said and "the lone program speaks" in said

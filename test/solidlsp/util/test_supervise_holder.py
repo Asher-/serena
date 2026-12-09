@@ -244,3 +244,81 @@ def test_no_descendant_of_a_held_process_survives_5_seconds_after_its_holder_end
     finally:
         # what this test started, should the supervisor have left it
         SERVICE.stop(record, signal.SIGKILL)
+
+
+_PARKING_INSTANCE = textwrap.dedent(
+    """
+    import sys
+    from solidlsp.util import supervise
+
+    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True)
+    print(process.record, flush=True)
+    sys.stdin.read()
+    """
+)
+"""An instance that starts a held process, names its record, and ends once its input does."""
+
+
+@pytest.mark.skipif(not hasattr(select, "kqueue"), reason="the writes to the instance's stderr are waited on through kqueue")
+def test_a_parked_holder_watch_says_so_on_the_stderr_of_the_instance_that_started_its_process(tmp_path: Path) -> None:
+    environment = {**os.environ, supervise.PROGRAM_ENV: str(_gracing_program(tmp_path)), supervise.ROOT_ENV: str(tmp_path)}
+    environment["PYTHONPATH"] = str(Path(solidlsp.__file__).parents[1])
+    said = tmp_path / "stderr"
+    with open(said, "wb") as stderr:
+        instance = subprocess.Popen(
+            [sys.executable, "-c", _PARKING_INSTANCE], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr
+        )
+    assert instance.stdin is not None and instance.stdout is not None
+    fields = SERVICE.show(instance.stdout.readline().decode().strip())
+    try:
+        # the holder each read of the row names is no pid, before the instance, its holder, ends
+        _unreadable_holder(fields)
+        instance.stdin.close()
+        assert instance.wait(60) == 0
+
+        assert "parked after 6 failed reads" in _await_said(said, "parked after", 60)
+    finally:
+        os.killpg(fields["pid"], signal.SIGKILL)
+
+
+def _unreadable_holder(fields: dict) -> None:
+    """Makes the holder the row of the record with the fields names unreadable: a pid that is no integer."""
+    update = """UPDATE supervise_records SET state = state || '{"holder_pid": "unreadable"}'
+        WHERE root = :'root' AND owner = :'owner' AND id = :'id'"""
+    variables = [f"--set={name}={fields[name]}" for name in ("root", "owner", "id")]
+    subprocess.run(["psql", _DSN, "--quiet", "--set=ON_ERROR_STOP=1", *variables], input=update, text=True, check=True)
+
+
+def _await_said(path: Path, words: str, bound: float) -> str:
+    """:return: what the file at the path holds once it holds the words, or once the bound in seconds has passed."""
+    deadline = time.monotonic() + bound
+    with open(path, "rb") as said:
+        queue = select.kqueue()
+        try:
+            written = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
+            queue.control([select.kevent(said, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, written)], 0)
+            while words not in (held := path.read_text()) and (remaining := deadline - time.monotonic()) > 0:
+                queue.control(None, 1, remaining)
+            return held
+        finally:
+            queue.close()
+
+
+def test_a_supervisor_keeps_no_pipe_this_instances_stderr_is(tmp_path: Path) -> None:
+    # this process's record service, started now so it holds the stderr the test ran with
+    with pytest.raises(FileNotFoundError):
+        SERVICE.show(tmp_path / "test" / "process" / "missing.json")
+    reading, writing = os.pipe()
+    kept = os.dup(2)
+    os.dup2(writing, 2)
+    os.close(writing)
+    try:
+        process = supervise.Popen(["/bin/sleep", "300"], call_id="")
+    finally:
+        os.dup2(kept, 2)
+        os.close(kept)
+    try:
+        assert select.select([reading], [], [], 30)[0] == [reading] and os.read(reading, 1) == b""
+    finally:
+        os.close(reading)
+        SERVICE.stop(process.record, signal.SIGKILL)
