@@ -549,7 +549,7 @@ class TestDegradesRatherThanRaises:
         store = _store(tmp_path)
         store.set("cc-session-a", _root(tmp_path, "project-a"))
         store.discard("cc-session-a")
-        assert [name for name in os.listdir(_directory(tmp_path)) if name.startswith(".")] == []
+        assert list(_directory(tmp_path).rglob(".*")) == []
 
 
 class TestConcurrentWrites:

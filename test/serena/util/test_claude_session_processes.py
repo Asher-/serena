@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from unittest.mock import Mock
 
 import psutil
 import pytest
@@ -255,20 +256,46 @@ class TestRegister:
         assert "Could not record the Claude Code process of session 'S'" in caplog.text
         assert ends.ended == []
 
-    def test_a_process_whose_exit_cannot_be_awaited_is_dropped_with_a_notice_and_later_ones_are_awaited(
+    def test_a_process_whose_exit_cannot_be_awaited_ends_its_session_with_a_notice_and_later_ones_are_awaited(
         self,
         processes: ClaudeSessionProcesses,
         ends: _Ends,
         children: Callable[[], subprocess.Popen[bytes]],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        after = ends.expect("after")
+        refused, after = ends.expect("refused"), ends.expect("after")
         with caplog.at_level(logging.WARNING):
             processes.register(ClaudeProcess("refused", -5, _NEVER_STARTED))
             processes.register(_exited("after", children))
+            assert refused.wait(_GATE_TIMEOUT), "the session of a process that cannot be awaited was kept"
             assert after.wait(_GATE_TIMEOUT), "a registration after a refused one was never handled"
 
         assert "Could not await the Claude Code process of session 'refused'" in caplog.text
+
+    def test_an_end_whose_thread_cannot_start_is_logged_and_later_exits_are_awaited(
+        self,
+        processes: ClaudeSessionProcesses,
+        ends: _Ends,
+        children: Callable[[], subprocess.Popen[bytes]],
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        refused, after, start = threading.Event(), ends.expect("after"), threading.Thread.start
+
+        def start_or_refuse(thread: threading.Thread) -> None:
+            if thread.name == "claude-session-end" and not refused.is_set():
+                refused.set()
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", start_or_refuse)
+        with caplog.at_level(logging.ERROR):
+            processes.register(_exited("refused", children))
+            assert refused.wait(_GATE_TIMEOUT), "the end of the session was never started"
+            processes.register(_exited("after", children))
+            assert after.wait(_GATE_TIMEOUT), "a registration after an end that could not start was never handled"
+
+        assert "Could not end session refused on the exit of its process" in caplog.text
         assert ends.ended == ["after"]
 
     def test_an_end_that_raises_is_logged_and_later_exits_are_awaited(
@@ -399,6 +426,46 @@ class TestRearm:
         finally:
             restarted.close()
 
+    def test_a_daemon_starting_ends_a_recorded_session_whose_process_cannot_be_awaited_and_awaits_later_exits(
+        self, tmp_path: Path, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        directory = tmp_path / "processes"
+        directory.mkdir()
+        refused = {"claude_session_id": "refused", "pid": -5, "process_start": _NEVER_STARTED}
+        _registration_file(directory, "refused").write_text(json.dumps(refused))
+        ended, after = ends.expect("refused"), ends.expect("after")
+
+        restarted = ClaudeSessionProcesses(directory, ends)
+        try:
+            restarted.rearm()
+            restarted.register(_exited("after", children))
+            assert ended.wait(_GATE_TIMEOUT), "the restarted registrations kept the session of a process they cannot await"
+            assert after.wait(_GATE_TIMEOUT), "the restarted registrations stopped awaiting exits"
+        finally:
+            restarted.close()
+
+    def test_a_daemon_starting_whose_registrations_cannot_be_listed_says_so_and_awaits_later_exits(
+        self,
+        tmp_path: Path,
+        ends: _Ends,
+        children: Callable[[], subprocess.Popen[bytes]],
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        after = ends.expect("after")
+        monkeypatch.setattr(os, "listdir", Mock(side_effect=PermissionError("denied")))
+
+        restarted = ClaudeSessionProcesses(tmp_path / "processes", ends)
+        try:
+            with caplog.at_level(logging.ERROR):
+                restarted.rearm()
+                restarted.register(_exited("after", children))
+                assert after.wait(_GATE_TIMEOUT), "the restarted registrations stopped awaiting exits"
+        finally:
+            restarted.close()
+
+        assert "Could not read the registered Claude Code processes" in caplog.text
+
 
 class TestSharedRegistrations:
     def test_the_exit_of_a_process_ends_its_session_in_every_registrations_awaiting_it(
@@ -495,3 +562,22 @@ class TestKernelQueue:
 
         assert "no kqueue, or epoll with pidfds" in caplog.text
         assert ends.ended == []
+
+
+class TestExitQueue:
+    def test_a_wake_answers_the_wait_with_no_exit_and_a_wake_to_close_with_the_close(self) -> None:
+        exits = _ExitQueue.of_kernel()
+        try:
+            exits.wake()
+            assert exits.wait() == []
+            exits.wake_to_close()
+            assert exits.wait() is None
+        finally:
+            exits.close()
+
+    def test_wakes_of_a_closed_queue_do_nothing(self) -> None:
+        exits = _ExitQueue.of_kernel()
+        exits.close()
+
+        exits.wake()
+        exits.wake_to_close()

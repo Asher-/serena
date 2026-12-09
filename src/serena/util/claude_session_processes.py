@@ -70,14 +70,14 @@ class ClaudeProcess:
     def runs(self) -> bool:
         """
         :return: whether the process of the pid is running, no zombie, and started at :attr:`process_start`, read in UTC; a
-            process whose start time cannot be read does not run
+            process whose start time cannot be read, or a pid no process can have, does not run
         """
         try:
             process = psutil.Process(self.pid)
             if process.status() == psutil.STATUS_ZOMBIE:
                 return False
             started = time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(process.create_time()))
-        except psutil.Error:
+        except (psutil.Error, ValueError):
             return False
         return started.split() == self.process_start.split()
 
@@ -265,6 +265,9 @@ class ClaudeSessionProcesses:
             names = os.listdir(self._directory)
         except FileNotFoundError:
             return
+        except OSError as e:
+            log.error(f"Could not read the registered Claude Code processes in {str(self._directory)!r}: {e}")
+            return
         for name in names:
             # a candidate a registration is writing is published whole under the registration's own name
             process = None if name.startswith(".") else self._read(self._directory / name)
@@ -273,7 +276,8 @@ class ClaudeSessionProcesses:
 
     def forget(self, claude_session_id: str) -> None:
         """
-        Removes the registration of a session, so that the exit of its process ends nothing.
+        Removes the registration of a session whose session has ended. A later exit of its process ends the session
+        again, as the exit of a registered process does unless a later registration has replaced its own.
 
         :param claude_session_id: the id of the session
         """
@@ -291,17 +295,25 @@ class ClaudeSessionProcesses:
 
     def _await(self, exits: "_ExitQueue", process: ClaudeProcess) -> None:
         """
-        Awaits the exit of ``process``, ending its session at once when it does not run. Its liveness is read after its
-        exit is registered and the process noted, so an exit is never missed between the two.
+        Awaits the exit of ``process``, ending its session at once when it does not run, also when its exit cannot be
+        registered; a running process whose exit cannot be registered is left to the next rearm. Its liveness is read
+        after its exit is registered and the process noted, so an exit is never missed between the two.
 
         :param exits: the kernel's event queue for the exits
         :param process: a registered process
         """
-        if exits.register(process.pid):
-            self._waiting.setdefault(process.pid, set()).add(process)
-            if process.runs():
+        try:
+            if not exits.register(process.pid):
+                self._end_apart(process)
                 return
-        self._end_apart(process)
+        except (OSError, ValueError, OverflowError) as e:
+            log.warning(f"Could not await the Claude Code process of session {process.claude_session_id!r}: {e}")
+            if not process.runs():
+                self._end_apart(process)
+            return
+        self._waiting.setdefault(process.pid, set()).add(process)
+        if not process.runs():
+            self._end_apart(process)
 
     def _run(self) -> None:
         """
@@ -347,10 +359,7 @@ class ClaudeSessionProcesses:
             if not isinstance(process, ClaudeProcess):
                 self._rearm_recorded(exits)
                 continue
-            try:
-                self._await(exits, process)
-            except (OSError, ValueError, OverflowError) as e:
-                log.warning(f"Could not await the Claude Code process of session {process.claude_session_id!r}: {e}")
+            self._await(exits, process)
         return True
 
     def _await_exits(self, exits: "_ExitQueue") -> None:
@@ -367,11 +376,15 @@ class ClaudeSessionProcesses:
     def _end_apart(self, process: ClaudeProcess) -> None:
         """
         Ends the session of a process that has exited, or that never ran, on a thread of its own, so the thread awaiting
-        the exits never waits on the end of a session.
+        the exits never waits on the end of a session. A session whose end cannot be started keeps its registration, so
+        the next start of a daemon ends it.
 
         :param process: the registered process
         """
-        threading.Thread(target=self._exited, args=(process,), name="claude-session-end", daemon=True).start()
+        try:
+            threading.Thread(target=self._exited, args=(process,), name="claude-session-end", daemon=True).start()
+        except RuntimeError as e:
+            log.error(f"Could not end session {process.claude_session_id} on the exit of its process: {e}")
 
     def _exited(self, process: ClaudeProcess) -> None:
         """

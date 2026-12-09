@@ -10,7 +10,6 @@ arrives under. The record of any other call is keyed on its session key.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -157,10 +156,9 @@ def _write_records(path: str, roots_by_key: dict[str, Path]) -> None:
 def _recorded_keys(path: str) -> set[str]:
     """
     :param path: the store's directory
-    :return: the keys of the records in the directory's owner directories that hold a root
+    :return: the keys of the records anywhere under the directory that hold a root
     """
-    files = [file for owner in Path(path).iterdir() for file in owner.iterdir()] if os.path.isdir(path) else []
-    records = [json.loads(file.read_text(encoding="utf-8")) for file in files]
+    records = [json.loads(file.read_text(encoding="utf-8")) for file in Path(path).rglob("*.json")]
     return {record["key"] for record in records if record["root"] is not None}
 
 

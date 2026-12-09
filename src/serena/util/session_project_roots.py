@@ -74,7 +74,8 @@ class ExplicitProjectRootStore:
     lose another's record and writes need no ordering; a read reads the record's file each time, so it sees every write
     that ended before it, in this process or another sharing ``SERENA_HOME``. A record ends only by an event that ends
     its session: a discard removes the record of one key, and :meth:`discard_owner` the records of an owner. A record
-    whose root directory no longer exists is read as it is. No operation lists or scans the records.
+    whose root directory no longer exists is read as it is. No operation searches the records: a discard removes the
+    file of its key, and :meth:`discard_owner` its owner's directory whole.
     """
 
     def __init__(self, directory: str | Path) -> None:
