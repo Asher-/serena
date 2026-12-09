@@ -90,6 +90,6 @@ def test_a_pytest_run_of_the_socket_tests_leaves_nothing_under_its_scratch_base(
     sockets = [str(REPOSITORY_ROOT / path) for path in _SOCKET_TESTS]
     base, recorded = _run_probe(tmp_path, pytestconfig, ["test_killed_socket_child"], "-n", "2", *sockets)
 
-    assert set(recorded) == {"killed_socket_child"}
+    assert set(recorded) == {"killed_socket_child", "killed_launcher_child"}
     _assert_all_inside(recorded, base)
     assert list(base.iterdir()) == []

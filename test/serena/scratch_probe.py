@@ -53,12 +53,40 @@ def test_language_server() -> None:
         _record("language_server", server.repository_root_path)
 
 
+_SOCKET_CHILD = """
+import os, signal, socket, threading, time
+import test.conftest
+from serena.jetbrains import launcher
+from serena.jetbrains.launcher import LaunchCommand, PluginServerLaunchers
+from test.socket_directory import socket_directory
+
+
+class Blocking(LaunchCommand):
+    identity = "probe"
+
+    def run(self, project_root: str) -> None:
+        threading.Event().wait()
+
+
+bound, launchers = socket_directory(), socket_directory()
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(str(bound / "probe.sock"))
+launcher._directory = lambda: launchers
+threading.Thread(target=PluginServerLaunchers.launch, args=(Blocking(), os.getcwd()), daemon=True).start()
+deadline = time.monotonic() + 30
+while not list(launchers.glob("*.sock")):
+    assert time.monotonic() < deadline, "the launcher never listened"
+    time.sleep(0.05)
+print(bound.resolve(), launchers.resolve(), sep="\\n", flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+"""a child that binds a socket in one directory of the helper, starts a launcher whose command blocks in another, prints both
+directories and is killed"""
+
+
 def test_killed_socket_child() -> None:
-    program = (
-        "import os, signal, socket, test.conftest; from test.socket_directory import socket_directory; "
-        "directory = socket_directory(); listener = socket.socket(socket.AF_UNIX); listener.bind(str(directory / 'probe.sock')); "
-        "print(directory.resolve(), flush=True); os.kill(os.getpid(), signal.SIGKILL)"
-    )
-    child = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
+    child = subprocess.run([sys.executable, "-c", _SOCKET_CHILD], capture_output=True, text=True, check=False)
     assert child.returncode == -signal.SIGKILL, child.stderr
-    _record("killed_socket_child", child.stdout.strip())
+    bound, launchers = child.stdout.split()
+    _record("killed_socket_child", bound)
+    _record("killed_launcher_child", launchers)
