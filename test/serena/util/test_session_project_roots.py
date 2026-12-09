@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -230,6 +231,98 @@ class TestRecordsDoNotEndByAge:
         assert _store(tmp_path).get("cc-session-a") == _root(tmp_path, "project-a")
 
 
+def _claude_session(tmp_path: Path, session_id: str, process_start: str) -> None:
+    """Records ``session_id`` as Claude Code records a session it runs, as run by this test's process from ``process_start``."""
+    sessions = tmp_path / "claude" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    fields = {"pid": os.getpid(), "sessionId": session_id, "procStart": process_start, "kind": "interactive"}
+    (sessions / f"{session_id}.json").write_text(json.dumps(fields), encoding="utf-8")
+
+
+def _bounded_store(tmp_path: Path) -> ExplicitProjectRootStore:
+    """:return: a store over the test's directory, bound by the Claude Code sessions recorded in the test's own directory"""
+    return ExplicitProjectRootStore(_directory(tmp_path), tmp_path / "claude" / "sessions")
+
+
+@pytest.fixture
+def running() -> str:
+    """:return: the start time of this test's process, in UTC, as ``ps -o lstart`` prints it and Claude Code records it"""
+    utc = {**os.environ, "TZ": "UTC"}
+    return subprocess.run(
+        ["ps", "-o", "lstart=", "-p", str(os.getpid())], capture_output=True, text=True, check=True, env=utc
+    ).stdout.strip()
+
+
+class TestRecordsOfEndedClaudeSessions:
+    """A write drops the records of every Claude Code session that no running Claude Code process records."""
+
+    def test_a_write_drops_the_records_of_a_session_no_running_claude_process_records(self, tmp_path: Path, running: str) -> None:
+        _claude_session(tmp_path, "T", running)
+        _bounded_store(tmp_path).set("session/S", _root(tmp_path, "project-a"))
+        _bounded_store(tmp_path).set("session/S/agent/A", _root(tmp_path, "project-a"))
+
+        _bounded_store(tmp_path).set("session/T", _root(tmp_path, "project-b"))
+
+        assert _bounded_store(tmp_path).get("session/S") is None
+        assert _bounded_store(tmp_path).get("session/S/agent/A") is None
+        assert _bounded_store(tmp_path).get("session/T") == _root(tmp_path, "project-b")
+
+    def test_a_write_keeps_the_records_of_a_session_a_running_claude_process_records(self, tmp_path: Path, running: str) -> None:
+        _claude_session(tmp_path, "S", running)
+        _bounded_store(tmp_path).set("session/S/agent/A", _root(tmp_path, "project-a"))
+
+        _bounded_store(tmp_path).set("session/T", _root(tmp_path, "project-b"))
+
+        assert _bounded_store(tmp_path).get("session/S/agent/A") == _root(tmp_path, "project-a")
+
+    def test_a_write_drops_the_records_of_a_session_recorded_with_another_start_time(self, tmp_path: Path) -> None:
+        _claude_session(tmp_path, "S", "Thu Jan  1 00:00:00 1970")
+        _bounded_store(tmp_path).set("session/S", _root(tmp_path, "project-a"))
+
+        _bounded_store(tmp_path).set("session/T", _root(tmp_path, "project-b"))
+
+        assert _bounded_store(tmp_path).get("session/S") is None
+
+    def test_a_write_drops_a_flat_record_of_an_ended_session(self, tmp_path: Path, running: str) -> None:
+        _claude_session(tmp_path, "T", running)
+        flat = _directory(tmp_path) / f"{_sha256('session/S/agent/A')}.json"
+        flat.parent.mkdir(parents=True)
+        flat.write_text(json.dumps({"key": "session/S/agent/A", "root": _root(tmp_path, "project-a"), "updated_at": time.time()}))
+
+        _bounded_store(tmp_path).set("session/T", _root(tmp_path, "project-b"))
+
+        assert _bounded_store(tmp_path).get("session/S/agent/A") is None
+
+    def test_a_write_keeps_the_records_of_forwarded_and_pipe_sessions(self, tmp_path: Path, running: str) -> None:
+        _claude_session(tmp_path, "T", running)
+        pipe_root = _root(tmp_path, "pipe")
+        for key in ("F", "F/agent/A", pipe_root):
+            _bounded_store(tmp_path).set(key, _root(tmp_path, "project-a"))
+
+        _bounded_store(tmp_path).set("session/T", _root(tmp_path, "project-b"))
+
+        for key in ("F", "F/agent/A", pipe_root):
+            assert _bounded_store(tmp_path).get(key) == _root(tmp_path, "project-a")
+
+    def test_a_write_drops_nothing_while_the_claude_sessions_cannot_be_listed(self, tmp_path: Path) -> None:
+        _bounded_store(tmp_path).set("session/S", _root(tmp_path, "project-a"))
+
+        _bounded_store(tmp_path).set("session/T", _root(tmp_path, "project-b"))
+
+        assert _bounded_store(tmp_path).get("session/S") == _root(tmp_path, "project-a")
+
+    def test_a_store_is_bound_by_the_claude_sessions_of_the_claude_config_directory(
+        self, tmp_path: Path, running: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+        _claude_session(tmp_path, "T", running)
+        _store(tmp_path).set("session/S", _root(tmp_path, "project-a"))
+
+        _store(tmp_path).set("session/T", _root(tmp_path, "project-b"))
+
+        assert _store(tmp_path).get("session/S") is None
+
+
 class TestFlatLayout:
     """A record a store of the flat layout wrote, one file per key in the store's directory itself, is read as before."""
 
@@ -424,30 +517,28 @@ class TestRecordEnds:
         store.discard("cc-session-a")
         assert not _record_file(tmp_path, "cc-session-a").exists()
 
-    def test_no_operation_lists_the_store(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Building a store, and its reads, writes and discards, each touch the files of their own key and list nothing."""
+    def test_no_read_or_discard_lists_the_store(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Building a store, and its reads and discards, each touch the files of their own key and list nothing."""
         gone = _write_record(tmp_path, "cc-session-gone", str(tmp_path / "gone"), time.time())
-        expired = _write_record(tmp_path, "cc-session-expired", _root(tmp_path, "project-old"), time.time() - 100 * 24 * 60 * 60)
+        old = _write_record(tmp_path, "cc-session-old", _root(tmp_path, "project-old"), time.time() - 100 * 24 * 60 * 60)
         corrupt = _record_file(tmp_path, "cc-session-corrupt")
         corrupt.parent.mkdir(parents=True)
         corrupt.write_text("{not json at all", encoding="utf-8")
+        _store(tmp_path).set("cc-session-a", _root(tmp_path, "project-a"))
 
         def listing(*args: object, **kwargs: object) -> None:
             raise AssertionError("the store listed a directory")
 
-        monkeypatch.setattr(os, "listdir", listing)
-        monkeypatch.setattr(os, "scandir", listing)
-        monkeypatch.setattr(os, "walk", listing)
-        monkeypatch.setattr(Path, "iterdir", listing)
-        monkeypatch.setattr(Path, "glob", listing)
-        monkeypatch.setattr(Path, "rglob", listing)
+        for name in ("listdir", "scandir", "walk"):
+            monkeypatch.setattr(os, name, listing)
+        for name in ("iterdir", "glob", "rglob"):
+            monkeypatch.setattr(Path, name, listing)
         store = _store(tmp_path)
-        store.set("cc-session-a", _root(tmp_path, "project-a"))
         assert store.get("cc-session-a") == _root(tmp_path, "project-a")
         store.discard("cc-session-a")
         monkeypatch.undo()
 
-        assert gone.exists() and expired.exists() and corrupt.exists()
+        assert gone.exists() and old.exists() and corrupt.exists()
 
 
 class TestMigration:

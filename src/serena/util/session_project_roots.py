@@ -40,6 +40,7 @@ from typing import Any, Final
 from sensai.util import logging
 
 from serena.config.config_records import RecordFile
+from serena.util.claude_session_processes import ClaudeProcess
 
 log = logging.getLogger(__name__)
 
@@ -72,20 +73,28 @@ class ExplicitProjectRootStore:
     the SHA-256 of its key, holding its key, its root and the time it was written, and only ever replaced whole (see
     :class:`~serena.config.config_records.RecordFile`). A write replaces one record and reads no other, so no write can
     lose another's record and writes need no ordering; a read reads the record's file each time, so it sees every write
-    that ended before it, in this process or another sharing ``SERENA_HOME``. A record ends only by an event that ends
-    its session: a discard removes the record of one key, and :meth:`discard_owner` the records of an owner. A record
-    whose root directory no longer exists is read as it is. No operation searches the records: a discard removes the
-    file of its key, and :meth:`discard_owner` its owner's directory whole.
+    that ended before it, in this process or another sharing ``SERENA_HOME``. A record ends by an event that ends its
+    session: a discard removes the record of one key, and :meth:`discard_owner` the records of an owner. A record whose
+    root directory no longer exists is read as it is.
+
+    Bound (convention://global/code/storage/bounded): the records of Claude Code sessions are at most those of the
+    sessions a running Claude Code process records in the Claude Code sessions directory, one ``<pid>.json`` per process.
+    Each write first drops the records of every other Claude Code session, also of one whose end never reached serena,
+    and nothing while that directory cannot be listed. The records of forwarded and pipe sessions end by their
+    sessions' end events. Only a write lists the store's directory; a read or a discard searches no record.
     """
 
-    def __init__(self, directory: str | Path) -> None:
+    def __init__(self, directory: str | Path, claude_sessions: Path | None = None) -> None:
         """
         Takes over the records of a store of the old format beside the directory.
 
         :param directory: the directory holding the records; created on first write. A store of the old format, which
             holds every record in one JSON object, is the file of the directory's name with the suffix ``.json``.
+        :param claude_sessions: the directory in which Claude Code records each session a process of it runs; by default
+            ``sessions`` in ``$CLAUDE_CONFIG_DIR``, or else in ``~/.claude``
         """
         self._directory = Path(directory)
+        self._claude_sessions = claude_sessions or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
         self._migrate(self._directory.with_name(f"{self._directory.name}.json"))
 
     def get(self, session_key: str | int) -> str | None:
@@ -113,7 +122,68 @@ class ExplicitProjectRootStore:
         :param project_root: the absolute project root that was activated.
         """
         if isinstance(session_key, str):
+            self._drop_ended_sessions()
             self._replace(self._record_key(session_key), project_root)
+
+    def _drop_ended_sessions(self) -> None:
+        """
+        Holds the store to its bound: drops the records of each Claude Code session no running Claude Code process records,
+        in its owner's directory and in the flat layout; drops nothing while the Claude Code sessions cannot be listed. A
+        record of the flat layout that cannot be removed is dropped by a later write.
+        """
+        live = self._live_claude_owners()
+        if live is None:
+            return
+        try:
+            names = os.listdir(self._directory)
+        except OSError:
+            return
+        for name in names:
+            path = self._directory / name
+            key = None if name.removesuffix(".json") in live else self._key_in(path)
+            match = None if key is None else _SESSION_OWNER.fullmatch(key)
+            if match is None or self._hashed(match.group(1)) in live:
+                continue
+            if path.is_dir():
+                self.discard_owner(match.group(1))
+            else:
+                with contextlib.suppress(OSError):
+                    RecordFile(path).remove()
+
+    def _key_in(self, path: Path) -> str | None:
+        """:return: the key of a record in the owner's directory or flat-layout file at ``path``; None if it holds none"""
+        files = sorted(path.glob("*.json")) if path.is_dir() else [path]
+        return next((entry["key"] for entry in map(self._read, files) if entry is not None), None)
+
+    def _live_claude_owners(self) -> frozenset[str] | None:
+        """
+        :return: the hashed owner ``session/<S>`` of each session that a running Claude Code process records in the Claude
+            Code sessions directory; None when that directory cannot be listed
+        """
+        try:
+            names = os.listdir(self._claude_sessions)
+        except OSError as e:
+            log.debug(f"Could not list the Claude Code sessions in {str(self._claude_sessions)!r}: {e}; no session is dropped")
+            return None
+        owners: set[str] = set()
+        for name in names:
+            process = self._claude_process(self._claude_sessions / name) if name.endswith(".json") else None
+            if process is not None and process.runs():
+                owners.add(self._hashed(f"session/{process.claude_session_id}"))
+        return frozenset(owners)
+
+    @staticmethod
+    def _claude_process(path: Path) -> ClaudeProcess | None:
+        """:return: the process and session Claude Code records in the file; None if it is unreadable or names none"""
+        try:
+            fields = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(fields, dict):
+            return None
+        return ClaudeProcess.of_fields(
+            {"claude_session_id": fields.get("sessionId"), "pid": fields.get("pid"), "process_start": fields.get("procStart")}
+        )
 
     def discard(self, session_key: str | int) -> None:
         """

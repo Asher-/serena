@@ -209,6 +209,11 @@ class ClaudeSessionProcesses:
     running process, or a process of another start time. One thread, started with the registrations, takes each
     registration, rearm and close handed to it in order; at the first it opens the kernel's event queue and then waits on
     it for the exits. Each session it ends is ended on a thread of its own.
+
+    Bound (convention://global/code/storage/bounded): one file per session whose registered process runs or whose end has
+    not completed, replaced by each later registration of the session; a file ends with its session's end, with the exit
+    of its process, or, for a process that exited while no daemon ran, at the next daemon's rearm. The processes awaited
+    in memory are the registered processes that run, each dropped at its exit.
     """
 
     def __init__(self, directory: Path, end_session: Callable[[str], object]) -> None:
