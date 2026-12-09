@@ -39,7 +39,7 @@ _DRIVER_SRC = textwrap.dedent(
     ls = StdioLanguageServer(
         process_launch_info=ProcessLaunchInfo(
             cmd=[sys.executable, "-c", f"import time; time.sleep(300)  # {marker}"],
-            cwd="/tmp",
+            cwd=sys.argv[2],
         ),
         ls_id=LanguageServerId.PYTHON,
         determine_log_level=lambda _line: 0,
@@ -82,7 +82,7 @@ _THREAD_DRIVER_SRC = textwrap.dedent(
         ls = StdioLanguageServer(
             process_launch_info=ProcessLaunchInfo(
                 cmd=[sys.executable, "-c", f"import time; time.sleep(300)  # {marker}"],
-                cwd="/tmp",
+                cwd=sys.argv[2],
             ),
             ls_id=LanguageServerId.PYTHON,
             determine_log_level=lambda _line: 0,
