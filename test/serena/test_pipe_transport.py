@@ -128,7 +128,7 @@ class TestPipeCLI:
 
 @pytest.fixture
 def socket_path() -> Iterator[str]:
-    """Yield a short, unique Unix-socket path; clean up after the test."""
+    """Yield a Unix-socket path in a socket directory; clean up after the test."""
     path = str(socket_directory() / "pipe.sock")
     yield path
     with contextlib.suppress(FileNotFoundError):

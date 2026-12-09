@@ -24,7 +24,7 @@ import contextvars
 import gc
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
@@ -604,6 +604,76 @@ def _seed_session(agent: SerenaAgent, session_key: str | int, project: MagicMock
     run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_key, cursor_manager))  # type: ignore[arg-type]
 
 
+@contextlib.asynccontextmanager
+async def _pipe_session(agent: SerenaAgent, socket_path: str, project_root: str) -> AsyncIterator[tuple[asyncio.StreamWriter, str]]:
+    """:return: the writer of a pipe connection, handshaken for the project root, to a listener built for the agent; and its session id"""
+    from serena.mcp import build_pipe_listener
+    from serena.pipe_protocol import PipeEnvelope, PipeHandshake
+
+    listener = build_pipe_listener(agent)
+    await listener.start(socket_path)
+    try:
+        reader, writer = await asyncio.open_unix_connection(socket_path)
+        writer.write(PipeHandshake.request(project_root).to_bytes())
+        await writer.drain()
+        yield writer, PipeHandshake.session_id_from_response(PipeEnvelope.from_bytes(await reader.readuntil(b"\n")))
+    finally:
+        await listener.stop()
+
+
+async def _disconnected(writer: asyncio.StreamWriter) -> None:
+    """Closes the pipe connection, then gives any (mis)wired disconnect handler time to fire."""
+    writer.close()
+    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        await writer.wait_closed()
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+
+
+async def _torn_down_elsewhere(agent: SerenaAgent) -> None:
+    """
+    Evicts an int-keyed session other than the pipe's, as a streamable-http request's teardown does, then lets real time
+    pass and collects garbage, so that a hidden timer- or finalizer-driven eviction would show.
+    """
+    key = id(object())
+    run_on_session_owners(agent, lambda: agent._set_session_slot(key, _project_sentinel()))  # type: ignore[arg-type]
+    agent._evict_session_state(key)
+    await asyncio.sleep(0.2)
+    gc.collect()
+    run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
+
+
+async def _disconnect_scenario(agent: SerenaAgent, socket_path: str) -> tuple[bool, bool]:
+    """:return: whether a pipe session's state is held before its pipe disconnects, and after"""
+    async with _pipe_session(agent, socket_path, "/tmp/test-evict-end2end") as (writer, session_id):
+        run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, _project_sentinel()))  # type: ignore[arg-type]
+        run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, _project_sentinel()))  # type: ignore[arg-type]
+        pre = session_id in agent._active_projects_by_session and session_id in agent._cursor_managers_by_session
+        await _disconnected(writer)
+        return pre, session_id in agent._active_projects_by_session and session_id in agent._cursor_managers_by_session
+
+
+async def _teardown_scenario(agent: SerenaAgent, socket_path: str) -> tuple[bool, bool, bool]:
+    """
+    :return: whether a pipe session's state is held before another session's streamable-http teardown, after it, and
+        after the pipe disconnects
+    """
+    async with _pipe_session(agent, socket_path, "/tmp/test-survives-streamable-http") as (writer, session_id):
+        project, cursor = _project_sentinel(), _project_sentinel()
+        _seed_session(agent, session_id, project, cursor)
+
+        def held() -> bool:
+            return (
+                agent._active_projects_by_session.get(session_id) is project and agent._cursor_managers_by_session.get(session_id) is cursor
+            )
+
+        pre = held()
+        await _torn_down_elsewhere(agent)
+        survived_teardown = held()
+        await _disconnected(writer)
+        return pre, survived_teardown, held()
+
+
 class TestEvictPipeSession:
     """T6: SerenaAgent.evict_pipe_session — pipe-disconnect-keyed eviction.
 
@@ -814,59 +884,15 @@ class TestEvictPipeSessionEndToEnd:
         socket churn so a respawned pipe-client into the same project_root re-attaches
         to the existing entry.
         """
-        # /tmp short path -- AF_UNIX has a ~104-byte path limit on macOS, and
-        # pytest's tmp_path lives under /private/var/folders/... which can
-        # blow past the limit. Mirror the socket_path fixture pattern from
-        # test_pipe_transport.py for the same reason.
-        import os as _os
+        pre, post = asyncio.run(_disconnect_scenario(agent, str(socket_directory() / "evict.sock")))
 
-        from serena.mcp import build_pipe_listener
-        from serena.pipe_protocol import PipeEnvelope, PipeHandshake
-
-        socket_path = str(socket_directory() / "evict.sock")
-        try:
-
-            async def _scenario_inner() -> tuple[bool, bool]:
-                listener = build_pipe_listener(agent)
-                await listener.start(socket_path)
-                try:
-                    reader, writer = await asyncio.open_unix_connection(socket_path)
-                    writer.write(PipeHandshake.request("/tmp/test-evict-end2end").to_bytes())
-                    await writer.drain()
-                    response_line = await reader.readuntil(b"\n")
-                    response = PipeEnvelope.from_bytes(response_line)
-                    session_id = PipeHandshake.session_id_from_response(response)
-
-                    run_on_session_owners(agent, lambda: agent._set_session_slot(session_id, _project_sentinel()))  # type: ignore[arg-type]
-                    run_on_session_owners(agent, lambda: agent._set_session_cursor_manager(session_id, _project_sentinel()))  # type: ignore[arg-type]
-                    pre_state = session_id in agent._active_projects_by_session and session_id in agent._cursor_managers_by_session
-
-                    writer.close()
-                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                        await writer.wait_closed()
-
-                    # poll briefly to give any (mis)wired disconnect handler time to fire;
-                    # the test passes only if NO eviction has happened
-                    for _ in range(50):
-                        await asyncio.sleep(0.01)
-
-                    post_state = session_id in agent._active_projects_by_session and session_id in agent._cursor_managers_by_session
-                    return pre_state, post_state
-                finally:
-                    await listener.stop()
-
-            pre, post = asyncio.run(_scenario_inner())
-            assert pre is True, "pre-disconnect state must be populated for the test to be meaningful"
-            assert post is True, (
-                "agent dropped a per-session entry on pipe disconnect; "
-                "this regresses the project-root-as-session-id contract -- per-session "
-                "state must survive socket disconnect so a respawned pipe-client into "
-                "the same project re-attaches to the existing entry"
-            )
-            return
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                _os.unlink(socket_path)
+        assert pre is True, "pre-disconnect state must be populated for the test to be meaningful"
+        assert post is True, (
+            "agent dropped a per-session entry on pipe disconnect; "
+            "this regresses the project-root-as-session-id contract -- per-session "
+            "state must survive socket disconnect so a respawned pipe-client into "
+            "the same project re-attaches to the existing entry"
+        )
 
 
 class TestPipeSessionSurvivesStreamableHttpTeardown:
@@ -1030,85 +1056,14 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
         connected) AND (b) the pipe-client's own socket disconnect. The pipe lifetime
         is no longer the eviction gate; the project_root key is.
         """
-        import os as _os
+        pre, survived_teardown, survived_disconnect = asyncio.run(_teardown_scenario(agent, str(socket_directory() / "survive.sock")))
 
-        from serena.mcp import build_pipe_listener
-        from serena.pipe_protocol import PipeEnvelope, PipeHandshake
-
-        # /tmp short path -- AF_UNIX has a ~104-byte path limit on macOS,
-        # and pytest's tmp_path lives under /private/var/folders/... which
-        # can blow past the limit. Mirror the socket_path fixture pattern
-        # from test_pipe_transport.py and TestEvictPipeSessionEndToEnd
-        socket_path = str(socket_directory() / "survive.sock")
-        try:
-
-            async def _scenario_inner() -> tuple[bool, bool, bool]:
-                listener = build_pipe_listener(agent)
-                await listener.start(socket_path)
-                try:
-                    reader, writer = await asyncio.open_unix_connection(socket_path)
-                    writer.write(PipeHandshake.request("/tmp/test-survives-streamable-http").to_bytes())
-                    await writer.drain()
-                    response_line = await reader.readuntil(b"\n")
-                    response = PipeEnvelope.from_bytes(response_line)
-                    session_id = PipeHandshake.session_id_from_response(response)
-
-                    # populate the pipe-asserted session's per-session
-                    # state, then verify it landed before any teardown
-                    pipe_proj = _project_sentinel()
-                    pipe_cursor = _project_sentinel()
-                    _seed_session(agent, session_id, pipe_proj, pipe_cursor)
-                    pre_state = (
-                        agent._active_projects_by_session.get(session_id) is pipe_proj
-                        and agent._cursor_managers_by_session.get(session_id) is pipe_cursor
-                    )
-
-                    # simulate a streamable-http per-request teardown
-                    # WITHOUT closing the pipe: an int-keyed eviction
-                    # arrives at the daemon while the pipe stays connected
-                    bogus_int_key = id(object())
-                    run_on_session_owners(agent, lambda: agent._set_session_slot(bogus_int_key, _project_sentinel()))  # type: ignore[arg-type]
-                    agent._evict_session_state(bogus_int_key)
-                    # let real time pass to falsify any hidden timer-based
-                    # eviction; the pipe is the only lifetime gate
-                    await asyncio.sleep(0.2)
-                    gc.collect()
-                    run_on_session_owners(agent, lambda: None)  # the eviction the finalizer posted
-
-                    survived_teardown = (
-                        agent._active_projects_by_session.get(session_id) is pipe_proj
-                        and agent._cursor_managers_by_session.get(session_id) is pipe_cursor
-                    )
-
-                    # under the project-root-as-session-id contract, closing the
-                    # pipe MUST NOT evict either: a respawned pipe-client into the
-                    # same project finds activation preserved
-                    writer.close()
-                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                        await writer.wait_closed()
-                    # poll briefly so any (mis)wired disconnect handler has time to fire
-                    for _ in range(50):
-                        await asyncio.sleep(0.01)
-                    survived_disconnect = (
-                        agent._active_projects_by_session.get(session_id) is pipe_proj
-                        and agent._cursor_managers_by_session.get(session_id) is pipe_cursor
-                    )
-
-                    return pre_state, survived_teardown, survived_disconnect
-                finally:
-                    await listener.stop()
-
-            pre, survived_teardown, survived_disconnect = asyncio.run(_scenario_inner())
-            assert pre is True, "pre-population must succeed for the test to be meaningful"
-            assert survived_teardown is True, (
-                "pipe-keyed state MUST survive streamable-http per-request teardown while the pipe remains connected"
-            )
-            assert survived_disconnect is True, (
-                "pipe-keyed state MUST also survive pipe disconnect under the "
-                "project-root-as-session-id contract -- a respawned pipe-client into "
-                "the same project finds activation preserved"
-            )
-            return
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                _os.unlink(socket_path)
+        assert pre is True, "pre-population must succeed for the test to be meaningful"
+        assert survived_teardown is True, (
+            "pipe-keyed state MUST survive streamable-http per-request teardown while the pipe remains connected"
+        )
+        assert survived_disconnect is True, (
+            "pipe-keyed state MUST also survive pipe disconnect under the "
+            "project-root-as-session-id contract -- a respawned pipe-client into "
+            "the same project finds activation preserved"
+        )

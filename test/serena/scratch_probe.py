@@ -54,7 +54,7 @@ def test_language_server() -> None:
 
 
 _SOCKET_CHILD = """
-import os, signal, socket, threading, time
+import os, signal, socket, threading
 import test.conftest
 from serena.jetbrains import launcher
 from serena.jetbrains.launcher import LaunchCommand, PluginServerLaunchers
@@ -63,8 +63,10 @@ from test.socket_directory import socket_directory
 
 class Blocking(LaunchCommand):
     identity = "probe"
+    running = threading.Event()
 
     def run(self, project_root: str) -> None:
+        self.running.set()
         threading.Event().wait()
 
 
@@ -73,10 +75,7 @@ listener = socket.socket(socket.AF_UNIX)
 listener.bind(str(bound / "probe.sock"))
 launcher._directory = lambda: launchers
 threading.Thread(target=PluginServerLaunchers.launch, args=(Blocking(), os.getcwd()), daemon=True).start()
-deadline = time.monotonic() + 30
-while not list(launchers.glob("*.sock")):
-    assert time.monotonic() < deadline, "the launcher never listened"
-    time.sleep(0.05)
+assert Blocking.running.wait(30), "the launcher never ran its command"
 print(bound.resolve(), launchers.resolve(), sep="\\n", flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """

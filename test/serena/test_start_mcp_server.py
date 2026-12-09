@@ -275,7 +275,7 @@ class TestDaemonServer:
 
 @pytest.fixture
 def pipe_socket_path() -> Iterator[str]:
-    """A Unix-socket path short enough to bind (work_dir's is not), removed after the test."""
+    """A Unix-socket path in a socket directory, removed after the test."""
     path = str(socket_directory() / "pipe.sock")
     yield path
     with contextlib.suppress(FileNotFoundError):

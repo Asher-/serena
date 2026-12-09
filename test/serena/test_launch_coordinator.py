@@ -64,7 +64,7 @@ class _FailingIde(_Ide):
 
 @pytest.fixture(autouse=True)
 def _launchers(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """:return: a directory of the test's own for the launchers, short enough for the name of a socket; they end with the test"""
+    """:return: a socket directory of the test's own for the launchers; they end with the test"""
     directory = socket_directory()
     monkeypatch.setattr(launcher, "_directory", lambda: directory)
     yield directory

@@ -33,13 +33,12 @@ def _run_probe(tmp_path: Path, pytestconfig: pytest.Config, tests: list[str], *o
     """
     Runs a pytest session on probe tests, given an empty scratch base of its own, and asserts that it passes.
 
-    :param tmp_path: the directory to hold the session's scratch base and the probe tests' records
+    :param tmp_path: the directory to hold the probe tests' records
     :param pytestconfig: the configuration of this session, whose ini file the probe session uses
     :param tests: the names of the probe tests to run
     :param options: further options of the probe session
     :return: the scratch base and the path each probe test recorded, by its role
     """
-    # the base, short and directly in this process's scratch directory, so the probe session's socket paths stay short
     base, records = Path(tempfile.mkdtemp(prefix="b", dir=SCRATCH_ROOT)), tmp_path / "records"
     records.mkdir()
     environment = {**os.environ, "SERENA_TEST_SCRATCH_BASE": str(base), "SCRATCH_PROBE_RECORDS": str(records)}
