@@ -258,6 +258,12 @@ class TestRecordsOfEndedClaudeSessions:
 
     def test_a_write_drops_the_records_of_a_session_no_running_claude_process_records(self, tmp_path: Path, running: str) -> None:
         _claude_session(tmp_path, "T", running)
+        sessions = tmp_path / "claude" / "sessions"
+        (sessions / "1.json").write_text("{not json", encoding="utf-8")
+        (sessions / "2.json").write_text("[]", encoding="utf-8")
+        (sessions / "3.json").mkdir()
+        (sessions / "4.key").write_text("not a session", encoding="utf-8")
+        (_directory(tmp_path) / "processes").mkdir(parents=True)
         _bounded_store(tmp_path).set("session/S", _root(tmp_path, "project-a"))
         _bounded_store(tmp_path).set("session/S/agent/A", _root(tmp_path, "project-a"))
 

@@ -130,7 +130,7 @@ class ExplicitProjectRootStore:
         """
         Holds the store to its bound: drops the records of each Claude Code session no running Claude Code process records,
         in its owner's directory and in the flat layout; drops nothing while the Claude Code sessions cannot be listed. A
-        record of the flat layout that cannot be removed is dropped by a later write.
+        record that cannot be removed is left with a notice, and dropped by a later write.
         """
         live = self._live_claude_owners()
         if live is None:
@@ -148,8 +148,7 @@ class ExplicitProjectRootStore:
             if path.is_dir():
                 self.discard_owner(match.group(1))
             else:
-                with contextlib.suppress(OSError):
-                    RecordFile(path).remove()
+                self.discard(match.string)
 
     def _key_in(self, path: Path) -> str | None:
         """:return: the key of a record in the owner's directory or flat-layout file at ``path``; None if it holds none"""
