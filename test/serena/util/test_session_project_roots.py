@@ -282,6 +282,22 @@ class TestRacesWithAnEnd:
 
         assert _store(tmp_path).get("session/S1") == _root(tmp_path, "project-b")
 
+    def test_a_flat_record_an_end_discards_while_it_is_adopted_is_not_read(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        flat = _directory(tmp_path) / f"{_sha256('session/S1')}.json"
+        flat.parent.mkdir(parents=True)
+        flat.write_text(json.dumps({"key": "session/S1", "root": _root(tmp_path, "project-a"), "updated_at": time.time()}))
+        link, ends = os.link, ["session/S1"]
+
+        # an end discards the owner once, after the flat record is read for adoption and before it is moved
+        def link_after_an_end(source: Path, target: Path) -> None:
+            while ends:
+                _store(tmp_path).discard_owner(ends.pop())
+            link(source, target)
+
+        monkeypatch.setattr(os, "link", link_after_an_end)
+
+        assert _store(tmp_path).get("session/S1") is None
+
     def test_a_write_whose_owner_directory_an_end_removes_is_made_again(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         store, owner_directory = _store(tmp_path), _record_file(tmp_path, "session/S1").parent
         write, ends = RecordFile._write, [owner_directory]

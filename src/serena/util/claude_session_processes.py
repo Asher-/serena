@@ -48,7 +48,8 @@ class ClaudeProcess:
     process_start: str
     """
     the process's start time in UTC, as Claude Code records it as ``procStart`` in ``~/.claude/sessions/<pid>.json``: the
-    text ``ps -o lstart`` prints under ``TZ=UTC``, compared to the second (pg://serena/session/start)
+    text ``ps -o lstart`` prints under ``TZ=UTC`` (fact://serena/explicit_activation_record_events/claude_code_procstart_is_lstart_in_utc),
+    compared to the second (pg://serena/session/start)
     """
 
     @classmethod
@@ -297,7 +298,8 @@ class ClaudeSessionProcesses:
         """
         Awaits the exit of ``process``, ending its session at once when it does not run, also when its exit cannot be
         registered; a running process whose exit cannot be registered is left to the next rearm. Its liveness is read
-        after its exit is registered and the process noted, so an exit is never missed between the two.
+        after its exit is registered and the process noted, so an exit is never missed between the two; a process that
+        does not run is no longer awaited, so the later exit of whatever process has its pid ends nothing.
 
         :param exits: the kernel's event queue for the exits
         :param process: a registered process
@@ -313,6 +315,7 @@ class ClaudeSessionProcesses:
             return
         self._waiting.setdefault(process.pid, set()).add(process)
         if not process.runs():
+            self._waiting[process.pid].discard(process)
             self._end_apart(process)
 
     def _run(self) -> None:

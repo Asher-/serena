@@ -203,10 +203,10 @@ class ExplicitProjectRootStore:
 
     def _adopt(self, key: str) -> dict[str, Any] | None:
         """
-        Moves the key's record of the flat layout into its owner's directory, unless a record of the key is there already.
+        Moves the key's flat record into its owner's directory, unless one is there or another read or an end took it first.
 
         :param key: a record key
-        :return: the record of the key, or None when the flat layout holds no well-formed record of the key
+        :return: the record of the key in its owner's directory once moved or taken; None when the flat layout holds none
         """
         flat, target = self._flat_path(key), self._file_path(key)
         entry = self._read(flat)
@@ -217,7 +217,7 @@ class ExplicitProjectRootStore:
             target.parent.mkdir(parents=True)
         try:
             os.link(flat, target)
-        except FileExistsError:
+        except (FileExistsError, FileNotFoundError):
             entry = self._read(target)
         except OSError as e:
             log.warning(f"Could not move the explicit-activation record of {key!r} into its owner's directory: {e}")

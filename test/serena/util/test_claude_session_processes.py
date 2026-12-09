@@ -222,6 +222,25 @@ class TestRegister:
 
         assert ended.wait(_GATE_TIMEOUT), "a registration of an exited process never ended its session"
 
+    def test_a_registration_naming_a_live_pid_of_another_start_time_ends_its_session_once(
+        self, processes: ClaudeSessionProcesses, ends: _Ends, children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        child = children()
+        misnamed, named, after = ends.expect("S"), ends.expect("T"), ends.expect("U")
+        processes.register(ClaudeProcess("S", child.pid, _NEVER_STARTED))
+        assert misnamed.wait(_GATE_TIMEOUT), "a registration of a process of another start time kept its session"
+        processes.register(_process("T", child))
+        _end(child)
+        assert named.wait(_GATE_TIMEOUT), "the exit of the registered process never ended its session"
+
+        # the exits thread takes a later registration only once every end of the exit has begun
+        processes.register(_exited("U", children))
+        assert after.wait(_GATE_TIMEOUT), "a registration after the exit was never handled"
+        for thread in threading.enumerate():
+            if thread.name == "claude-session-end":
+                thread.join(_GATE_TIMEOUT)
+        assert ends.ended.count("S") == 1, "the exit of a process its registration did not name ended its session again"
+
     def test_the_exit_of_a_process_a_later_registration_replaced_ends_nothing(
         self,
         processes: ClaudeSessionProcesses,
@@ -289,11 +308,10 @@ class TestRegister:
             start(thread)
 
         monkeypatch.setattr(threading.Thread, "start", start_or_refuse)
-        with caplog.at_level(logging.ERROR):
-            processes.register(_exited("refused", children))
-            assert refused.wait(_GATE_TIMEOUT), "the end of the session was never started"
-            processes.register(_exited("after", children))
-            assert after.wait(_GATE_TIMEOUT), "a registration after an end that could not start was never handled"
+        processes.register(_exited("refused", children))
+        assert refused.wait(_GATE_TIMEOUT), "the end of the session was never started"
+        processes.register(_exited("after", children))
+        assert after.wait(_GATE_TIMEOUT), "a registration after an end that could not start was never handled"
 
         assert "Could not end session refused on the exit of its process" in caplog.text
         assert ends.ended == ["after"]
