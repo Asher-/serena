@@ -539,9 +539,11 @@ def _discard(directory: Path, identifier: str) -> None:
     :param directory: the directory of a process record.
     :param identifier: the record's id. The second
         name a fresh start holds its FIFO by while its open waits goes too, which an instance that ended during that open
-        left behind (decision://serena/supervise_reader_wakeup/audit_40ff44f8_rulings).
+        left behind (decision://serena/supervise_reader_wakeup/audit_40ff44f8_rulings), and so does the count of failed
+        reads of its row its supervisor keeps while the database does not answer
+        (decision://macos/zero_leak_sources/t6_unreadable_holder_row_waits_on_socket_then_parks).
     """
-    for suffix in (".in", ".in.held", ".out", ".err"):
+    for suffix in (".in", ".in.held", ".out", ".err", ".unread"):
         (directory / f"{identifier}{suffix}").unlink(missing_ok=True)
     with contextlib.suppress(FileNotFoundError):
         SERVICE.forget(directory / f"{identifier}.json")

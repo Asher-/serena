@@ -1441,3 +1441,13 @@ def test_a_discard_of_a_record_no_row_has_removes_its_streams_and_raises_nothing
     record_module._discard(directory, "gone")
 
     assert list(directory.iterdir()) == []
+
+
+def test_a_discard_removes_the_count_of_failed_row_reads_its_supervisor_kept(tmp_path: Path) -> None:
+    directory = tmp_path / "test" / "process"
+    directory.mkdir(parents=True)
+    (directory / "parked.unread").write_text('{"attempts": 6, "parked": true}')
+
+    record_module._discard(directory, "parked")
+
+    assert list(directory.iterdir()) == []
