@@ -21,6 +21,7 @@ import sys
 import textwrap
 import time
 import uuid
+from pathlib import Path
 
 import psutil
 import pytest
@@ -97,7 +98,13 @@ _THREAD_DRIVER_SRC = textwrap.dedent(
 )
 
 
-def test_language_server_process_survives_a_short_lived_calling_thread() -> None:
+def _assert_started_in(processes: list[psutil.Process], directory: Path) -> None:
+    """Asserts that each process runs with the directory as its working directory."""
+    for process in processes:
+        assert Path(process.cwd()) == directory.resolve(), f"process {process.pid} runs in {process.cwd()}, not in {directory}"
+
+
+def test_language_server_process_survives_a_short_lived_calling_thread(tmp_path: Path) -> None:
     """
     PR_SET_PDEATHSIG (per prctl(2)) ties the registration to the specific calling *thread*, not
     the process: if that thread terminates while the rest of the process lives on, the kernel
@@ -109,7 +116,7 @@ def test_language_server_process_survives_a_short_lived_calling_thread() -> None
     """
     marker = f"pdeathsig-thread-test-{uuid.uuid4().hex}"
     driver = subprocess.Popen(
-        [sys.executable, "-c", _THREAD_DRIVER_SRC, marker],
+        [sys.executable, "-c", _THREAD_DRIVER_SRC, marker, str(tmp_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -127,6 +134,7 @@ def test_language_server_process_survives_a_short_lived_calling_thread() -> None
             "language server process died on its own even though the driver ('Serena') process "
             "is still alive -- the calling thread's exit, not a real parent death, killed it"
         )
+        _assert_started_in(survivors, tmp_path)
     finally:
         for proc in _find_marked_processes(marker):
             proc.kill()
@@ -134,10 +142,10 @@ def test_language_server_process_survives_a_short_lived_calling_thread() -> None
             driver.kill()
 
 
-def test_language_server_process_dies_with_a_sigkilled_serena() -> None:
+def test_language_server_process_dies_with_a_sigkilled_serena(tmp_path: Path) -> None:
     marker = f"pdeathsig-test-{uuid.uuid4().hex}"
     driver = subprocess.Popen(
-        [sys.executable, "-c", _DRIVER_SRC, marker],
+        [sys.executable, "-c", _DRIVER_SRC, marker, str(tmp_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -147,7 +155,9 @@ def test_language_server_process_dies_with_a_sigkilled_serena() -> None:
         stderr = driver.stderr
         assert stderr is not None, "stderr should be captured"
         assert ready_line.strip() == "READY", f"driver failed to start the language server: {stderr.read()}"
-        assert _find_marked_processes(marker), "language server process never started"
+        started = [p for p in _find_marked_processes(marker) if p.pid != driver.pid]
+        assert started, "language server process never started"
+        _assert_started_in(started, tmp_path)
 
         driver.kill()  # SIGKILL: simulates Serena being killed without a chance to clean up
         driver.wait(timeout=5)
