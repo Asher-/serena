@@ -538,7 +538,11 @@ class Holdings:
 
 
 def _entries(kind: Path) -> int:
-    """:return: the command directories under a kind's directory and the state files they hold, counted together."""
+    """
+    :return: the command directories under a kind's directory and the state files they hold, counted together. This
+        count, taken for each new state, is the bound check itself and no walk, and no durable counter stands in for it
+        (decision://macos/zero_leak_sources/t6_kept_state_bound_counts_directory_entries).
+    """
     directories = [directory for directory in kind.iterdir() if directory.is_dir()] if kind.is_dir() else []
     return sum(1 + len(list(directory.glob("*.json"))) for directory in directories)
 
