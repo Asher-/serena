@@ -81,7 +81,8 @@ class ExplicitProjectRootStore:
     sessions a running Claude Code process records in the Claude Code sessions directory, one ``<pid>.json`` per process.
     Each write first drops the records of every other Claude Code session, also of one whose end never reached serena,
     and nothing while that directory cannot be listed. The records of forwarded and pipe sessions end by their
-    sessions' end events. Only a write lists the store's directory; a read or a discard searches no record.
+    sessions' end events alone, a gap tracked at chore://serena/explicit/activation/store/bound/forwarded. Only a write
+    lists the store's directory; a read or a discard searches no record.
     """
 
     def __init__(self, directory: str | Path, claude_sessions: Path | None = None) -> None:
