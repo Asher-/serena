@@ -86,6 +86,6 @@ directories and is killed"""
 def test_killed_socket_child() -> None:
     child = subprocess.run([sys.executable, "-c", _SOCKET_CHILD], capture_output=True, text=True, check=False)
     assert child.returncode == -signal.SIGKILL, child.stderr
-    bound, launchers = child.stdout.split()
+    bound, launchers = child.stdout.splitlines()
     _record("killed_socket_child", bound)
     _record("killed_launcher_child", launchers)

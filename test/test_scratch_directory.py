@@ -42,8 +42,10 @@ def _run_probe(tmp_path: Path, pytestconfig: pytest.Config, tests: list[str], *o
     base, records = Path(tempfile.mkdtemp(prefix="b", dir=SCRATCH_ROOT)), tmp_path / "records"
     records.mkdir()
     environment = {**os.environ, "SERENA_TEST_SCRATCH_BASE": str(base), "SCRATCH_PROBE_RECORDS": str(records)}
+    environment["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPOSITORY_ROOT), os.environ.get("PYTHONPATH")]))
     command = probe_session_command(pytestconfig, REPOSITORY_ROOT, *options, *(f"{_PROBE}::{test}" for test in tests))
-    run = subprocess.run(command, cwd=REPOSITORY_ROOT, env=environment, capture_output=True, text=True, timeout=600, check=False)
+    # run in the base, so that the session's socket paths, relative to its working directory, do not lengthen with this one's
+    run = subprocess.run(command, cwd=base, env=environment, capture_output=True, text=True, timeout=600, check=False)
     assert run.returncode == 0, run.stdout + run.stderr
     return base, {record.name: Path(record.read_text()) for record in records.iterdir()}
 
@@ -82,7 +84,7 @@ _SOCKET_TESTS = [
     "test/serena/test_mcp_pipe_integration.py",
     "test/serena/test_routes_g3_launcher.py",
 ]
-"""the test files that bind AF_UNIX sockets"""
+"""the launcher and pipe-socket test files, which bind their AF_UNIX sockets in socket directories"""
 
 
 def test_a_pytest_run_of_the_socket_tests_leaves_nothing_under_its_scratch_base(tmp_path: Path, pytestconfig: pytest.Config) -> None:
