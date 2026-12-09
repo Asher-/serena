@@ -1668,7 +1668,7 @@ class SerenaAgent:
     def _new_claude_session_processes(self) -> ClaudeSessionProcesses:
         """
         :return: the registrations of the Claude Code process of each session, whose exit ends the session through
-            :meth:`evict_claude_session`; ``__init__`` re-arms those made before this process started once the agent can
+            :meth:`_end_claude_session`; ``__init__`` re-arms those made before this process started once the agent can
             end their sessions
         """
         return ClaudeSessionProcesses(Path(SerenaPaths().explicit_project_roots_dir) / "processes", self._end_claude_session)
@@ -3257,8 +3257,7 @@ class SerenaAgent:
         then every record the session owns, its agents' among them, is removed together with the registration of its
         Claude Code process, whether or not any slot carried the session.
 
-        :param claude_session_id: the Claude Code session id the brain SessionEnd hook, or the exit of the session's
-            registered Claude Code process, reports ended
+        :param claude_session_id: the Claude Code session id the brain SessionEnd hook reports ended
         :return: the evicted session keys
         """
         # the keys indexed under the session id, followed by nothing or by "/"
@@ -3269,7 +3268,7 @@ class SerenaAgent:
     def _end_claude_session(self, claude_session_id: str) -> list[str]:
         """
         Evicts the slots carrying a Claude Code session and removes every record the session owns, leaving the
-        registration of its Claude Code process, which the exit of that process has already taken.
+        registration of its Claude Code process to the caller: the registrations take it away once this returns.
 
         :param claude_session_id: the id of the ended session
         :return: the evicted session keys
@@ -3281,7 +3280,7 @@ class SerenaAgent:
     def register_claude_process(self, claude_session_id: str, pid: int, process_start: str) -> None:
         """
         Registers the Claude Code process of a session, replacing any earlier registration of the session; the process's
-        exit ends the session through :meth:`evict_claude_session`, and so does a registration of a process that is not
+        exit ends the session through :meth:`_end_claude_session`, and so does a registration of a process that is not
         running or that started at another time.
 
         :param claude_session_id: the Claude Code session id the brain SessionStart hook reports started

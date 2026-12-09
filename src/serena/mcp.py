@@ -1121,7 +1121,7 @@ class SessionStartRoute:
             error = "the body must name a claude_session_id, an int pid and a process_start"
             return JSONResponse({"error": error}, status_code=400)
 
-        # the registration reads the process's start time and may end the session at once, so it runs off the event loop
+        # the registration writes the process's file, so it runs off the event loop
         session_id, pid = process.claude_session_id, process.pid
         await asyncio.to_thread(self._agent.register_claude_process, session_id, pid, process.process_start)
         log.info(f"Session start of claude_session_id {session_id} registered its Claude Code process {pid}")

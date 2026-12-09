@@ -219,7 +219,8 @@ class ClaudeSessionProcesses:
     def __init__(self, directory: Path, end_session: Callable[[str], object]) -> None:
         """
         :param directory: the directory of the registrations' files; created on first registration
-        :param end_session: ends the Claude Code session of the id given, removing its registration through :meth:`forget`
+        :param end_session: ends the Claude Code session of the id given, leaving its registration, which is taken away
+            once the end returns
         """
         self._directory = directory
         self._end_session = end_session

@@ -459,6 +459,10 @@ class TestRearm:
             restarted.register(_exited("after", children))
             assert ended.wait(_GATE_TIMEOUT), "the restarted registrations kept the session of a process they cannot await"
             assert after.wait(_GATE_TIMEOUT), "the restarted registrations stopped awaiting exits"
+            _registration_file(directory, "refused").write_text(json.dumps(refused))
+            ended.clear()
+            restarted.rearm()
+            assert ended.wait(_GATE_TIMEOUT), "a rearm after the queue opened never read the recorded registrations"
         finally:
             restarted.close()
 
