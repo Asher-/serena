@@ -9,7 +9,6 @@ import queue
 import shutil
 import signal
 import socket
-import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +20,7 @@ import pytest
 from serena.jetbrains import launch_coordinator, launcher
 from serena.jetbrains.launcher import LaunchCommand, LauncherEndedError, LaunchError, PluginServerLaunchers
 from solidlsp.util.serial_executor import SerialExecutor
+from test.socket_directory import socket_directory
 
 _BOUND = 5.0
 """the seconds a wait lasts before its test fails; a bound on a hang, never the ordering under test"""
@@ -65,7 +65,7 @@ class _FailingIde(_Ide):
 @pytest.fixture(autouse=True)
 def _launchers(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """:return: a directory of the test's own for the launchers, short enough for the name of a socket; they end with the test"""
-    directory = Path(tempfile.mkdtemp(dir="/tmp" if os.path.isdir("/tmp") else None))
+    directory = socket_directory()
     monkeypatch.setattr(launcher, "_directory", lambda: directory)
     yield directory
     PluginServerLaunchers.end()

@@ -41,6 +41,7 @@ from serena.mcp import SerenaCatalogProvider, SerenaPipeFrameHandler
 from serena.tools import Tool
 from serena.tools.tools_base import ToolMarkerDoesNotRequireActiveProject
 from test.serena.session_owners import run_on_session_owners
+from test.socket_directory import socket_directory
 
 
 @pytest.fixture
@@ -725,8 +726,8 @@ class TestSerenaMCPFactoryPipeListener:
     """
 
     def test_build_pipe_listener_returns_pipe_listener(self, agent: SerenaAgent) -> None:
-        from serena.mcp import build_pipe_listener
         from serena.daemon_pipe import PipeListener
+        from serena.mcp import build_pipe_listener
 
         listener = build_pipe_listener(agent)
         try:
@@ -818,12 +819,11 @@ class TestEvictPipeSessionEndToEnd:
         # blow past the limit. Mirror the socket_path fixture pattern from
         # test_pipe_transport.py for the same reason.
         import os as _os
-        import uuid as _uuid
 
         from serena.mcp import build_pipe_listener
         from serena.pipe_protocol import PipeEnvelope, PipeHandshake
 
-        socket_path = f"/tmp/serena-pipe-evict-{_uuid.uuid4().hex[:8]}.sock"
+        socket_path = str(socket_directory() / "evict.sock")
         try:
 
             async def _scenario_inner() -> tuple[bool, bool]:
@@ -1031,7 +1031,6 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
         is no longer the eviction gate; the project_root key is.
         """
         import os as _os
-        import uuid as _uuid
 
         from serena.mcp import build_pipe_listener
         from serena.pipe_protocol import PipeEnvelope, PipeHandshake
@@ -1040,7 +1039,7 @@ class TestPipeSessionSurvivesStreamableHttpTeardownEndToEnd:
         # and pytest's tmp_path lives under /private/var/folders/... which
         # can blow past the limit. Mirror the socket_path fixture pattern
         # from test_pipe_transport.py and TestEvictPipeSessionEndToEnd
-        socket_path = f"/tmp/serena-pipe-survive-{_uuid.uuid4().hex[:8]}.sock"
+        socket_path = str(socket_directory() / "survive.sock")
         try:
 
             async def _scenario_inner() -> tuple[bool, bool, bool]:

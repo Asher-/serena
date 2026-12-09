@@ -2,13 +2,13 @@
 
 import os
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from serena.jetbrains import launcher
+from test.socket_directory import socket_directory
 
 
 class _FakeConnection:
@@ -129,7 +129,7 @@ def test_the_launchers_directory_off_posix_is_shared_in_the_temporary_directory(
 def test_a_launch_finds_its_launcher_in_the_users_own_directory_and_runs_the_command(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    short = tempfile.mkdtemp(dir="/tmp" if os.path.isdir("/tmp") else None)
+    short = str(socket_directory())
     monkeypatch.setattr(launcher.tempfile, "gettempdir", lambda: short)
     monkeypatch.setattr(launcher.PluginServerLaunchers, "_elections", {})
     command = _Command()

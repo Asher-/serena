@@ -15,7 +15,6 @@ import contextlib
 import logging
 import os
 import signal
-import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +33,7 @@ from serena.mcp import serve_over_http as _serve_over_http
 from serena.pipe_protocol import PipeEnvelope, PipeHandshake
 from test.serena.ends import config_closed_with_test, end_with_test
 from test.serena.factory_serve import awaited_serve
+from test.socket_directory import socket_directory
 
 _OPERATOR_LOG_CEILING = 100 * 1024 * 1024
 """the size in bytes above which start-mcp-server sets a pre-existing operator log aside as legacy"""
@@ -276,7 +276,7 @@ class TestDaemonServer:
 @pytest.fixture
 def pipe_socket_path() -> Iterator[str]:
     """A Unix-socket path short enough to bind (work_dir's is not), removed after the test."""
-    path = f"/tmp/serena-start-test-{uuid.uuid4().hex[:8]}.sock"
+    path = str(socket_directory() / "pipe.sock")
     yield path
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)

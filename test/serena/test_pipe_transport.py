@@ -33,6 +33,7 @@ from serena.pipe import _fetch_catalog_on, _handshake, _handshake_on, _parse_uni
 from serena.pipe_protocol import PipeCatalog, PipeEnvelope, PipeHandshake, PipeProtocolError
 from serena.project import Project
 from test.serena.session_owners import run_on_session_owners
+from test.socket_directory import socket_directory
 
 
 @pytest.fixture
@@ -128,7 +129,7 @@ class TestPipeCLI:
 @pytest.fixture
 def socket_path() -> Iterator[str]:
     """Yield a short, unique Unix-socket path; clean up after the test."""
-    path = f"/tmp/serena-pipe-test-{uuid.uuid4().hex[:8]}.sock"
+    path = str(socket_directory() / "pipe.sock")
     yield path
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
