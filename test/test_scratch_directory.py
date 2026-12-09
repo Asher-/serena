@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from solidlsp.util import supervise
-from test.conftest import REPOSITORY_ROOT
+from test.conftest import REPOSITORY_ROOT, SCRATCH_ROOT
 from test.probe_session import probe_session_command
 
 _PROBE = REPOSITORY_ROOT / "test" / "serena" / "scratch_probe.py"
@@ -38,8 +39,8 @@ def _run_probe(tmp_path: Path, pytestconfig: pytest.Config, tests: list[str], *o
     :param options: further options of the probe session
     :return: the scratch base and the path each probe test recorded, by its role
     """
-    base, records = tmp_path / "base", tmp_path / "records"
-    base.mkdir()
+    # the base, short and directly in this process's scratch directory, so the probe session's socket paths stay short
+    base, records = Path(tempfile.mkdtemp(prefix="b", dir=SCRATCH_ROOT)), tmp_path / "records"
     records.mkdir()
     environment = {**os.environ, "SERENA_TEST_SCRATCH_BASE": str(base), "SCRATCH_PROBE_RECORDS": str(records)}
     command = probe_session_command(pytestconfig, REPOSITORY_ROOT, *options, *(f"{_PROBE}::{test}" for test in tests))
@@ -71,5 +72,24 @@ def test_a_pytest_run_with_workers_and_a_language_server_leaves_nothing_under_it
     base, recorded = _run_probe(tmp_path, pytestconfig, [f"test_{role}" for role in _RESIDUE_PROBES], "-n", "2")
 
     assert set(recorded) == set(_RESIDUE_PROBES)
+    _assert_all_inside(recorded, base)
+    assert list(base.iterdir()) == []
+
+
+_SOCKET_TESTS = [
+    "test/serena/test_launch_coordinator.py",
+    "test/serena/test_pipe_transport.py",
+    "test/serena/test_start_mcp_server.py",
+    "test/serena/test_mcp_pipe_integration.py",
+    "test/serena/test_routes_g3_launcher.py",
+]
+"""the test files that bind AF_UNIX sockets"""
+
+
+def test_a_pytest_run_of_the_socket_tests_leaves_nothing_under_its_scratch_base(tmp_path: Path, pytestconfig: pytest.Config) -> None:
+    sockets = [str(REPOSITORY_ROOT / path) for path in _SOCKET_TESTS]
+    base, recorded = _run_probe(tmp_path, pytestconfig, ["test_killed_socket_child"], "-n", "2", *sockets)
+
+    assert set(recorded) == {"killed_socket_child"}
     _assert_all_inside(recorded, base)
     assert list(base.iterdir()) == []

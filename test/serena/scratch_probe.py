@@ -51,3 +51,14 @@ def test_work_dir(work_dir: Path) -> None:
 def test_language_server() -> None:
     with start_ls_context(LanguageServerId.PYTHON) as server:
         _record("language_server", server.repository_root_path)
+
+
+def test_killed_socket_child() -> None:
+    program = (
+        "import os, signal, socket, test.conftest; from test.socket_directory import socket_directory; "
+        "directory = socket_directory(); listener = socket.socket(socket.AF_UNIX); listener.bind(str(directory / 'probe.sock')); "
+        "print(directory.resolve(), flush=True); os.kill(os.getpid(), signal.SIGKILL)"
+    )
+    child = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
+    assert child.returncode == -signal.SIGKILL, child.stderr
+    _record("killed_socket_child", child.stdout.strip())

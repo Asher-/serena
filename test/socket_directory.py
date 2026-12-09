@@ -15,4 +15,4 @@ def socket_directory() -> Path:
         path may be at most 104 bytes on macOS, which an absolute path in the scratch directory can exceed; the relative
         path stays short while the process keeps its working directory.
     """
-    return Path(os.path.relpath(tempfile.mkdtemp(dir=SCRATCH_ROOT)))
+    return Path(os.path.relpath(tempfile.mkdtemp(prefix="s", dir=SCRATCH_ROOT)))
