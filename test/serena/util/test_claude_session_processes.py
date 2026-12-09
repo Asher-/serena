@@ -378,6 +378,27 @@ class TestRearm:
 
         assert ends.ended == ["exited"]
 
+    def test_a_daemon_starting_ends_a_session_whose_end_failed_before_it_stopped(
+        self, tmp_path: Path, handled: Callable[[str], threading.Event], children: Callable[[], subprocess.Popen[bytes]]
+    ) -> None:
+        directory = tmp_path / "processes"
+        failed = handled("S")
+        earlier = ClaudeSessionProcesses(directory, _FailingEnd("S", _Ends()))
+        try:
+            earlier.register(_exited("S", children))
+            assert failed.wait(_GATE_TIMEOUT), "the failing end was never handled"
+        finally:
+            earlier.close()
+        ends = _Ends()
+        ended = ends.expect("S")
+
+        restarted = ClaudeSessionProcesses(directory, ends)
+        try:
+            restarted.rearm()
+            assert ended.wait(_GATE_TIMEOUT), "the restarted registrations kept the session whose end had failed"
+        finally:
+            restarted.close()
+
 
 class TestSharedRegistrations:
     def test_the_exit_of_a_process_ends_its_session_in_every_registrations_awaiting_it(

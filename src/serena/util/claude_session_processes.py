@@ -375,41 +375,42 @@ class ClaudeSessionProcesses:
 
     def _exited(self, process: ClaudeProcess) -> None:
         """
-        Ends the session of a process that has exited, or that never ran, if its session's file still names it.
+        Ends the session of a process that has exited, or that never ran, unless its session's file names another process,
+        and only then takes the registration away; a registration whose end fails or is cut short stays, so the next
+        start of a daemon ends the session again.
 
         :param process: the registered process
         """
-        if not self._take(process):
+        file = self._file(process.claude_session_id)
+        if self._read(file) != process and file.exists():
             return
         log.info(f"The Claude Code process {process.pid} of session {process.claude_session_id} has ended; ending the session")
         try:
             self._end_session(process.claude_session_id)
         except Exception as e:
             log.error(f"Could not end session {process.claude_session_id} on the exit of its process: {e}", exc_info=e)
+            return
+        self._take(process)
 
-    def _take(self, process: ClaudeProcess) -> bool:
+    def _take(self, process: ClaudeProcess) -> None:
         """
         Takes the registration of the process's session away, if it names the process: the file is first moved aside,
         so a later registration written meanwhile is never lost, and is put back when it names another process, unless a
-        still later registration has been written since.
+        still later registration has been written since. A registration already gone, taken by another process awaiting
+        the same exit or removed by the session's end, is left gone.
 
         :param process: the registered process
-        :return: whether the session ends: its registration named the process and has been taken away, or is gone, taken
-            by another process awaiting the same exit or removed by the session's end; False only when it names another
-            process
         """
         file = self._file(process.claude_session_id)
         taken = file.with_name(f".{file.name}.{secrets.token_hex(8)}.taken")
         try:
             os.rename(file, taken)
         except FileNotFoundError:
-            return True
+            return
         try:
-            if self._read(taken) == process:
-                return True
-            with contextlib.suppress(FileExistsError):
-                os.link(taken, file)
-            return False
+            if self._read(taken) != process:
+                with contextlib.suppress(FileExistsError):
+                    os.link(taken, file)
         finally:
             taken.unlink(missing_ok=True)
 
