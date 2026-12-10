@@ -305,8 +305,8 @@ class TestSessionRootSurvivesDaemonRestart:
         (root_1,) = _make_roots(tmp_path, "P1")
         store_path = str(tmp_path / "session_project_roots")
 
-        # session S1 activates P1, the activation recorded in the store a restarted daemon reads
-        agent._explicit_project_root_store = ExplicitProjectRootStore(store_path)
+        # session S1, registered, activates P1, the activation recorded in the store a restarted daemon reads
+        agent._explicit_project_root_store = ExplicitProjectRootStore(store_path, {"S1"}.__contains__)
         activation = _active(_RecordingActivationTool(agent, _activatable_project_at(root_1, "project-P1")), monkeypatch)
         result = activation.apply_ex(
             mcp_ctx=_make_mcp_ctx(forwarded_header=_CLIENT_SESSION), log_call=False, **{_SESSION_ID_ARGUMENT: "S1"}

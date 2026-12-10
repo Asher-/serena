@@ -626,11 +626,14 @@ class TestSessionEndRemovesTheEndedSessionsRecords:
 
     @pytest.mark.parametrize("receiver", ["writing_agent", "restarted_daemon"])
     def test_ending_a_claude_session_removes_its_records_and_its_agents(
-        self, agent: SerenaAgent, listener: FastMCP, tmp_path: Path, receiver: str
+        self, agent: SerenaAgent, listener: FastMCP, children: Callable[[], subprocess.Popen[bytes]], tmp_path: Path, receiver: str
     ) -> None:
         ended, kept = _session_id(), _session_id()
         ended_keys = (f"session/{ended}", f"session/{ended}/agent/A")
         kept_keys = (f"session/{kept}", f"session/{kept}/agent/A")
+        for session in (ended, kept):
+            child = children()
+            agent.register_claude_process(session, child.pid, _process_start(child.pid))
         for key in ended_keys + kept_keys:
             agent._explicit_project_root_store.set(key, str(tmp_path))
 
@@ -646,11 +649,13 @@ class TestSessionEndRemovesTheEndedSessionsRecords:
             assert _records().get(key) == str(tmp_path), f"the record of {key} was removed by another session's end"
 
     def test_ending_a_forwarded_session_removes_the_records_keyed_on_it_alone(
-        self, agent: SerenaAgent, listener: FastMCP, tmp_path: Path
+        self, agent: SerenaAgent, listener: FastMCP, children: Callable[[], subprocess.Popen[bytes]], tmp_path: Path
     ) -> None:
         forwarded, other_forwarded, session = _session_id(), _session_id(), _session_id()
         ended_keys = (forwarded, f"{forwarded}/agent/A")
         kept_keys = (f"session/{session}", other_forwarded)
+        child = children()
+        agent.register_claude_process(session, child.pid, _process_start(child.pid))
         for key in ended_keys + kept_keys:
             agent._explicit_project_root_store.set(key, str(tmp_path))
 
@@ -676,12 +681,12 @@ class TestSessionStartRoute:
     ) -> None:
         session = _session_id()
         handled = exits_handled(session)
-        agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
         child = children()
 
         response = _client(listener).post(_SESSION_START_PATH, json=_start_body(session, child))
         assert response.status_code == 200, response.text
-        assert _records().get(f"session/{session}") == str(tmp_path), "registering the process removed the record"
+        agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
+        assert _records().get(f"session/{session}") == str(tmp_path), "the registered session's record was not written"
         _end(child)
 
         assert _ends(handled, session), "the record outlived the exit of its session's process"
@@ -767,13 +772,13 @@ class TestSessionStartRoute:
     ) -> None:
         session, witness = _session_id(), _session_id()
         handled, replaced_handled = exits_handled(witness), exits_handled(session)
-        for key in (f"session/{session}", f"session/{witness}"):
-            agent._explicit_project_root_store.set(key, str(tmp_path))
         first, second = children(), children()
         client = _client(listener)
         for body in (_start_body(session, first), _start_body(witness, first), _start_body(session, second)):
             response = client.post(_SESSION_START_PATH, json=body)
             assert response.status_code == 200, response.text
+        for key in (f"session/{session}", f"session/{witness}"):
+            agent._explicit_project_root_store.set(key, str(tmp_path))
 
         _end(first)
 
@@ -781,6 +786,20 @@ class TestSessionStartRoute:
         assert _ends(handled, witness), "the exit of the first process never ended the witness session"
         assert replaced_handled.wait(_RECORD_END_SECONDS), "the exit of the replaced process was never handled"
         assert _records().get(f"session/{session}") == str(tmp_path), "the exit of a replaced process ended the session"
+
+    def test_an_unregistered_sessions_activation_is_kept_in_memory_alone_and_lost_on_a_restart(
+        self, agent: SerenaAgent, listener: FastMCP, children: Callable[[], subprocess.Popen[bytes]], tmp_path: Path
+    ) -> None:
+        registered, unregistered = _session_id(), _session_id()
+        response = _client(listener).post(_SESSION_START_PATH, json=_start_body(registered, children()))
+        assert response.status_code == 200, response.text
+
+        for session in (registered, unregistered):
+            agent._record_explicit_project_root(f"session/{session}", MagicMock(project_root=str(tmp_path)))
+
+        assert agent._explicit_project_roots_by_session[f"session/{unregistered}"] == str(tmp_path)
+        assert _records().get(f"session/{unregistered}") is None, "a restarted daemon would restore an unregistered session"
+        assert _records().get(f"session/{registered}") == str(tmp_path), "a restarted daemon would lose a registered session"
 
     @pytest.mark.parametrize(
         "body",

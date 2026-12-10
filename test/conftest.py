@@ -54,10 +54,6 @@ if not _RECORDS_DSN or urllib.parse.urlparse(_RECORDS_DSN).path.strip("/") in ("
         f"{_RECORDS_DSN or 'nothing'}; the live claude_brain database is never one"
     )
 
-# the Claude Code configuration directory of this process and of every process a test starts, so that no store bound by
-# the Claude Code sessions the developer runs drops a test's records or reads the developer's sessions
-os.environ["CLAUDE_CONFIG_DIR"] = str(SERENA_HOME / "claude")
-
 from serena.agent import SerenaAgent
 from serena.config.serena_config import ProjectConfig, SerenaConfig, SerenaPaths
 from serena.constants import SERENA_MANAGED_DIR_NAME

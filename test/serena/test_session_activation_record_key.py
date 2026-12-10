@@ -68,7 +68,8 @@ class _Restorations:
 def store_path(agent: SerenaAgent, tmp_path: Path) -> str:
     """:return: the path of a store of the test's own, which ``agent`` records into"""
     path = str(tmp_path / "session_project_roots")
-    agent._explicit_project_root_store = ExplicitProjectRootStore(path)
+    # every Claude Code session counts as registered: these tests concern the keys of the records, not the store's bound
+    agent._explicit_project_root_store = ExplicitProjectRootStore(path, lambda _: True)
     return path
 
 
@@ -368,7 +369,7 @@ class TestStoreKeys:
     def test_a_record_is_written_under_its_record_key(self, tmp_path: Path, session_key: str, record_key: str) -> None:
         path = str(tmp_path / "session_project_roots")
 
-        ExplicitProjectRootStore(path).set(session_key, "/recorded/root")
+        ExplicitProjectRootStore(path, lambda _: True).set(session_key, "/recorded/root")
 
         assert _recorded_keys(path) == {record_key}
 

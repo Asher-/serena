@@ -281,6 +281,13 @@ class ClaudeSessionProcesses:
             if process is not None:
                 self._await(exits, process)
 
+    def registers(self, claude_session_id: str) -> bool:
+        """
+        :param claude_session_id: the id of a Claude Code session
+        :return: whether the directory holds a registration of the session's Claude Code process
+        """
+        return self._read(self._file(claude_session_id)) is not None
+
     def forget(self, claude_session_id: str) -> None:
         """
         Removes the registration of a session whose session has ended. A later exit of its process ends the session

@@ -1471,14 +1471,16 @@ class SerenaAgent:
         # the mode overrides each session set through set_modes, keyed and evicted like the maps above; a session that set
         # none has the modes the agent was started with
         self._mode_overrides_by_session: dict[str | int, ModeSelectionDefinition] = {}
+        self._claude_session_processes = self._new_claude_session_processes()
         # the on-disk backing for the map above. The map alone survives an evicted per-session slot but
         # not a daemon restart, and losing it makes a session that explicitly activated a worktree
         # indistinguishable from one that never activated anything -- the self-heal then has nothing to
         # restore and the session is stranded. Written on every session-bound explicit activation and
         # consulted by the self-heal when the in-memory record misses, so the binding outlives the
         # process. Swap this attribute to redirect the store (tests).
-        self._explicit_project_root_store = ExplicitProjectRootStore(SerenaPaths().explicit_project_roots_dir)
-        self._claude_session_processes = self._new_claude_session_processes()
+        self._explicit_project_root_store = ExplicitProjectRootStore(
+            SerenaPaths().explicit_project_roots_dir, self._claude_session_processes.registers
+        )
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
