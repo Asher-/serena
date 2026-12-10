@@ -15,12 +15,14 @@ other platforms.
 
 from __future__ import annotations
 
+import contextlib
 import platform
 import subprocess
 import sys
 import textwrap
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 import psutil
@@ -104,6 +106,44 @@ def _assert_started_in(processes: list[psutil.Process], directory: Path) -> None
         assert Path(process.cwd()) == directory.resolve(), f"process {process.pid} runs in {process.cwd()}, not in {directory}"
 
 
+@contextlib.contextmanager
+def _driver(source: str, marker: str, directory: Path) -> Iterator[subprocess.Popen[str]]:
+    """
+    Runs a driver program that starts a language-server stand-in, marked by marker, in directory, and yields it once
+    it reports READY. On exit it kills the driver and every marked process.
+    """
+    driver = subprocess.Popen(
+        [sys.executable, "-c", source, marker, str(directory)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        ready_line = driver.stdout.readline()  # type: ignore
+        assert ready_line.strip() == "READY", f"driver failed to start the language server: {driver.stderr.read()}"  # type: ignore
+        yield driver
+    finally:
+        for proc in _find_marked_processes(marker):
+            proc.kill()
+        if driver.poll() is None:
+            driver.kill()
+
+
+def _stand_ins(marker: str, driver: subprocess.Popen[str]) -> list[psutil.Process]:
+    """
+    :return: the marked processes other than the driver, whose own argv carries the marker too and would otherwise
+        stand in for its language server
+    """
+    return [p for p in _find_marked_processes(marker) if p.pid != driver.pid]
+
+
+def _marked_after(marker: str, seconds: float) -> list[psutil.Process]:
+    """:return: the marked processes still alive once they are all gone or the seconds have passed"""
+    deadline = time.monotonic() + seconds
+    survivors = _find_marked_processes(marker)
+    while survivors and time.monotonic() < deadline:
+        time.sleep(0.2)
+        survivors = _find_marked_processes(marker)
+    return survivors
+
+
 def test_language_server_process_survives_a_short_lived_calling_thread(tmp_path: Path) -> None:
     """
     PR_SET_PDEATHSIG (per prctl(2)) ties the registration to the specific calling *thread*, not
@@ -115,65 +155,28 @@ def test_language_server_process_survives_a_short_lived_calling_thread(tmp_path:
     guards against.
     """
     marker = f"pdeathsig-thread-test-{uuid.uuid4().hex}"
-    driver = subprocess.Popen(
-        [sys.executable, "-c", _THREAD_DRIVER_SRC, marker, str(tmp_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        ready_line = driver.stdout.readline()  # type: ignore
-        assert ready_line.strip() == "READY", f"driver failed to start the language server: {driver.stderr.read()}"  # type: ignore
-
+    with _driver(_THREAD_DRIVER_SRC, marker, tmp_path) as driver:
         time.sleep(2)
-        # The driver's own argv also contains `marker` (it's passed as sys.argv[1]), so exclude
-        # the driver's own pid or it would satisfy the assertion below on its own, regardless of
-        # whether the actual language server process (its child) is still alive.
-        survivors = [p for p in _find_marked_processes(marker) if p.pid != driver.pid]
+        survivors = _stand_ins(marker, driver)
         assert survivors, (
             "language server process died on its own even though the driver ('Serena') process "
             "is still alive -- the calling thread's exit, not a real parent death, killed it"
         )
         _assert_started_in(survivors, tmp_path)
-    finally:
-        for proc in _find_marked_processes(marker):
-            proc.kill()
-        if driver.poll() is None:
-            driver.kill()
 
 
 def test_language_server_process_dies_with_a_sigkilled_serena(tmp_path: Path) -> None:
     marker = f"pdeathsig-test-{uuid.uuid4().hex}"
-    driver = subprocess.Popen(
-        [sys.executable, "-c", _DRIVER_SRC, marker, str(tmp_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        ready_line = driver.stdout.readline()  # type: ignore
-        stderr = driver.stderr
-        assert stderr is not None, "stderr should be captured"
-        assert ready_line.strip() == "READY", f"driver failed to start the language server: {stderr.read()}"
-        started = [p for p in _find_marked_processes(marker) if p.pid != driver.pid]
+    with _driver(_DRIVER_SRC, marker, tmp_path) as driver:
+        started = _stand_ins(marker, driver)
         assert started, "language server process never started"
         _assert_started_in(started, tmp_path)
 
         driver.kill()  # SIGKILL: simulates Serena being killed without a chance to clean up
         driver.wait(timeout=5)
 
-        deadline = time.monotonic() + 5
-        survivors = _find_marked_processes(marker)
-        while survivors and time.monotonic() < deadline:
-            time.sleep(0.2)
-            survivors = _find_marked_processes(marker)
-
+        survivors = _marked_after(marker, 5)
         assert not survivors, (
             f"language server process(es) {[p.pid for p in survivors]} survived a SIGKILLed Serena "
             "(orphaned, will run until manually killed -- issue #1490)"
         )
-    finally:
-        for proc in _find_marked_processes(marker):
-            proc.kill()
-        if driver.poll() is None:
-            driver.kill()
