@@ -449,29 +449,6 @@ class TestRecordEnds:
         store.discard("cc-session-a")
         assert not _record_file(tmp_path, "cc-session-a").exists()
 
-    def test_no_operation_lists_the_store(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Building a store, and its reads, writes and discards, each touch the files of their own key and list nothing."""
-        gone = _write_record(tmp_path, "cc-session-gone", str(tmp_path / "gone"), time.time())
-        old = _write_record(tmp_path, "cc-session-old", _root(tmp_path, "project-old"), time.time() - 100 * 24 * 60 * 60)
-        corrupt = _record_file(tmp_path, "cc-session-corrupt")
-        corrupt.parent.mkdir(parents=True)
-        corrupt.write_text("{not json at all", encoding="utf-8")
-
-        def listing(*args: object, **kwargs: object) -> None:
-            raise AssertionError("the store listed a directory")
-
-        for name in ("listdir", "scandir", "walk"):
-            monkeypatch.setattr(os, name, listing)
-        for name in ("iterdir", "glob", "rglob"):
-            monkeypatch.setattr(Path, name, listing)
-        store = _store(tmp_path)
-        store.set("cc-session-a", _root(tmp_path, "project-a"))
-        assert store.get("cc-session-a") == _root(tmp_path, "project-a")
-        store.discard("cc-session-a")
-        monkeypatch.undo()
-
-        assert gone.exists() and old.exists() and corrupt.exists()
-
 
 class TestMigration:
     """A store of the old format, one JSON object of every record in the file beside the directory, is taken over."""

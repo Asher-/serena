@@ -701,10 +701,11 @@ class TestSessionStartRoute:
     ) -> None:
         session = _session_id()
         handled = exits_handled(session)
-        agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
         child = children()
         response = _client(listener).post(_SESSION_START_PATH, json=_start_body(session, child))
         assert response.status_code == 200, response.text
+        agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
+        assert _records().get(f"session/{session}") == str(tmp_path), "the registered session's record was not written"
         agent.on_shutdown(timeout=0.1)
 
         restarted = SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
@@ -724,10 +725,11 @@ class TestSessionStartRoute:
     ) -> None:
         session = _session_id()
         handled = exits_handled(session)
-        agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
         child = children()
         response = _client(listener).post(_SESSION_START_PATH, json=_start_body(session, child))
         assert response.status_code == 200, response.text
+        agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
+        assert _records().get(f"session/{session}") == str(tmp_path), "the registered session's record was not written"
         agent.on_shutdown(timeout=0.1)
         _end(child)
 
@@ -749,7 +751,11 @@ class TestSessionStartRoute:
     ) -> None:
         session = _session_id()
         handled = exits_handled(session)
+        client = _client(listener)
+        response = client.post(_SESSION_START_PATH, json=_start_body(session, children()))
+        assert response.status_code == 200, response.text
         agent._explicit_project_root_store.set(f"session/{session}", str(tmp_path))
+        assert _records().get(f"session/{session}") == str(tmp_path), "the registered session's record was not written"
         child = children()
         if registered == "exited_process":
             body = _start_body(session, child)
@@ -757,7 +763,7 @@ class TestSessionStartRoute:
         else:
             body = _start_body(session, child, process_start="Thu Jan  1 00:00:00 1970")
 
-        response = _client(listener).post(_SESSION_START_PATH, json=body)
+        response = client.post(_SESSION_START_PATH, json=body)
 
         assert response.status_code == 200, response.text
         assert _ends(handled, session), "the record outlived a registration of no live process"
@@ -787,7 +793,7 @@ class TestSessionStartRoute:
         assert replaced_handled.wait(_RECORD_END_SECONDS), "the exit of the replaced process was never handled"
         assert _records().get(f"session/{session}") == str(tmp_path), "the exit of a replaced process ended the session"
 
-    def test_an_unregistered_sessions_activation_is_kept_in_memory_alone_and_lost_on_a_restart(
+    def test_only_a_registered_sessions_activation_outlives_a_restart(
         self, agent: SerenaAgent, listener: FastMCP, children: Callable[[], subprocess.Popen[bytes]], tmp_path: Path
     ) -> None:
         registered, unregistered = _session_id(), _session_id()
@@ -797,7 +803,6 @@ class TestSessionStartRoute:
         for session in (registered, unregistered):
             agent._record_explicit_project_root(f"session/{session}", MagicMock(project_root=str(tmp_path)))
 
-        assert agent._explicit_project_roots_by_session[f"session/{unregistered}"] == str(tmp_path)
         assert _records().get(f"session/{unregistered}") is None, "a restarted daemon would restore an unregistered session"
         assert _records().get(f"session/{registered}") == str(tmp_path), "a restarted daemon would lose a registered session"
 
