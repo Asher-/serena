@@ -426,20 +426,26 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         if cls.load(project_root, serena_config=serena_config).language_servers:
             return []
         if languages := cls._languages_detected_in_tree(Path(project_root).resolve()):
-            _ProjectFileOwners.run(project_yml_path, functools.partial(cls._write_detected_languages, project_yml_path, languages))
-        return languages
+            return _ProjectFileOwners.run(project_yml_path, functools.partial(cls._write_detected_languages, project_yml_path, languages))
+        return []
 
     @staticmethod
-    def _write_detected_languages(project_yml_path: str, languages: list[str]) -> None:
+    def _write_detected_languages(project_yml_path: str, languages: list[str]) -> list[str]:
         """
-        Writes ``languages`` into the project's configuration file.
+        Writes ``languages`` into the project's configuration file, removing the legacy key the loader ignores beside it,
+        unless the file names a language by then.
 
         :param project_yml_path: the path of the project's configuration file
         :param languages: the keys of the language servers detected in the project's tree
+        :return: ``languages`` when written; empty when the file names a language
         """
         config = load_yaml(project_yml_path)
+        if config.get("language_servers"):
+            return []
+        config.pop("languages", None)
         config["language_servers"] = languages
         save_yaml(project_yml_path, config)
+        return languages
 
     @classmethod
     def _languages_detected_in_tree(cls, project_root: Path) -> list[str]:
@@ -849,7 +855,9 @@ class _ProjectInstanceSlot:
     The instance is built once, by the caller of :meth:`get` that claims the build; every other caller waits for it.
     """
 
-    def __init__(self, project_config: "ProjectConfig", replaced: Optional["Project"] = None, instance: Optional["Project"] = None) -> None:
+    def __init__(
+        self, project_config: "ProjectConfig", replaced: Optional["Project"] = None, instance: Optional["Project"] = None
+    ) -> None:
         """
         :param project_config: the configuration the instance is built from
         :param replaced: the instance that the instance built here replaces
@@ -1316,9 +1324,7 @@ class RegisteredProject(ToStringMixin):
         log.info("Detected on-disk change to project configuration for %s; dropping cached project instance.", self.project_root)
         return True
 
-    def _put_read_config_in_effect(
-        self, slot: "_ProjectInstanceSlot", read: "tuple[ProjectConfig, tuple]", replaced: "Project | None"
-    ) -> bool:
+    def _put_read_config_in_effect(self, slot: "_ProjectInstanceSlot", read: "tuple[ProjectConfig, tuple]", replaced: "Project | None") -> bool:
         """
         Replaces the expected slot with one holding a configuration read from project.yml, and records the state of the
         files it was read from once it is in effect.
@@ -1405,9 +1411,7 @@ class RegisteredProject(ToStringMixin):
         """
         :return: the failure of a change of this registration once its owner has ended
         """
-        return ProjectGoneError(
-            f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed"
-        )
+        return ProjectGoneError(f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed")
 
 
 class _RegistrationClaim:
@@ -2160,9 +2164,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         # the Boolean field "jetbrains"
         if "jetbrains" in configured and SavedSetting.LANGUAGE_BACKEND.value not in settings:
             builtin = BuiltinLanguageBackend.JETBRAINS if configured["jetbrains"] else BuiltinLanguageBackend.LSP
-            settings[SavedSetting.LANGUAGE_BACKEND.value] = saved.save_if_unsaved(
-                SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key()
-            )
+            settings[SavedSetting.LANGUAGE_BACKEND.value] = saved.save_if_unsaved(SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key())
 
         # the field "gui_log_level"
         if "gui_log_level" in configured and SavedSetting.LOG_LEVEL.value not in settings:
@@ -2263,9 +2265,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         return project_root, project_config
 
     @staticmethod
-    def _move_legacy_project_config_file(
-        path: Path, project_root: Path, registrations: ProjectRegistrations, project_yml_path: str
-    ) -> None:
+    def _move_legacy_project_config_file(path: Path, project_root: Path, registrations: ProjectRegistrations, project_yml_path: str) -> None:
         """
         Registers the root of a legacy project configuration file, then moves the file to the project's configuration file.
         Registered before the move: a migration ended between the two still finds the legacy file next time, while the

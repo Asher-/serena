@@ -3,7 +3,6 @@
 import asyncio
 import collections
 import faulthandler
-import fileinput
 import glob
 import json
 import os
@@ -157,20 +156,13 @@ def _project_roots_in_logs() -> set[str]:
         kept: the operator log with its rotations, and the logs of each day under serena's home directory
     """
     roots: set[str] = set()
-    # read to its end, the input closes each log as it moves on from it
-    for line in fileinput.input(  # noqa: SIM115
-        files=[
-            str(log_path)
-            for log_path in [
-                *sorted((Path.home() / "Library" / "Logs" / "serena").glob("serena.log*")),
-                *sorted(Path(SerenaPaths().serena_user_home_dir, "logs").glob("*/*.txt")),
-            ]
-        ],
-        encoding="utf-8",
-        errors="replace",
-    ):
-        if ("Activating " in line or "Project root: " in line) and (match := _PROJECT_ROOT_LOG_LINE.search(line)):
-            roots.add(match.group(1))
+    for log_path in [
+        *sorted((Path.home() / "Library" / "Logs" / "serena").glob("serena.log*")),
+        *sorted(Path(SerenaPaths().serena_user_home_dir, "logs").glob("*/*.txt")),
+    ]:
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ("Activating " in line or "Project root: " in line) and (match := _PROJECT_ROOT_LOG_LINE.search(line)):
+                roots.add(match.group(1))
     return roots
 
 

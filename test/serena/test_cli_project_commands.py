@@ -354,7 +354,6 @@ def test_detect_languages_detects_each_project_the_logs_name_configured_with_no_
     )
 
     result = cli_runner.invoke(ProjectCommands.detect_languages)
-
     assert result.exit_code == 0, f"Command failed: {result.output}"
     assert ProjectConfig.load(temp_project_dir_with_python_file, serena_config=_loaded_config()).language_servers == [
         LanguageServerId.PYTHON
