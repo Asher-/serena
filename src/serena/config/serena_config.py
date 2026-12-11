@@ -746,8 +746,6 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         if "project_name" not in yaml_data:
             yaml_data["project_name"] = project_folder_name
 
-        cls._resume_pending_detection(project_root, str(yaml_path), serena_config)
-
         # apply overrides from project.local.yml, if present
         local_yaml_path = cls._project_local_yml_path(str(yaml_path))
         local_override_keys = []
@@ -770,6 +768,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             log.info("Project configuration in %s was incomplete, re-saving with default values for missing fields", yaml_path)
             project_config.save(str(yaml_path), save_project_local_yml=False)
 
+        cls._resume_pending_detection(project_root, str(yaml_path), serena_config)
         return project_config
 
     def save(self, project_yml_path: str, save_project_local_yml: bool = True) -> None:
@@ -2395,7 +2394,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def add_registered_project(self, registered_project: RegisteredProject) -> RegisteredProject:
         """
-        Adds a registered project, persisting its registration.
+        Adds a registered project, persisting its registration, and reloads its configuration file, which a detection of
+        its languages that ended before the registration wrote.
 
         :param registered_project: the project to add
         :return: the project registered at the project's root: the given one, unless another was registered there before,
@@ -2404,7 +2404,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         registrations = self._registrations()
         persist = None if registrations is None else lambda: registrations.register(registered_project.project_root)
-        return self.projects.register(registered_project, persist)
+        registered_project = self.projects.register(registered_project, persist)
+        registered_project.reload_if_changed(self)
+        return registered_project
 
     def remove_registered_project(self, registered_project: RegisteredProject) -> None:
         """
