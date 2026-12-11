@@ -363,7 +363,7 @@ def test_held_resumes_are_served_when_claiming_the_calls_fails(root: Path, monke
     assert not resuming.is_alive()
 
 
-def test_a_listening_server_is_created_while_adoption_runs(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_listening_server_is_created_while_adoption_runs(root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     unstoppable = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"]
     instance = subprocess.Popen(
         [sys.executable, "-c", _KEPT_STARTER, LANGUAGE_SERVER_KIND, *unstoppable],
@@ -376,11 +376,18 @@ def test_a_listening_server_is_created_while_adoption_runs(root: Path, monkeypat
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
     monkeypatch.setattr(supervise, "OWNER", supervise.OWNER)
+    # adoption waits, at its first step, until the line the test writes once the server is returned
+    go = _go(scratch)
+    monkeypatch.setattr(supervise.Adoption, "claim_calls", mock.Mock(side_effect=lambda skip=(): go.read_text()))
     factory = SerenaMCPFactory("sse")
 
     overrides = SerenaConfigOverrides(enable_web_dashboard=False, enable_gui_log_window=False)
     assert isinstance(factory.create_mcp_server(port=0, overrides=overrides), _JournaledFastMCP)
     agent_shut_down_with_test(factory.agent)
+
+    # the server was returned while adoption still runs
+    assert any(adoption.is_alive() for adoption in threading.enumerate() if adoption.name == "adoption")
+    _let_on(go)
 
     # the take-over the server started, which ends the process that ignores its stop
     for adoption in [thread for thread in threading.enumerate() if thread.name == "adoption"]:
