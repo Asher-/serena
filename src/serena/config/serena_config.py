@@ -371,46 +371,45 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         """
         if not (project_root := Path(project_root).resolve()).exists():
             raise FileNotFoundError(f"Project root not found: {project_root}")
-        with LogTime(f"Project configuration auto-generation for {project_root}", logger=log):
+        with LogTime("Project configuration auto-generation", logger=log):
             config_with_comments = cls._new_config_dict(project_root, serena_config, project_name, languages)
+            project_yml_path = serena_config.get_project_yml_location(str(project_root))
             if save_to_disk:
-                cls._save_new_project_files(project_root, serena_config, config_with_comments)
+                cls._save_new_project_files(project_yml_path, config_with_comments)
+                cls._resume_pending_detection(project_root, project_yml_path, serena_config)
             return cls._from_dict(config_with_comments, local_override_keys=[])
 
     @classmethod
     def _new_config_dict(
-        cls,
-        project_root: Path,
-        serena_config: "SerenaConfig",
-        project_name: str | None,
-        languages: list[LanguageServerIdLike] | None,
+        cls, project_root: Path, serena_config: "SerenaConfig", project_name: str | None, languages: list[LanguageServerIdLike] | None
     ) -> CommentedMap:
         """
         :param project_root: the resolved root of the project being configured
         :param serena_config: the global Serena configuration
         :param project_name: the project's name; if None, the name of ``project_root``
-        :param languages: the project's languages; if None, as :meth:`autogenerate` takes them
+        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`)
         :return: the project template, with the project's name and languages filled in
         """
-        if languages is not None:
-            languages_to_use = [lang.get_key() for lang in languages]
-        else:
+        log.info("Project root: %s", project_root)
+        if languages is None:
+            # the languages a checkout of the same repository is registered with; the tree itself is never scanned
             languages_to_use = cls._languages_of_main_checkout(project_root, serena_config)
+        else:
+            languages_to_use = [lang.get_key() for lang in languages]
         config_with_comments, _ = cls._load_yaml_dict(PROJECT_TEMPLATE_FILE)
-        config_with_comments.update(project_name=project_name or project_root.name, language_servers=languages_to_use)
+        config_with_comments["project_name"] = project_name or project_root.name
+        config_with_comments["language_servers"] = languages_to_use
         return config_with_comments
 
     @classmethod
-    def _save_new_project_files(cls, project_root: Path, serena_config: "SerenaConfig", config_with_comments: CommentedMap) -> None:
+    def _save_new_project_files(cls, project_yml_path: str, config_with_comments: CommentedMap) -> None:
         """
         Writes a new project's configuration file and, beside it, the local project file copied from its template. A
-        configuration naming no language is marked pending and has its languages detected on the thread ``language-detection``.
+        configuration naming no language is written with :attr:`LANGUAGE_DETECTION_PENDING_FILE` beside it.
 
-        :param project_root: the resolved root of the project
-        :param serena_config: the global Serena configuration
+        :param project_yml_path: the path of the project's configuration file
         :param config_with_comments: the project's configuration
         """
-        project_yml_path = serena_config.get_project_yml_location(str(project_root))
         log.info("Saving project configuration to %s", project_yml_path)
         if not config_with_comments["language_servers"]:
             Path(project_yml_path).parent.mkdir(parents=True, exist_ok=True)
@@ -418,7 +417,6 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         _ProjectFileOwners.run(project_yml_path, lambda: save_yaml(project_yml_path, config_with_comments))
         project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
         shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
-        cls._resume_pending_detection(project_root, project_yml_path, serena_config)
 
     @classmethod
     def _resume_pending_detection(cls, project_root: str | Path, yaml_path: str, serena_config: "SerenaConfig") -> None:

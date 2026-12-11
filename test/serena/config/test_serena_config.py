@@ -204,10 +204,12 @@ class TestProjectConfigLoad:
         config = ProjectConfig.load(
             self.project_path, serena_config=self.serena_config, autogen=ProjectConfigAutoGenerationMode.SYNCHRONOUS
         )
+        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
+            thread.join()
 
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
-        assert self.yml_path.is_file()
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == []
 
     def test_loading_a_configured_project_scans_no_tree(self):
         self.yml_path.write_text("languages:\n  - go\n", encoding="utf-8")
