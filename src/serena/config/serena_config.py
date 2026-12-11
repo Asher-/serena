@@ -414,7 +414,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
         if not config_with_comments["language_servers"]:
             threading.Thread(
-                target=cls._detect_languages_in_background, args=(project_root, project_yml_path), name="language-detection"
+                target=cls._detect_languages_in_background, args=(project_root, project_yml_path), name="language-detection", daemon=False
             ).start()
 
     @classmethod
