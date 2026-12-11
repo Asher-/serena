@@ -1616,7 +1616,7 @@ class SerenaAgent:
     def _init_backend_and_interface(self, project: str | None) -> None:
         """Determines the session's language backend and agent interface, from the startup project's configuration when it has one."""
         # a startup project whose project.yml is not yet written is registered and activated off the main thread once serving
-        # starts, since the first write scans the tree for its languages; it brings no project-specific setting before then
+        # starts, since the first write may scan the tree for its languages; it brings no project-specific setting before then
         registered_project_to_activate: RegisteredProject | None = None
         if project is not None and os.path.isdir(project) and not os.path.isfile(self.serena_config.get_project_yml_location(project)):
             self._startup_activation = threading.Thread(target=self._activate_at_startup, args=(project, True), name="startup-activation")
@@ -4472,9 +4472,10 @@ class SerenaAgent:
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)
         self._language_server_idle_stop.shutdown()
         self._stop_viewers(timeout)
-        # a startup activation still running ends first, so that no project it starts outlives the shutdown
+        # a startup activation still running is waited for no longer than one project's shutdown, so that a project it
+        # starts within that time is shut down with the rest
         if self._startup_activation is not None and self._startup_activation.ident is not None:
-            self._startup_activation.join()
+            self._startup_activation.join(timeout)
         held = self._held_projects()
         for project in held:
             log.info(f"Shutting down active project '{project.project_name}' ...")
