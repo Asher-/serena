@@ -63,6 +63,16 @@ class TestProjectConfigAutogenerate:
 
         assert config.language_servers == []
 
+    def test_a_project_first_configured_outside_a_registered_checkout_takes_the_language_its_tree_holds_most(self):
+        for name in ("main.py", "util.py", "small.js"):
+            (self.project_path / name).write_text("content")
+
+        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=True)
+
+        assert config.language_servers == [LanguageServerId.PYTHON]
+        reloaded = ProjectConfig.load(self.project_path, serena_config=self.serena_config)
+        assert reloaded.language_servers == [LanguageServerId.PYTHON]
+
     def test_autogenerate_takes_the_languages_it_is_given(self):
         config = ProjectConfig.autogenerate(
             self.project_path, self.serena_config, languages=[LanguageServerId.PYTHON, LanguageServerId.GO], save_to_disk=False
@@ -191,6 +201,18 @@ class TestProjectConfigLoad:
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
         assert self.yml_path.is_file()
+
+    def test_loading_a_configured_project_scans_no_tree(self):
+        self.yml_path.write_text("languages:\n  - go\n", encoding="utf-8")
+        (self.project_path / "main.py").write_text("print('Python')")
+
+        config = ProjectConfig.load(
+            self.project_path, serena_config=self.serena_config, autogen=ProjectConfigAutoGenerationMode.SYNCHRONOUS
+        )
+
+        # the configured language is kept, though the tree holds only Python, in memory and in project.yml
+        assert config.language_servers == [LanguageServerId.GO]
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
 
     def test_an_unnamed_project_takes_its_folder_name(self):
         self.yml_path.write_text("languages:\n  - python\n", encoding="utf-8")
