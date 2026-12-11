@@ -429,14 +429,22 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         """
         try:
             if languages := cls._languages_detected_in_tree(project_root):
-                _ProjectFileOwners.run(
-                    project_yml_path,
-                    lambda: None
-                    if (config := load_yaml(project_yml_path)).get("language_servers") or config.get("languages")
-                    else config.update(language_servers=languages) or save_yaml(project_yml_path, config),
-                )
+                _ProjectFileOwners.run(project_yml_path, functools.partial(cls._write_detected_languages, project_yml_path, languages))
         except Exception as e:
             log.exception("Detecting the languages of %s failed: %s", project_root, e)
+
+    @staticmethod
+    def _write_detected_languages(project_yml_path: str, languages: list[str]) -> None:
+        """
+        Writes ``languages`` into the project's configuration file, unless the file names a language by then.
+
+        :param project_yml_path: the path of the project's configuration file
+        :param languages: the keys of the language servers detected in the project's tree
+        """
+        config = load_yaml(project_yml_path)
+        if not (config.get("language_servers") or config.get("languages")):
+            config["language_servers"] = languages
+            save_yaml(project_yml_path, config)
 
     @classmethod
     def _languages_detected_in_tree(cls, project_root: Path) -> list[str]:
