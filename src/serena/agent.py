@@ -1449,6 +1449,20 @@ class SerenaAgent:
         """
         self._project_activation_callback = project_activation_callback
         self._project_activation_error: str | None = project_activation_error
+        self._init_session_maps()
+        self._init_session_stores()
+        self._init_fallback_state()
+        self._load_serena_config(serena_config, on_language_servers_idle_stopped)
+        tool_names = self._init_tools(context)
+        self._init_dashboard_and_log_viewer(memory_log_handler, gui_log_viewer, tool_names)
+        self._log_startup()
+        self._init_backend_and_interface(project)
+        self._activate_startup_project(project, modes)
+        self._init_toolsets()
+        self._start_serving()
+
+    def _init_session_maps(self) -> None:
+        """Creates the maps of each MCP session's state."""
         # per-MCP-session active project map, populated when Tool.apply_ex routes a call from a session,
         # so reads via the _active_project property return the project for the calling session rather than
         # whichever session most recently activated. Keys are either id(mcp_ctx.session) (int, for direct
@@ -1471,6 +1485,9 @@ class SerenaAgent:
         # the mode overrides each session set through set_modes, keyed and evicted like the maps above; a session that set
         # none has the modes the agent was started with
         self._mode_overrides_by_session: dict[str | int, ModeSelectionDefinition] = {}
+
+    def _init_session_stores(self) -> None:
+        """Creates the stores and registries the sessions share."""
         self._claude_session_processes = self._new_claude_session_processes()
         # the on-disk backing for the map above. The map alone survives an evicted per-session slot but
         # not a daemon restart, and losing it makes a session that explicitly activated a worktree
@@ -1481,6 +1498,17 @@ class SerenaAgent:
         self._explicit_project_root_store = ExplicitProjectRootStore(
             SerenaPaths().explicit_project_roots_dir, self._claude_session_processes.registers
         )
+        self._gui_log_viewer: Optional["GuiLogViewer"] = None
+        self._dashboard_manager: DashboardManager | None = None
+        self._project_prompt_status = ProjectPromptProvisionStatus()
+        self._session_registry = SessionRegistry()
+        self.version = serena_version()
+        self._config_changed_callbacks: list[Callable[[], None]] = []
+        self._repl: SerenaRepl | None = None
+        self._prompt_params: SerenaAgent.PromptParams | None = None
+
+    def _init_fallback_state(self) -> None:
+        """Creates the state of callers with no session in scope, and that of the startup activation."""
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
@@ -1500,15 +1528,11 @@ class SerenaAgent:
         # the project can surface the real cause instead of a generic "No active project".
         self._startup_activation_error: Exception | None = None
         self._startup_activation_target: str | None = None
-        self._gui_log_viewer: Optional["GuiLogViewer"] = None
-        self._dashboard_manager: DashboardManager | None = None
-        self._project_prompt_status = ProjectPromptProvisionStatus()
-        self._session_registry = SessionRegistry()
-        self.version = serena_version()
-        self._config_changed_callbacks: list[Callable[[], None]] = []
-        self._repl: SerenaRepl | None = None
-        self._prompt_params: SerenaAgent.PromptParams | None = None
+        # the activation of a startup project whose project.yml is first written, run off the main thread once serving starts
+        self._startup_activation: threading.Thread | None = None
 
+    def _load_serena_config(self, serena_config: SerenaConfig | None, on_language_servers_idle_stopped: Callable[[Project], None]) -> None:
+        """Loads the Serena configuration, unless one is given, and applies its settings."""
         # obtain serena configuration using the decoupled factory function
         self.serena_config = serena_config or SerenaConfig.from_config_file()
         self._owns_serena_config = serena_config is None
@@ -1518,84 +1542,26 @@ class SerenaAgent:
         )
         # the process's answer to running out of file descriptors, installed once construction is complete
         self._descriptor_exhaustion_responder = _ShutdownOnDescriptorExhaustion(self)
-
         # propagate configuration to other components
         self.serena_config.propagate_settings()
-
-        # determine registered project to be activated (if any)
-        registered_project_to_activate: RegisteredProject | None = (
-            self.serena_config.get_registered_project(project, autoregister=True) if project is not None else None
-        )
-
         # adjust log level
         serena_log_level = self.serena_config.log_level
         if Logger.root.level != serena_log_level:
             log.info(f"Changing the root logger level to {serena_log_level}")
             Logger.root.setLevel(serena_log_level)
 
-        def get_memory_log_handler() -> MemoryLogHandler:
-            nonlocal memory_log_handler
-            if memory_log_handler is None:
-                memory_log_handler = MemoryLogHandler(level=serena_log_level)
-                Logger.root.addHandler(memory_log_handler)
-            return memory_log_handler
-
+    def _init_tools(self, context: SerenaAgentContext | None) -> list[str]:
+        """Sets the agent context, creates the tools with their usage statistics, the task executors and the prompt factory."""
         # set the agent context
         if context is None:
             context = SerenaAgentContext.load_default()
         self._context = context
-
         # instantiate all tool classes
         self._all_tools: dict[type[Tool], Tool] = {tool_class: tool_class(self) for tool_class in ToolRegistry().get_all_tool_classes()}
         tool_names = [tool.get_name_from_cls() for tool in self._all_tools.values()]
-
         token_count_estimator = RegisteredTokenCountEstimator[self.serena_config.token_count_estimator]
         log.info(f"Will record tool usage statistics with token count estimator: {token_count_estimator.name}.")
         self._tool_usage_stats = ToolUsageStats(token_count_estimator, tool_names)
-
-        # the dashboard frontend manager (if enabled), built before any session call can activate a project, so every
-        # activation gives it its project; it serves once the dashboard is bound
-        if self.serena_config.web_dashboard:
-            open_on_launch = self.serena_config.is_dashboard_opened_on_launch()
-            self._dashboard_manager = DashboardManager(open_on_launch, mode_str=self.serena_config.web_dashboard_interface)
-
-        # create the dashboard backend (if enabled), which will register callback.
-        self._create_dashboard(get_memory_log_handler, tool_names)
-
-        # use the given GUI log viewer, or open the GUI log window if enabled
-        self._gui_log_viewer = viewer = gui_log_viewer or self._open_gui_log_window(get_memory_log_handler)
-
-        # If GUI log window is enabled, set the tool names for highlighting
-        if viewer is not None:
-            viewer.set_tool_names(tool_names)
-
-        # log fundamental information
-        log.info(
-            f"Starting Serena server (version={self.version}, process id={os.getpid()}, parent process id={os.getppid()}; "
-            f"language backend={self.serena_config.language_backend.name}); Python version={platform.python_version()}, platform={platform.platform()}"
-        )
-        log.info("Configuration file: %s", self.serena_config.config_file_path)
-        log.info("Available projects: {}".format(", ".join(self.serena_config.project_names)))
-        log.info(f"Loaded tools ({len(self._all_tools)}): {', '.join([tool.get_name_from_cls() for tool in self._all_tools.values()])}")
-
-        self._check_shell_settings()
-
-        # determine the effective language backend for this session.
-        # If a startup project is provided and has a per-project override, use it; otherwise use the global config.
-        # With the tool interface, the backend cannot change within a session (the toolset depends on it and is fixed);
-        # with the REPL interface, it may change upon project activation (see _activate_project).
-        self._language_backend = self.serena_config.determine_language_backend(
-            project_config=registered_project_to_activate.project_config if registered_project_to_activate is not None else None,
-            log_choice=True,
-        )
-
-        # determine the effective agent interface for this session (project configuration > global configuration).
-        # Like the language backend, it is fixed for the session, since the set of exposed tools cannot change after startup.
-        self._agent_interface = self.serena_config.determine_agent_interface(
-            project_config=registered_project_to_activate.project_config if registered_project_to_activate is not None else None,
-            log_choice=True,
-        )
-
         # daemon-wide executor — reserved for non-MCP callers (CLI, dashboard, scripts, tests)
         # with no session in scope. MCP code paths route through the per-session executors below
         # so concurrent sessions do not serialize through one queue.
@@ -1605,10 +1571,73 @@ class SerenaAgent:
         # cross-session tool calls run in parallel; within a session, tasks remain serial
         # (the session's executor has a single worker thread). Torn down on session eviction.
         self._task_executors_by_session: dict[str | int, TaskExecutor] = {}
-
         # Initialize the prompt factory
         self.prompt_factory = SerenaPromptFactory()
+        return tool_names
 
+    def _init_dashboard_and_log_viewer(
+        self, memory_log_handler: MemoryLogHandler | None, gui_log_viewer: Optional["GuiLogViewer"], tool_names: list[str]
+    ) -> None:
+        """Creates the dashboard, if enabled, and the GUI log viewer, the given one or one it opens if enabled."""
+
+        def get_memory_log_handler() -> MemoryLogHandler:
+            nonlocal memory_log_handler
+            if memory_log_handler is None:
+                memory_log_handler = MemoryLogHandler(level=self.serena_config.log_level)
+                Logger.root.addHandler(memory_log_handler)
+            return memory_log_handler
+
+        # the dashboard frontend manager (if enabled), built before any session call can activate a project, so every
+        # activation gives it its project; it serves once the dashboard is bound
+        if self.serena_config.web_dashboard:
+            open_on_launch = self.serena_config.is_dashboard_opened_on_launch()
+            self._dashboard_manager = DashboardManager(open_on_launch, mode_str=self.serena_config.web_dashboard_interface)
+        # create the dashboard backend (if enabled), which will register callback.
+        self._create_dashboard(get_memory_log_handler, tool_names)
+        # use the given GUI log viewer, or open the GUI log window if enabled
+        self._gui_log_viewer = viewer = gui_log_viewer or self._open_gui_log_window(get_memory_log_handler)
+        # If GUI log window is enabled, set the tool names for highlighting
+        if viewer is not None:
+            viewer.set_tool_names(tool_names)
+
+    def _log_startup(self) -> None:
+        """Logs the fundamental information of the starting server and checks its shell settings."""
+        # log fundamental information
+        log.info(
+            f"Starting Serena server (version={self.version}, process id={os.getpid()}, parent process id={os.getppid()}; "
+            f"language backend={self.serena_config.language_backend.name}); Python version={platform.python_version()}, platform={platform.platform()}"
+        )
+        log.info("Configuration file: %s", self.serena_config.config_file_path)
+        log.info("Available projects: {}".format(", ".join(self.serena_config.project_names)))
+        log.info(f"Loaded tools ({len(self._all_tools)}): {', '.join([tool.get_name_from_cls() for tool in self._all_tools.values()])}")
+        self._check_shell_settings()
+
+    def _init_backend_and_interface(self, project: str | None) -> None:
+        """Determines the session's language backend and agent interface, from the startup project's configuration when it has one."""
+        # a startup project whose project.yml is not yet written is registered and activated off the main thread once serving
+        # starts, since the first write scans the tree for its languages; it brings no project-specific setting before then
+        registered_project_to_activate: RegisteredProject | None = None
+        if project is not None and os.path.isdir(project) and not os.path.isfile(self.serena_config.get_project_yml_location(project)):
+            self._startup_activation = threading.Thread(target=self._activate_at_startup, args=(project, True), name="startup-activation")
+        elif project is not None:
+            registered_project_to_activate = self.serena_config.get_registered_project(project, autoregister=True)
+        # determine the effective language backend for this session.
+        # If a startup project is provided and has a per-project override, use it; otherwise use the global config.
+        # With the tool interface, the backend cannot change within a session (the toolset depends on it and is fixed);
+        # with the REPL interface, it may change upon project activation (see _activate_project).
+        self._language_backend = self.serena_config.determine_language_backend(
+            project_config=registered_project_to_activate.project_config if registered_project_to_activate is not None else None,
+            log_choice=True,
+        )
+        # determine the effective agent interface for this session (project configuration > global configuration).
+        # Like the language backend, it is fixed for the session, since the set of exposed tools cannot change after startup.
+        self._agent_interface = self.serena_config.determine_agent_interface(
+            project_config=registered_project_to_activate.project_config if registered_project_to_activate is not None else None,
+            log_choice=True,
+        )
+
+    def _activate_startup_project(self, project: str | None, modes: ModeSelectionDefinition | None) -> None:
+        """Sets the modes the agent was started with and activates the startup project, unless that runs off the main thread."""
         # initialise active modes (baseline modes prior to project activation, allowing newly activated modes to be tracked)
         # the modes the agent was started with, which apply to every session that set none, and the mode overrides of the
         # single slot outside any session
@@ -1616,55 +1645,57 @@ class SerenaAgent:
         self._mode_overrides = modes
         self._active_modes: ActiveModes
         self._update_active_modes(log_message=False)
-
         # activate the given project (if any), also updating the active modes
         # Note: We cannot update the active tools yet, because the base toolset has not been computed yet
         #       (and its computation depends on the active project)
-        if project is not None:
-            try:
-                self.activate_project_from_path_or_name(project, update_active_modes=False, update_active_tools=False)
-            except Exception as e:
-                log.error(f"Error activating project '{project}' at startup: {e}", exc_info=e)
-                self._project_activation_error = str(e)
-                # preserve the failure so get_active_project_or_raise can surface it to the first tool call
-                self._startup_activation_error = e
-                self._startup_activation_target = project
+        if project is not None and self._startup_activation is None:
+            self._activate_at_startup(project, False)
         self._update_active_modes()
 
+    def _activate_at_startup(self, project: str, update_active: bool) -> None:
+        """Activates the startup project, keeping its failure for the first tool call that needs the project."""
+        try:
+            self.activate_project_from_path_or_name(project, update_active_modes=update_active, update_active_tools=update_active)
+        except Exception as e:
+            log.error(f"Error activating project '{project}' at startup: {e}", exc_info=e)
+            self._project_activation_error = str(e)
+            # preserve the failure so get_active_project_or_raise can surface it to the first tool call
+            self._startup_activation_error = e
+            self._startup_activation_target = project
+
+    def _init_toolsets(self) -> None:
+        """Determines the base toolset, the exposed tools and the active tools."""
         # determine whether we are operating in a single-project session, i.e. the project that was activated at startup
         # (if any) is the only project that will be worked with throughout the session (no project switching)
         self._is_single_project = self._context.single_project and self._active_project is not None
-
         # determine the base toolset defining the set of exposed tools (which e.g. the MCP shall see),
         self._base_toolset = self._create_base_toolset(
             self.serena_config, self._context, self._active_modes, self._active_project, self._agent_interface, self._is_single_project
         )
         self._exposed_tools = self._base_toolset.to_available_tools(self._all_tools)
         log.info(f"Number of exposed tools: {len(self._exposed_tools)}. Exposed tools: {self._exposed_tools.tool_names}")
-
         # update the active tools (considering the active project, if any)
         self._active_tools: AvailableTools
         self._update_active_tools()
-
         # the active modes and tools of a session that has activated no project: those of the Serena configuration alone
         self._config_active_modes = self._derive_active_modes(None, self._configured_mode_overrides)
         self._config_active_tools = self._derive_active_tools(self._config_active_modes, None)
 
+    def _start_serving(self) -> None:
+        """Propagates the initial state, starts the dashboard and the startup activation, if any, and reports usage."""
         # propagate the initial config/state to listeners, particularly to the dashboard API.
         # Note: The only ongoing task can be the LS initialisation, which does not change the config
         # This is executed before starting the dashboard thread to ensure that the dashboard
         # has the correct initial state before requests can come in.
         self._on_config_changed()
-
         # start the dashboard backend thread and the dashboard frontend manager (if enabled).
         # This should be the last thing to happen in the initialization since the dashboard
         # may access various parts of the agent
         self._start_dashboard_serving()
-
         DescriptorExhaustion.install(self._descriptor_exhaustion_responder)
-
         self._claude_session_processes.rearm()
-
+        if self._startup_activation is not None:
+            self._startup_activation.start()
         self._send_usage_info()
 
     def _new_claude_session_processes(self) -> ClaudeSessionProcesses:
@@ -3346,8 +3377,12 @@ class SerenaAgent:
 
     def get_active_project(self) -> Project | None:
         """
-        :return: the active project or None if no project is active
+        :return: the active project or None if no project is active, once the activation of the startup project run off the
+            main thread (see :meth:`_init_backend_and_interface`) has ended, which a caller other than that activation waits for
         """
+        startup_activation = self._startup_activation
+        if startup_activation is not None and startup_activation.ident is not None and startup_activation is not threading.current_thread():
+            startup_activation.join()
         return self._active_project
 
     def get_active_project_or_raise(self) -> Project:

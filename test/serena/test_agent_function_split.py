@@ -5,15 +5,18 @@ Characterization tests of the prompt parameters :class:`SerenaAgent` derives for
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterator
 
 import pytest
 
 import serena.agent
 from serena.agent import SerenaAgent, ToolSet
-from serena.config.serena_config import AgentInterface, SerenaConfig
+from serena.config.serena_config import AgentInterface, ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
 from serena.tools import DeleteLinesTool, FindSymbolTool, ReadFileTool, RenameSymbolTool
+from solidlsp.ls_config import LanguageServerId
+from test.serena.ends import config_closed_with_test
 
 _LEGACY_TOOL_NAMES = {"former_find_symbol": "find_symbol", "former_read_file": "read_file"}
 """legacy tool names, each mapped to the name of the tool that replaced it"""
@@ -74,3 +77,26 @@ def test_repl_interface_prompt_params_name_each_tool_by_its_facade_method(repl_a
     assert params.get_function_name(DeleteLinesTool) == "delete_lines"
     assert {"jet_brains_find_symbol", "read_file", "activate_project"} <= params.available_tools
     assert repl_agent._get_prompt_params() is params
+
+
+def test_a_startup_project_first_written_is_activated_off_the_main_thread(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "main.py").write_text("print('Python')", encoding="utf-8")
+    scanning_threads: list[str] = []
+    detect = ProjectConfig._languages_detected_in_tree
+    # each scan of a tree for its languages records the thread it runs on
+    monkeypatch.setattr(
+        ProjectConfig,
+        "_languages_detected_in_tree",
+        classmethod(lambda cls, root: scanning_threads.append(threading.current_thread().name) or detect(root)),
+    )
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+
+    agent = SerenaAgent(project=str(tmp_path), serena_config=config)
+    try:
+        # the first caller waits for the activation run off the main thread
+        project = agent.get_active_project()
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+    assert scanning_threads == ["startup-activation"]
+    assert project is not None and project.project_config.language_servers == [LanguageServerId.PYTHON]
