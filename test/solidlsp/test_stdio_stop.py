@@ -65,6 +65,7 @@ def _host_table(*_args: object) -> NoReturn:
     raise AssertionError("the host's process table was read")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the tree is one of POSIX shells")
 def test_terminating_a_process_tree_lists_only_the_tree_not_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
     # a leader whose child runs a grandchild, which reports its pid
     leader = subprocess.Popen(["/bin/sh", "-c", "/bin/sh -c '/bin/sleep 60 & echo $!; wait' & wait"], stdout=subprocess.PIPE)

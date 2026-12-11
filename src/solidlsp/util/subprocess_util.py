@@ -225,16 +225,21 @@ def _children_of(pid: int) -> list[int]:
     """
     :param pid: a process.
     :return: the pids of the process's direct children, as the kernel lists one parent's own children: libproc's
-        per-parent listing on macOS, ``/proc/<pid>/task/*/children`` on Linux. The host's process table is never read.
+        per-parent listing on macOS, each thread's ``/proc/<pid>/task/*/children`` on Linux; elsewhere, and on a Linux
+        kernel that keeps no such listing, psutil's children of the process. None when the process is gone.
     """
     if sys.platform == "darwin":
         return listed_pids(_PROC_PPID_ONLY, pid)
-    children = []
-    for listing in (_PROC / str(pid) / "task").glob("*/children"):
-        # a thread that exited since the listing of the process's threads lists no child
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-            children.extend(int(child) for child in listing.read_text().split())
-    return children
+    if sys.platform.startswith("linux") and (listings := list((_PROC / str(pid) / "task").glob("*/children"))):
+        children = []
+        for listing in listings:
+            # a thread that exited since the listing of the process's threads lists no child
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                children.extend(int(child) for child in listing.read_text().split())
+        return children
+    with contextlib.suppress(psutil.NoSuchProcess):
+        return [child.pid for child in psutil.Process(pid).children()]
+    return []
 
 
 def _wait_for_processes_until(processes: list[psutil.Process], deadline: float) -> bool:
@@ -275,8 +280,7 @@ def terminate_process_tree_with_kill_fallback(
     :param process: the process to terminate
     :param terminate_timeout: the time to wait for the process to terminate gracefully before killing it
     :param process_name: the name of the process, for logging; should start with a capital letter
-    :param process_group_id: the POSIX process group the process leads (started with ``start_new_session=True``), then
-        signalled as a whole by ``os.killpg``; never a group this process is in, which the signal would reach too
+    :param process_group_id: the process group the process leads, signalled as a whole; never one this process is in
     """
     log.debug(f"Terminating process {process.pid}, current status: {process.poll()}")
     descendants = _get_process_descendants(process)

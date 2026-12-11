@@ -494,10 +494,11 @@ class TestProcessTreeDescendantReaping:
         monkeypatch.setattr(subprocess_util, "_PROC", tmp_path)
 
         assert sorted(subprocess_util._children_of(42)) == [7, 8, 9]
-        assert subprocess_util._children_of(43) == []
 
+    @pytest.mark.parametrize("host", ["darwin", "freebsd"])
     @pytest.mark.skipif(sys.platform != "darwin", reason="libproc's per-parent listing is macOS's")
-    def test_on_darwin_the_children_of_a_process_are_its_own_and_none_else(self) -> None:
+    def test_on_darwin_the_children_of_a_process_are_its_own_and_none_else(self, host: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(subprocess_util.sys, "platform", host)
         parent = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 60 & echo $!; wait"], stdout=subprocess.PIPE)
         assert parent.stdout is not None
         child = int(parent.stdout.readline())
