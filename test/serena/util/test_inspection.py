@@ -1,6 +1,7 @@
+import subprocess
 from pathlib import Path
 
-from serena.util.inspection import compute_language_server_support_composition
+from serena.util.inspection import _files_of_tree, compute_language_server_support_composition
 from solidlsp.ls_config import LanguageServerId
 
 
@@ -40,3 +41,13 @@ class TestComputeLanguageServerSupportComposition:
 
     def test_empty_repo(self, tmp_path: Path) -> None:
         assert compute_language_server_support_composition(str(tmp_path)) == {}
+
+
+def test_the_files_of_a_git_tree_are_those_git_lists(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "build").mkdir()
+    _touch(tmp_path, "main.py", "ignored.py", "build/out.py")
+    (tmp_path / ".gitignore").write_text("ignored.py\nbuild/\n", encoding="utf-8")
+
+    # tracked or not, every file git does not ignore, and none it ignores
+    assert sorted(_files_of_tree(str(tmp_path))) == [str(tmp_path / ".gitignore"), str(tmp_path / "main.py")]

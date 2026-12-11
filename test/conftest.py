@@ -6,7 +6,6 @@ import re
 import shutil as _sh
 import subprocess
 import tempfile
-import threading
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -496,14 +495,6 @@ def language_tests_enabled(language: LanguageServerId) -> bool:
 
 
 PYTEST_LOG_LEVEL = logging.DEBUG
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
-    """Ends the language detections a test started before its teardown removes the trees they read and write."""
-    yield
-    for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-        thread.join()
 
 
 @pytest.hookimpl(tryfirst=True)

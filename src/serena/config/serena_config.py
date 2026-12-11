@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Optional, Self, TypeVar
 from uuid import uuid4
 
 from ruamel.yaml.comments import CommentedMap
@@ -340,10 +340,6 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     # class-level members
     SERENA_PROJECT_FILE = "project.yml"
     SERENA_LOCAL_PROJECT_FILE = "project.local.yml"
-    LANGUAGE_DETECTION_PENDING_FILE = "language-detection.pending"
-    """the marker beside project.yml of a detection of the project's languages that has not yet written them"""
-    _detections: ClassVar[dict[str, threading.Thread]] = {}
-    """the running detection of each project's languages, by the project's resolved root"""
     FIELDS_WITHOUT_DEFAULTS = {"project_name", "language_servers"}
     RENAMED_FIELDS = {"additional_workspace_folders": "ls_additional_workspace_folders", "languages": "language_servers"}
     YAML_COMMENT_NORMALISATION = YamlCommentNormalisation.LEADING
@@ -368,7 +364,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         :param project_root: the path to the project root
         :param serena_config: the global Serena configuration
         :param project_name: the project's name; if None, the name of the directory containing the project
-        :param languages: the project's languages; if None, its main checkout's, else none, a saved project's detected after
+        :param languages: the project's languages; if None, those of its main checkout, else the one its source files hold most
         :param save_to_disk: whether to save the project configuration to disk
         """
         if not (project_root := Path(project_root).resolve()).exists():
@@ -388,13 +384,14 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         :param project_root: the resolved root of the project being configured
         :param serena_config: the global Serena configuration
         :param project_name: the project's name; if None, the name of ``project_root``
-        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`)
+        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`),
+            else the one its source files hold most (:meth:`_languages_detected_in_tree`)
         :return: the project template, with the project's name and languages filled in
         """
         log.info("Project root: %s", project_root)
         if languages is None:
-            # the languages a checkout of the same repository is registered with; the tree itself is never scanned
-            languages_to_use = cls._languages_of_main_checkout(project_root, serena_config)
+            # the languages a checkout of the same repository is registered with, else those the tree's source files name
+            languages_to_use = cls._languages_of_main_checkout(project_root, serena_config) or cls._languages_detected_in_tree(project_root)
         else:
             languages_to_use = [lang.get_key() for lang in languages]
         config_with_comments, _ = cls._load_yaml_dict(PROJECT_TEMPLATE_FILE)
@@ -405,83 +402,51 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     @classmethod
     def _save_new_project_files(cls, project_yml_path: str, config_with_comments: CommentedMap) -> None:
         """
-        Writes a new project's configuration file and, beside it, the local project file copied from its template. A
-        configuration naming no language is written with :attr:`LANGUAGE_DETECTION_PENDING_FILE` beside it.
+        Writes a new project's configuration file and, beside it, the local project file copied from its template.
 
         :param project_yml_path: the path of the project's configuration file
         :param config_with_comments: the project's configuration
         """
         log.info("Saving project configuration to %s", project_yml_path)
-        if not config_with_comments["language_servers"]:
-            Path(project_yml_path).parent.mkdir(parents=True, exist_ok=True)
-            Path(project_yml_path).with_name(cls.LANGUAGE_DETECTION_PENDING_FILE).touch()
         _ProjectFileOwners.run(project_yml_path, lambda: save_yaml(project_yml_path, config_with_comments))
         project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
         shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
 
     @classmethod
-    def _resume_pending_detection(cls, project_root: str | Path, yaml_path: str, serena_config: "SerenaConfig") -> None:
+    def detect_missing_languages(cls, project_root: str | Path, serena_config: "SerenaConfig") -> list[str]:
         """
-        Starts, on the thread ``language-detection``, the detection of the languages of a project whose configuration file
-        has :attr:`LANGUAGE_DETECTION_PENDING_FILE` beside it, as one a process ended before finishing leaves, unless a
-        detection of that project runs already.
+        Writes the language a project's source files hold most into its configuration file when the file names none, as
+        one an earlier serena wrote may.
 
-        :param project_root: the root of the project
-        :param yaml_path: the path of the project's configuration file
+        :param project_root: the root of a project that has a configuration file
         :param serena_config: the global Serena configuration
+        :return: the keys of the languages written; empty when the file names a language or no source file names one
         """
-        if Path(yaml_path).with_name(cls.LANGUAGE_DETECTION_PENDING_FILE).exists():
-            thread = threading.Thread(
-                target=cls._detect_languages_in_background,
-                args=(Path(project_root).resolve(), yaml_path, serena_config),
-                name="language-detection",
-                daemon=False,
-            )
-            # one detection per project at a time, elected by the root's entry in _detections
-            if cls._detections.setdefault(str(Path(project_root).resolve()), thread) is thread:
-                thread.start()
-
-    @classmethod
-    def _detect_languages_in_background(cls, project_root: Path, project_yml_path: str, serena_config: "SerenaConfig") -> None:
-        """
-        Writes the language the tree under ``project_root`` holds most into the project's configuration file, unless the
-        file names a language by then, and then calls :attr:`SerenaConfig.on_languages_detected`. Runs on the non-daemon
-        thread ``language-detection``, for which no caller waits and a process ends only once it has ended.
-
-        :param project_root: the resolved root of a project whose configuration file was just first written
-        :param project_yml_path: the path of that file
-        :param serena_config: the global Serena configuration
-        """
-        try:
-            if languages := cls._languages_detected_in_tree(project_root):
-                _ProjectFileOwners.run(project_yml_path, functools.partial(cls._write_detected_languages, project_yml_path, languages))
-            Path(project_yml_path).with_name(cls.LANGUAGE_DETECTION_PENDING_FILE).unlink(missing_ok=True)
-            if serena_config.on_languages_detected is not None:
-                serena_config.on_languages_detected(str(project_root))
-        except Exception as e:
-            log.exception("Detecting the languages of %s failed: %s", project_root, e)
-        finally:
-            cls._detections.pop(str(project_root), None)
+        project_yml_path = serena_config.get_project_yml_location(str(project_root))
+        if cls.load(project_root, serena_config=serena_config).language_servers:
+            return []
+        if languages := cls._languages_detected_in_tree(Path(project_root).resolve()):
+            _ProjectFileOwners.run(project_yml_path, functools.partial(cls._write_detected_languages, project_yml_path, languages))
+        return languages
 
     @staticmethod
     def _write_detected_languages(project_yml_path: str, languages: list[str]) -> None:
         """
-        Writes ``languages`` into the project's configuration file, unless the file names a language by then.
+        Writes ``languages`` into the project's configuration file.
 
         :param project_yml_path: the path of the project's configuration file
         :param languages: the keys of the language servers detected in the project's tree
         """
         config = load_yaml(project_yml_path)
-        if not (config.get("language_servers") or config.get("languages")):
-            config["language_servers"] = languages
-            save_yaml(project_yml_path, config)
+        config["language_servers"] = languages
+        save_yaml(project_yml_path, config)
 
     @classmethod
     def _languages_detected_in_tree(cls, project_root: Path) -> list[str]:
         """
-        :param project_root: the resolved root of a project whose project.yml is first written
-        :return: the key of the language server reading the most of the files under ``project_root`` that its .gitignore
-            files leave, ties going to the server :class:`LanguageServerId` lists first; empty when no server reads one
+        :param project_root: the resolved root of a project
+        :return: the key of the language server reading the most of the project's source files, by their extensions, ties
+            going to the server :class:`LanguageServerId` lists first; empty when no server reads one
         """
         with LogTime("Language detection in the project's tree", logger=log):
             composition = compute_language_server_support_composition(str(project_root))
@@ -737,6 +702,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         :param autogen: the auto-generation mode to apply if the project configuration does not yet exist
         """
         project_root = Path(project_root)
+        project_folder_name = project_root.name
         yaml_path = serena_config.get_project_yml_location(project_root)
         log.debug("Loading project configuration from %s", yaml_path)
 
@@ -746,45 +712,35 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
                 return cls.autogenerate(project_root, serena_config)
             else:
                 raise FileNotFoundError(f"Project configuration file not found: {yaml_path}")
-        return cls._load_existing(project_root, yaml_path, serena_config)
 
-    @classmethod
-    def _load_existing(cls, project_root: Path, yaml_path: str, serena_config: "SerenaConfig") -> Self:
-        """
-        :param project_root: the root of the project
-        :param yaml_path: the path of the project's existing configuration file
-        :param serena_config: the global Serena configuration
-        :return: the configuration the file holds, overridden by project.local.yml; a pending language detection is resumed
-        """
-        # load the configuration dictionary, with the overrides of project.local.yml applied
+        # load the configuration dictionary
         yaml_data, was_complete = cls._load_yaml_dict(str(yaml_path))
         if "project_name" not in yaml_data:
-            yaml_data["project_name"] = project_root.name
-        local_yaml_data = cls._local_overrides(str(yaml_path))
-        yaml_data.update(local_yaml_data)
-        project_config = cls._from_dict(yaml_data, local_override_keys=list(local_yaml_data.keys()))
+            yaml_data["project_name"] = project_folder_name
+
+        # apply overrides from project.local.yml, if present
+        local_yaml_path = cls._project_local_yml_path(str(yaml_path))
+        local_override_keys = []
+        if os.path.exists(local_yaml_path):
+            local_yaml_data, _ = cls._load_yaml_dict(local_yaml_path, apply_defaults=False)
+            if local_yaml_data:
+                local_override_keys = list(local_yaml_data.keys())
+                log.debug(
+                    "Applying project configuration overrides from %s with keys %s",
+                    local_yaml_path,
+                    local_override_keys,
+                )
+                yaml_data.update(local_yaml_data)
+
+        # instantiate the ProjectConfig
+        project_config = cls._from_dict(yaml_data, local_override_keys=local_override_keys)
 
         # if the configuration was incomplete, re-save it to disk
         if not was_complete:
             log.info("Project configuration in %s was incomplete, re-saving with default values for missing fields", yaml_path)
             project_config.save(str(yaml_path), save_project_local_yml=False)
 
-        cls._resume_pending_detection(project_root, str(yaml_path), serena_config)
         return project_config
-
-    @classmethod
-    def _local_overrides(cls, yaml_path: str) -> dict[str, Any]:
-        """
-        :param yaml_path: the path of the project's configuration file
-        :return: the settings project.local.yml beside it overrides, by key; empty when there is no such file
-        """
-        local_yaml_path = cls._project_local_yml_path(yaml_path)
-        if not os.path.exists(local_yaml_path):
-            return {}
-        local_yaml_data, _ = cls._load_yaml_dict(local_yaml_path, apply_defaults=False)
-        if local_yaml_data:
-            log.debug("Applying project configuration overrides from %s with keys %s", local_yaml_path, list(local_yaml_data.keys()))
-        return local_yaml_data or {}
 
     def save(self, project_yml_path: str, save_project_local_yml: bool = True) -> None:
         """
@@ -893,9 +849,7 @@ class _ProjectInstanceSlot:
     The instance is built once, by the caller of :meth:`get` that claims the build; every other caller waits for it.
     """
 
-    def __init__(
-        self, project_config: "ProjectConfig", replaced: Optional["Project"] = None, instance: Optional["Project"] = None
-    ) -> None:
+    def __init__(self, project_config: "ProjectConfig", replaced: Optional["Project"] = None, instance: Optional["Project"] = None) -> None:
         """
         :param project_config: the configuration the instance is built from
         :param replaced: the instance that the instance built here replaces
@@ -1362,7 +1316,9 @@ class RegisteredProject(ToStringMixin):
         log.info("Detected on-disk change to project configuration for %s; dropping cached project instance.", self.project_root)
         return True
 
-    def _put_read_config_in_effect(self, slot: "_ProjectInstanceSlot", read: "tuple[ProjectConfig, tuple]", replaced: "Project | None") -> bool:
+    def _put_read_config_in_effect(
+        self, slot: "_ProjectInstanceSlot", read: "tuple[ProjectConfig, tuple]", replaced: "Project | None"
+    ) -> bool:
         """
         Replaces the expected slot with one holding a configuration read from project.yml, and records the state of the
         files it was read from once it is in effect.
@@ -1449,7 +1405,9 @@ class RegisteredProject(ToStringMixin):
         """
         :return: the failure of a change of this registration once its owner has ended
         """
-        return ProjectGoneError(f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed")
+        return ProjectGoneError(
+            f"The project {self.project_root} was removed from Serena's configuration, or that configuration was closed"
+        )
 
 
 class _RegistrationClaim:
@@ -2006,12 +1964,6 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     if None, the configuration is not saved to disk
     """
 
-    on_languages_detected: Callable[[str], None] | None = field(default=None, init=False, compare=False, repr=False)
-    """
-    called with a project's resolved root once a detection of its languages has written them into its project.yml;
-    if None, nothing is called
-    """
-
     # *** static members ***
 
     CONFIG_FILE = "serena_config.yml"
@@ -2044,7 +1996,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     def _iter_config_file_mapped_fields_without_type_conversion(self) -> Iterator[str]:
         for field_info in dataclasses.fields(self):
             field_name = field_info.name
-            if field_name.startswith("_") or not field_info.init:
+            if field_name.startswith("_"):
                 continue
             if field_name in self.CONFIG_FIELDS_WITH_TYPE_CONVERSION:
                 continue
@@ -2208,7 +2160,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         # the Boolean field "jetbrains"
         if "jetbrains" in configured and SavedSetting.LANGUAGE_BACKEND.value not in settings:
             builtin = BuiltinLanguageBackend.JETBRAINS if configured["jetbrains"] else BuiltinLanguageBackend.LSP
-            settings[SavedSetting.LANGUAGE_BACKEND.value] = saved.save_if_unsaved(SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key())
+            settings[SavedSetting.LANGUAGE_BACKEND.value] = saved.save_if_unsaved(
+                SavedSetting.LANGUAGE_BACKEND, builtin.get_instance().get_key()
+            )
 
         # the field "gui_log_level"
         if "gui_log_level" in configured and SavedSetting.LOG_LEVEL.value not in settings:
@@ -2309,7 +2263,9 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         return project_root, project_config
 
     @staticmethod
-    def _move_legacy_project_config_file(path: Path, project_root: Path, registrations: ProjectRegistrations, project_yml_path: str) -> None:
+    def _move_legacy_project_config_file(
+        path: Path, project_root: Path, registrations: ProjectRegistrations, project_yml_path: str
+    ) -> None:
         """
         Registers the root of a legacy project configuration file, then moves the file to the project's configuration file.
         Registered before the move: a migration ended between the two still finds the legacy file next time, while the
@@ -2415,8 +2371,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
     def add_registered_project(self, registered_project: RegisteredProject) -> RegisteredProject:
         """
-        Adds a registered project, persisting its registration, and then starts the detection of its languages that its
-        configuration's first write left pending, so that the detection finds the project registered.
+        Adds a registered project, persisting its registration.
 
         :param registered_project: the project to add
         :return: the project registered at the project's root: the given one, unless another was registered there before,
@@ -2425,11 +2380,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         registrations = self._registrations()
         persist = None if registrations is None else lambda: registrations.register(registered_project.project_root)
-        registered_project = self.projects.register(registered_project, persist)
-        ProjectConfig._resume_pending_detection(
-            registered_project.project_root, self.get_project_yml_location(registered_project.project_root), self
-        )
-        return registered_project
+        return self.projects.register(registered_project, persist)
 
     def remove_registered_project(self, registered_project: RegisteredProject) -> None:
         """

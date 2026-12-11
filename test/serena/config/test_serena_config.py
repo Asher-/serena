@@ -8,7 +8,6 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from unittest import mock
 from uuid import UUID
 
 import pytest
@@ -30,7 +29,7 @@ from serena.project import MemoryManager, Project
 from serena.util.dataclass import get_dataclass_default
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import create_default_serena_config, get_repos_dir
-from test.serena.ends import agent_shut_down_with_test, config_closed_with_test
+from test.serena.ends import config_closed_with_test
 
 
 class TestProjectConfigAutogenerate:
@@ -55,42 +54,15 @@ class TestProjectConfigAutogenerate:
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
 
-    def test_autogenerate_over_source_files_scans_no_tree_and_configures_no_language(self):
-        """A configuration not saved to disk is no first write, so a directory that is no linked worktree is given no
-        language, whatever source files it holds.
-        """
-        (self.project_path / "main.py").write_text("print('Python')")
-        (self.project_path / "small.js").write_text("console.log('JS');")
-
-        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=False)
-
-        assert config.language_servers == []
-
-    def test_a_project_first_configured_outside_a_registered_checkout_takes_the_language_its_tree_holds_most(self):
+    def test_a_new_project_takes_the_language_its_files_hold_most_when_first_written(self):
         for name in ("main.py", "util.py", "small.js"):
             (self.project_path / name).write_text("content")
 
         config = self.serena_config.add_project_from_path(self.project_path).project_config
 
-        # the project is configured at once with no language, and project.yml names the detected one once detection ends
-        assert config.language_servers == []
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
+        # the project is configured at once with the language its source files hold most, in memory and in project.yml
+        assert config.language_servers == [LanguageServerId.PYTHON]
         assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.PYTHON]
-
-    def test_the_project_in_use_takes_the_detected_language(self):
-        (self.project_path / "main.py").write_text("print('Python')")
-
-        agent_shut_down_with_test(SerenaAgent(serena_config=self.serena_config))
-
-        self.serena_config.add_project_from_path(self.project_path)
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
-
-        # the registration the agent holds the project through, reloaded by the agent once detection wrote
-        assert self.serena_config.get_registered_project(str(self.project_path)).project_config.language_servers == [
-            LanguageServerId.PYTHON
-        ]
 
     def test_autogenerate_takes_the_languages_it_is_given(self):
         config = ProjectConfig.autogenerate(
@@ -135,15 +107,11 @@ class TestProjectConfigAutogenerate:
         # Create Python files that will be ignored
         (self.project_path / "ignored.py").write_text("print('ignored')")
 
-        # Should succeed with empty languages, and project.yml names none once detection ends (gitignored files are not counted)
-        agent_shut_down_with_test(SerenaAgent(serena_config=self.serena_config))
-        config = self.serena_config.add_project_from_path(self.project_path).project_config
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
+        # Should succeed with empty languages (gitignored files are not counted)
+        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=False)
 
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
-        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == []
 
     def test_autogenerate_custom_project_name(self):
         """Test autogenerate with custom project name."""
@@ -236,50 +204,6 @@ class TestProjectConfigLoad:
         # the configured language is kept, though the tree holds only Python, in memory and in project.yml
         assert config.language_servers == [LanguageServerId.GO]
         assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
-
-    def test_a_project_whose_detection_was_cut_short_is_detected_on_its_next_load(self):
-        (self.project_path / "main.py").write_text("print('Python')")
-        # the files a process that ended before detection wrote leaves
-        self.yml_path.write_text("languages: []\n", encoding="utf-8")
-        self.yml_path.with_name(ProjectConfig.LANGUAGE_DETECTION_PENDING_FILE).touch()
-
-        ProjectConfig.load(self.project_path, serena_config=self.serena_config)
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
-
-        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.PYTHON]
-
-    def test_detection_keeps_a_language_set_while_it_ran(self):
-        (self.project_path / "main.py").write_text("print('Python')")
-        # a pending detection, and a language set in project.yml before it wrote
-        self.yml_path.write_text("languages:\n  - go\n", encoding="utf-8")
-        self.yml_path.with_name(ProjectConfig.LANGUAGE_DETECTION_PENDING_FILE).touch()
-
-        ProjectConfig.load(self.project_path, serena_config=self.serena_config)
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
-
-        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
-
-    def test_a_failed_detection_leaves_its_marker_so_the_next_load_retries(self, monkeypatch: pytest.MonkeyPatch):
-        (self.project_path / "main.py").write_text("print('Python')")
-        self.yml_path.write_text("languages: []\n", encoding="utf-8")
-        self.yml_path.with_name(ProjectConfig.LANGUAGE_DETECTION_PENDING_FILE).touch()
-
-        # a detection that fails, as on a tree that cannot be read
-        monkeypatch.setattr(
-            "serena.config.serena_config.compute_language_server_support_composition", mock.Mock(side_effect=OSError("unreadable"))
-        )
-        ProjectConfig.load(self.project_path, serena_config=self.serena_config)
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
-        monkeypatch.undo()
-
-        # the next load detects the language
-        ProjectConfig.load(self.project_path, serena_config=self.serena_config)
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
-        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.PYTHON]
 
     def test_an_unnamed_project_takes_its_folder_name(self):
         self.yml_path.write_text("languages:\n  - python\n", encoding="utf-8")

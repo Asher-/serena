@@ -3,9 +3,11 @@
 import asyncio
 import collections
 import faulthandler
+import fileinput
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -60,6 +62,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _MAX_CONTENT_WIDTH = 200
+_PROJECT_ROOT_LOG_LINE = re.compile(r"(?:Activating .+? at |Project root: )(/.+?)\s*$")
+"""a line of serena's log naming the root of a project it activated or first configured"""
 _LOG_LEVEL_CHOICE = click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
 _MODES_EXPLANATION = """\b\nBuilt-in mode names or paths to custom mode YAMLs with which to 
 override the default_modes defined in the global Serena configuration or 
@@ -145,6 +149,29 @@ def _command_agent(**agent_kwargs: Any) -> Iterator["SerenaAgent"]:
         yield agent
     finally:
         agent.on_shutdown()
+
+
+def _project_roots_in_logs() -> set[str]:
+    """
+    :return: the root of every project serena's logs say it activated or first configured, read from every log serena
+        kept: the operator log with its rotations, and the logs of each day under serena's home directory
+    """
+    roots: set[str] = set()
+    # read to its end, the input closes each log as it moves on from it
+    for line in fileinput.input(  # noqa: SIM115
+        files=[
+            str(log_path)
+            for log_path in [
+                *sorted((Path.home() / "Library" / "Logs" / "serena").glob("serena.log*")),
+                *sorted(Path(SerenaPaths().serena_user_home_dir, "logs").glob("*/*.txt")),
+            ]
+        ],
+        encoding="utf-8",
+        errors="replace",
+    ):
+        if ("Activating " in line or "Project root: " in line) and (match := _PROJECT_ROOT_LOG_LINE.search(line)):
+            roots.add(match.group(1))
+    return roots
 
 
 @contextmanager
@@ -1083,20 +1110,17 @@ class ProjectCommands(AutoRegisteringGroup):
     @staticmethod
     @click.command(
         "detect-languages",
-        help="Detect the languages of each registered project whose configuration names none, writing the language its "
-        "tree holds most into its project.yml.",
+        help="Detect the languages of each project serena's logs say it has been in whose configuration names none, writing "
+        "the language its source files hold most into its project.yml.",
         context_settings={"max_content_width": _MAX_CONTENT_WIDTH},
     )
     def detect_languages() -> None:
         with _command_serena_config() as serena_config:
-            for registered_project in serena_config.projects:
-                if not registered_project.project_config.language_servers:
-                    # a detection marked pending, which loading the project starts
-                    Path(serena_config.get_project_yml_location(registered_project.project_root)).with_name(
-                        ProjectConfig.LANGUAGE_DETECTION_PENDING_FILE
-                    ).touch()
-                    ProjectConfig.load(registered_project.project_root, serena_config=serena_config)
-                    click.echo(f"Detecting the languages of '{registered_project.project_name}' ({registered_project.project_root}).")
+            for project_root in sorted(_project_roots_in_logs()):
+                if not os.path.isfile(serena_config.get_project_yml_location(project_root)):
+                    continue
+                if languages := ProjectConfig.detect_missing_languages(project_root, serena_config):
+                    click.echo(f"Configured {project_root} with {', '.join(languages)}.")
 
     @staticmethod
     @click.command(

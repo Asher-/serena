@@ -3,7 +3,6 @@
 import os
 import shutil
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -336,21 +335,25 @@ class TestProjectCreateHelper:
         assert _loaded_config().get_registered_project(str(Path(temp_project_dir).resolve())) is not None
 
 
-def test_detect_languages_detects_each_registered_project_configured_with_no_language(
-    cli_runner, temp_project_dir_with_python_file, tmp_path
+def test_detect_languages_detects_each_project_the_logs_name_configured_with_no_language(
+    cli_runner, temp_project_dir_with_python_file, tmp_path, monkeypatch
 ):
-    # a registered project whose project.yml an earlier serena wrote with no language, and one configured with Go
+    # a project whose project.yml an earlier serena wrote with no language, unregistered, and one configured with Go
     os.makedirs(os.path.join(temp_project_dir_with_python_file, ".serena"))
     Path(temp_project_dir_with_python_file, ".serena", "project.yml").write_text("languages: []\n", encoding="utf-8")
-    _loaded_config().get_or_register_project_from_path(temp_project_dir_with_python_file)
     (tmp_path / ".serena").mkdir()
     (tmp_path / ".serena" / "project.yml").write_text("languages:\n  - go\n", encoding="utf-8")
     (tmp_path / "main.py").write_text("print('Python')", encoding="utf-8")
-    _loaded_config().get_or_register_project_from_path(tmp_path)
+    # serena's operator log naming both, as an activation and a first configuration log them
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    (tmp_path / "home" / "Library" / "Logs" / "serena").mkdir(parents=True)
+    (tmp_path / "home" / "Library" / "Logs" / "serena" / "serena.log").write_text(
+        f"INFO  2026-12-01 10:00:00,000 [MainThread] serena.agent:_activate_project:1 - Activating p at {temp_project_dir_with_python_file}\n"
+        f"INFO  2026-12-01 10:00:01,000 [MainThread] serena.config.serena_config:_new_config_dict:1 - Project root: {tmp_path}\n",
+        encoding="utf-8",
+    )
 
     result = cli_runner.invoke(ProjectCommands.detect_languages)
-    for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-        thread.join()
 
     assert result.exit_code == 0, f"Command failed: {result.output}"
     assert ProjectConfig.load(temp_project_dir_with_python_file, serena_config=_loaded_config()).language_servers == [
