@@ -30,7 +30,7 @@ from serena.project import MemoryManager, Project
 from serena.util.dataclass import get_dataclass_default
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import create_default_serena_config, get_repos_dir
-from test.serena.ends import config_closed_with_test
+from test.serena.ends import agent_shut_down_with_test, config_closed_with_test
 
 
 class TestProjectConfigAutogenerate:
@@ -70,7 +70,7 @@ class TestProjectConfigAutogenerate:
         for name in ("main.py", "util.py", "small.js"):
             (self.project_path / name).write_text("content")
 
-        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=True)
+        config = self.serena_config.add_project_from_path(self.project_path).project_config
 
         # the project is configured at once with no language, and project.yml names the detected one once detection ends
         assert config.language_servers == []
@@ -81,11 +81,13 @@ class TestProjectConfigAutogenerate:
     def test_the_project_in_use_takes_the_detected_language(self):
         (self.project_path / "main.py").write_text("print('Python')")
 
+        agent_shut_down_with_test(SerenaAgent(serena_config=self.serena_config))
+
         self.serena_config.add_project_from_path(self.project_path)
         for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
             thread.join()
 
-        # the registered project's configuration, whichever of detection and registration ended first
+        # the registration the agent holds the project through, reloaded by the agent once detection wrote
         assert self.serena_config.get_registered_project(str(self.project_path)).project_config.language_servers == [
             LanguageServerId.PYTHON
         ]
@@ -134,7 +136,8 @@ class TestProjectConfigAutogenerate:
         (self.project_path / "ignored.py").write_text("print('ignored')")
 
         # Should succeed with empty languages, and project.yml names none once detection ends (gitignored files are not counted)
-        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=True)
+        agent_shut_down_with_test(SerenaAgent(serena_config=self.serena_config))
+        config = self.serena_config.add_project_from_path(self.project_path).project_config
         for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
             thread.join()
 
@@ -217,12 +220,10 @@ class TestProjectConfigLoad:
         config = ProjectConfig.load(
             self.project_path, serena_config=self.serena_config, autogen=ProjectConfigAutoGenerationMode.SYNCHRONOUS
         )
-        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
-            thread.join()
 
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
-        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == []
+        assert self.yml_path.is_file()
 
     def test_loading_a_configured_project_scans_no_tree(self):
         self.yml_path.write_text("languages:\n  - go\n", encoding="utf-8")

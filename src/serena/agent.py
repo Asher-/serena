@@ -1521,6 +1521,7 @@ class SerenaAgent:
 
         # propagate configuration to other components
         self.serena_config.propagate_settings()
+        self.serena_config.on_languages_detected = self._take_up_detected_languages
 
         # determine registered project to be activated (if any)
         registered_project_to_activate: RegisteredProject | None = (
@@ -3008,6 +3009,22 @@ class SerenaAgent:
 
         replaced_project.holders_owner.post(read_holders, on_ended=lambda ended: move([]))
         return moved
+
+    def _take_up_detected_languages(self, project_root: str) -> None:
+        """
+        Puts in effect the languages a detection wrote into the configuration of the project at ``project_root``: its
+        registration reloads the file, and every holder of the instance that replaces is moved onto a new one
+        (pg://serena/session/project/instance/shutdown).
+
+        :param project_root: the resolved root of the project
+        """
+        registered_project = self.serena_config.get_registered_project(project_root)
+        if registered_project is None or not registered_project.reload_if_changed(self.serena_config):
+            return
+        project_instance = registered_project.get_project_instance(serena_config=self.serena_config)
+        replaced_project = project_instance.replaced_project
+        if replaced_project is not None:
+            self._move_holders_onto_replacement(replaced_project, project_instance).add_done_callback(self._report_failed_moves)
 
     @staticmethod
     def _report_failed_moves(moved: "Future[None]") -> None:
