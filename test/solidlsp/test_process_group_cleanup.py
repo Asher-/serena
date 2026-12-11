@@ -22,6 +22,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import psutil
 import pytest
@@ -466,29 +467,15 @@ class TestProcessTreeDescendantReaping:
         self, failure: Exception, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         signals: list[str] = []
-
-        class FailingPopen:
-            pid = 123
-            args = ["unkillable"]
-
-            def poll(self) -> None:
-                return None
-
-            def terminate(self) -> None:
-                signals.append("terminate")
-
-            def kill(self) -> None:
-                signals.append("kill")
-
-            def wait(self, timeout: float) -> int:
-                raise failure
-
+        leader = _RecordedPopen("leader", signals)
+        leader.wait = Mock(side_effect=failure)
         # the kernel lists no child of the leader
         monkeypatch.setattr(subprocess_util, "_children_of", lambda _pid: [])
 
-        terminate_process_tree_with_kill_fallback(FailingPopen(), terminate_timeout=0.1)
+        terminate_process_tree_with_kill_fallback(leader, terminate_timeout=0.1)
 
-        assert signals == (["terminate", "kill"] if isinstance(failure, subprocess.TimeoutExpired) else ["terminate"])
+        killed = isinstance(failure, subprocess.TimeoutExpired)
+        assert signals == (["terminate:leader", "kill:leader"] if killed else ["terminate:leader"])
 
     def test_off_darwin_the_children_of_a_process_are_read_from_each_of_its_threads_listing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
