@@ -574,6 +574,21 @@ def test_the_kept_states_naming_no_row_or_an_unheld_unended_one_are_removed_and_
         SERVICE.forget(process / f"{identifier}.json")
 
 
+def test_the_command_directories_the_earlier_code_left_empty_are_removed_and_the_rest_left(root: Path, group: tuple) -> None:
+    leader, _ = group
+    process = root / supervise.OWNER / "process"
+    write_record(process / "held.json", _named(leader.pid, holder_pid=os.getpid(), holder_start=supervise.own_start_time()))
+    states = LanguageServerStates(["kept"], str(root))
+    states.save(LanguageServerState(record=str(process / "held.json"), instance_pid=0))
+    (LanguageServerStates.kind_directory() / "left-empty").mkdir()
+
+    end_old.remove_states_of_old_processes((LanguageServerStates,))
+
+    assert not (LanguageServerStates.kind_directory() / "left-empty").exists()
+    assert [state.record for path in states.paths() if (state := states.load(path)) is not None] == [str(process / "held.json")]
+    SERVICE.forget(process / "held.json")
+
+
 def test_a_row_is_held_when_it_holds_an_end_or_names_a_holder_and_not_when_it_is_gone_or_unheld(root: Path, group: tuple) -> None:
     leader, _ = group
     process = root / supervise.OWNER / "process"

@@ -287,6 +287,8 @@ def remove_states_of_old_processes(kinds: tuple[type[KeptStates], ...] = (Langua
     Removes every kept state, with its release FIFO's names, that names a record no row has (a legacy record file's, or
     one forgotten) or an unended row whose spec names no holder: the processes this module ends. It runs before their
     rows are forgotten, so a crash between leaves a row no state names, which a run again ends, never a state naming no row.
+    Then removes every command directory of each kind that holds nothing, the earlier code's included, so the kind's
+    directory starts within its bound of kept states and directories.
 
     :return: how many states were removed.
     """
@@ -297,6 +299,9 @@ def remove_states_of_old_processes(kinds: tuple[type[KeptStates], ...] = (Langua
                 if not _held_row(state.record):
                     states.remove(state)
                     removed += 1
+        for path in kind.kind_directory().iterdir() if kind.kind_directory().is_dir() else []:
+            with contextlib.suppress(OSError):
+                path.rmdir()
     return removed
 
 
