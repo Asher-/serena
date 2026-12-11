@@ -21,6 +21,7 @@ import pytest
 
 import solidlsp
 from solidlsp.ls_survival import LanguageServerState, LanguageServerStates
+from solidlsp.structural.bridge_process import BridgeStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise import end_old
 from solidlsp.util.supervise.service import SERVICE
@@ -586,6 +587,23 @@ def test_the_command_directories_the_earlier_code_left_empty_are_removed_and_the
 
     assert not (LanguageServerStates.kind_directory() / "left-empty").exists()
     assert [state.record for path in states.paths() if (state := states.load(path)) is not None] == [str(process / "held.json")]
+    SERVICE.forget(process / "held.json")
+
+
+def test_the_migration_leaves_no_empty_command_directory_of_either_kind_before_it_marks_itself_done(root: Path, group: tuple) -> None:
+    leader, _ = group
+    process = root / supervise.OWNER / "process"
+    write_record(process / "held.json", _named(leader.pid, holder_pid=os.getpid(), holder_start=supervise.own_start_time()))
+    states = LanguageServerStates(["kept"], str(root))
+    states.save(LanguageServerState(record=str(process / "held.json"), instance_pid=0))
+    for kind in (LanguageServerStates, BridgeStates):
+        (kind.kind_directory() / "left-empty").mkdir(parents=True, exist_ok=True)
+
+    end_old.main(root)
+
+    assert list(BridgeStates.kind_directory().iterdir()) == []
+    assert list(LanguageServerStates.kind_directory().iterdir()) == [Path(states.key)]
+    assert (root / supervise.OWNER / end_old.ENDED_MARKER).exists()
     SERVICE.forget(process / "held.json")
 
 

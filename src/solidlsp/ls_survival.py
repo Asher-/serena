@@ -334,6 +334,11 @@ class KeptStates(Generic[S]):
             except FileNotFoundError:
                 # another instance's removal of the command's last state removed the command directory
                 continue
+            except OSError:
+                # a command directory left empty by the failed write would count against the bound with no state to remove it
+                temporary.unlink(missing_ok=True)
+                self.remove_if_empty()
+                raise
             temporary.replace(path)
             return
         raise OSError(errno.EAGAIN, f"{self._directory} was removed under each of {SAVE_ATTEMPTS} writes of a state")
@@ -345,6 +350,12 @@ class KeptStates(Generic[S]):
         """
         self.path_of(state).unlink(missing_ok=True)
         _unlink_hold_names(self.path_of(state))
+        self.remove_if_empty()
+
+    def remove_if_empty(self) -> None:
+        """
+        Removes the command directory when it holds nothing, whichever code left it so; one holding an entry is left.
+        """
         _remove_if_empty(self._directory)
 
     def path_of(self, state: S) -> Path:

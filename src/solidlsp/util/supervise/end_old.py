@@ -299,9 +299,7 @@ def remove_states_of_old_processes(kinds: tuple[type[KeptStates], ...] = (Langua
                 if not _held_row(state.record):
                     states.remove(state)
                     removed += 1
-        for path in kind.kind_directory().iterdir() if kind.kind_directory().is_dir() else []:
-            with contextlib.suppress(OSError):
-                path.rmdir()
+            states.remove_if_empty()
     return removed
 
 

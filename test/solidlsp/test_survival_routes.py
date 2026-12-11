@@ -1533,6 +1533,22 @@ def test_a_state_whose_command_directory_another_removal_removes_is_written_agai
     assert len(raced) == 1 and len(states.paths()) == 1
 
 
+def test_a_state_whose_write_fails_is_refused_and_leaves_no_command_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    states = LanguageServerStates(["full"], str(tmp_path))
+    write_text = Path.write_text
+
+    def full(path: Path, text: str) -> int:
+        write_text(path, "")
+        raise OSError(errno.ENOSPC, "no space left on the device")
+
+    monkeypatch.setattr(Path, "write_text", full)
+    with pytest.raises(OSError) as refused:
+        states.save(LanguageServerState(record=str(tmp_path / "full.json"), instance_pid=0))
+
+    assert refused.value.errno == errno.ENOSPC
+    assert list(LanguageServerStates.kind_directory().iterdir()) == []
+
+
 def test_a_state_whose_command_directory_is_removed_under_each_attempt_is_refused_and_one_raced_fewer_times_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
