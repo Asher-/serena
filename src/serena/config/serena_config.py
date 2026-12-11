@@ -417,12 +417,15 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     @classmethod
     def _languages_detected_in_tree(cls, project_root: Path) -> list[str]:
         """
+        Scans the tree on a thread of its own, so the scan never runs on the main thread.
+
         :param project_root: the resolved root of a project whose project.yml is first written
         :return: the key of the language server reading the most of the files under ``project_root`` that its .gitignore
             files leave, ties going to the server :class:`LanguageServerId` lists first; empty when no server reads one
         """
         with LogTime("Language detection in the project's tree", logger=log):
-            composition = compute_language_server_support_composition(str(project_root))
+            with futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="language-detection") as scanner:
+                composition = scanner.submit(compute_language_server_support_composition, str(project_root)).result()
         if not composition:
             log.warning("No source file of a supported language was found in %s; the project is configured with no language", project_root)
             return []
