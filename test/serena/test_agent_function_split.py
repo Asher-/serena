@@ -7,14 +7,16 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
 import serena.agent
 from serena.agent import SerenaAgent, ToolSet
-from serena.config.serena_config import AgentInterface, ProjectConfig, SerenaConfig
+from serena.config.context_mode import SerenaAgentContext
+from serena.config.serena_config import AgentInterface, ModeSelectionDefinition, ProjectConfig, SerenaConfig
 from serena.language_backend import BuiltinLanguageBackend
-from serena.tools import DeleteLinesTool, FindSymbolTool, ReadFileTool, RenameSymbolTool
+from serena.tools import ActivateProjectTool, DeleteLinesTool, FindSymbolTool, ReadFileTool, RenameSymbolTool
 from solidlsp.ls_config import LanguageServerId
 from test.serena.ends import config_closed_with_test
 
@@ -98,5 +100,64 @@ def test_a_startup_project_first_written_is_activated_off_the_main_thread(tmp_pa
     finally:
         agent.on_shutdown(timeout=0.1)
 
-    assert scanning_threads == ["startup-activation"]
+    assert len(scanning_threads) == 1 and scanning_threads[0] != threading.main_thread().name
     assert project is not None and project.project_config.language_servers == [LanguageServerId.PYTHON]
+
+
+def test_the_agent_is_constructed_before_its_startup_scan_ends(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "main.py").write_text("print('Python')", encoding="utf-8")
+    scan_may_end = threading.Event()
+    scanning_threads: list[str] = []
+    detect = ProjectConfig._languages_detected_in_tree
+    # the scan ends only once the test lets it, recording its thread only when it was let end in time
+    monkeypatch.setattr(
+        ProjectConfig,
+        "_languages_detected_in_tree",
+        classmethod(lambda cls, root: (scan_may_end.wait(10) and scanning_threads.append(threading.current_thread().name)) or detect(root)),
+    )
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+
+    agent = SerenaAgent(project=str(tmp_path), serena_config=config)
+    # the constructor has returned while the scan is held: a constructor waiting for it would have held it past its wait
+    scan_may_end.set()
+    try:
+        project = agent.get_active_project()
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+    assert len(scanning_threads) == 1 and scanning_threads[0] != threading.main_thread().name
+    assert project is not None
+
+
+def test_a_failed_startup_activation_is_reported_to_the_first_tool_call(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ProjectConfig, "_languages_detected_in_tree", MagicMock(side_effect=OSError("the tree cannot be read")))
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+
+    agent = SerenaAgent(project=str(tmp_path), serena_config=config)
+    try:
+        # the first call needing the project waits for the activation and receives its failure
+        with pytest.raises(ValueError, match="failed to activate: the tree cannot be read"):
+            agent.get_active_project_or_raise()
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+
+def test_a_single_project_session_on_a_new_project_hides_project_activation(tmp_path) -> None:
+    (tmp_path / "main.py").write_text("print('Python')", encoding="utf-8")
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+
+    agent = SerenaAgent(
+        project=str(tmp_path),
+        serena_config=config,
+        context=SerenaAgentContext.load("claude-code"),
+        modes=ModeSelectionDefinition(default_modes=["editing"]),
+    )
+    try:
+        project = agent.get_active_project()
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+    # the toolset, fixed before the project is activated, is that of a single-project session
+    assert agent.is_single_project()
+    assert ActivateProjectTool.get_name_from_cls() not in [tool.get_name() for tool in agent.get_exposed_tool_instances()]
+    assert project is not None

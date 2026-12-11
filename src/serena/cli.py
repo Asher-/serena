@@ -160,9 +160,10 @@ def _project_roots_in_logs() -> set[str]:
         *sorted((Path.home() / "Library" / "Logs" / "serena").glob("serena.log*")),
         *sorted(Path(SerenaPaths().serena_user_home_dir, "logs").glob("*/*.txt")),
     ]:
-        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if ("Activating " in line or "Project root: " in line) and (match := _PROJECT_ROOT_LOG_LINE.search(line)):
-                roots.add(match.group(1))
+        with log_path.open(encoding="utf-8", errors="replace") as log_file:
+            for line in log_file:
+                if ("Activating " in line or "Project root: " in line) and (match := _PROJECT_ROOT_LOG_LINE.search(line)):
+                    roots.add(match.group(1))
     return roots
 
 

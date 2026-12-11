@@ -43,6 +43,7 @@ from serena.config.serena_config import (
     ModeSelectionDefinitionWithBaseModes,
     NamedApiInclusionDefinition,
     NamedToolInclusionDefinition,
+    ProjectConfig,
     RegisteredProject,
     SerenaConfig,
     SerenaPaths,
@@ -1456,7 +1457,7 @@ class SerenaAgent:
         self._log_startup()
         self._init_backend_and_interface(project)
         self._activate_startup_project(project, modes)
-        self._init_toolsets()
+        self._init_toolsets(project)
         self._start_serving()
 
     def _init_session_maps(self) -> None:
@@ -1663,15 +1664,23 @@ class SerenaAgent:
             self._startup_activation_error = e
             self._startup_activation_target = project
 
-    def _init_toolsets(self) -> None:
-        """Determines the base toolset, the exposed tools and the active tools."""
-        # determine whether we are operating in a single-project session, i.e. the project that was activated at startup
-        # (if any) is the only project that will be worked with throughout the session (no project switching)
-        self._is_single_project = self._context.single_project and self._active_project is not None
-        # determine the base toolset defining the set of exposed tools (which e.g. the MCP shall see),
-        self._base_toolset = self._create_base_toolset(
-            self.serena_config, self._context, self._active_modes, self._active_project, self._agent_interface, self._is_single_project
+    def _init_toolsets(self, project: str | None) -> None:
+        """
+        Determines the base toolset, the exposed tools and the active tools. In a single-project session, the startup project
+        is the only project worked with throughout (no project switching); one activated off the main thread counts from the
+        start, with the configuration its project.yml is first written with, less the languages, which no tool depends on.
+        """
+        self._is_single_project = self._context.single_project and (
+            self._active_project is not None or self._startup_activation is not None
         )
+        project_config: ProjectConfig | None = None
+        if self._active_project is not None:
+            project_config = self._active_project.project_config
+        elif self._startup_activation is not None and project is not None:
+            project_config = ProjectConfig.autogenerate(project, self.serena_config, languages=[], save_to_disk=False)
+        self._base_toolset = self._create_base_toolset(project_config)
+        if self._is_single_project and project_config is not None and project_config.read_only:
+            self._base_toolset = self._base_toolset.without_editing_tools()
         self._exposed_tools = self._base_toolset.to_available_tools(self._all_tools)
         log.info(f"Number of exposed tools: {len(self._exposed_tools)}. Exposed tools: {self._exposed_tools.tool_names}")
         # update the active tools (considering the active project, if any)
@@ -1787,104 +1796,86 @@ class SerenaAgent:
         """
         return serena_config.web_dashboard and not serena_config.is_dashboard_opened_on_launch() and not serena_config.gui_log_window
 
-    @classmethod
-    def _create_base_toolset(
-        cls,
-        serena_config: SerenaConfig,
-        context: SerenaAgentContext,
-        modes: ActiveModes,
-        project: Project | None,
-        agent_interface: AgentInterface,
-        is_single_project: bool,
-    ) -> ToolSet:
+    def _create_base_toolset(self, project_config: ProjectConfig | None) -> ToolSet:
         """
         Determines the base toolset defining the set of exposed tools (which e.g. the MCP shall see).
-        In REPL mode, the toolset is fixed. Otherwise, it depends on ...
-           * dashboard availability/opening on launch
+        In REPL mode, the toolset is fixed and depends on neither the configuration, context, modes nor project.
+        Otherwise, it depends on ...
+           * dashboard availability/opening on launch: the OpenDashboardTool is included when the dashboard can be opened
+           * the GetLanguageServerStatusTool and RestartLanguageServerTool, exposed by default so agents can query
+             per-language LSP state and recover a hung language server without reactivating the project; contexts that
+             want to hide either can still exclude it by name
            * Serena config
            * the context (which is fixed for the session)
-           * the base modes (including background base modes like JetBrains mode)
-           * the optional tools enabled by initial dynamic modes
-           * single-project mode reductions (if applicable)
+           * the modes (see :meth:`_mode_inclusions`)
+           * single-project mode reductions (if applicable; see :meth:`_single_project_inclusions`)
+
+        :param project_config: the configuration of the session's single project; None when the session has none
         """
-        # when in REPL mode, the toolset is fixed and does not depend on the configuration, context, modes or project
-        if agent_interface.is_repl():
+        if self._agent_interface.is_repl():
             tool_classes: list[type[Tool]] = [SerenaReplTool, InitialInstructionsTool]
-            if not is_single_project:
+            if not self._is_single_project:
                 tool_classes.append(ActivateProjectTool)
             return ToolSet({tool_class.get_name_from_cls() for tool_class in tool_classes})
-
-        # determine whether to include the OpenDashboardTool based on the Serena configuration
         tool_inclusion_definitions: list[ToolInclusionDefinition] = []
-        if cls._is_dashboard_openable(serena_config):
+        if self._is_dashboard_openable(self.serena_config):
             tool_inclusion_definitions.append(
                 NamedToolInclusionDefinition(name="OpenDashboard", included_optional_tools=[OpenDashboardTool.get_name_from_cls()])
             )
-
-        # expose GetLanguageServerStatusTool and RestartLanguageServerTool by default so agents
-        # can query per-language LSP state and recover a hung language server without reactivating
-        # the project; contexts that want to hide either can still exclude it by name
-        tool_inclusion_definitions.append(
+        tool_inclusion_definitions += [
             NamedToolInclusionDefinition(
                 name="OptionalLspTools",
-                included_optional_tools=[
-                    GetLanguageServerStatusTool.get_name_from_cls(),
-                    RestartLanguageServerTool.get_name_from_cls(),
-                ],
-            )
-        )
+                included_optional_tools=[GetLanguageServerStatusTool.get_name_from_cls(), RestartLanguageServerTool.get_name_from_cls()],
+            ),
+            self.serena_config,
+            self._context,
+            *self._mode_inclusions(self._active_modes, self._is_single_project),
+            *(self._single_project_inclusions(project_config) if self._is_single_project and project_config is not None else []),
+        ]
+        return ToolSet.default().apply(*tool_inclusion_definitions)
 
-        # consider Serena configuration and the active context
-        tool_inclusion_definitions.append(serena_config)
-        tool_inclusion_definitions.append(context)
-
-        # consider modes
-        # * base modes: These cannot be changed, so they are fully applied
-        for base_mode in modes.get_base_modes(include_background_base_modes=True):
-            tool_inclusion_definitions.append(base_mode)
-        # * dynamically activated modes:
-        #    - When not in a single-project context, these modes can later be turned off,
-        #      so we consider only their inclusions (but not their exclusions, because these must not be hard).
-        #    - In a single-project context, we can consider them fully.
+    @staticmethod
+    def _mode_inclusions(modes: ActiveModes, is_single_project: bool) -> list[ToolInclusionDefinition]:
+        """
+        :param modes: the active modes
+        :param is_single_project: whether the session works on a single project throughout
+        :return: the tool inclusion definitions of the modes: the base modes, which cannot be changed, fully; the dynamically
+            activated modes fully in a single-project session, and otherwise, since they can later be turned off, only the
+            tools they include (not their exclusions, which must not be hard)
+        """
+        tool_inclusion_definitions: list[ToolInclusionDefinition] = list(modes.get_base_modes(include_background_base_modes=True))
         for mode in modes.get_dynamically_activated_modes():
             if is_single_project:
                 tool_inclusion_definitions.append(mode)
             else:
-                # Since modes can be dynamically turned on and off, we don't include their definitions directly,
-                # For the initially active dynamic modes, we make sure that the tools they enable are included.
+                # for the initially active dynamic modes, the tools they enable are included
                 tool_inclusion_definitions.append(
                     NamedToolInclusionDefinition(
                         name=f"InitialDynamicModeInclusions[{mode.name}]", included_optional_tools=mode.included_optional_tools
                     )
                 )
+        return tool_inclusion_definitions
 
-        # When in a single-project context, the agent is assumed to work on a single project, and we thus
-        # want to apply that project's tool exclusions/inclusions from the get-go, limiting the set
-        # of tools that will be exposed to the client.
-        # Furthermore, we disable tools that are only relevant for project activation.
-        # So if the project exists, we apply all the aforementioned exclusions.
-        apply_read_only = False
-        if is_single_project:
-            assert project is not None
-            log.info(
-                "Applying tool inclusion/exclusion definitions for single-project context based on project '%s'",
-                project.project_name,
-            )
-            tool_inclusion_definitions.append(
-                NamedToolInclusionDefinition(
-                    name="SingleProjectExclusions",
-                    excluded_tools=[ActivateProjectTool.get_name_from_cls(), GetCurrentConfigTool.get_name_from_cls()],
-                )
-            )
-            tool_inclusion_definitions.append(project.project_config)
-            apply_read_only = project.project_config.read_only
+    @staticmethod
+    def _single_project_inclusions(project_config: ProjectConfig) -> list[ToolInclusionDefinition]:
+        """
+        In a single-project session, the agent works on one project, so that project's tool exclusions and inclusions apply
+        from the start, limiting the tools exposed to the client, and the tools only relevant for project activation are
+        disabled.
 
-        # compute the resulting tool set
-        base_toolset = ToolSet.default().apply(*tool_inclusion_definitions)
-        if apply_read_only:
-            base_toolset = base_toolset.without_editing_tools()
-        log.info(f"Number of exposed tools: {len(base_toolset)}")
-        return base_toolset
+        :param project_config: the configuration of the session's single project
+        :return: the tool inclusion definitions of the single project
+        """
+        log.info(
+            "Applying tool inclusion/exclusion definitions for single-project context based on project '%s'", project_config.project_name
+        )
+        return [
+            NamedToolInclusionDefinition(
+                name="SingleProjectExclusions",
+                excluded_tools=[ActivateProjectTool.get_name_from_cls(), GetCurrentConfigTool.get_name_from_cls()],
+            ),
+            project_config,
+        ]
 
     def get_language_backend(self) -> LanguageBackend:
         return self._language_backend
@@ -4481,6 +4472,9 @@ class SerenaAgent:
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)
         self._language_server_idle_stop.shutdown()
         self._stop_viewers(timeout)
+        # a startup activation still running ends first, so that no project it starts outlives the shutdown
+        if self._startup_activation is not None and self._startup_activation.ident is not None:
+            self._startup_activation.join()
         held = self._held_projects()
         for project in held:
             log.info(f"Shutting down active project '{project.project_name}' ...")
