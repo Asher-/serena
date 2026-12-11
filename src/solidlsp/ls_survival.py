@@ -164,6 +164,7 @@ class KeptStates(Generic[S]):
         """
         return {Path(state.record) for states in cls.everywhere() for state in states._states()}
 
+    @classmethod
     def hold_everywhere(cls) -> None:
         """
         Takes over every live process of this kind an ended instance held, each held for the first use of its command, and
