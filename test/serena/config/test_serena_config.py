@@ -71,9 +71,11 @@ class TestProjectConfigAutogenerate:
 
         config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=True)
 
-        assert config.language_servers == [LanguageServerId.PYTHON]
-        reloaded = ProjectConfig.load(self.project_path, serena_config=self.serena_config)
-        assert reloaded.language_servers == [LanguageServerId.PYTHON]
+        # the project is configured at once with no language, and project.yml names the detected one once detection ends
+        assert config.language_servers == []
+        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
+            thread.join()
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.PYTHON]
 
     def test_autogenerate_takes_the_languages_it_is_given(self):
         config = ProjectConfig.autogenerate(

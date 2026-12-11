@@ -369,11 +369,10 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         """
         if not (project_root := Path(project_root).resolve()).exists():
             raise FileNotFoundError(f"Project root not found: {project_root}")
-        with LogTime("Project configuration auto-generation", logger=log):
-            log.info("Project root: %s", project_root)
-            config_with_comments = cls._new_config_dict(project_root, serena_config, project_name, languages, save_to_disk)
+        with LogTime(f"Project configuration auto-generation for {project_root}", logger=log):
+            config_with_comments = cls._new_config_dict(project_root, serena_config, project_name, languages)
             if save_to_disk:
-                cls._save_new_project_files(serena_config.get_project_yml_location(str(project_root)), config_with_comments)
+                cls._save_new_project_files(project_root, serena_config.get_project_yml_location(str(project_root)), config_with_comments)
             return cls._from_dict(config_with_comments, local_override_keys=[])
 
     @classmethod
@@ -383,29 +382,29 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         serena_config: "SerenaConfig",
         project_name: str | None,
         languages: list[LanguageServerIdLike] | None,
-        save_to_disk: bool,
     ) -> CommentedMap:
         """
         :param project_root: the resolved root of the project being configured
         :param serena_config: the global Serena configuration
         :param project_name: the project's name; if None, the name of ``project_root``
         :param languages: the project's languages; if None, as :meth:`autogenerate` takes them
-        :param save_to_disk: whether project.yml is now first written, the one time the project's tree may be scanned
         :return: the project template, with the project's name and languages filled in
         """
         if languages is not None:
             languages_to_use = [lang.get_key() for lang in languages]
-        elif not (languages_to_use := cls._languages_of_main_checkout(project_root, serena_config)) and save_to_disk:
-            languages_to_use = cls._languages_detected_in_tree(project_root)
+        else:
+            languages_to_use = cls._languages_of_main_checkout(project_root, serena_config)
         config_with_comments, _ = cls._load_yaml_dict(PROJECT_TEMPLATE_FILE)
         config_with_comments.update(project_name=project_name or project_root.name, language_servers=languages_to_use)
         return config_with_comments
 
     @classmethod
-    def _save_new_project_files(cls, project_yml_path: str, config_with_comments: CommentedMap) -> None:
+    def _save_new_project_files(cls, project_root: Path, project_yml_path: str, config_with_comments: CommentedMap) -> None:
         """
-        Writes a new project's configuration file and, beside it, the local project file copied from its template.
+        Writes a new project's configuration file and, beside it, the local project file copied from its template. A
+        configuration naming no language has its languages detected on the thread ``language-detection``.
 
+        :param project_root: the resolved root of the project
         :param project_yml_path: the path of the project's configuration file
         :param config_with_comments: the project's configuration
         """
@@ -413,19 +412,41 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         _ProjectFileOwners.run(project_yml_path, lambda: save_yaml(project_yml_path, config_with_comments))
         project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
         shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
+        if not config_with_comments["language_servers"]:
+            threading.Thread(
+                target=cls._detect_languages_in_background, args=(project_root, project_yml_path), name="language-detection"
+            ).start()
+
+    @classmethod
+    def _detect_languages_in_background(cls, project_root: Path, project_yml_path: str) -> None:
+        """
+        Writes the language the tree under ``project_root`` holds most into the project's configuration file, unless the
+        file names a language by then; a project in use reloads the file. Runs on the thread ``language-detection``, on
+        which nothing waits.
+
+        :param project_root: the resolved root of a project whose configuration file was just first written
+        :param project_yml_path: the path of that file
+        """
+        try:
+            if languages := cls._languages_detected_in_tree(project_root):
+                _ProjectFileOwners.run(
+                    project_yml_path,
+                    lambda: None
+                    if (config := load_yaml(project_yml_path)).get("language_servers") or config.get("languages")
+                    else config.update(language_servers=languages) or save_yaml(project_yml_path, config),
+                )
+        except Exception as e:
+            log.exception("Detecting the languages of %s failed: %s", project_root, e)
 
     @classmethod
     def _languages_detected_in_tree(cls, project_root: Path) -> list[str]:
         """
-        Scans the tree on a thread of its own, so the scan never runs on the main thread.
-
         :param project_root: the resolved root of a project whose project.yml is first written
         :return: the key of the language server reading the most of the files under ``project_root`` that its .gitignore
             files leave, ties going to the server :class:`LanguageServerId` lists first; empty when no server reads one
         """
         with LogTime("Language detection in the project's tree", logger=log):
-            with futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="language-detection") as scanner:
-                composition = scanner.submit(compute_language_server_support_composition, str(project_root)).result()
+            composition = compute_language_server_support_composition(str(project_root))
         if not composition:
             log.warning("No source file of a supported language was found in %s; the project is configured with no language", project_root)
             return []
