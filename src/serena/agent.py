@@ -23,7 +23,7 @@ from datetime import datetime
 from enum import Enum
 from logging import Logger
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Optional, TypeVar, cast
 
 import requests
 import webview
@@ -35,6 +35,7 @@ import serena.util.shell  # noqa: F401 -- registers the continuation of a shell 
 from interprompt.jinja_template import JinjaTemplate
 from serena import serena_version
 from serena.analytics import RegisteredTokenCountEstimator, ToolUsageStats
+from serena.call_journal import CallJournal
 from serena.call_record import CallRecord
 from serena.config.context_mode import SerenaAgentContext, SerenaAgentMode
 from serena.config.serena_config import (
@@ -91,7 +92,7 @@ from serena.util.inspection import iter_subclasses
 from serena.util.logging import MemoryLogHandler
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerIdLike
-from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
+from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, PENDING_COMMANDS, KeptStates, LanguageServerStates
 from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates, StructuralBridge
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
@@ -2158,25 +2159,49 @@ class SerenaAgent:
             return None
         return self._dashboard_serving.wait_for_url()
 
-    def adopt_processes(self, calls: supervise.Calls) -> list[threading.Thread]:
+    def adopt_processes(self, calls: CallJournal) -> threading.Thread:
         """
-        Takes up every process an ended instance of serena started whose outcome no instance has consumed, before serena
-        serves its first call (pg://brain/daemon/restart/readoption). Each live language server and bridge is held for the
-        first use of its command, whatever project it serves, and every other record is answered for by its continuation
-        or waited on and discarded (decision://brain/daemon_restart_survival/journal/continuation).
+        Takes up every process an ended instance of serena started whose outcome no instance has consumed
+        (pg://brain/daemon/restart/readoption). Each kept command is held before this returns, and its first use waits
+        until its processes are taken over; every ``brain/resume`` waits until every call is claimed. The processes are
+        taken up on the thread ``adoption``, so that serena listens meanwhile.
 
         :param calls: the journal of the calls serena serves.
-        :return: the threads waiting on the processes of those other records that still run.
+        :return: the thread ``adoption``, which ends once every hold has ended.
         """
-        # the kept processes, each taken over through its state
-        LanguageServerStates.hold_everywhere()
-        BridgeStates.hold_everywhere()
+        # the kept commands and the resumes, held until the thread has taken their processes up
+        kept = [*LanguageServerStates.everywhere(), *BridgeStates.everywhere()]
+        for states in kept:
+            PENDING_COMMANDS.mark(states)
+        calls.hold_resumes()
 
-        # every other record, but that of the viewer this instance took over already
-        kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
-        viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
-        held = [viewer.record] if viewer is not None else []
-        return supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records).adopt(skip=held)
+        adoption = threading.Thread(target=self._finish_adoption, args=(calls, kept), name="adoption", daemon=True)
+        adoption.start()
+        return adoption
+
+    def _finish_adoption(self, calls: CallJournal, kept: list[KeptStates[Any]]) -> None:
+        """
+        Takes over each live kept process, held for the first use of its command, then answers for every other record by
+        its continuation or waits on it and discards it (decision://brain/daemon_restart_survival/journal/continuation),
+        but the record of the viewer this instance took over already. Every hold :meth:`adopt_processes` put in effect
+        ends here, however the take-up ends.
+
+        :param calls: the journal of the calls serena serves.
+        :param kept: the kept commands held.
+        """
+        try:
+            LanguageServerStates.hold_everywhere()
+            BridgeStates.hold_everywhere()
+            kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
+            viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
+            held = [viewer.record] if viewer is not None else []
+            supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records).adopt(skip=held)
+        except Exception as e:
+            log.exception("Taking up the processes an ended instance left failed: %s", e)
+        finally:
+            for states in kept:
+                PENDING_COMMANDS.clear(states)
+            calls.release_resumes()
 
     def open_dashboard(self) -> bool:
         """

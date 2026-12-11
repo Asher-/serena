@@ -164,15 +164,19 @@ class KeptStates(Generic[S]):
         """
         return {Path(state.record) for states in cls.everywhere() for state in states._states()}
 
-    @classmethod
     def hold_everywhere(cls) -> None:
         """
         Takes over every live process of this kind an ended instance held, each held for the first use of its command, and
         consumes the outcome of each that has ended. Serena does this when it starts, so a process it never uses is owned.
+        Each command stops being pending in :data:`PENDING_COMMANDS` once its processes are taken over or its take-over
+        has failed.
         """
         for states in cls.everywhere():
-            while (state := states.take_over()) is not None:
-                HOLDINGS.hold(states, state)
+            try:
+                while (state := states.take_over()) is not None:
+                    HOLDINGS.hold(states, state)
+            finally:
+                PENDING_COMMANDS.clear(states)
 
     @property
     def key(self) -> str:
@@ -429,10 +433,11 @@ class Holdings:
 
     def take(self, states: KeptStates[S]) -> S | None:
         """
-        :param states: the state files of a command.
+        :param states: the state files of a command, whose adoption, while it is pending, is waited for first.
         :return: the state of a live process of that command this instance holds, now the caller's, or None. A held
             process found ended has its outcome consumed.
         """
+        PENDING_COMMANDS.await_clear(states)
         for path in states.own_paths():
             state = self._take_one(states, path) if release_path(path).exists() else None
             if state is not None:
@@ -626,6 +631,36 @@ def _readable(descriptor: int) -> bool:
 
 
 HOLDINGS = Holdings()
+
+
+class PendingCommands(dict[str, threading.Event]):
+    """
+    The kept commands, each by its states' key, whose processes an ended instance held and this instance's adoption has
+    not yet taken over. A first use of a pending command waits until that command's adoption is done; a first use of any
+    other command waits for nothing.
+    """
+
+    def mark(self, states: KeptStates[Any]) -> None:
+        """
+        :param states: the state files of a command, pending from now until :meth:`clear` is called with them.
+        """
+        self.setdefault(states.key(), threading.Event())
+
+    def clear(self, states: KeptStates[Any]) -> None:
+        """
+        :param states: the state files of a command that is no longer pending; the first uses waiting on it go on.
+        """
+        self.pop(states.key(), threading.Event()).set()
+
+    def await_clear(self, states: KeptStates[Any]) -> None:
+        """
+        :param states: the state files of a command, whose adoption is waited for while it is pending.
+        """
+        with contextlib.suppress(KeyError):
+            self[states.key()].wait()
+
+
+PENDING_COMMANDS = PendingCommands()
 """The kept processes this instance holds for the first use of their command."""
 
 

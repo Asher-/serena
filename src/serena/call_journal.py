@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import shutil
+import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from contextlib import suppress
@@ -261,6 +262,9 @@ class CallJournal:
         leaves the call with none open"""
         self._closed = False
         """whether this instance closed the journal; a later close does nothing"""
+        self._resumable = threading.Event()
+        """set while a resume may be served: cleared by :meth:`hold_resumes` and set again by :meth:`release_resumes`"""
+        self._resumable.set()
 
     @staticmethod
     def _remove_legacy_layout(owner: Path) -> None:
@@ -412,6 +416,25 @@ class CallJournal:
         :param call_id: the call.
         """
         self._on_owner(call_id, lambda owner: owner.open.setdefault(call_id, Future()))
+
+    def hold_resumes(self) -> None:
+        """
+        Holds every ``brain/resume`` request until :meth:`release_resumes`, so that a call an ended instance received is
+        claimed before its resumption is served.
+        """
+        self._resumable.clear()
+
+    def release_resumes(self) -> None:
+        """
+        Serves the ``brain/resume`` requests :meth:`hold_resumes` held, and every later one.
+        """
+        self._resumable.set()
+
+    def await_resumable(self) -> None:
+        """
+        Waits, before a ``brain/resume`` request is served, until :meth:`release_resumes` ends a hold in effect.
+        """
+        self._resumable.wait()
 
     def finish(self, call_id: str, result: CallResult) -> None:
         """
@@ -580,6 +603,7 @@ class JournaledCallHandler:
         except NoCallError:
             return _tool_result(CallResult(f"Error: {CALL_ID_HEADER} {call_id!r} cannot name a call of serena's journal", True))
         if not fresh:
+            await anyio.to_thread.run_sync(self._journal.await_resumable, abandon_on_cancel=True)
             return _tool_result(await anyio.to_thread.run_sync(self._journal.resume, call_id, abandon_on_cancel=True))
 
         # the call's work, whose answer is journaled where it ends, however it ends
@@ -645,6 +669,7 @@ class CallJournalLayer:
             await _respond(send, {"jsonrpc": "2.0", "id": request_id, "error": error})
             return
         try:
+            await anyio.to_thread.run_sync(self._journal.await_resumable, abandon_on_cancel=True)
             result = await anyio.to_thread.run_sync(self._journal.resume, call_id, abandon_on_cancel=True)
         except NoCallError:
             error = {"code": NO_CALL_CODE, "message": f"the journal of serena holds no call {call_id}"}

@@ -22,9 +22,10 @@ from secrets import token_hex
 
 import pytest
 
+from serena.agent import SerenaAgent
 from serena.call_journal import CallJournal, CallResult
 from serena.util.shell import SHELL_COMMAND_KIND, execute_shell_command
-from solidlsp.ls_survival import LANGUAGE_SERVER_KIND
+from solidlsp.ls_survival import HOLDINGS, LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
@@ -270,12 +271,14 @@ _KEPT_STARTER = NOTING_STARTS + textwrap.dedent(
     """
     import sys, time
     from solidlsp.util import supervise
-    supervise.Popen(["/bin/sleep", "300"], call_id="", waiting=supervise.Waiting.of(sys.argv[1]), keep=True)
+    command = sys.argv[2:] or ["/bin/sleep", "300"]
+    supervise.Popen(command, call_id="", waiting=supervise.Waiting.of(sys.argv[1]), keep=True)
     print("started", flush=True)
     time.sleep(300)
     """
 )
-"""An instance that starts a kept process waited on as the kind it is given, and runs on."""
+"""An instance that starts a kept process waited on as the kind it is given, running the command given after the kind, if
+any, else a sleep, and runs on."""
 
 
 def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root: Path) -> None:
@@ -295,6 +298,29 @@ def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root:
 
     assert _records(root) == []
     assert not supervise.start_time(pid)
+
+
+def test_the_server_listens_before_adoption_finishes_and_a_call_waits_only_for_its_own_command(root: Path, scratch: Path) -> None:
+    unstoppable = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"]
+    instance = subprocess.Popen(
+        [sys.executable, "-c", _KEPT_STARTER, LANGUAGE_SERVER_KIND, *unstoppable],
+        env={**os.environ, supervise.ROOT_ENV: str(root)},
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert instance.stdout is not None and instance.stdout.readline() == "started\n"
+    os.killpg(instance.pid, signal.SIGKILL)
+    instance.wait()
+    agent = object.__new__(SerenaAgent)
+    agent._dashboard_manager = None
+
+    adoption = SerenaAgent.adopt_processes(agent, _journal())
+
+    assert HOLDINGS.take(LanguageServerStates(["/bin/true"], str(scratch))) is None
+    assert adoption.is_alive()
+    adoption.join()
+    assert _records(root) == []
 
 
 def test_a_shell_command_names_the_call_it_serves_and_its_continuation(root: Path, scratch: Path) -> None:
