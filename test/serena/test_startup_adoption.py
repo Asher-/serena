@@ -19,6 +19,7 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 from secrets import token_hex
+from unittest import mock
 
 import pytest
 
@@ -302,7 +303,7 @@ def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root:
     assert not supervise.start_time(pid)
 
 
-def test_the_server_listens_before_adoption_finishes_and_a_call_waits_only_for_its_own_command(root: Path, scratch: Path) -> None:
+def test_a_command_adoption_does_not_hold_is_taken_while_adoption_runs(root: Path, scratch: Path) -> None:
     unstoppable = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"]
     instance = subprocess.Popen(
         [sys.executable, "-c", _KEPT_STARTER, LANGUAGE_SERVER_KIND, *unstoppable],
@@ -322,6 +323,44 @@ def test_the_server_listens_before_adoption_finishes_and_a_call_waits_only_for_i
     assert adoption.is_alive()
     adoption.join()
     assert _records(root) == []
+
+
+def test_a_call_a_continuation_answers_is_claimed_before_resumes_are_served(root: Path, scratch: Path) -> None:
+    go = _go(scratch)
+    _first_instance_killed_while(root, "shell-5", "shell", f'read line < "{go}"; echo done')
+    journal = _journal()
+    adoption = _adoption(journal)
+
+    adoption.claim_calls()
+    resumed: list[CallResult] = []
+    resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-5")))
+    resumer.start()
+    resumer.join(0.5)
+    held = list(resumed)
+    watchers = adoption.adopt()
+    _let_on(go)
+    resumer.join(_DEADLINE_SECONDS)
+    for watcher in watchers:
+        watcher.join(_DEADLINE_SECONDS)
+
+    # the claimed call is answered by its process's real outcome, not by the restart
+    assert held == []
+    assert json.loads(resumed[0].text)["stdout"] == "done\n"
+
+
+def test_held_resumes_are_served_when_claiming_the_calls_fails(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
+    journal = _journal()
+    monkeypatch.setattr(supervise.Adoption, "claim_calls", mock.Mock(side_effect=OSError("unreadable")))
+    journal.hold_resumes()
+
+    with pytest.raises(OSError):
+        agent._finish_adoption(journal)
+    resuming = threading.Thread(target=journal.await_resumable)
+    resuming.start()
+    resuming.join(_DEADLINE_SECONDS)
+
+    assert not resuming.is_alive()
 
 
 def test_a_listening_server_is_created_while_adoption_runs(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
