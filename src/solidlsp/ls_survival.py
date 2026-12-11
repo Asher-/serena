@@ -326,30 +326,42 @@ class KeptStates(Generic[S]):
         path = self.path_of(state)
         if not path.exists() and _entries(self.kind_directory()) >= KEPT_ENTRIES_BOUND:
             raise OSError(errno.ENOSPC, f"{self.kind_directory()} holds {KEPT_ENTRIES_BOUND} kept states and directories")
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         for _ in range(SAVE_ATTEMPTS):
-            self._directory.mkdir(parents=True, exist_ok=True)
-            try:
-                temporary.write_text(json.dumps(asdict(state)))
-            except FileNotFoundError:
-                # another instance's removal of the command's last state removed the command directory
-                continue
-            except OSError:
-                # a command directory left empty by the failed write would count against the bound with no state to remove it
-                temporary.unlink(missing_ok=True)
-                self.remove_if_empty()
-                raise
-            temporary.replace(path)
-            return
+            if self._written(state, path):
+                return
         raise OSError(errno.EAGAIN, f"{self._directory} was removed under each of {SAVE_ATTEMPTS} writes of a state")
+
+    def _written(self, state: S, path: Path) -> bool:
+        """
+        :param state: the state to write.
+        :param path: its state file, written by rename from a temporary beside it.
+        :return: whether the state was written; False when another instance's removal of the command's last state
+            removed the command directory under the write.
+        :raises OSError: when the write fails otherwise, once its temporary and the command directory, if that holds
+            nothing, are removed.
+        """
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        self._directory.mkdir(parents=True, exist_ok=True)
+        try:
+            temporary.write_text(json.dumps(asdict(state)))
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # a command directory left empty by the failed write would count against the bound with no state to remove it
+            temporary.unlink(missing_ok=True)
+            self.remove_if_empty()
+            raise
+        temporary.replace(path)
+        return True
 
     def remove(self, state: S) -> None:
         """
         :param state: the state of a process that is gone, removed with any release FIFO an ended watcher left beside it,
             and with the command directory once it holds nothing.
         """
-        self.path_of(state).unlink(missing_ok=True)
+        # the release FIFO's names go before the state, so no crash between leaves them in a directory no state names
         _unlink_hold_names(self.path_of(state))
+        self.path_of(state).unlink(missing_ok=True)
         self.remove_if_empty()
 
     def remove_if_empty(self) -> None:
