@@ -1531,6 +1531,11 @@ class SerenaAgent:
         self._startup_activation_target: str | None = None
         # the activation of a startup project whose project.yml is first written, run off the main thread once serving starts
         self._startup_activation: threading.Thread | None = None
+        # whether that activation ended before the shutdown began, guarded by the lock, under which the shutdown and the
+        # activation decide which of the two ends the projects and services (see on_shutdown)
+        self._startup_activation_ended = False
+        self._startup_activation_lock = threading.Lock()
+        self._has_shut_down = False
 
     def _load_serena_config(self, serena_config: SerenaConfig | None, on_language_servers_idle_stopped: Callable[[Project], None]) -> None:
         """Loads the Serena configuration, unless one is given, and applies its settings."""
@@ -1654,7 +1659,10 @@ class SerenaAgent:
         self._update_active_modes()
 
     def _activate_at_startup(self, project: str, update_active: bool) -> None:
-        """Activates the startup project, keeping its failure for the first tool call that needs the project."""
+        """
+        Activates the startup project, keeping its failure for the first tool call that needs the project. Run off the main
+        thread, it ends the projects and services itself if the shutdown began while it ran (see :meth:`on_shutdown`).
+        """
         try:
             self.activate_project_from_path_or_name(project, update_active_modes=update_active, update_active_tools=update_active)
         except Exception as e:
@@ -1663,6 +1671,15 @@ class SerenaAgent:
             # preserve the failure so get_active_project_or_raise can surface it to the first tool call
             self._startup_activation_error = e
             self._startup_activation_target = project
+
+        # the shutdown begun while the activation ran, which leaves the projects and services to it
+        if threading.current_thread() is not self._startup_activation:
+            return
+        with self._startup_activation_lock:
+            if not self._has_shut_down:
+                self._startup_activation_ended = True
+                return
+        self._end_projects_and_services()
 
     def _init_toolsets(self, project: str | None) -> None:
         """
@@ -4466,16 +4483,30 @@ class SerenaAgent:
             than stopped, so each outlives the process and is the next instance's (pg://brain/daemon/restart/readoption)
         """
         log.info("SerenaAgent is shutting down ...")
-        self._has_shut_down = True
+        with self._startup_activation_lock:
+            self._has_shut_down = True
         if ending_process:
             StructuralBridge.release_every()
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)
         self._language_server_idle_stop.shutdown()
         self._stop_viewers(timeout)
-        # a startup activation still running is waited for no longer than one project's shutdown, so that a project it
-        # starts within that time is shut down with the rest
+
+        # a startup activation still running is waited for no longer than one project's shutdown; one running longer
+        # ends the projects and services itself when it ends
         if self._startup_activation is not None and self._startup_activation.ident is not None:
             self._startup_activation.join(timeout)
+            with self._startup_activation_lock:
+                if not self._startup_activation_ended:
+                    return
+        self._end_projects_and_services(timeout)
+
+    def _end_projects_and_services(self, timeout: float = 2.0) -> None:
+        """
+        Shuts down every project the agent holds or started servers for, drops every holder, ends the sessions and the
+        services, and closes the registrations of the sessions' Claude Code processes.
+
+        :param timeout: the timeout, in seconds, of each project's shutdown
+        """
         held = self._held_projects()
         for project in held:
             log.info(f"Shutting down active project '{project.project_name}' ...")

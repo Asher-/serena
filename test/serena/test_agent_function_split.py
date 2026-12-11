@@ -161,3 +161,23 @@ def test_a_single_project_session_on_a_new_project_hides_project_activation(tmp_
     assert agent.is_single_project()
     assert ActivateProjectTool.get_name_from_cls() not in [tool.get_name() for tool in agent.get_exposed_tool_instances()]
     assert project is not None
+
+
+def test_shutdown_waits_for_a_running_startup_activation_no_longer_than_its_timeout(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scan_may_end = threading.Event()
+    scanning_threads: list[str] = []
+    # the scan ends only once the test lets it, recording its thread only when it was let end in time, and finds no language
+    monkeypatch.setattr(
+        ProjectConfig,
+        "_languages_detected_in_tree",
+        classmethod(lambda cls, root: (scan_may_end.wait(10) and scanning_threads.append(threading.current_thread().name)) or []),
+    )
+    config = config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR))
+    agent = SerenaAgent(project=str(tmp_path), serena_config=config)
+
+    agent.on_shutdown(timeout=0.1)
+    # the shutdown has returned while the scan is held: a shutdown waiting for it would have held it past its wait
+    scan_may_end.set()
+    agent.get_active_project()
+
+    assert len(scanning_threads) == 1
