@@ -634,31 +634,35 @@ def _readable(descriptor: int) -> bool:
 HOLDINGS = Holdings()
 
 
-class PendingCommands(dict[str, threading.Event]):
+class PendingCommands:
     """
-    The kept commands, each by its states' key, whose processes an ended instance held and this instance's adoption has
-    not yet taken over. A first use of a pending command waits until that command's adoption is done; a first use of any
-    other command waits for nothing.
+    The kept commands whose processes an ended instance held and this instance's adoption has not yet taken over. A first
+    use of a pending command waits until that command's adoption is done; a first use of any other command waits for
+    nothing.
     """
+
+    def __init__(self) -> None:
+        self._events: dict[str, threading.Event] = {}
+        """the event each pending command's first uses wait on, by its states' key; each operation on it is atomic"""
 
     def mark(self, states: KeptStates[Any]) -> None:
         """
         :param states: the state files of a command, pending from now until :meth:`clear` is called with them.
         """
-        self.setdefault(states.key(), threading.Event())
+        self._events.setdefault(states.key, threading.Event())
 
     def clear(self, states: KeptStates[Any]) -> None:
         """
         :param states: the state files of a command that is no longer pending; the first uses waiting on it go on.
         """
-        self.pop(states.key(), threading.Event()).set()
+        self._events.pop(states.key, threading.Event()).set()
 
     def await_clear(self, states: KeptStates[Any]) -> None:
         """
         :param states: the state files of a command, whose adoption is waited for while it is pending.
         """
         with contextlib.suppress(KeyError):
-            self[states.key()].wait()
+            self._events[states.key].wait()
 
 
 PENDING_COMMANDS = PendingCommands()
