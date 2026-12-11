@@ -308,6 +308,24 @@ def test_resume_answers_a_call_of_the_ended_instance_in_the_form_of_a_tool_resul
     assert answer == {"jsonrpc": "2.0", "id": 9, "result": {"content": [{"type": "text", "text": "the answer"}], "isError": False}}
 
 
+def test_a_resume_is_served_once_the_held_resumes_are_released() -> None:
+    _ended_instance({"call-1": "the answer"})
+    journal = _journal()
+    layer: Any = CallJournalLayer(_Listener(b"never reached"), journal, "/mcp")
+    journal.hold_resumes()
+    answered: list[dict[str, Any]] = []
+    resuming = threading.Thread(target=lambda: answered.append(_resume(TestClient(layer), {"call_id": "call-1"})))
+
+    resuming.start()
+    resuming.join(0.5)
+    held = list(answered)
+    journal.release_resumes()
+    resuming.join()
+
+    assert held == []
+    assert answered[0]["result"]["content"] == [{"type": "text", "text": "the answer"}]
+
+
 def test_resume_answers_a_call_of_the_ended_instance_with_its_structured_content() -> None:
     _ended_instance({"call-1": CallResult("the answer", False, {"root": "/the/root", "cursors": {"c1": "a@b.py"}})})
 

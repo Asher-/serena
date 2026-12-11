@@ -26,7 +26,15 @@ import pytest
 from solidlsp import ls_survival
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_process import ProcessLaunchInfo, StdioLanguageServer
-from solidlsp.ls_survival import HOLDINGS, Holdings, LanguageServerState, LanguageServerStates, _unlink_hold_names, release_path
+from solidlsp.ls_survival import (
+    HOLDINGS,
+    PENDING_COMMANDS,
+    Holdings,
+    LanguageServerState,
+    LanguageServerStates,
+    _unlink_hold_names,
+    release_path,
+)
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
@@ -726,6 +734,21 @@ def test_a_hold_whose_fifo_a_first_use_takes_before_the_hold_opens_it_leaves_the
     assert _left(states) == [states.path_of(state).name]
     process.kill()
     process.wait()
+
+
+def test_a_first_use_waits_for_its_own_commands_take_over_alone(tmp_path: Path) -> None:
+    held_states = LanguageServerStates(["held"], str(tmp_path))
+    other_states = LanguageServerStates(["other"], str(tmp_path))
+    taking = threading.Thread(target=Holdings().take_or_take_over, args=(held_states,))
+
+    with PENDING_COMMANDS.lock_of(held_states):
+        assert Holdings().take_or_take_over(other_states) is None
+        taking.start()
+        taking.join(0.5)
+        assert taking.is_alive()
+    taking.join()
+
+    assert not taking.is_alive()
 
 
 def test_a_first_use_leaves_a_held_state_an_ended_instance_names(tmp_path: Path) -> None:

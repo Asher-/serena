@@ -23,7 +23,7 @@ from datetime import datetime
 from enum import Enum
 from logging import Logger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Optional, TypeVar, cast
 
 import requests
 import webview
@@ -92,7 +92,7 @@ from serena.util.inspection import iter_subclasses
 from serena.util.logging import MemoryLogHandler
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerIdLike
-from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, PENDING_COMMANDS, KeptStates, LanguageServerStates
+from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates, StructuralBridge
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
@@ -2162,43 +2162,35 @@ class SerenaAgent:
     def adopt_processes(self, calls: CallJournal) -> threading.Thread:
         """
         Takes up every process an ended instance of serena started whose outcome no instance has consumed
-        (pg://brain/daemon/restart/readoption) on the thread ``adoption``, so that serena listens meanwhile and nothing of it
-        runs on the calling thread. Each kept command is held before this returns, and its first use waits until its
-        processes are taken over; every ``brain/resume`` waits until every call is claimed.
+        (pg://brain/daemon/restart/readoption) on the thread ``adoption``, waiting for none of it. Every ``brain/resume``
+        waits until the calls continuations answer are claimed, and a command's first use waits for its own command's
+        take-over alone.
 
         :param calls: the journal of the calls serena serves.
-        :return: the thread ``adoption``, which ends once every hold has ended.
+        :return: the thread ``adoption``, which ends once every process is taken up.
         """
-        marked = threading.Event()
-        adoption = threading.Thread(target=self._finish_adoption, args=(calls, marked), name="adoption", daemon=True)
+        calls.hold_resumes()
+        adoption = threading.Thread(target=self._finish_adoption, args=(calls,), name="adoption", daemon=True)
         adoption.start()
-        marked.wait()
         return adoption
 
-    def _finish_adoption(self, calls: CallJournal, marked: threading.Event) -> None:
+    def _finish_adoption(self, calls: CallJournal) -> None:
         """
-        Holds each kept command and every ``brain/resume``, sets ``marked``, takes over each live kept process for its command's
-        first use, then takes up every other record but the viewer's; every hold ends here, however the take-up ends.
+        Claims the calls continuations answer and then serves the held ``brain/resume`` requests, however the claiming ends;
+        then takes over each live kept process, under its command's lock, for its command's first use; then takes up every
+        other record but the viewer's (decision://brain/daemon_restart_survival/journal/continuation).
         """
-        kept: list[KeptStates[Any]] = []
+        kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
+        viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
+        held = [viewer.record] if viewer is not None else []
+        adoption = supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records)
         try:
-            calls.hold_resumes()
-            kept.extend([*LanguageServerStates.everywhere(), *BridgeStates.everywhere()])
-            for states in kept:
-                PENDING_COMMANDS.mark(states)
-            marked.set()
-            LanguageServerStates.hold_everywhere()
-            BridgeStates.hold_everywhere()
-            kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
-            viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
-            supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records).adopt(skip=[viewer.record] if viewer else [])
-        except Exception as e:
-            log.exception("Taking up the processes an ended instance left failed: %s", e)
+            adoption.claim_calls(skip=held)
         finally:
-            marked.set()
-            for states in kept:
-                PENDING_COMMANDS.clear(states)
             calls.release_resumes()
+        LanguageServerStates.hold_everywhere()
+        BridgeStates.hold_everywhere()
+        adoption.adopt(skip=held)
 
     def open_dashboard(self) -> bool:
         """

@@ -119,8 +119,7 @@ class Adoption:
 
     def adopt(self, skip: Collection[Path] = ()) -> list[threading.Thread]:
         """
-        Takes up every such record. The call of each process still running is claimed before this returns, so this runs
-        before serena serves a call.
+        Takes up every such record, the call of each process still running claimed before this returns.
 
         :param skip: the records of processes this instance holds already.
         :return: the threads waiting on the processes still running, each ending once it has consumed its process's
@@ -139,6 +138,21 @@ class Adoption:
             for record in pending:
                 record.close()
         return watchers
+
+    def claim_calls(self, skip: Collection[Path] = ()) -> None:
+        """
+        Claims the call of every record :meth:`adopt` takes up whose continuation answers it, reading no process's outcome,
+        so that a ``resume`` of such a call waits for that answer.
+
+        :param skip: the records of processes this instance holds already.
+        """
+        held = {Path(record) for record in skip}
+        for record in records():
+            with record:
+                if record.path in held or record.path in self._kept_records or record.waiting.started_by_a_live_instance():
+                    continue
+                if self._continuation(record) is not None:
+                    self._calls.claim(record.call_id)
 
     def _adopt_one(self, record: Record, held: set[Path]) -> threading.Thread | None:
         """

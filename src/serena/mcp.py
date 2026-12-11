@@ -663,8 +663,8 @@ class SerenaMCPFactory:
         if port is None:
             mcp = FastMCP(**settings)
 
-        # a listening server, which holds each kept command and the resumes before it listens, takes up the processes an
-        # ended instance started meanwhile (pg://brain/daemon/restart/readoption) and journals its calls
+        # a listening server, which takes up the processes an ended instance started on a thread of its own while it
+        # listens (pg://brain/daemon/restart/readoption) and journals its calls
         else:
             journal = self._call_journal = CallJournal()
             assert self.agent is not None

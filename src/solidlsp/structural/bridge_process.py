@@ -204,7 +204,7 @@ class StructuralBridge:
         :return: a live bridge this instance took over when it started or an ended instance left, now this instance's,
             or None when no such bridge answers.
         """
-        while (state := HOLDINGS.take(self._states) or self._states.take_over()) is not None:
+        while (state := HOLDINGS.take_or_take_over(self._states)) is not None:
             try:
                 process = supervise.Popen.adopt(Path(state.record), state.stdout_offset)
             except FileNotFoundError:

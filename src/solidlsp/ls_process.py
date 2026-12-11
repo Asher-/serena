@@ -701,7 +701,7 @@ class StdioLanguageServer(LanguageServerInterface):
         # a live server this instance took over when it started or an ended instance held, or else a new one, which
         # outlives the call that starts it and so names none
         self._states = LanguageServerStates(self._process_launch_info.cmd, self._process_launch_info.cwd)
-        adoptable = HOLDINGS.take(self._states) or self._states.take_over()
+        adoptable = HOLDINGS.take_or_take_over(self._states)
         self._reclaimed = 0
         if adoptable is not None:
             log.info("Adopting language server %s from its record", adoptable.record)
