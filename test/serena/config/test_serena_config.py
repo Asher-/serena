@@ -55,7 +55,9 @@ class TestProjectConfigAutogenerate:
         assert config.language_servers == []
 
     def test_autogenerate_over_source_files_scans_no_tree_and_configures_no_language(self):
-        """A directory that is no linked worktree is given no language, whatever source files it holds."""
+        """A configuration not saved to disk is no first write, so a directory that is no linked worktree is given no
+        language, whatever source files it holds.
+        """
         (self.project_path / "main.py").write_text("print('Python')")
         (self.project_path / "small.js").write_text("console.log('JS');")
 
@@ -116,8 +118,8 @@ class TestProjectConfigAutogenerate:
         # Create Python files that will be ignored
         (self.project_path / "ignored.py").write_text("print('ignored')")
 
-        # Should succeed with empty languages (gitignored files are not counted)
-        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=False)
+        # Should succeed with empty languages (gitignored files are not counted by the first write's scan)
+        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=True)
 
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
