@@ -366,7 +366,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         :param project_root: the path to the project root
         :param serena_config: the global Serena configuration
         :param project_name: the project's name; if None, the name of the directory containing the project
-        :param languages: the project's languages; if None, its main checkout's, else, when saved, the one its tree holds most
+        :param languages: the project's languages; if None, its main checkout's, else none, a saved project's detected after
         :param save_to_disk: whether to save the project configuration to disk
         """
         if not (project_root := Path(project_root).resolve()).exists():
