@@ -1111,7 +1111,12 @@ class ProjectCommands(AutoRegisteringGroup):
             for project_root in sorted(_project_roots_in_logs()):
                 if not os.path.isfile(serena_config.get_project_yml_location(project_root)):
                     continue
-                if languages := ProjectConfig.detect_missing_languages(project_root, serena_config):
+                try:
+                    languages = ProjectConfig.detect_missing_languages(project_root, serena_config)
+                except Exception as e:  # one project that cannot be migrated leaves the others to be
+                    click.echo(f"Skipped {project_root}: {e}", err=True)
+                    continue
+                if languages:
                     click.echo(f"Configured {project_root} with {', '.join(languages)}.")
 
     @staticmethod
