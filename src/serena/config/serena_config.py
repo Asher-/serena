@@ -372,9 +372,8 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         with LogTime("Project configuration auto-generation", logger=log):
             log.info("Project root: %s", project_root)
             config_with_comments = cls._new_config_dict(project_root, serena_config, project_name, languages, save_to_disk)
-            project_yml_path = serena_config.get_project_yml_location(str(project_root))
             if save_to_disk:
-                cls._save_new_project_files(project_yml_path, config_with_comments)
+                cls._save_new_project_files(serena_config.get_project_yml_location(str(project_root)), config_with_comments)
             return cls._from_dict(config_with_comments, local_override_keys=[])
 
     @classmethod
@@ -399,8 +398,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         elif not (languages_to_use := cls._languages_of_main_checkout(project_root, serena_config)) and save_to_disk:
             languages_to_use = cls._languages_detected_in_tree(project_root)
         config_with_comments, _ = cls._load_yaml_dict(PROJECT_TEMPLATE_FILE)
-        config_with_comments["project_name"] = project_name or project_root.name
-        config_with_comments["language_servers"] = languages_to_use
+        config_with_comments.update(project_name=project_name or project_root.name, language_servers=languages_to_use)
         return config_with_comments
 
     @classmethod
