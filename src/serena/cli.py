@@ -531,7 +531,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         trace_lsp_communication: bool | None,
         tool_timeout: float | None,
     ) -> None:
-        from serena.mcp import SerenaMCPFactory, register_session_routes, serve_over_http
+        from serena.mcp import SerenaConfigOverrides, SerenaMCPFactory, register_session_routes, serve_over_http
 
         # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config);
         # the root logger's records are delivered, without a lock, as each log call is made (a blocked sink blocks it), to
@@ -652,15 +652,17 @@ class TopLevelCommands(AutoRegisteringGroup):
         factory = SerenaMCPFactory(transport=transport, context=context, project=project_file, memory_log_handler=memory_log_handler)
         server = factory.create_mcp_server(
             mode_selection_def=mode_selection_def,
-            language_backend=LanguageBackendRegistry.get_instance().resolve(language_backend) if language_backend else None,
-            agent_interface=AgentInterface.from_str(agent_interface) if agent_interface else None,
             port=None if transport == "stdio" else port,
-            enable_web_dashboard=enable_web_dashboard,
-            open_web_dashboard=open_web_dashboard,
-            enable_gui_log_window=enable_gui_log_window,
-            log_level=log_level,
-            trace_lsp_communication=trace_lsp_communication,
-            tool_timeout=tool_timeout,
+            overrides=SerenaConfigOverrides(
+                language_backend=LanguageBackendRegistry.get_instance().resolve(language_backend) if language_backend else None,
+                agent_interface=AgentInterface.from_str(agent_interface) if agent_interface else None,
+                enable_web_dashboard=enable_web_dashboard,
+                open_web_dashboard=open_web_dashboard,
+                enable_gui_log_window=enable_gui_log_window,
+                log_level=log_level,
+                trace_lsp_communication=trace_lsp_communication,
+                tool_timeout=tool_timeout,
+            ),
             project_activation_error=project_activation_error,
         )
         assert factory.agent is not None, "create_mcp_server must populate factory.agent"

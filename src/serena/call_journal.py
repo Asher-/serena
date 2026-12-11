@@ -597,21 +597,31 @@ class JournaledCallHandler:
             return await self._handler(ctx, params)
 
         # the call, recorded before its work starts, or answered from the journal when the journal already holds it
-        tool = params.name
         try:
-            fresh = self._journal.receive(call_id, tool, params.arguments)
+            fresh = self._journal.receive(call_id, params.name, params.arguments)
         except NoCallError:
             return _tool_result(CallResult(f"Error: {CALL_ID_HEADER} {call_id!r} cannot name a call of serena's journal", True))
         if not fresh:
             await anyio.to_thread.run_sync(self._journal.await_resumable, abandon_on_cancel=True)
             return _tool_result(await anyio.to_thread.run_sync(self._journal.resume, call_id, abandon_on_cancel=True))
+        return await self._run_journaled(ctx, params, call_id)
 
-        # the call's work, whose answer is journaled where it ends, however it ends
+    async def _run_journaled(self, ctx: ServerRequestContext, params: CallToolRequestParams, call_id: str) -> CallToolResult:
+        """
+        Runs a call the journal received fresh, its answer journaled where it ends, however it ends.
+
+        :param ctx: the request context of the call
+        :param params: the call's parameters
+        :param call_id: the id of the call
+        :return: the call's answer
+        """
         token = CALL_ID_VAR.set(call_id)
         try:
             response = await self._handler(ctx, params)
         except BaseException as e:
-            self._journal.finish(call_id, CallResult(f"Error: call {call_id} ({tool}) ended before it answered: {type(e).__name__}", True))
+            self._journal.finish(
+                call_id, CallResult(f"Error: call {call_id} ({params.name}) ended before it answered: {type(e).__name__}", True)
+            )
             raise
         finally:
             CALL_ID_VAR.reset(token)

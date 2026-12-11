@@ -391,6 +391,52 @@ class _JournaledFastMCP(FastMCP):
         return CallJournalLayer(super().streamable_http_app(**kwargs), self._call_journal, path)
 
 
+@dataclass(frozen=True)
+class SerenaConfigOverrides:
+    """
+    The settings of one MCP server that override those of the Serena configuration file; a field that is None overrides
+    nothing.
+    """
+
+    language_backend: LanguageBackend | None = None
+    """the language backend to use"""
+    agent_interface: AgentInterface | None = None
+    """the agent interface to use"""
+    enable_web_dashboard: bool | None = None
+    """whether to enable the web dashboard"""
+    enable_gui_log_window: bool | None = None
+    """whether to enable the GUI log window, which does not work on macOS, where True is ignored"""
+    open_web_dashboard: bool | None = None
+    """whether to open the web dashboard on launch"""
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None
+    """the log level"""
+    trace_lsp_communication: bool | None = None
+    """whether to trace the communication between Serena and the language servers"""
+    tool_timeout: float | None = None
+    """the timeout in seconds of a tool's execution"""
+
+    def apply(self, config: SerenaConfig) -> None:
+        """
+        :param config: the Serena configuration, whose settings this overrides in place
+        """
+        if self.enable_web_dashboard is not None:
+            config.web_dashboard = self.enable_web_dashboard
+        if self.enable_gui_log_window is not None:
+            config.gui_log_window = self.enable_gui_log_window
+        if self.open_web_dashboard is not None:
+            config.web_dashboard_open_on_launch = self.open_web_dashboard
+        if self.log_level is not None:
+            config.log_level = logging.getLevelNamesMapping()[self.log_level.upper()]
+        if self.trace_lsp_communication is not None:
+            config.trace_lsp_communication = self.trace_lsp_communication
+        if self.tool_timeout is not None:
+            config.tool_timeout = self.tool_timeout
+        if self.language_backend is not None:
+            config.language_backend = self.language_backend
+        if self.agent_interface is not None:
+            config.agent_interface = self.agent_interface
+
+
 class SerenaMCPFactory:
     """
     Factory for the creation of the Serena MCP server with an associated SerenaAgent.
@@ -583,73 +629,34 @@ class SerenaMCPFactory:
         self,
         mode_selection_def: ModeSelectionDefinition | None = None,
         port: int | None = 8000,
-        language_backend: LanguageBackend | None = None,
-        agent_interface: AgentInterface | None = None,
-        enable_web_dashboard: bool | None = None,
-        enable_gui_log_window: bool | None = None,
-        open_web_dashboard: bool | None = None,
-        log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
-        trace_lsp_communication: bool | None = None,
-        tool_timeout: float | None = None,
+        overrides: SerenaConfigOverrides | None = None,
         project_activation_error: str | None = None,
     ) -> FastMCP:
         """
-        Create an MCP server with process-isolated SerenaAgent to prevent asyncio contamination.
-
         :param mode_selection_def: the mode selection definition to apply
-        :param port: The port to bind to, or None for a server that listens on no port, as one serving stdio does. No hop
-            sends such a server call ids, so it opens no call journal and adopts nothing at startup, though its first use of
-            a command takes over a process of it an ended instance left, which is then this server's; the processes it holds
-            are recorded under :data:`serena.call_journal.SERVER`, where the daemon's startup adoption leaves them to this
-            server for as long as it runs.
-        :param language_backend: the language backend to use, overriding the configuration setting.
-        :param agent_interface: the agent interface to use, overriding the configuration setting.
-        :param enable_web_dashboard: Whether to enable the web dashboard. If not specified, will take the value from the serena configuration.
-        :param enable_gui_log_window: Whether to enable the GUI log window. It currently does not work on macOS, and setting this to True will be ignored then.
-            If not specified, will take the value from the serena configuration.
-        :param open_web_dashboard: Whether to open the web dashboard on launch.
-            If not specified, will take the value from the serena configuration.
-        :param log_level: Log level. If not specified, will take the value from the serena configuration.
-        :param trace_lsp_communication: Whether to trace the communication between Serena and the language servers.
-            This is useful for debugging language server issues.
-        :param tool_timeout: Timeout in seconds for tool execution. If not specified, will take the value from the serena configuration.
+        :param port: the port to bind to, or None for a server that listens on no port (see :meth:`_new_listener`)
+        :param overrides: the settings overriding those of the Serena configuration file; if None, none is overridden
         :param project_activation_error: an initial project activation error to report back to the client
+        :return: an MCP server with a process-isolated SerenaAgent, which prevents asyncio contamination
         """
-        # the owner of the records of every process this server starts, named before the agent starts any
-        # (decision://brain/daemon_restart_survival/journal/instance)
+        # the owner of every process this server starts, named before any (decision://brain/daemon_restart_survival/journal/instance)
         supervise.OWNER = daemon_owner(port)
-
         try:
             config = SerenaConfig.from_config_file()
-
-            # update configuration with the provided parameters
-            if enable_web_dashboard is not None:
-                config.web_dashboard = enable_web_dashboard
-            if enable_gui_log_window is not None:
-                config.gui_log_window = enable_gui_log_window
-            if open_web_dashboard is not None:
-                config.web_dashboard_open_on_launch = open_web_dashboard
-            if log_level is not None:
-                log_level = cast(Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], log_level.upper())
-                config.log_level = logging.getLevelNamesMapping()[log_level]
-            if trace_lsp_communication is not None:
-                config.trace_lsp_communication = trace_lsp_communication
-            if tool_timeout is not None:
-                config.tool_timeout = tool_timeout
-            if language_backend is not None:
-                config.language_backend = language_backend
-            if agent_interface is not None:
-                config.agent_interface = agent_interface
-
+            (overrides or SerenaConfigOverrides()).apply(config)
             self.agent = self._create_serena_agent(config, modes=mode_selection_def, project_activation_error=project_activation_error)
-
         except Exception as e:
             show_fatal_exception_safe(e)
             raise
+        return self._new_listener(self._server_settings(), port)
 
+    def _server_settings(self) -> dict[str, Any]:
+        """
+        :return: the settings of the MCP server, its initial instructions among them
+        """
         instructions = self._get_initial_instructions()
         log.info("MCP server initial instructions:\n%s", instructions)
-        settings: dict[str, Any] = dict(
+        return dict(
             name="Serena",
             version=serena_version(),
             lifespan=self.server_lifespan,
@@ -657,34 +664,29 @@ class SerenaMCPFactory:
             instructions=instructions,
         )
 
-        # a server listening on no port, which journals no call and adopts nothing at startup
-        # (decision://serena/daemon_restart_survival_serena/stdio/adoption)
-        mcp: FastMCP
-        if port is None:
+    def _new_listener(self, settings: dict[str, Any], port: int | None) -> FastMCP:
+        """
+        :param settings: the settings of the MCP server
+        :param port: the port the server listens on, or None for one that listens on no port, as one serving stdio does, which
+            journals no call and adopts nothing at startup, its processes recorded under :data:`serena.call_journal.SERVER`
+        :return: the MCP server, with serena's tools registered and the agent torn down at process exit
+        """
+        assert self.agent is not None
+        if port is None:  # decision://serena/daemon_restart_survival_serena/stdio/adoption
             mcp = FastMCP(**settings)
-
-        # a listening server, which takes up the processes an ended instance started on a thread of its own while it
-        # listens (pg://brain/daemon/restart/readoption) and journals its calls
         else:
+            # a listening server, adopting an ended instance's processes on a thread of its own (pg://brain/daemon/restart/readoption)
             journal = self._call_journal = CallJournal()
-            assert self.agent is not None
             self.agent.adopt_processes(journal)
             mcp = _JournaledFastMCP(journal, **settings)
 
-        # Register tools once at server creation, not per SSE session: the MCP
-        # SDK enters server_lifespan per Server.run() (i.e. per SSE connection),
-        # so per-session registration would race on the shared tool dict.
+        # tools registered once and the agent torn down at process exit, not per SSE session, which would race on the shared
+        # tool dict and kill the language servers concurrent sessions use (regression from 48025c7d)
         openai_tool_compatible = self.context.name in ["chatgpt", "codex", "oaicompat-agent"]
         self._set_mcp_tools(
             mcp, openai_tool_compatible=openai_tool_compatible, structured_output=self.agent.get_context().structured_tool_output
         )
-
-        # Tear down the agent at process exit, not per SSE session: calling
-        # agent.on_shutdown() in server_lifespan's finally block killed the
-        # language server on every client disconnect, breaking other concurrent
-        # sessions with "No active project" and 15-min hangs (regression from 48025c7d).
         atexit.register(self._on_process_exit)
-
         return mcp
 
     @asynccontextmanager

@@ -91,14 +91,16 @@ def test_create_mcp_server_applies_every_override_and_listens(monkeypatch: pytes
     agent = _patch_factory(monkeypatch, config)
     mcp = SerenaMCPFactory("sse").create_mcp_server(
         port=1,
-        language_backend="LSP",  # type: ignore[arg-type]
-        agent_interface="mcp",  # type: ignore[arg-type]
-        enable_web_dashboard=False,
-        enable_gui_log_window=False,
-        open_web_dashboard=False,
-        log_level="debug",  # type: ignore[arg-type]
-        trace_lsp_communication=True,
-        tool_timeout=3.0,
+        overrides=serena_mcp.SerenaConfigOverrides(
+            language_backend="LSP",  # type: ignore[arg-type]
+            agent_interface="mcp",  # type: ignore[arg-type]
+            enable_web_dashboard=False,
+            enable_gui_log_window=False,
+            open_web_dashboard=False,
+            log_level="debug",  # type: ignore[arg-type]
+            trace_lsp_communication=True,
+            tool_timeout=3.0,
+        ),
     )
     assert isinstance(mcp, serena_mcp._JournaledFastMCP)
     agent.adopt_processes.assert_called_once()
