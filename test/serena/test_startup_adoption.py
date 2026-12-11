@@ -24,12 +24,14 @@ import pytest
 
 from serena.agent import SerenaAgent
 from serena.call_journal import CallJournal, CallResult
+from serena.config.serena_config import SerenaConfig
+from serena.mcp import SerenaConfigOverrides, SerenaMCPFactory, _JournaledFastMCP
 from serena.util.shell import SHELL_COMMAND_KIND, execute_shell_command
 from solidlsp.ls_survival import HOLDINGS, LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
-from test.serena.ends import end_with_test
+from test.serena.ends import agent_shut_down_with_test, end_with_test
 from test.solidlsp.util.supervise_routes.support import (
     NOTING_STARTS,
     STARTS_ENV,
@@ -312,14 +314,38 @@ def test_the_server_listens_before_adoption_finishes_and_a_call_waits_only_for_i
     assert instance.stdout is not None and instance.stdout.readline() == "started\n"
     os.killpg(instance.pid, signal.SIGKILL)
     instance.wait()
-    agent = object.__new__(SerenaAgent)
-    agent._dashboard_manager = None
+    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
 
     adoption = SerenaAgent.adopt_processes(agent, _journal())
 
     assert HOLDINGS.take(LanguageServerStates(["/bin/true"], str(scratch))) is None
     assert adoption.is_alive()
     adoption.join()
+    assert _records(root) == []
+
+
+def test_a_listening_server_is_created_while_adoption_runs(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    unstoppable = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"]
+    instance = subprocess.Popen(
+        [sys.executable, "-c", _KEPT_STARTER, LANGUAGE_SERVER_KIND, *unstoppable],
+        env={**os.environ, supervise.ROOT_ENV: str(root)},
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert instance.stdout is not None and instance.stdout.readline() == "started\n"
+    os.killpg(instance.pid, signal.SIGKILL)
+    instance.wait()
+    monkeypatch.setattr(supervise, "OWNER", supervise.OWNER)
+    factory = SerenaMCPFactory("sse")
+
+    overrides = SerenaConfigOverrides(enable_web_dashboard=False, enable_gui_log_window=False)
+    assert isinstance(factory.create_mcp_server(port=0, overrides=overrides), _JournaledFastMCP)
+    agent_shut_down_with_test(factory.agent)
+
+    # the take-over the server started, which ends the process that ignores its stop
+    for adoption in [thread for thread in threading.enumerate() if thread.name == "adoption"]:
+        adoption.join()
     assert _records(root) == []
 
 
