@@ -205,13 +205,16 @@ def _signal_process_group(pgid: int, terminate: bool = True) -> None:
 def _get_process_descendants(process: "subprocess.Popen") -> list[psutil.Process]:
     """
     :return: a snapshot of the process's descendants, each parent before its children, walked one parent at a time through
-        :func:`_children_of`; empty when the walk is refused.
+        :func:`_children_of`; on a host whose kernel lists no one parent's children, psutil's descendants of the process,
+        read from the host's process table once for the whole tree; empty when the walk is refused.
     """
     descendants: list[psutil.Process] = []
     parents = [process.pid]
     try:
         while parents:
-            for pid in _children_of(parents.pop()):
+            if (children := _children_of(parents.pop())) is None:
+                return psutil.Process(process.pid).children(recursive=True)
+            for pid in children:
                 # a child that ended since its listing is passed over
                 with contextlib.suppress(psutil.NoSuchProcess):
                     descendants.append(psutil.Process(pid))
@@ -221,25 +224,23 @@ def _get_process_descendants(process: "subprocess.Popen") -> list[psutil.Process
     return descendants
 
 
-def _children_of(pid: int) -> list[int]:
+def _children_of(pid: int) -> list[int] | None:
     """
     :param pid: a process.
     :return: the pids of the process's direct children, as the kernel lists one parent's own children: libproc's
-        per-parent listing on macOS, each thread's ``/proc/<pid>/task/*/children`` on Linux; elsewhere, and on a Linux
-        kernel that keeps no such listing, psutil's children of the process. None when the process is gone.
+        per-parent listing on macOS, each thread's ``/proc/<pid>/task/*/children`` on Linux; empty for a process that is
+        gone. None on a host whose kernel keeps no such listing: any but macOS, and a Linux whose own threads list none.
     """
     if sys.platform == "darwin":
         return listed_pids(_PROC_PPID_ONLY, pid)
-    if sys.platform.startswith("linux") and (listings := list((_PROC / str(pid) / "task").glob("*/children"))):
-        children = []
-        for listing in listings:
-            # a thread that exited since the listing of the process's threads lists no child
-            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                children.extend(int(child) for child in listing.read_text().split())
-        return children
-    with contextlib.suppress(psutil.NoSuchProcess):
-        return [child.pid for child in psutil.Process(pid).children()]
-    return []
+    if not sys.platform.startswith("linux") or not any((_PROC / "self" / "task").glob("*/children")):
+        return None
+    children = []
+    for listing in (_PROC / str(pid) / "task").glob("*/children"):
+        # a thread that exited since the listing of the process's threads lists no child
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            children.extend(int(child) for child in listing.read_text().split())
+    return children
 
 
 def _wait_for_processes_until(processes: list[psutil.Process], deadline: float) -> bool:

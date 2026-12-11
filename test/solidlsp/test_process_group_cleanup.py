@@ -465,7 +465,7 @@ class TestProcessTreeDescendantReaping:
     def test_a_leader_that_outlives_its_kill_or_cannot_be_waited_on_is_left_and_the_stop_returns(
         self, failure: Exception, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        signals: list[bool] = []
+        signals: list[str] = []
 
         class FailingPopen:
             pid = 123
@@ -474,36 +474,53 @@ class TestProcessTreeDescendantReaping:
             def poll(self) -> None:
                 return None
 
+            def terminate(self) -> None:
+                signals.append("terminate")
+
+            def kill(self) -> None:
+                signals.append("kill")
+
             def wait(self, timeout: float) -> int:
                 raise failure
 
-        monkeypatch.setattr(subprocess_util, "_get_process_descendants", lambda _process: [])
-        monkeypatch.setattr(subprocess_util, "_signal_process_tree", lambda *args, terminate=True, **kwargs: signals.append(terminate))
+        # the kernel lists no child of the leader
+        monkeypatch.setattr(subprocess_util, "_children_of", lambda _pid: [])
 
         terminate_process_tree_with_kill_fallback(FailingPopen(), terminate_timeout=0.1)
 
-        assert signals == ([True, False] if isinstance(failure, subprocess.TimeoutExpired) else [True])
+        assert signals == (["terminate", "kill"] if isinstance(failure, subprocess.TimeoutExpired) else ["terminate"])
 
     def test_off_darwin_the_children_of_a_process_are_read_from_each_of_its_threads_listing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        for thread, children in (("123", "7 8 "), ("124", "9 ")):
-            (tmp_path / "42" / "task" / thread).mkdir(parents=True)
-            (tmp_path / "42" / "task" / thread / "children").write_text(children)
         monkeypatch.setattr(subprocess_util.sys, "platform", "linux")
         monkeypatch.setattr(subprocess_util, "_PROC", tmp_path)
+        # a kernel whose threads list no children: none of this process's own threads has a listing
+        assert subprocess_util._children_of(42) is None
+
+        for process, thread, children in (("self", "1", ""), ("42", "123", "7 8 "), ("42", "124", "9 ")):
+            (tmp_path / process / "task" / thread).mkdir(parents=True)
+            (tmp_path / process / "task" / thread / "children").write_text(children)
 
         assert sorted(subprocess_util._children_of(42)) == [7, 8, 9]
+        # a process that is gone lists no children
+        assert subprocess_util._children_of(43) == []
 
     @pytest.mark.parametrize("host", ["darwin", "freebsd"])
     @pytest.mark.skipif(sys.platform != "darwin", reason="libproc's per-parent listing is macOS's")
     def test_on_darwin_the_children_of_a_process_are_its_own_and_none_else(self, host: str, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(subprocess_util.sys, "platform", host)
+        # each read of the host's process table, the parent map psutil builds
+        host_reads: list[None] = []
+        ppid_map = psutil._ppid_map
+        monkeypatch.setattr(psutil, "_ppid_map", lambda: host_reads.append(None) or ppid_map())
         parent = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 60 & echo $!; wait"], stdout=subprocess.PIPE)
         assert parent.stdout is not None
         child = int(parent.stdout.readline())
         try:
-            assert subprocess_util._children_of(parent.pid) == [child]
+            assert [descendant.pid for descendant in subprocess_util._get_process_descendants(parent)] == [child]
+            # libproc lists the parent's own children; a host without it reads its process table once for the tree
+            assert len(host_reads) == (0 if host == "darwin" else 1)
         finally:
             parent.kill()
             os.kill(child, signal.SIGKILL)
