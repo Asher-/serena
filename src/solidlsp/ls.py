@@ -2,6 +2,7 @@
 
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import itertools
 import json
@@ -807,6 +808,28 @@ class _PerFileCache(Generic[_Held]):
         if len(self._entries) > self._max_entries:
             return True
         return self._weight_bound is not None and held_weight > self._weight_bound.max_weight
+
+
+class SearchDeadline:
+    """
+    The moment at which a search stops and returns what it has found, and whether it was cut short by it.
+    """
+
+    def __init__(self, at: float) -> None:
+        """
+        :param at: the :func:`time.monotonic` value at which the search stops
+        """
+        self.at = at
+        self.cut_short = False
+        """whether the search found the deadline passed before its end"""
+
+    def has_passed(self) -> bool:
+        """
+        :return: whether the deadline has passed, recording that the search was cut short when it has
+        """
+        if monotonic() >= self.at:
+            self.cut_short = True
+        return self.cut_short
 
 
 class SolidLanguageServer(ABC):
@@ -2763,163 +2786,161 @@ class SolidLanguageServer(ABC):
 
         return document_symbols
 
-    def request_full_symbol_tree(self, within_relative_path: str | None = None) -> list[ls_types.UnifiedSymbolInformation]:
+    def request_full_symbol_tree(
+        self, within_relative_path: str | None = None, deadline: SearchDeadline | None = None
+    ) -> list[ls_types.UnifiedSymbolInformation]:
         """
-        Will go through all files in the project or within a relative path and build a tree of symbols.
-        Note: this may be slow the first time it is called, especially if `within_relative_path` is not used to restrict the search.
+        Builds the tree of symbols of the project's files, or of those within a relative path: a Package (4) symbol per
+        directory and a File (2) symbol per file, each symbol holding its children and each but the root packages its
+        parent. Ignored paths are left out, the ignore rules applying to unresolved paths; symbolic links are followed only
+        in trusted projects, each real directory being entered at most once (see :func:`walk_following_links`). May be
+        slow, the more so the first time and without ``within_relative_path``.
 
-        For each file, a symbol of kind File (2) will be created. For directories, a symbol of kind Package (4) will be created.
-        All symbols will have a children attribute, thereby representing the tree structure of all symbols in the project
-        that are within the repository.
-        All symbols except the root packages will have a parent attribute.
-        Will ignore directories starting with '.', language-specific defaults
-        and user-configured directories (e.g. from .gitignore).
-        Ignore rules apply to unresolved paths. Discovered symbolic links are followed only in trusted projects, and each
-        real directory is entered at most once (see :func:`walk_following_links`), so a link back into the project adds
-        no file twice.
-
-        :param within_relative_path: pass a relative path to only consider symbols within this path.
-            If a file is passed, only the symbols within this file will be considered.
-            If a directory is passed, all files within this directory will be considered.
-        :return: A list of root symbols representing the top-level packages/modules in the project.
+        :param within_relative_path: a file, whose symbols alone are considered, or a directory, whose files alone are
+        :param deadline: the deadline at which the walk stops, returning the symbols found by then; None for no deadline
+        :return: the root symbols: the top-level packages, or the file's top-level symbols
         """
-
-        # Helper function to recursively process directories; the directories passed through admit (see
-        # walk_following_links) are those discovery enters, each link deferred with the package symbol holding it
-        def process_directory(
-            abs_dir_path: str, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]]
-        ) -> list[ls_types.UnifiedSymbolInformation]:
-            rel_dir_path: str | None
-            try:
-                rel_dir_path = str(Path(abs_dir_path).relative_to(self.repository_root_path))
-            except ValueError:  # not relative to repository root
-                rel_dir_path = None
-            if rel_dir_path and self.is_ignored_path(rel_dir_path):
-                log.debug("Skipping directory: %s (because it should be ignored)", rel_dir_path)
-                return []
-
-            result = []
-            try:
-                # in name order, so that which link names a directory does not depend on the file system's listing order
-                with os.scandir(abs_dir_path) as scanner:
-                    contained_dir_or_file_entries = sorted(scanner, key=lambda entry: entry.name)
-            except OSError:
-                return []
-
-            # Create package symbol for directory
-            package_symbol = ls_types.UnifiedSymbolInformation(
-                name=os.path.basename(abs_dir_path),
-                kind=ls_types.SymbolKind.Package,
-                location=ls_types.Location(
-                    uri=str(pathlib.Path(abs_dir_path).as_uri()),
-                    range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-                    absolutePath=str(abs_dir_path),
-                    relativePath=os.path.relpath(abs_dir_path, self.repository_root_path),
-                ),
-                children=[],
-            )
-            result.append(package_symbol)
-
-            for contained_dir_or_file_entry in contained_dir_or_file_entries:
-                # skip symbolic links during discovery in untrusted projects
-                if not self.config.is_project_trusted and contained_dir_or_file_entry.is_symlink():
-                    continue
-
-                contained_dir_or_file_name = contained_dir_or_file_entry.name
-                contained_dir_or_file_abs_path = contained_dir_or_file_entry.path
-
-                # obtain relative path
-                try:
-                    contained_dir_or_file_rel_path = os.path.relpath(contained_dir_or_file_abs_path, self.repository_root_path)
-                except ValueError as e:
-                    # Typically happens when the path is not under the repository root (e.g., symlink pointing outside)
-                    log.warning(
-                        "Skipping path %s; likely outside of the repository root %s [cause: %s]",
-                        contained_dir_or_file_abs_path,
-                        self.repository_root_path,
-                        e,
-                    )
-                    continue
-
-                is_dir = contained_dir_or_file_entry.is_dir()
-                if self.is_ignored_path(
-                    contained_dir_or_file_rel_path, dir_entry=contained_dir_or_file_entry, check_path_for_ignored_dirnames=is_dir
-                ):
-                    log.debug("Skipping item: %s (because it should be ignored)", contained_dir_or_file_rel_path)
-                    continue
-
-                if is_dir:
-                    for admitted_dir in admit([contained_dir_or_file_entry], package_symbol):
-                        child_symbols = process_directory(admitted_dir.path, admit)
-                        package_symbol["children"].extend(child_symbols)
-                        for child in child_symbols:
-                            child["parent"] = package_symbol
-
-                elif contained_dir_or_file_entry.is_file():
-                    with self._open_file_context(contained_dir_or_file_rel_path, open_in_ls=False) as file_data:
-                        document_symbols = self.request_document_symbols(contained_dir_or_file_rel_path, file_data)
-
-                        # create shallow copies of the document root symbols to avoid modifying the cached symbols
-                        # when linking them to the file symbol #2126
-                        file_root_nodes = [r.copy() for r in document_symbols.root_symbols]
-
-                        # Create file symbol, link with children
-                        file_range = self._get_range_from_file_content(file_data.contents)
-                        file_symbol = ls_types.UnifiedSymbolInformation(
-                            name=os.path.splitext(contained_dir_or_file_name)[0],
-                            kind=ls_types.SymbolKind.File,
-                            range=file_range,
-                            selectionRange=file_range,
-                            location=ls_types.Location(
-                                uri=str(pathlib.Path(contained_dir_or_file_abs_path).as_uri()),
-                                range=file_range,
-                                absolutePath=str(contained_dir_or_file_abs_path),
-                                relativePath=contained_dir_or_file_rel_path,
-                            ),
-                            children=file_root_nodes,
-                            parent=package_symbol,
-                        )
-                        for child in file_root_nodes:
-                            child["parent"] = file_symbol
-
-                    # Link file symbol with package
-                    package_symbol["children"].append(file_symbol)
-
-            return result
-
-        def follow_link(
-            link: os.DirEntry,
-            holding_package: ls_types.UnifiedSymbolInformation,
-            admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]],
-        ) -> list[ls_types.UnifiedSymbolInformation]:
-            # the followed link's directory linked into the package holding the link; it adds no root symbol
-            child_symbols = process_directory(link.path, admit)
-            holding_package["children"].extend(child_symbols)
-            for child in child_symbols:
-                child["parent"] = holding_package
-            return []
-
         if within_relative_path:
-            within_abs_path = os.path.join(self.repository_root_path, within_relative_path)
-            if not os.path.exists(within_abs_path):
-                raise FileNotFoundError(f"File or directory not found: {within_abs_path}")
-            if self.is_ignored_path(within_relative_path):
-                raise ValueError(f"Explicitly requested symbols in '{within_relative_path}' while the path is ignored")
-            if os.path.isfile(within_abs_path):
-                root_nodes = self.request_document_symbols(within_relative_path).root_symbols
-                return root_nodes
-            else:
-                self.PathWorkspaceStatus.from_abs_resolved_path(Path(within_abs_path).resolve(), self).check_within_workspace_or_raise()
-                return list(walk_following_links([within_abs_path], lambda admit: process_directory(within_abs_path, admit), follow_link))
-        else:
-            workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
-            return list(
-                walk_following_links(
-                    workspace_roots,
-                    lambda admit: [symbol for root in workspace_roots for symbol in process_directory(root, admit)],
-                    follow_link,
-                )
+            return self._symbol_roots_within(within_relative_path, deadline)
+        workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
+        return list(
+            walk_following_links(
+                workspace_roots,
+                lambda admit: [symbol for root in workspace_roots for symbol in self._directory_symbols(root, admit, deadline)],
+                functools.partial(self._followed_link_symbols, deadline=deadline),
             )
+        )
+
+    def _symbol_roots_within(self, within_relative_path: str, deadline: SearchDeadline | None) -> list[ls_types.UnifiedSymbolInformation]:
+        """
+        :param within_relative_path: the relative path of a file or directory of the project
+        :param deadline: the deadline at which the walk stops; None for no deadline
+        :return: the file's top-level symbols, or the directory's package symbol
+        """
+        within_abs_path = os.path.join(self.repository_root_path, within_relative_path)
+        if not os.path.exists(within_abs_path):
+            raise FileNotFoundError(f"File or directory not found: {within_abs_path}")
+        if self.is_ignored_path(within_relative_path):
+            raise ValueError(f"Explicitly requested symbols in '{within_relative_path}' while the path is ignored")
+        if os.path.isfile(within_abs_path):
+            return self.request_document_symbols(within_relative_path).root_symbols
+        self.PathWorkspaceStatus.from_abs_resolved_path(Path(within_abs_path).resolve(), self).check_within_workspace_or_raise()
+        return list(
+            walk_following_links(
+                [within_abs_path],
+                lambda admit: self._directory_symbols(within_abs_path, admit, deadline),
+                functools.partial(self._followed_link_symbols, deadline=deadline),
+            )
+        )
+
+    def _directory_symbols(
+        self, abs_dir_path: str, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]], deadline: SearchDeadline | None
+    ) -> list[ls_types.UnifiedSymbolInformation]:
+        """
+        :return: the package symbol of a directory, holding the symbols of the entries ``admit`` lets the walk enter (see
+            :func:`walk_following_links`) up to ``deadline``; none when the directory is ignored or cannot be read
+        """
+        try:
+            rel_dir_path: str | None = str(Path(abs_dir_path).relative_to(self.repository_root_path))
+        except ValueError:  # not relative to repository root
+            rel_dir_path = None
+        if rel_dir_path and self.is_ignored_path(rel_dir_path):
+            log.debug("Skipping directory: %s (because it should be ignored)", rel_dir_path)
+            return []
+        try:
+            # in name order, so that which link names a directory does not depend on the file system's listing order
+            with os.scandir(abs_dir_path) as scanner:
+                contained_dir_or_file_entries = sorted(scanner, key=lambda entry: entry.name)
+        except OSError:
+            return []
+        package_symbol = self._package_symbol(abs_dir_path)
+        for contained_dir_or_file_entry in contained_dir_or_file_entries:
+            self._add_entry_symbols(contained_dir_or_file_entry, package_symbol, admit, deadline)
+        return [package_symbol]
+
+    def _package_symbol(self, abs_dir_path: str) -> ls_types.UnifiedSymbolInformation:
+        """
+        :return: the package symbol of a directory, with no children yet
+        """
+        return ls_types.UnifiedSymbolInformation(
+            name=os.path.basename(abs_dir_path),
+            kind=ls_types.SymbolKind.Package,
+            location=ls_types.Location(
+                uri=str(pathlib.Path(abs_dir_path).as_uri()),
+                range={"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                absolutePath=str(abs_dir_path),
+                relativePath=os.path.relpath(abs_dir_path, self.repository_root_path),
+            ),
+            children=[],
+        )
+
+    def _add_entry_symbols(
+        self,
+        entry: os.DirEntry,
+        package_symbol: ls_types.UnifiedSymbolInformation,
+        admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]],
+        deadline: SearchDeadline | None,
+    ) -> None:
+        """Adds the symbols of an entry of a directory to the directory's package symbol, unless ``deadline`` has passed."""
+        if (deadline is not None and deadline.has_passed()) or (not self.config.is_project_trusted and entry.is_symlink()):
+            return  # symbolic links are skipped during discovery in untrusted projects
+        try:
+            contained_dir_or_file_rel_path = os.path.relpath(entry.path, self.repository_root_path)
+        except ValueError as e:  # typically a path outside the repository root, e.g. a symbolic link pointing outside
+            log.warning("Skipping path %s; likely outside of the repository root %s [cause: %s]", entry.path, self.repository_root_path, e)
+            return
+        if self.is_ignored_path(contained_dir_or_file_rel_path, dir_entry=entry, check_path_for_ignored_dirnames=entry.is_dir()):
+            log.debug("Skipping item: %s (because it should be ignored)", contained_dir_or_file_rel_path)
+        elif entry.is_dir():
+            for admitted_dir in admit([entry], package_symbol):
+                package_symbol["children"].extend(child_symbols := self._directory_symbols(admitted_dir.path, admit, deadline))
+                for child in child_symbols:
+                    child["parent"] = package_symbol
+        elif entry.is_file():
+            package_symbol["children"].append(self._file_symbol(contained_dir_or_file_rel_path, entry, package_symbol))
+
+    def _file_symbol(
+        self, rel_path: str, entry: os.DirEntry, package_symbol: ls_types.UnifiedSymbolInformation
+    ) -> ls_types.UnifiedSymbolInformation:
+        """
+        :return: the file symbol of a file, holding shallow copies of its document's root symbols, held by its package
+        """
+        with self._open_file_context(rel_path, open_in_ls=False) as file_data:
+            # shallow copies of the document root symbols, so that linking them to the file symbol leaves the cached ones #2126
+            file_root_nodes = [r.copy() for r in self.request_document_symbols(rel_path, file_data).root_symbols]
+            file_range = self._get_range_from_file_content(file_data.contents)
+        file_symbol = ls_types.UnifiedSymbolInformation(
+            name=os.path.splitext(entry.name)[0],
+            kind=ls_types.SymbolKind.File,
+            range=file_range,
+            selectionRange=file_range,
+            location=ls_types.Location(
+                uri=str(pathlib.Path(entry.path).as_uri()), range=file_range, absolutePath=str(entry.path), relativePath=rel_path
+            ),
+            children=file_root_nodes,
+            parent=package_symbol,
+        )
+        for child in file_root_nodes:
+            child["parent"] = file_symbol
+        return file_symbol
+
+    def _followed_link_symbols(
+        self,
+        link: os.DirEntry,
+        holding_package: ls_types.UnifiedSymbolInformation,
+        admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]],
+        deadline: SearchDeadline | None,
+    ) -> list[ls_types.UnifiedSymbolInformation]:
+        """
+        Links the symbols of a followed link's directory into the package holding the link.
+
+        :return: no root symbol
+        """
+        child_symbols = self._directory_symbols(link.path, admit, deadline)
+        holding_package["children"].extend(child_symbols)
+        for child in child_symbols:
+            child["parent"] = holding_package
+        return []
 
     @staticmethod
     def _get_range_from_file_content(file_content: str) -> ls_types.Range:

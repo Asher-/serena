@@ -23,7 +23,7 @@ from serena.util.line_numbers import format_line_range, to_display_line, to_inte
 from serena.util.staleness import check_stale, read_file_version
 from serena.util.text_utils import MatchedConsecutiveLines, TextLine, expand_braces
 from serena.util.windowing import InvalidContinuation, WindowRequest, decode_continuation, window_body
-from solidlsp.ls import DocumentSymbols, SymbolRangeIndex
+from solidlsp.ls import DocumentSymbols, SearchDeadline, SymbolRangeIndex
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import (
@@ -1941,10 +1941,11 @@ class CursorManager:
         include_kinds: Sequence[SymbolKind] | None = None,
         exclude_kinds: Sequence[SymbolKind] | None = None,
         substring_matching: bool = False,
+        deadline: SearchDeadline | None = None,
     ) -> list[LanguageServerSymbol]:
         """
         Pattern/substring search for symbols. Delegates to the language server symbol retriever
-        (same backend as the old ``find_symbol`` tool).
+        (same backend as the old ``find_symbol`` tool); with a deadline, returns the symbols found before it passes.
         """
         return self._retriever.find(
             name_path_pattern,
@@ -1952,6 +1953,7 @@ class CursorManager:
             exclude_kinds=exclude_kinds,
             substring_matching=substring_matching,
             within_relative_path=relative_path,
+            deadline=deadline,
         )
 
     def resolve_read_rung(

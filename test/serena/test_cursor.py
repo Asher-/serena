@@ -1010,6 +1010,31 @@ class TestCursorFindIncludeBody:
         assert state.include_body is False
 
 
+def test_a_find_that_reaches_the_tool_deadline_returns_the_matches_found_so_far_and_says_so():
+    from serena.tools.cursor_tools import CursorFindTool
+
+    def find_until_the_deadline(*args, deadline, **kwargs):
+        # the search finds one symbol, then meets the deadline passed
+        deadline.at = 0.0
+        assert deadline.has_passed()
+        found = _make_symbol(name="Foo", rel_path="src/a.py")
+        found.to_dict.return_value = {"name_path": "Foo", "relative_path": "src/a.py"}
+        return [found]
+
+    tool = object.__new__(CursorFindTool)
+    tool.agent = MagicMock()
+    tool.agent.serena_config.tool_timeout = 240
+    tool.agent.get_cursor_manager.return_value.find_symbols.side_effect = find_until_the_deadline
+
+    out = tool.apply(name_path_pattern="Foo", because="x", max_answer_chars=100000)
+
+    # the one match found is reported as a candidate, not as the unique match, under the notice that the search stopped
+    assert "The search stopped at the tool deadline of 240 s; these are the matches found before it." in out
+    assert "Narrow it with relative_path to search the rest." in out
+    assert "src/a.py" in out
+    tool.agent.get_cursor_manager.return_value.register_cursor_at_symbol.assert_not_called()
+
+
 class TestCursorGrepSurfacesNonSymbolHits:
     """``cursor_grep`` surfaces hits with no enclosing symbol as file-level
     blocks (matched line + number + context) instead of dropping them to a

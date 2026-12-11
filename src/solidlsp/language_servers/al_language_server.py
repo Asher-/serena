@@ -18,7 +18,7 @@ from overrides import override
 
 from solidlsp import ls_types
 from solidlsp.language_servers.common import quote_windows_path
-from solidlsp.ls import DocumentSymbols, LSPFileBuffer, RawDocumentSymbol, SolidLanguageServer
+from solidlsp.ls import DocumentSymbols, LSPFileBuffer, RawDocumentSymbol, SearchDeadline, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_types import SymbolKind, UnifiedSymbolInformation
 from solidlsp.ls_utils import FileUtils
@@ -713,7 +713,9 @@ class ALLanguageServer(SolidLanguageServer):
         return super().is_ignored_dirname(dirname) or dirname in al_ignore_dirs
 
     @override
-    def request_full_symbol_tree(self, within_relative_path: str | None = None) -> list[UnifiedSymbolInformation]:
+    def request_full_symbol_tree(
+        self, within_relative_path: str | None = None, deadline: SearchDeadline | None = None
+    ) -> list[UnifiedSymbolInformation]:
         """
         Override to handle AL's requirement of opening files before requesting symbols.
 
@@ -730,6 +732,7 @@ class ALLanguageServer(SolidLanguageServer):
 
         Args:
             within_relative_path: Restrict search to this file or directory path
+            deadline: the deadline at which the files' symbols stop being requested; None for no deadline
             include_body: Whether to include symbol body content
 
         Returns:
@@ -786,6 +789,8 @@ class ALLanguageServer(SolidLanguageServer):
 
         file_symbol: UnifiedSymbolInformation
         for file_path, relative_path in al_files:
+            if deadline is not None and deadline.has_passed():
+                break
             try:
                 # Use our overridden request_document_symbols which handles opening
                 log.debug(f"AL: Getting symbols for {relative_path}")

@@ -16,7 +16,7 @@ from sensai.util.string import ToStringMixin
 
 import serena.jetbrains.jetbrains_types as jb
 from solidlsp import SolidLanguageServer, ls_types
-from solidlsp.ls import LSPFileBuffer
+from solidlsp.ls import LSPFileBuffer, SearchDeadline
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
 from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
 from solidlsp.ls_utils import TextUtils
@@ -749,29 +749,14 @@ class LanguageServerSymbolRetriever:
         exclude_kinds: Sequence[SymbolKind] | None = None,
         substring_matching: bool = False,
         within_relative_path: str | None = None,
+        deadline: SearchDeadline | None = None,
     ) -> list[LanguageServerSymbol]:
-        """
-        Finds all symbols that match the given name path pattern (see class :class:`NamePathMatcher` for details),
-        optionally limited to a specific file and filtered by kind.
-        """
+        """Finds the symbols a name path pattern (see :class:`NamePathMatcher`) matches, filtered by path and kind, before ``deadline``."""
         symbols: list[LanguageServerSymbol] = []
-        if within_relative_path and os.path.isfile(os.path.join(self.project.project_root, within_relative_path)):
-            """
-            For a specific file, use get_language_server to select the best LS for the file type
-            (consistent with get_symbol_overview). This ensures e.g. PHP files are served by the
-            PHP language server rather than being rejected by all LSes via is_ignored_path.
-            """
-            try:
-                lang_servers: Iterable[SolidLanguageServer] = [self._ls_manager.get_language_server(within_relative_path)]
-            except LanguageUnavailableError as e:
-                # a project that requests no language server has no symbols; a requested server that failed is an error
-                if e.unavailable_languages:
-                    raise
-                lang_servers = []
-        else:
-            lang_servers = self._ls_manager.iter_language_servers()
-        for lang_server in lang_servers:
-            symbol_roots = lang_server.request_full_symbol_tree(within_relative_path=within_relative_path)
+        for lang_server in self._language_servers_for(within_relative_path):
+            if deadline is not None and deadline.has_passed():
+                break
+            symbol_roots = lang_server.request_full_symbol_tree(within_relative_path=within_relative_path, deadline=deadline)
             for root in symbol_roots:
                 symbols.extend(
                     LanguageServerSymbol(root).find(
@@ -779,6 +764,23 @@ class LanguageServerSymbolRetriever:
                     )
                 )
         return symbols
+
+    def _language_servers_for(self, within_relative_path: str | None) -> Iterable[SolidLanguageServer]:
+        """
+        :param within_relative_path: the relative path of a file or directory the search is restricted to; None for none
+        :return: the language servers searched: for a file, the one best suited to its type (as for a symbol overview, so
+            that e.g. a PHP file is served by the PHP server rather than refused by every server as an ignored path), and
+            otherwise all of them
+        """
+        if not (within_relative_path and os.path.isfile(os.path.join(self.project.project_root, within_relative_path))):
+            return self._ls_manager.iter_language_servers()
+        try:
+            return [self._ls_manager.get_language_server(within_relative_path)]
+        except LanguageUnavailableError as e:
+            # a project that requests no language server has no symbols; a requested server that failed is an error
+            if e.unavailable_languages:
+                raise
+            return []
 
     def find_unique(
         self,

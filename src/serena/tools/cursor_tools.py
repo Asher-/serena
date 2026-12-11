@@ -10,8 +10,10 @@ LSP-addressable (symbol-level) activity.
 """
 
 import difflib
+import time
 from collections import defaultdict
 from collections.abc import Sequence
+from typing import Any
 
 from serena.code_editor import LandedEditError
 from serena.cursor import CursorManager, EdgeType, PlaintextCursorState, ReadRung, StructuralCursorState
@@ -22,6 +24,7 @@ from serena.util.file_lifecycle import StaleWriteError
 from serena.util.line_numbers import to_display_line, to_internal_line
 from serena.util.staleness import UNCONDITIONAL, ExpectedVersion, check_stale, read_file_version
 from serena.util.text_utils import MatchedConsecutiveLines
+from solidlsp.ls import SearchDeadline
 from solidlsp.ls_types import SymbolKind
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 
@@ -513,71 +516,75 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
         assert max_matches != 0, "max_matches must be > 0 or equal to -1."
         parsed_include_kinds: Sequence[SymbolKind] | None = [SymbolKind(k) for k in include_kinds] if include_kinds else None
         parsed_exclude_kinds: Sequence[SymbolKind] | None = [SymbolKind(k) for k in exclude_kinds] if exclude_kinds else None
-        parsed_edge_types = _parse_edge_types(edge_types) if edge_types else None
-        manager = self.agent.get_cursor_manager()
-        symbols = manager.find_symbols(
+        # the search stops a margin before the tool deadline, so that what it found is returned before the call times out
+        deadline = SearchDeadline(time.monotonic() + self.agent.serena_config.tool_timeout - 5)
+        symbols = self.agent.get_cursor_manager().find_symbols(
             name_path_pattern,
             relative_path=relative_path or None,
             include_kinds=parsed_include_kinds,
             exclude_kinds=parsed_exclude_kinds,
             substring_matching=substring_matching,
+            deadline=deadline,
         )
+        notice = (
+            f"The search stopped at the tool deadline of {self.agent.serena_config.tool_timeout:g} s; these are the matches found "
+            "before it. Narrow it with relative_path to search the rest.\n\n"
+            if deadline.cut_short
+            else ""
+        )
+        if not symbols:
+            return f"why: {because}\n\n{notice}No symbols found matching '{name_path_pattern}'."
+        if len(symbols) == 1 and not deadline.cut_short:
+            view_args = (cursor_id, edge_types, include_body, offset_line, max_lines, max_bytes, continuation)
+            return self._unique_match_view(symbols[0], because, *view_args)
+        return notice + self._candidates_report(symbols, because, depth, include_body, max_matches, max_answer_chars)
+
+    def _unique_match_view(
+        self,
+        symbol: LanguageServerSymbol,
+        because: str,
+        cursor_id: str,
+        edge_types: list[str],
+        include_body: bool,
+        offset_line: int,
+        max_lines: int,
+        max_bytes: int,
+        continuation: str,
+    ) -> str:
+        """Starts a cursor on the one symbol a search found, recording the search's goal on it, and returns the cursor's view."""
+        manager = self.agent.get_cursor_manager()
+        cid, state = manager.register_cursor_at_symbol(
+            symbol, cursor_id=cursor_id or None, edge_types=_parse_edge_types(edge_types) if edge_types else None
+        )
+        state.last_reasoning = because
+        # register_cursor_at_symbol creates a cursor with include_body=False; the multi-candidate path honors it as well
+        if include_body:
+            state.include_body = True
+        view = manager.format_cursor_view(cid, offset_line=offset_line, max_lines=max_lines, max_bytes=max_bytes, continuation=continuation)
+        return f"Found unique match; started cursor {cid}.\n\n{view}"
+
+    def _candidates_report(
+        self, symbols: list[LanguageServerSymbol], because: str, depth: int, include_body: bool, max_matches: int, max_answer_chars: int
+    ) -> str:
+        """
+        :return: the report of the symbols a search found, more than one or found before the search was cut short, as
+            :meth:`apply` documents it
+        """
         n_matches = len(symbols)
-
-        if n_matches == 0:
-            return f"why: {because}\n\nNo symbols found matching '{name_path_pattern}'."
-
-        if n_matches == 1:
-            cid, state = manager.register_cursor_at_symbol(
-                symbols[0],
-                cursor_id=cursor_id or None,
-                edge_types=parsed_edge_types,
-            )
-            # record the agent's stated goal on the started cursor
-            state.last_reasoning = because
-            # honor include_body on the unique-match path: register_cursor_at_symbol creates
-            # a cursor with include_body=False, so without this the documented include_body
-            # flag was silently dropped for unique matches (the multi-candidate path below
-            # already honors it via candidate_list_json)
-            if include_body:
-                state.include_body = True
-            view = manager.format_cursor_view(
-                cid, offset_line=offset_line, max_lines=max_lines, max_bytes=max_bytes, continuation=continuation
-            )
-            return f"Found unique match; started cursor {cid}.\n\n{view}"
-
-        def candidate_list_json() -> str:
-            candidate_dicts = [
-                s.to_dict(
-                    kind=True,
-                    name_path=True,
-                    name=False,
-                    relative_path=True,
-                    body_location=True,
-                    depth=depth,
-                    body=include_body,
-                    children_name=True,
-                    children_name_path=False,
-                )
-                for s in symbols
-            ]
-            return self._to_json(candidate_dicts)
-
+        rel_path_to_name_paths: defaultdict[str, list[str]] = defaultdict(list)
+        for s in symbols:
+            rel_path_to_name_paths[s.location.relative_path or "unknown"].append(s.get_name_path())
         if 0 < max_matches < n_matches:
             summary = f"Matched {n_matches}>{max_matches} symbols; refine your pattern or use cursor_start with a specific name path."
-            rel_path_to_name_paths: defaultdict[str, list[str]] = defaultdict(list)
-            for s in symbols:
-                rel_path_to_name_paths[s.location.relative_path or "unknown"].append(s.get_name_path())
             return f"why: {because}\n\n{summary}\n{self._to_json(rel_path_to_name_paths)}"
-
-        def shortened_relative_path_to_name_paths() -> str:
-            rel_path_to_name_paths: defaultdict[str, list[str]] = defaultdict(list)
-            for s in symbols:
-                rel_path_to_name_paths[s.location.relative_path or "unknown"].append(s.get_name_path())
-            return f"Candidates (shortened):\n{self._to_json(rel_path_to_name_paths)}"
-
-        result = f"why: {because}\n\nFound {n_matches} matching symbols; pick one and call cursor_start on its name path.\n{candidate_list_json()}"
-        return self._limit_length(result, max_answer_chars, shortened_result_factories=[shortened_relative_path_to_name_paths])
+        to_dict_args: dict[str, Any] = dict(kind=True, relative_path=True, body_location=True, depth=depth, body=include_body)
+        candidate_dicts = [s.to_dict(children_name=True, children_name_path=False, **to_dict_args) for s in symbols]
+        result = (
+            f"why: {because}\n\nFound {n_matches} matching symbols; pick one and call cursor_start on its name path.\n"
+            f"{self._to_json(candidate_dicts)}"
+        )
+        shortened = f"Candidates (shortened):\n{self._to_json(rel_path_to_name_paths)}"
+        return self._limit_length(result, max_answer_chars, shortened_result_factories=[lambda: shortened])
 
 
 class CursorGrepTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
