@@ -99,7 +99,7 @@ class Adoption:
     record naming none is waited on and discarded, and its call, if it has one, is answered with the restart failure
     (decision://brain/daemon_restart_survival/journal/continuation). Every live process taken up whose spec names a
     holder names this instance its holder before its call is answered for; one whose holder could not be recorded is
-    left for a later instance. A kept process no state names can never be taken over, so it is stopped.
+    left for a later instance, and its call, which this instance does not answer, is answered with the restart failure. A kept process no state names can never be taken over, so it is stopped.
     Every record is discarded once its outcome has been consumed.
     """
 
@@ -116,20 +116,22 @@ class Adoption:
         self._kept_kinds = set(kept_kinds)
         self._kept_records = {Path(record) for record in kept_records}
         self._continuations = continuations
+        self._claimed: set[str] = set()
+        """the calls :meth:`claim_calls` claimed that no take-up has answered for yet, given up as :meth:`adopt` ends"""
 
     def adopt(self, skip: Collection[Path] = ()) -> list[threading.Thread]:
         """
-        Takes up every such record, the call of each process still running claimed before this returns.
+        Takes up every such record, the call of each process still running claimed before this returns; a call
+        :meth:`claim_calls` claimed that no take-up answers for is given up, however this ends.
 
         :param skip: the records of processes this instance holds already.
-        :return: the threads waiting on the processes still running, each ending once it has consumed its process's
-            outcome.
+        :return: the threads waiting on the processes still running, each ending once it has consumed its process's outcome.
         """
         watchers = []
         held = {Path(record) for record in skip}
-        # each record is closed here unless it is handed to _consume, which closes it
-        pending = records()
+        pending: list[Record] = []
         try:
+            pending = records()
             while pending:
                 watcher = self._adopt_one(pending.pop(0), held)
                 if watcher is not None:
@@ -137,12 +139,14 @@ class Adoption:
         finally:
             for record in pending:
                 record.close()
+            for call_id in self._claimed:
+                self._calls.unclaim(call_id)
         return watchers
 
     def claim_calls(self, skip: Collection[Path] = ()) -> None:
         """
         Claims the call of every record :meth:`adopt` takes up whose continuation answers it, reading no process's outcome,
-        so that a ``resume`` of such a call waits for that answer.
+        so that a ``resume`` of such a call waits for its answer; :meth:`adopt` gives up each claim no take-up answers for.
 
         :param skip: the records of processes this instance holds already.
         """
@@ -153,6 +157,7 @@ class Adoption:
                     continue
                 if self._continuation(record) is not None:
                     self._calls.claim(record.call_id)
+                    self._claimed.add(record.call_id)
 
     def _adopt_one(self, record: Record, held: set[Path]) -> threading.Thread | None:
         """
@@ -184,7 +189,7 @@ class Adoption:
         :param record: a record an ended instance left.
         :return: whether its process has ended.
         :raises OSError: when this instance could not be recorded the holder of its live process; its call is then not
-            answered for here, and a later instance takes it up.
+            answered for here, and a later instance takes the process up.
         """
         # a kept process no state names: nothing can take it over
         if record.waiting.kind in self._kept_kinds:
@@ -193,6 +198,9 @@ class Adoption:
         # a live process held by this instance, so its supervisor does not end it while this instance waits on it
         if not record.outcome().ended:
             _hold(record)
+
+        # the call, now answered for here
+        self._claimed.discard(record.call_id)
 
         # the call, claimed when a continuation answers it, and otherwise answered with the restart failure unless it holds a result
         if self._continuation(record) is not None:

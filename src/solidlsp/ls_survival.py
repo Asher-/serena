@@ -169,13 +169,16 @@ class KeptStates(Generic[S]):
         """
         Takes over every live process of this kind an ended instance held, each held for the first use of its command, and
         consumes the outcome of each that has ended. Serena does this when it starts, so a process it never uses is owned.
-        Each command is taken over under its lock in :data:`PENDING_COMMANDS`, so that its first use waits for that command
-        alone.
+        Each command's take-over is elected in :data:`PENDING_COMMANDS`, so that its first use waits for that command alone,
+        and a command a first use is taking over already is left to it.
         """
         for states in cls.everywhere():
-            with PENDING_COMMANDS.lock_of(states):
-                while (state := states.take_over()) is not None:
-                    HOLDINGS.hold(states, state)
+            if PENDING_COMMANDS.mark(states):
+                try:
+                    while (state := states.take_over()) is not None:
+                        HOLDINGS.hold(states, state)
+                finally:
+                    PENDING_COMMANDS.clear(states)
 
     @property
     def key(self) -> str:
@@ -444,15 +447,19 @@ class Holdings:
 
     def take_or_take_over(self, states: KeptStates[S]) -> S | None:
         """
-        Takes a command's process for its first use, under the command's lock in :data:`PENDING_COMMANDS`, so that it waits
-        for that command's take-over at startup alone.
+        Takes a command's process for its first use, once elected in :data:`PENDING_COMMANDS`, so that it waits for that
+        command's take-over in flight alone.
 
         :param states: the state files of the command.
         :return: the state of a live process of that command, now the caller's: one this instance holds, else one an ended
             instance held; None when there is none.
         """
-        with PENDING_COMMANDS.lock_of(states):
+        while not PENDING_COMMANDS.mark(states):
+            PENDING_COMMANDS.await_clear(states)
+        try:
             return self.take(states) or states.take_over()
+        finally:
+            PENDING_COMMANDS.clear(states)
 
     def _take_one(self, states: KeptStates[S], path: Path) -> S | None:
         """
@@ -646,24 +653,44 @@ HOLDINGS = Holdings()
 
 class PendingCommands:
     """
-    One lock per kept command, held while the command's processes are taken over, at startup or by its first use, so that
-    a first use waits for its own command's take-over alone.
+    The take-over in flight of each kept command, at startup or by its first use: one is elected per command, and a first
+    use of a command waits for that command's take-over alone.
     """
 
     def __init__(self) -> None:
-        self._locks: dict[str, threading.Lock] = {}
-        """the lock of each command, by its states' key, elected by one setdefault"""
+        self._events: dict[str, threading.Event] = {}
+        """the event of each command whose take-over is in flight, by its states' key, elected by one setdefault and removed
+        as that take-over ends: one entry per take-over in flight"""
 
-    def lock_of(self, states: KeptStates[Any]) -> threading.Lock:
+    def mark(self, states: KeptStates[Any]) -> bool:
         """
         :param states: the state files of a command.
-        :return: the command's lock.
+        :return: whether the caller is elected to take the command over, its take-over now in flight; False while another
+            take-over of the command is in flight.
         """
-        return self._locks.setdefault(states.key, threading.Lock())
+        event = threading.Event()
+        return self._events.setdefault(states.key, event) is event
+
+    def clear(self, states: KeptStates[Any]) -> None:
+        """
+        Ends the take-over of a command :meth:`mark` elected the caller to run, releasing those waiting on it.
+
+        :param states: the state files of the command.
+        """
+        self._events.pop(states.key).set()
+
+    def await_clear(self, states: KeptStates[Any]) -> None:
+        """
+        Waits until the take-over of a command in flight, if any, ends.
+
+        :param states: the state files of the command.
+        """
+        if (event := self._events.get(states.key)) is not None:
+            event.wait()
 
 
 PENDING_COMMANDS = PendingCommands()
-"""The lock of each kept command, held while its processes are taken over."""
+"""The take-over in flight of each kept command."""
 
 
 @dataclass

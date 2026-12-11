@@ -23,6 +23,7 @@ from serena import call_journal
 from serena.call_journal import CALL_ID_HEADER, RESUME_METHOD, CallJournal, CallJournalLayer, CallResult, NoCallError
 from serena.mcp import _JournaledFastMCP
 from solidlsp.util import supervise
+from test.conftest import _await_waiting
 from test.serena.call_journal_waits import observed_waits
 
 _journals: list[CallJournal] = []
@@ -317,7 +318,7 @@ def test_a_resume_is_served_once_the_held_resumes_are_released() -> None:
     resuming = threading.Thread(target=lambda: answered.append(_resume(TestClient(layer), {"call_id": "call-1"})))
 
     resuming.start()
-    resuming.join(0.5)
+    _await_waiting(resuming)
     held = list(answered)
     journal.release_resumes()
     resuming.join()

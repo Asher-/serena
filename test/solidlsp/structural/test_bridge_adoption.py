@@ -22,6 +22,7 @@ import pytest
 
 from solidlsp.structural.bridge_process import BridgeStates, StructuralBridge
 from solidlsp.util import supervise
+from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
 from test.solidlsp.util.supervise_routes.support import (
     NOTING_STARTS,
@@ -159,6 +160,20 @@ def test_every_live_bridge_is_owned_from_startup_and_its_first_use_attaches_to_i
 
     assert owner == os.getpid()
     assert bridge.call("echo", value="after")["pid"] == pid
+    bridge.close()
+
+
+def test_a_bridge_whose_record_is_gone_is_replaced(request: pytest.FixtureRequest, root: Path, command: list[str]) -> None:
+    pid = _first_instance(request, root, command)
+    [path] = _state_files()
+    record = Path(json.loads(path.read_text())["record"])
+    BridgeStates.hold_everywhere()
+
+    # the row of the held bridge's record goes, so its take-over finds no record to adopt
+    SERVICE.forget(record)
+    bridge = StructuralBridge(command, "stand-in")
+
+    assert bridge.call("echo", value="after")["pid"] != pid
     bridge.close()
 
 

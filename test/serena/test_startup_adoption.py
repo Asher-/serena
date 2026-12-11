@@ -31,7 +31,7 @@ from serena.util.shell import SHELL_COMMAND_KIND, execute_shell_command
 from solidlsp.ls_survival import HOLDINGS, LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
-from test.conftest import SCRATCH_ROOT
+from test.conftest import SCRATCH_ROOT, _await_waiting
 from test.serena.ends import agent_shut_down_with_test, end_with_test
 from test.solidlsp.util.supervise_routes.support import (
     NOTING_STARTS,
@@ -335,7 +335,7 @@ def test_a_call_a_continuation_answers_is_claimed_before_resumes_are_served(root
     resumed: list[CallResult] = []
     resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-5")))
     resumer.start()
-    resumer.join(0.5)
+    _await_waiting(resumer)
     held = list(resumed)
     watchers = adoption.adopt()
     _let_on(go)

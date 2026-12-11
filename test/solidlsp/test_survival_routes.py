@@ -38,6 +38,7 @@ from solidlsp.ls_survival import (
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
+from test.conftest import _await_waiting
 from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, starts_killed_with_test, states_left_at_forget, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -741,11 +742,13 @@ def test_a_first_use_waits_for_its_own_commands_take_over_alone(tmp_path: Path) 
     other_states = LanguageServerStates(["other"], str(tmp_path))
     taking = threading.Thread(target=Holdings().take_or_take_over, args=(held_states,))
 
-    with PENDING_COMMANDS.lock_of(held_states):
+    assert PENDING_COMMANDS.mark(held_states)
+    try:
         assert Holdings().take_or_take_over(other_states) is None
         taking.start()
-        taking.join(0.5)
-        assert taking.is_alive()
+        _await_waiting(taking)
+    finally:
+        PENDING_COMMANDS.clear(held_states)
     taking.join()
 
     assert not taking.is_alive()

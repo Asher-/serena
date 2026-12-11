@@ -417,6 +417,15 @@ class CallJournal:
         """
         self._on_owner(call_id, lambda owner: owner.open.setdefault(call_id, Future()))
 
+    def unclaim(self, call_id: str) -> None:
+        """
+        Gives up this instance's claim of a call it will not answer: the call is answered as a call no live instance
+        answers, with its journaled answer or else the restart failure, and a ``resume`` waiting on it is answered so.
+
+        :param call_id: a call this instance claimed and has not answered.
+        """
+        self._on_owner(call_id, lambda owner: owner.open.pop(call_id).set_result(self._lose(owner, call_id)))
+
     def hold_resumes(self) -> None:
         """
         Holds every ``brain/resume`` request until :meth:`release_resumes`, so that a call an ended instance received is

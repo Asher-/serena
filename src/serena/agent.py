@@ -2177,20 +2177,23 @@ class SerenaAgent:
     def _finish_adoption(self, calls: CallJournal) -> None:
         """
         Claims the calls continuations answer and then serves the held ``brain/resume`` requests, however the claiming ends;
-        then takes over each live kept process, under its command's lock, for its command's first use; then takes up every
-        other record but the viewer's (decision://brain/daemon_restart_survival/journal/continuation).
+        then takes over each live kept process, its take-over elected per command, for its command's first use; then, however
+        those steps end, takes up every other record but the viewer's, giving up each claim no take-up answers for
+        (decision://brain/daemon_restart_survival/journal/continuation).
         """
         kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
         viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
         held = [viewer.record] if viewer is not None else []
         adoption = supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records)
         try:
-            adoption.claim_calls(skip=held)
+            try:
+                adoption.claim_calls(skip=held)
+            finally:
+                calls.release_resumes()
+            LanguageServerStates.hold_everywhere()
+            BridgeStates.hold_everywhere()
         finally:
-            calls.release_resumes()
-        LanguageServerStates.hold_everywhere()
-        BridgeStates.hold_everywhere()
-        adoption.adopt(skip=held)
+            adoption.adopt(skip=held)
 
     def open_dashboard(self) -> bool:
         """
