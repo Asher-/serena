@@ -11,7 +11,6 @@ Run once the earlier instance has stopped and before the new one starts: ``pytho
 """
 
 import contextlib
-import ctypes
 import json
 import os
 import select
@@ -28,7 +27,7 @@ import psutil
 from solidlsp.ls_survival import KeptStates, LanguageServerStates
 from solidlsp.structural.bridge_process import BridgeStates
 from solidlsp.util import supervise
-from solidlsp.util.supervise.processes import alive, restart_root
+from solidlsp.util.supervise.processes import alive, listed_pids, restart_root
 from solidlsp.util.supervise.record import _discard
 from solidlsp.util.supervise.service import SERVICE
 
@@ -146,17 +145,7 @@ def _live_members(pgid: int) -> list[psutil.Process]:
 
 def _darwin_group_pids(pgid: int) -> list[int]:
     """:return: the pids of the process group, as the kernel lists the group's own members through libproc."""
-    libc = ctypes.CDLL(None, use_errno=True)  # libSystem, which holds libproc's calls
-    libc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-    # the first call states a size the listing fits in, with room for members joining before the second
-    size = libc.proc_listpids(_PROC_PGRP_ONLY, pgid, None, 0)
-    if size < 0:
-        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-    pids = (ctypes.c_int * (size // ctypes.sizeof(ctypes.c_int) + 64))()
-    filled = libc.proc_listpids(_PROC_PGRP_ONLY, pgid, pids, ctypes.sizeof(pids))
-    if filled < 0:
-        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-    return [pid for pid in pids[: filled // ctypes.sizeof(ctypes.c_int)] if pid > 0]
+    return listed_pids(_PROC_PGRP_ONLY, pgid)
 
 
 def _linux_group_pids(pgid: int) -> list[int]:

@@ -21,6 +21,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from pathlib import Path
 
 import psutil
 import pytest
@@ -443,59 +444,13 @@ class TestProcessTreeDescendantReaping:
 
     def test_waits_for_discovered_descendants_after_signaling(self, monkeypatch: pytest.MonkeyPatch) -> None:
         events: list[str] = []
+        # the leader 123's child 1, whose child is 2
+        children = {123: [1], 1: [2], 2: []}
+        names = {1: "child", 2: "grandchild"}
+        monkeypatch.setattr(subprocess_util, "_children_of", children.__getitem__)
+        monkeypatch.setattr(subprocess_util.psutil, "Process", lambda pid: _RecordedProcess(names[pid], events))
 
-        class FakeDescendant:
-            def __init__(self, name: str) -> None:
-                self.name = name
-
-            def terminate(self) -> None:
-                events.append(f"terminate:{self.name}")
-
-            def kill(self) -> None:
-                events.append(f"kill:{self.name}")
-
-            def wait(self, timeout: float) -> None:
-                events.append(f"wait:{self.name}")
-
-        descendants = [FakeDescendant("child"), FakeDescendant("grandchild")]
-
-        class FakePsutilProcess:
-            def __init__(self, pid: int) -> None:
-                self.pid = pid
-
-            def is_running(self) -> bool:
-                return True
-
-            def children(self, recursive: bool) -> list[FakeDescendant]:
-                assert recursive
-                return descendants
-
-            def terminate(self) -> None:
-                events.append("terminate:leader")
-
-            def kill(self) -> None:
-                events.append("kill:leader")
-
-        class FakePopen:
-            pid = 123
-            args = ["fake-language-server"]
-
-            def poll(self) -> None:
-                return None
-
-            def terminate(self) -> None:
-                events.append("terminate:leader")
-
-            def kill(self) -> None:
-                events.append("kill:leader")
-
-            def wait(self, timeout: float) -> int:
-                events.append("wait:leader")
-                return 0
-
-        monkeypatch.setattr(subprocess_util.psutil, "Process", FakePsutilProcess)
-
-        subprocess_util.terminate_process_tree_with_kill_fallback(FakePopen(), terminate_timeout=1.0)
+        subprocess_util.terminate_process_tree_with_kill_fallback(_RecordedPopen("leader", events), terminate_timeout=1.0)
 
         assert events == [
             "terminate:child",
@@ -505,3 +460,79 @@ class TestProcessTreeDescendantReaping:
             "wait:child",
             "wait:leader",
         ]
+
+    @pytest.mark.parametrize("failure", [subprocess.TimeoutExpired(["unkillable"], 0.1), RuntimeError("no wait")])
+    def test_a_leader_that_outlives_its_kill_or_cannot_be_waited_on_is_left_and_the_stop_returns(
+        self, failure: Exception, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        signals: list[bool] = []
+
+        class FailingPopen:
+            pid = 123
+            args = ["unkillable"]
+
+            def poll(self) -> None:
+                return None
+
+            def wait(self, timeout: float) -> int:
+                raise failure
+
+        monkeypatch.setattr(subprocess_util, "_get_process_descendants", lambda _process: [])
+        monkeypatch.setattr(subprocess_util, "_signal_process_tree", lambda *args, terminate=True, **kwargs: signals.append(terminate))
+
+        terminate_process_tree_with_kill_fallback(FailingPopen(), terminate_timeout=0.1)
+
+        assert signals == ([True, False] if isinstance(failure, subprocess.TimeoutExpired) else [True])
+
+    def test_off_darwin_the_children_of_a_process_are_read_from_each_of_its_threads_listing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for thread, children in (("123", "7 8 "), ("124", "9 ")):
+            (tmp_path / "42" / "task" / thread).mkdir(parents=True)
+            (tmp_path / "42" / "task" / thread / "children").write_text(children)
+        monkeypatch.setattr(subprocess_util.sys, "platform", "linux")
+        monkeypatch.setattr(subprocess_util, "_PROC", tmp_path)
+
+        assert sorted(subprocess_util._children_of(42)) == [7, 8, 9]
+        assert subprocess_util._children_of(43) == []
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="libproc's per-parent listing is macOS's")
+    def test_on_darwin_the_children_of_a_process_are_its_own_and_none_else(self) -> None:
+        parent = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 60 & echo $!; wait"], stdout=subprocess.PIPE)
+        assert parent.stdout is not None
+        child = int(parent.stdout.readline())
+        try:
+            assert subprocess_util._children_of(parent.pid) == [child]
+        finally:
+            parent.kill()
+            os.kill(child, signal.SIGKILL)
+            parent.wait()
+            parent.stdout.close()
+
+
+class _RecordedProcess:
+    """A process standing in for a descendant, recording each signal and wait it gets in a list it shares."""
+
+    def __init__(self, name: str, events: list[str]) -> None:
+        self.name = name
+        self.events = events
+
+    def terminate(self) -> None:
+        self.events.append(f"terminate:{self.name}")
+
+    def kill(self) -> None:
+        self.events.append(f"kill:{self.name}")
+
+    def wait(self, timeout: float) -> int:
+        self.events.append(f"wait:{self.name}")
+        return 0
+
+
+class _RecordedPopen(_RecordedProcess):
+    """A leader of pid 123, standing in for a ``subprocess.Popen``, recording each signal and wait it gets."""
+
+    pid = 123
+    args = ["fake-language-server"]
+
+    def poll(self) -> None:
+        return None

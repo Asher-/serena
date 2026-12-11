@@ -512,6 +512,27 @@ def _load_libc() -> Any:
     return ctypes.CDLL(None, use_errno=True)
 
 
+def listed_pids(listing: int, value: int) -> list[int]:
+    """
+    :param listing: the type of libproc's proc_listpids listing (sys/proc_info.h), such as PROC_PGRP_ONLY (2), the members
+        of one process group, or PROC_PPID_ONLY (6), the children of one parent.
+    :param value: the group, parent or other value the listing is of.
+    :return: the pids macOS's kernel lists, no other process being read.
+    :raises OSError: when the kernel refuses the listing.
+    """
+    libc = _load_libc()  # libSystem, which holds libproc's calls
+    libc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    # the first call states a size the listing fits in, with room for processes joining it before the second
+    size = libc.proc_listpids(listing, value, None, 0)
+    if size < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    pids = (ctypes.c_int * (size // ctypes.sizeof(ctypes.c_int) + 64))()
+    filled = libc.proc_listpids(listing, value, pids, ctypes.sizeof(pids))
+    if filled < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    return [pid for pid in pids[: filled // ctypes.sizeof(ctypes.c_int)] if pid > 0]
+
+
 def _pidfd_open(pid: int) -> int:
     """
     :param pid: a process id.

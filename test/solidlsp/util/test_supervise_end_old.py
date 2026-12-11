@@ -24,6 +24,7 @@ from solidlsp.ls_survival import LanguageServerState, LanguageServerStates
 from solidlsp.structural.bridge_process import BridgeStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise import end_old
+from solidlsp.util.supervise import processes as supervise_processes
 from solidlsp.util.supervise.service import SERVICE
 from test.solidlsp.util.supervise_routes.support import has_row, states_left_at_forget, write_record
 
@@ -455,7 +456,7 @@ def test_a_group_listing_libproc_refuses_raises(monkeypatch: pytest.MonkeyPatch)
     def refused(*arguments: object) -> int:
         return -1
 
-    monkeypatch.setattr(end_old.ctypes, "CDLL", lambda *arguments, **options: types.SimpleNamespace(proc_listpids=refused))
+    monkeypatch.setattr(supervise_processes, "_load_libc", lambda: types.SimpleNamespace(proc_listpids=refused))
 
     with pytest.raises(OSError):
         end_old._darwin_group_pids(1)

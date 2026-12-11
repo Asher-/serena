@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
 
+import contextlib
 import logging
 import os
 import platform
 import signal
 import subprocess
+import sys
+from pathlib import Path
 from time import monotonic
 from typing import IO, Generic, TypeVar
 
@@ -13,9 +16,16 @@ import psutil
 from sensai.util.string import ToStringMixin
 
 from solidlsp.util import supervise
+from solidlsp.util.supervise.processes import listed_pids
 
 log = logging.getLogger(__name__)
 TStream = TypeVar("TStream", bound=str | bytes)
+
+_PROC = Path("/proc")
+"""Linux's process file system, under which each thread of a process lists its own children."""
+
+_PROC_PPID_ONLY = 6
+"""libproc's proc_listpids type that lists the children of one parent process (sys/proc_info.h)."""
 
 
 def subprocess_kwargs() -> dict:
@@ -137,41 +147,38 @@ def _signal_process_tree(
     process: "subprocess.Popen[bytes]",
     terminate: bool = True,
     descendants: list[psutil.Process] | None = None,
+    process_group_id: int | None = None,
 ) -> None:
     """
-    Sends a signal (terminate or kill) to the given process and its descendants.
-
-    ``descendants`` is an optional snapshot captured before the leader is signaled.
-    It is needed for kill fallback: the leader may have exited and been reaped before
-    the fallback runs, in which case re-enumerating from ``process.pid`` loses the tree.
+    Sends a signal (terminate or kill) to the process's group when it leads one, else to its descendants and then to it.
 
     :param terminate: if True, signal terminate, otherwise signal kill
-    :param descendants: previously discovered descendants to signal even if the leader is gone
+    :param descendants: a snapshot of the descendants taken before the leader was signalled, signalled even once the leader
+        is gone; None to walk the tree afresh
+    :param process_group_id: the process group the process leads, signalled as a whole
     """
+    if process_group_id is not None:
+        _signal_process_group(process_group_id, terminate=terminate)
+        return
 
-    def signal_process(p: "subprocess.Popen | psutil.Process") -> None:
-        try:
-            if terminate:
-                p.terminate()
-            else:
-                p.kill()
-        except (psutil.Error, OSError):
-            pass
+    # the snapshot first, then the leader: the snapshot stays usable once the leader has exited
+    for child in _get_process_descendants(process) if descendants is None else descendants:
+        _signal(child, terminate)
+    _signal(process, terminate)
 
-    if descendants is None:
-        descendants = []
-        try:
-            parent = psutil.Process(process.pid)
-            if parent.is_running():
-                descendants = parent.children(recursive=True)
-        except (psutil.Error, OSError):
-            pass
 
-    # Signal the snapshot first, then the leader. The snapshot remains usable after
-    # the leader has exited, while newly spawned children are outside its guarantee.
-    for child in descendants:
-        signal_process(child)
-    signal_process(process)
+def _signal(process: "subprocess.Popen | psutil.Process", terminate: bool) -> None:
+    """
+    :param process: a process, sent SIGTERM or SIGKILL; one already gone, or that may not be signalled, is passed over.
+    :param terminate: if True, signal terminate, otherwise signal kill
+    """
+    try:
+        if terminate:
+            process.terminate()
+        else:
+            process.kill()
+    except (psutil.Error, OSError):
+        pass
 
 
 def _signal_process_group(pgid: int, terminate: bool = True) -> None:
@@ -196,11 +203,38 @@ def _signal_process_group(pgid: int, terminate: bool = True) -> None:
 
 
 def _get_process_descendants(process: "subprocess.Popen") -> list[psutil.Process]:
-    """Return a snapshot of descendants that should be waited on after signaling."""
+    """
+    :return: a snapshot of the process's descendants, each parent before its children, walked one parent at a time through
+        :func:`_children_of`; empty when the walk is refused.
+    """
+    descendants: list[psutil.Process] = []
+    parents = [process.pid]
     try:
-        return psutil.Process(process.pid).children(recursive=True)
+        while parents:
+            for pid in _children_of(parents.pop()):
+                # a child that ended since its listing is passed over
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    descendants.append(psutil.Process(pid))
+                    parents.append(pid)
     except (psutil.Error, OSError):
         return []
+    return descendants
+
+
+def _children_of(pid: int) -> list[int]:
+    """
+    :param pid: a process.
+    :return: the pids of the process's direct children, as the kernel lists one parent's own children: libproc's
+        per-parent listing on macOS, ``/proc/<pid>/task/*/children`` on Linux. The host's process table is never read.
+    """
+    if sys.platform == "darwin":
+        return listed_pids(_PROC_PPID_ONLY, pid)
+    children = []
+    for listing in (_PROC / str(pid) / "task").glob("*/children"):
+        # a thread that exited since the listing of the process's threads lists no child
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            children.extend(int(child) for child in listing.read_text().split())
+    return children
 
 
 def _wait_for_processes_until(processes: list[psutil.Process], deadline: float) -> bool:
@@ -236,53 +270,59 @@ def terminate_process_tree_with_kill_fallback(
     process_group_id: int | None = None,
 ) -> None:
     """
-    Attempts to terminate the given process and its children by signaling them to terminate,
-    and if that fails (i.e. they don't exit within the given timeout), forcefully kills them.
-
-    The termination is logged.
+    Terminates the process and its descendants, killing those left once the timeout has passed; the outcome is logged.
 
     :param process: the process to terminate
     :param terminate_timeout: the time to wait for the process to terminate gracefully before killing it
-    :param process_name: the name of the process (used for logging purposes); should start with capital letter
-    :param process_group_id: if given, the POSIX process group ID that ``process`` leads (i.e. it was
-        launched with ``start_new_session=True``, so its PGID equals its PID). When set, cleanup
-        signals the whole group directly via ``os.killpg`` rather than walking the process tree to
-        signal it. Descendant discovery remains best-effort so cleanup can wait for children after
-        the group is signaled; ``_get_process_descendants`` safely returns an empty list when the
-        platform denies process-table enumeration (for example, ``sysctl(KERN_PROC_ALL)`` on macOS).
-        Only pass this for a process that was started in its own session: signaling the group of a
-        process that shares ours would also signal us.
+    :param process_name: the name of the process, for logging; should start with a capital letter
+    :param process_group_id: the POSIX process group the process leads (started with ``start_new_session=True``), then
+        signalled as a whole by ``os.killpg``; never a group this process is in, which the signal would reach too
     """
     log.debug(f"Terminating process {process.pid}, current status: {process.poll()}")
     descendants = _get_process_descendants(process)
-
-    def signal_tree(terminate: bool) -> None:
-        if process_group_id is not None:
-            _signal_process_group(process_group_id, terminate=terminate)
-        else:
-            _signal_process_tree(process, terminate=terminate, descendants=None if terminate else descendants)
-
-    signal_tree(terminate=True)
+    _signal_process_tree(process, process_group_id=process_group_id)
     try:
-        log.debug(f"Waiting for process {process.pid} to terminate...")
-        terminate_deadline = monotonic() + terminate_timeout
-        descendants_finished = _wait_for_processes_until(descendants, terminate_deadline)
-        remaining = terminate_deadline - monotonic()
-        if not descendants_finished or remaining <= 0:
-            raise subprocess.TimeoutExpired(process.args, terminate_timeout)
-        exit_code = process.wait(timeout=remaining)
+        exit_code = _await_termination(process, descendants, terminate_timeout)
         log.info(f"{process_name} terminated successfully with exit code {exit_code}.")
     except subprocess.TimeoutExpired:
-        # If termination failed, forcefully kill the process
-        log.warning(f"{process_name} (pid={process.pid}) termination timed out, killing process forcefully...")
-        signal_tree(terminate=False)
-        kill_deadline = monotonic() + 2.0
-        _wait_for_processes_until(descendants, kill_deadline)
-        remaining = max(kill_deadline - monotonic(), 0.1)
-        try:
-            exit_code = process.wait(timeout=remaining)
-            log.info(f"{process_name} killed successfully with exit code {exit_code}.")
-        except subprocess.TimeoutExpired:
-            log.error(f"{process_name} (pid={process.pid}) could not be killed within timeout.")
+        _kill_tree(process, descendants, process_name, process_group_id)
     except Exception as e:
         log.error(f"Error during process shutdown: {e}")
+
+
+def _await_termination(process: "subprocess.Popen", descendants: list[psutil.Process], timeout: float) -> int:
+    """
+    :param process: a process sent SIGTERM.
+    :param descendants: the snapshot of its descendants, waited on before it.
+    :param timeout: the time, shared by every wait, they have to exit.
+    :return: the process's exit code, once it and its descendants have exited within the timeout.
+    :raises subprocess.TimeoutExpired: when one of them has not.
+    """
+    log.debug(f"Waiting for process {process.pid} to terminate...")
+    deadline = monotonic() + timeout
+    descendants_finished = _wait_for_processes_until(descendants, deadline)
+    remaining = deadline - monotonic()
+    if not descendants_finished or remaining <= 0:
+        raise subprocess.TimeoutExpired(process.args, timeout)
+    return process.wait(timeout=remaining)
+
+
+def _kill_tree(process: "subprocess.Popen", descendants: list[psutil.Process], process_name: str, process_group_id: int | None) -> None:
+    """
+    Kills the process with its group, or with the snapshot of its descendants, and reaps it within 2 s; the outcome is logged.
+
+    :param process: a process whose termination has timed out.
+    :param descendants: the snapshot of its descendants taken before it was first signalled.
+    :param process_name: the name of the process, for logging.
+    :param process_group_id: the process group the process leads, if any.
+    """
+    log.warning(f"{process_name} (pid={process.pid}) termination timed out, killing process forcefully...")
+    _signal_process_tree(process, terminate=False, descendants=descendants, process_group_id=process_group_id)
+    kill_deadline = monotonic() + 2.0
+    _wait_for_processes_until(descendants, kill_deadline)
+    remaining = max(kill_deadline - monotonic(), 0.1)
+    try:
+        exit_code = process.wait(timeout=remaining)
+        log.info(f"{process_name} killed successfully with exit code {exit_code}.")
+    except subprocess.TimeoutExpired:
+        log.error(f"{process_name} (pid={process.pid}) could not be killed within timeout.")
