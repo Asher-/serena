@@ -1082,6 +1082,24 @@ class ProjectCommands(AutoRegisteringGroup):
 
     @staticmethod
     @click.command(
+        "detect-languages",
+        help="Detect the languages of each registered project whose configuration names none, writing the language its "
+        "tree holds most into its project.yml.",
+        context_settings={"max_content_width": _MAX_CONTENT_WIDTH},
+    )
+    def detect_languages() -> None:
+        with _command_serena_config() as serena_config:
+            for registered_project in serena_config.projects:
+                if not registered_project.project_config.language_servers:
+                    # a detection marked pending, which loading the project starts
+                    Path(serena_config.get_project_yml_location(registered_project.project_root)).with_name(
+                        ProjectConfig.LANGUAGE_DETECTION_PENDING_FILE
+                    ).touch()
+                    ProjectConfig.load(registered_project.project_root, serena_config=serena_config)
+                    click.echo(f"Detecting the languages of '{registered_project.project_name}' ({registered_project.project_root}).")
+
+    @staticmethod
+    @click.command(
         "index",
         help="Index a project by saving symbols to the LSP cache. Auto-creates project.yml if it doesn't exist.",
         context_settings={"max_content_width": _MAX_CONTENT_WIDTH},

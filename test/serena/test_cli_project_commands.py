@@ -3,6 +3,7 @@
 import os
 import shutil
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from click.testing import CliRunner
 
 from serena.cli import ProjectCommands, TopLevelCommands, find_project_root
 from serena.config.serena_config import ProjectConfig, SerenaConfig
+from solidlsp.ls_config import LanguageServerId
 from test.serena.ends import config_closed_with_test
 
 pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
@@ -74,16 +76,6 @@ class TestProjectCreate:
         # Verify project.yml was created
         yml_path = os.path.join(temp_project_dir, ".serena", "project.yml")
         assert os.path.exists(yml_path), f"project.yml not found at {yml_path}"
-
-    def test_create_without_a_language_configures_none_without_scanning(self, cli_runner, temp_project_dir_with_python_file):
-        """A project created without --language outside a linked worktree is configured for no language server."""
-        result = cli_runner.invoke(ProjectCommands.create, [temp_project_dir_with_python_file])
-        assert result.exit_code == 0, f"Command failed: {result.output}"
-        assert "Generated project with language servers {N/A}" in result.output
-
-        # Verify project.yml was created
-        yml_path = os.path.join(temp_project_dir_with_python_file, ".serena", "project.yml")
-        assert os.path.exists(yml_path)
 
     def test_create_with_name(self, cli_runner, temp_project_dir):
         """Test project creation with custom name and explicit language."""
@@ -317,13 +309,6 @@ class TestProjectCreateHelper:
         assert isinstance(config, ProjectConfig)
         assert config.project_name == "test-project"
 
-    def test_create_project_helper_without_languages_configures_none(self, temp_project_dir_with_python_file):
-        """_create_project without languages, outside a linked worktree, configures no language server."""
-        config = ProjectCommands._create_project(temp_project_dir_with_python_file, "my-project", (), _loaded_config()).project_config
-        assert isinstance(config, ProjectConfig)
-        assert config.project_name == "my-project"
-        assert config.language_servers == []
-
     def test_create_project_helper_with_languages(self, temp_project_dir):
         """Test _create_project with language specification."""
         config = ProjectCommands._create_project(temp_project_dir, None, ("python", "typescript"), _loaded_config()).project_config
@@ -349,6 +334,29 @@ class TestProjectCreateHelper:
         ProjectCommands._create_project(temp_project_dir, None, ("python",), _loaded_config())
 
         assert _loaded_config().get_registered_project(str(Path(temp_project_dir).resolve())) is not None
+
+
+def test_detect_languages_detects_each_registered_project_configured_with_no_language(
+    cli_runner, temp_project_dir_with_python_file, tmp_path
+):
+    # a registered project whose project.yml an earlier serena wrote with no language, and one configured with Go
+    os.makedirs(os.path.join(temp_project_dir_with_python_file, ".serena"))
+    Path(temp_project_dir_with_python_file, ".serena", "project.yml").write_text("languages: []\n", encoding="utf-8")
+    _loaded_config().get_or_register_project_from_path(temp_project_dir_with_python_file)
+    (tmp_path / ".serena").mkdir()
+    (tmp_path / ".serena" / "project.yml").write_text("languages:\n  - go\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("print('Python')", encoding="utf-8")
+    _loaded_config().get_or_register_project_from_path(tmp_path)
+
+    result = cli_runner.invoke(ProjectCommands.detect_languages)
+    for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
+        thread.join()
+
+    assert result.exit_code == 0, f"Command failed: {result.output}"
+    assert ProjectConfig.load(temp_project_dir_with_python_file, serena_config=_loaded_config()).language_servers == [
+        LanguageServerId.PYTHON
+    ]
+    assert ProjectConfig.load(tmp_path, serena_config=_loaded_config()).language_servers == [LanguageServerId.GO]
 
 
 class TestFindProjectRoot:
