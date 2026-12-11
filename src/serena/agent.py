@@ -2162,43 +2162,40 @@ class SerenaAgent:
     def adopt_processes(self, calls: CallJournal) -> threading.Thread:
         """
         Takes up every process an ended instance of serena started whose outcome no instance has consumed
-        (pg://brain/daemon/restart/readoption). Each kept command is held before this returns, and its first use waits
-        until its processes are taken over; every ``brain/resume`` waits until every call is claimed. The processes are
-        taken up on the thread ``adoption``, so that serena listens meanwhile.
+        (pg://brain/daemon/restart/readoption) on the thread ``adoption``, so that serena listens meanwhile and nothing of it
+        runs on the calling thread. Each kept command is held before this returns, and its first use waits until its
+        processes are taken over; every ``brain/resume`` waits until every call is claimed.
 
         :param calls: the journal of the calls serena serves.
         :return: the thread ``adoption``, which ends once every hold has ended.
         """
-        # the kept commands and the resumes, held until the thread has taken their processes up
-        kept = [*LanguageServerStates.everywhere(), *BridgeStates.everywhere()]
-        for states in kept:
-            PENDING_COMMANDS.mark(states)
-        calls.hold_resumes()
-
-        adoption = threading.Thread(target=self._finish_adoption, args=(calls, kept), name="adoption", daemon=True)
+        marked = threading.Event()
+        adoption = threading.Thread(target=self._finish_adoption, args=(calls, marked), name="adoption", daemon=True)
         adoption.start()
+        marked.wait()
         return adoption
 
-    def _finish_adoption(self, calls: CallJournal, kept: list[KeptStates[Any]]) -> None:
+    def _finish_adoption(self, calls: CallJournal, marked: threading.Event) -> None:
         """
-        Takes over each live kept process, held for the first use of its command, then answers for every other record by
-        its continuation or waits on it and discards it (decision://brain/daemon_restart_survival/journal/continuation),
-        but the record of the viewer this instance took over already. Every hold :meth:`adopt_processes` put in effect
-        ends here, however the take-up ends.
-
-        :param calls: the journal of the calls serena serves.
-        :param kept: the kept commands held.
+        Holds each kept command and every ``brain/resume``, sets ``marked``, takes over each live kept process for its command's
+        first use, then takes up every other record but the viewer's; every hold ends here, however the take-up ends.
         """
+        kept: list[KeptStates[Any]] = []
         try:
+            calls.hold_resumes()
+            kept.extend([*LanguageServerStates.everywhere(), *BridgeStates.everywhere()])
+            for states in kept:
+                PENDING_COMMANDS.mark(states)
+            marked.set()
             LanguageServerStates.hold_everywhere()
             BridgeStates.hold_everywhere()
             kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
             viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
-            held = [viewer.record] if viewer is not None else []
-            supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records).adopt(skip=held)
+            supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records).adopt(skip=[viewer.record] if viewer else [])
         except Exception as e:
             log.exception("Taking up the processes an ended instance left failed: %s", e)
         finally:
+            marked.set()
             for states in kept:
                 PENDING_COMMANDS.clear(states)
             calls.release_resumes()
