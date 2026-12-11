@@ -1447,10 +1447,8 @@ class SerenaAgent:
         :param gui_log_viewer: a GUI log viewer for the agent to post to, which the caller runs; if None, the agent opens
             its own GUI log window if the configuration enables it.
         """
-        self._project_activation_callback = project_activation_callback
-        self._project_activation_error: str | None = project_activation_error
         self._init_session_maps()
-        self._init_session_stores()
+        self._init_session_stores(project_activation_callback, project_activation_error)
         self._init_fallback_state()
         self._load_serena_config(serena_config, on_language_servers_idle_stopped)
         tool_names = self._init_tools(context)
@@ -1486,8 +1484,10 @@ class SerenaAgent:
         # none has the modes the agent was started with
         self._mode_overrides_by_session: dict[str | int, ModeSelectionDefinition] = {}
 
-    def _init_session_stores(self) -> None:
-        """Creates the stores and registries the sessions share."""
+    def _init_session_stores(self, project_activation_callback: Callable[[], None] | None, project_activation_error: str | None) -> None:
+        """Keeps the project activation callback and initial error, and creates the stores and registries the sessions share."""
+        self._project_activation_callback = project_activation_callback
+        self._project_activation_error: str | None = project_activation_error
         self._claude_session_processes = self._new_claude_session_processes()
         # the on-disk backing for the map above. The map alone survives an evicted per-session slot but
         # not a daemon restart, and losing it makes a session that explicitly activated a worktree
