@@ -632,6 +632,7 @@ def _readable(descriptor: int) -> bool:
 
 
 HOLDINGS = Holdings()
+"""The kept processes this instance holds for the first use of their command."""
 
 
 class PendingCommands:
@@ -666,7 +667,7 @@ class PendingCommands:
 
 
 PENDING_COMMANDS = PendingCommands()
-"""The kept processes this instance holds for the first use of their command."""
+"""The kept commands this instance has not yet taken over, each waited on by its first use."""
 
 
 @dataclass
