@@ -120,11 +120,14 @@ class TestProjectConfigAutogenerate:
         # Create Python files that will be ignored
         (self.project_path / "ignored.py").write_text("print('ignored')")
 
-        # Should succeed with empty languages (gitignored files are not counted by the first write's scan)
+        # Should succeed with empty languages, and project.yml names none once detection ends (gitignored files are not counted)
         config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=True)
+        for thread in [thread for thread in threading.enumerate() if thread.name == "language-detection"]:
+            thread.join()
 
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == []
 
     def test_autogenerate_custom_project_name(self):
         """Test autogenerate with custom project name."""
