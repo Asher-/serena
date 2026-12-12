@@ -735,8 +735,7 @@ class CursorFindJob:
     def _file_searched(self) -> None:
         """Counts a file whose symbols the search took, raising the share of the project's source files searched."""
         self._files_searched += 1
-        if self._files_total > 0:
-            self.percent = max(self.percent, min(99, self._files_searched * 100 // self._files_total))
+        self.percent = max(self.percent, min(99, self._files_searched * 100 // max(self._files_total, 1)))
 
     def status(self) -> str:
         """:return: the job's phase, progress and error, and its result once it has ended"""
