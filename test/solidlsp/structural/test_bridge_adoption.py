@@ -172,9 +172,9 @@ def test_a_bridge_whose_record_is_gone_is_replaced(request: pytest.FixtureReques
     # the row of the held bridge's record goes, so its take-over finds no record to adopt
     SERVICE.forget(record)
     bridge = StructuralBridge(command, "stand-in")
+    request.addfinalizer(bridge.close)
 
     assert bridge.call("echo", value="after")["pid"] != pid
-    bridge.close()
 
 
 def test_a_bridge_held_since_startup_that_ends_unused_has_its_outcome_consumed(

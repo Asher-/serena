@@ -328,10 +328,12 @@ def _instance_killed_keeping_an_unstoppable_server(root: Path) -> None:
 
 def test_adoption_takes_up_every_record_an_ended_instance_left(root: Path) -> None:
     _instance_killed_keeping_an_unstoppable_server(root)
+    [record] = _records(root)
     agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
 
     SerenaAgent.adopt_processes(agent, _journal()).join()
-    for thread in [thread for thread in threading.enumerate() if thread.name.startswith("adopted-")]:
+    # the thread that took up this test's record, named for it
+    for thread in [thread for thread in threading.enumerate() if thread.name == f"adopted-{record.path.stem}"]:
         thread.join()
 
     # the kept server no state names is stopped, and its record discarded
@@ -413,8 +415,6 @@ def test_a_claimed_call_whose_holder_cannot_be_recorded_is_answered_with_the_res
     # the call claimed before its take-up failed is given up, not left waiting
     assert not resumer.is_alive()
     assert resumed[0].is_error and "restarted" in resumed[0].text
-    for record in _records(root):
-        record.stop()
 
 
 def test_claims_whose_records_adoption_never_reaches_are_given_up(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -422,7 +422,6 @@ def test_claims_whose_records_adoption_never_reaches_are_given_up(root: Path, mo
     journal = _journal()
     adoption = _adoption(journal)
     adoption.claim_calls()
-    [record] = _records(root)
     monkeypatch.setattr("solidlsp.util.supervise.adoption.records", mock.Mock(side_effect=OSError("unreadable")))
 
     with pytest.raises(OSError):
@@ -435,7 +434,6 @@ def test_claims_whose_records_adoption_never_reaches_are_given_up(root: Path, mo
     # the call claimed, whose record adopt never reached, is given up, not left waiting
     assert not resumer.is_alive()
     assert resumed[0].is_error and "restarted" in resumed[0].text
-    record.stop()
 
 
 def test_claimed_calls_are_answered_when_holding_the_kept_commands_fails(
@@ -463,25 +461,25 @@ def test_claimed_calls_are_answered_when_holding_the_kept_commands_fails(
 
 def test_a_listening_server_is_created_while_adoption_runs(root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _instance_killed_keeping_an_unstoppable_server(root)
+    [record] = _records(root)
     monkeypatch.setattr(supervise, "OWNER", supervise.OWNER)
     # adoption waits, at its first step, until the line the test writes once the server is returned
-    # (decision://serena/daemon_restart_survival_serena/listening_server_test_claim_held_open)
-    go = _go(scratch)
+    go = _go(scratch)  # decision://serena/daemon_restart_survival_serena/listening_server_test_claim_held_open
     monkeypatch.setattr(supervise.Adoption, "claim_calls", mock.Mock(side_effect=lambda skip=(): go.read_text()))
+    adoptions: list[threading.Thread] = []
+    adopt = SerenaAgent.adopt_processes
+    monkeypatch.setattr(SerenaAgent, "adopt_processes", lambda agent, calls: adoptions.append(adopt(agent, calls)) or adoptions[-1])
     factory = SerenaMCPFactory("sse")
-
     overrides = SerenaConfigOverrides(enable_web_dashboard=False, enable_gui_log_window=False)
     assert isinstance(factory.create_mcp_server(port=0, overrides=overrides), _JournaledFastMCP)
     agent_shut_down_with_test(factory.agent)
 
-    # the server was returned while adoption still runs
-    assert any(adoption.is_alive() for adoption in threading.enumerate() if adoption.name == "adoption")
+    # the server was returned while the adoption it started still runs
+    assert [adoption.is_alive() for adoption in adoptions] == [True]
     _let_on(go)
-
     # the take-over the server started, which ends the process that ignores its stop
-    for thread in [thread for thread in threading.enumerate() if thread.name == "adoption"]:
-        thread.join()
-    for thread in [thread for thread in threading.enumerate() if thread.name.startswith("adopted-")]:
+    adoptions[0].join()
+    for thread in [thread for thread in threading.enumerate() if thread.name == f"adopted-{record.path.stem}"]:
         thread.join()
     assert _records(root) == []
 

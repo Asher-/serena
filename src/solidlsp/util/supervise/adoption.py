@@ -211,16 +211,16 @@ class Adoption:
             return
         self._consume(record)
 
-    def _take_up(self, record: Record) -> bool:
+    def _take_up(self, record: Record) -> None:
         """
         :param record: a record an ended instance left.
-        :return: whether its process has ended.
         :raises OSError: when this instance could not be recorded the holder of its live process; its call is then not
             answered for here, and a later instance takes the process up.
         """
         # a kept process no state names: nothing can take it over
         if record.waiting.kind in self._kept_kinds:
-            return record.stop().ended
+            record.stop()
+            return
 
         # a live process held by this instance, so its supervisor does not end it while this instance waits on it
         if not record.outcome().ended:
@@ -230,7 +230,6 @@ class Adoption:
         # other is answered with the restart failure unless it holds a result
         if self._continuation(record) is None and record.call_id:
             self._calls.resume(record.call_id)
-        return record.outcome().ended
 
     def _consume(self, record: Record) -> None:
         """

@@ -449,8 +449,8 @@ class Holdings:
     def take_or_take_over(self, states: KeptStates[S]) -> S | None:
         """
         Takes a command's process for its first use, once elected in :data:`PENDING_COMMANDS`, so that it waits for that
-        command's take-over in flight alone; then takes over and holds every other live process of the command an ended
-        instance held, so that none is left unowned.
+        command's take-over in flight alone: every live process of the command an ended instance held is first taken over
+        and held, so that none is left unowned, and one this instance holds is then taken.
 
         :param states: the state files of the command.
         :return: the state of a live process of that command, now the caller's: one this instance holds, else one an ended
@@ -459,13 +459,11 @@ class Holdings:
         while not PENDING_COMMANDS.mark(states):
             PENDING_COMMANDS.await_clear(states)
         try:
-            return self.take(states) or states.take_over()
+            while (state := states.take_over()) is not None:
+                self.hold(states, state)
+            return self.take(states)
         finally:
-            try:
-                while (state := states.take_over()) is not None:
-                    self.hold(states, state)
-            finally:
-                PENDING_COMMANDS.clear(states)
+            PENDING_COMMANDS.clear(states)
 
     def _take_one(self, states: KeptStates[S], path: Path) -> S | None:
         """

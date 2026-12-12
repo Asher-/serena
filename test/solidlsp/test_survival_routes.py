@@ -39,7 +39,14 @@ from solidlsp.structural.bridge_process import BridgeState, BridgeStates, Struct
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
 from test.event_waits import observed_event_waits
-from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, starts_killed_with_test, states_left_at_forget, write_record
+from test.solidlsp.util.supervise_routes.support import (
+    ROW_STATES,
+    ended_with_test,
+    has_row,
+    starts_killed_with_test,
+    states_left_at_forget,
+    write_record,
+)
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
@@ -765,9 +772,9 @@ def test_awaiting_a_command_with_no_take_over_in_flight_returns_at_once(tmp_path
     PENDING_COMMANDS.clear(states)
 
 
-def test_startup_leaves_a_command_a_first_use_is_taking_over_to_it(tmp_path: Path) -> None:
+def test_startup_leaves_a_command_a_first_use_is_taking_over_to_it(request: pytest.FixtureRequest, tmp_path: Path) -> None:
     states = LanguageServerStates(["taken by its first use"], str(tmp_path))
-    held = [supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True) for _ in range(2)]
+    held = [ended_with_test(request, supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)) for _ in range(2)]
     for process in held:
         states.save(LanguageServerState(record=str(process.record), instance_pid=1, instance_start="1.000000", initialize_result={}))
 
@@ -781,9 +788,6 @@ def test_startup_leaves_a_command_a_first_use_is_taking_over_to_it(tmp_path: Pat
     assert HOLDINGS.take(states) is None
     state = HOLDINGS.take_or_take_over(states)
     assert state is not None and HOLDINGS.take(states) is not None
-    for process in held:
-        process.kill()
-        process.wait()
 
 
 def test_a_first_use_leaves_a_held_state_an_ended_instance_names(tmp_path: Path) -> None:
