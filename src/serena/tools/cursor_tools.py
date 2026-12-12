@@ -27,7 +27,7 @@ from serena.util.file_lifecycle import StaleWriteError
 from serena.util.line_numbers import to_display_line, to_internal_line
 from serena.util.staleness import UNCONDITIONAL, ExpectedVersion, check_stale, read_file_version
 from serena.util.text_utils import MatchedConsecutiveLines
-from solidlsp.ls import SEARCH_DEADLINE
+from solidlsp.ls import FILE_SEARCHED, SEARCH_DEADLINE
 from solidlsp.ls_types import SymbolKind
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 
@@ -471,9 +471,15 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
         (``method`` inside ``MyClass``), ``"/MyClass/method"`` (exact top-level path).
         Append ``[i]`` for a specific overload.
 
-        If the pattern uniquely identifies a symbol, a cursor is started on it and the
-        cursor view is returned. Otherwise, the list of candidate symbols is returned so
-        you can refine the pattern or call ``cursor_start`` with a more specific one.
+        Within a ``relative_path``, the search runs in the call: if the pattern uniquely
+        identifies a symbol, a cursor is started on it and the cursor view is returned.
+        Otherwise, the list of candidate symbols is returned so you can refine the pattern
+        or call ``cursor_start`` with a more specific one.
+
+        Without a ``relative_path``, the whole project is searched by a job: its URI is
+        returned at once, no cursor is started, and the job's candidate list is sent to
+        the calling session by message when it ends; ``cursor_find_status`` reports the
+        job's progress meanwhile.
 
         ``because`` is required and articulates your **goal in
         understanding**: the semantic question the search lets you
@@ -496,7 +502,8 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
         :param because: your **goal in understanding** for this search
             -- the semantic question the result lets you answer.
             Required.
-        :param relative_path: optional file or directory to restrict the search to.
+        :param relative_path: optional file or directory to restrict the search to; empty to
+            search the whole project by a job.
         :param depth: depth up to which descendants shall be included for each match. Ignored
             when ``include_body=True``. Default 0.
         :param include_body: whether to include each match's source code. Use judiciously.
@@ -512,7 +519,8 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             :class:`CursorConfigureTool`. Has no effect when the search
             returns multiple candidates.
         :param max_answer_chars: maximum characters for the candidate-list output; -1 means use default.
-        :return: a cursor view (unique match) or a JSON-formatted candidate list.
+        :return: a cursor view (unique match) or a JSON-formatted candidate list within a
+            ``relative_path``; the job's receipt without one.
         """
         search = _SymbolSearch(name_path_pattern, relative_path, include_kinds, exclude_kinds, substring_matching)
         report = _CandidatesFormat(because, 0 if include_body else depth, include_body, max_matches, max_answer_chars)
@@ -547,8 +555,16 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             lambda symbols: self._candidates_report(symbols, report),
             None if session_id is None else lambda body, subject_uri: send_session_message(session_id, body, subject_uri),
         )
+        if len(CURSOR_FIND_JOBS) >= CURSOR_FIND_JOBS_MAX:
+            CURSOR_FIND_JOBS.pop(next(iter(CURSOR_FIND_JOBS)), None)
         CURSOR_FIND_JOBS[job.uri] = job
-        self._run_detached(lambda: job.run(lambda progress: search.found_by(self.agent.get_cursor_manager(), progress)), "cursor-find")
+        self._run_detached(
+            lambda: job.run(
+                lambda progress: search.found_by(self.agent.get_cursor_manager(), progress),
+                lambda: len(self.agent.get_active_project_or_raise().gather_source_files()),
+            ),
+            "cursor-find",
+        )
         return (
             f"why: {report.because}\n\nThe search of the whole project runs as job {job.uri}. Its result is sent to this "
             "session by message when it ends; cursor_find_status reports the job's progress meanwhile."
@@ -659,8 +675,8 @@ class _CursorView:
 class CursorFindJob:
     """
     A search of the whole project by cursor_find, run detached (convention://global/tool/long_running): its phase, its
-    progress over the language servers it searches, its error and its result, which its status reports and which is sent by
-    message to the Claude Code session that started it when it ends.
+    progress over the project's source files, the language server it searches, its error and its result, which its status
+    reports and which is sent by message to the Claude Code session that started it when it ends.
     """
 
     def __init__(self, report: Callable[[list[LanguageServerSymbol]], str], notify: Callable[[str, str], None] | None) -> None:
@@ -673,23 +689,37 @@ class CursorFindJob:
         self.phase = "searching"
         """searching, ended or failed"""
         self.percent = 0
-        """the share of the language servers searched, in percent"""
+        """the share of the project's source files searched, in percent: at most 99 until the job ends, and never below the
+        share of the language servers searched"""
         self.current_unit = ""
         """the language of the language server being searched"""
         self.error = ""
         self.result = ""
         self._report = report
         self._notify = notify
+        self._files_total = 0
+        """the number of the project's source files"""
+        self._files_searched = 0
+        """the number of files whose symbols the search has taken"""
 
-    def run(self, search: Callable[[Callable[[str, int, int], None]], list[LanguageServerSymbol]]) -> None:
+    def run(self, search: Callable[[Callable[[str, int, int], None]], list[LanguageServerSymbol]], files: Callable[[], int]) -> None:
         """
-        Runs the search, given the callback its progress is reported to, and sends the job's status to its session as it ends.
+        Counts the project's source files, then runs the search, given the callback its progress over its language servers is
+        reported to, counting each file it searches (:data:`FILE_SEARCHED`), and sends the job's status to its session as it
+        ends.
+
+        :param search: the search, given the callback its progress over its language servers is reported to
+        :param files: counts the project's source files
         """
+        token = FILE_SEARCHED.set(self._file_searched)
         try:
+            self._files_total = files()
             self.result = self._report(search(self._progress))
             self.percent, self.current_unit, self.phase = 100, "", "ended"
         except Exception as e:
             self.error, self.phase = f"{e.__class__.__name__}: {e}", "failed"
+        finally:
+            FILE_SEARCHED.reset(token)
         if self._notify is None:
             return
         try:
@@ -700,26 +730,36 @@ class CursorFindJob:
     def _progress(self, language: str, done: int, total: int) -> None:
         """Records that the search searched ``done`` of ``total`` language servers and searches that of ``language``."""
         self.current_unit = language
-        self.percent = done * 100 // total
+        self.percent = max(self.percent, done * 100 // total)
+
+    def _file_searched(self) -> None:
+        """Counts a file whose symbols the search took, raising the share of the project's source files searched."""
+        self._files_searched += 1
+        if self._files_total > 0:
+            self.percent = max(self.percent, min(99, self._files_searched * 100 // self._files_total))
 
     def status(self) -> str:
         """:return: the job's phase, progress and error, and its result once it has ended"""
         return (
-            f"cursor_find job {self.uri}: {self.phase}; {self.percent}% of its language servers searched"
+            f"cursor_find job {self.uri}: {self.phase}; {self.percent}% of the project's source files searched"
             + (f"; searching {self.current_unit}" if self.current_unit else "")
             + (f"\nerror: {self.error}" if self.error else "")
             + (f"\n\n{self.result}" if self.result else "")
         )
 
 
+CURSOR_FIND_JOBS_MAX = 64
+"""the most cursor_find jobs :data:`CURSOR_FIND_JOBS` keeps"""
+
 CURSOR_FIND_JOBS: dict[str, CursorFindJob] = {}
-"""the cursor_find jobs by URI: each until a status call has reported it ended"""
+"""the cursor_find jobs by URI, in the order they were registered: each until a status call has reported it ended, and at
+most :data:`CURSOR_FIND_JOBS_MAX`, registering a job past that bound dropping the oldest"""
 
 
 class CursorFindStatusTool(Tool, ToolMarkerSymbolicRead):
     """
-    Reports the status of a search of the whole project that cursor_find runs as a job: its phase, the share of its language
-    servers searched, the one being searched and its error, and, once it has ended, its result.
+    Reports the status of a search of the whole project that cursor_find runs as a job: its phase, the share of the project's
+    source files searched, the language server being searched and its error, and, once it has ended, its result.
     """
 
     def apply(self, job_uri: str) -> str:

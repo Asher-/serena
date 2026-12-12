@@ -11,8 +11,7 @@ import psycopg
 
 def _dsn() -> str:
     """
-    :return: the brain database, found as every brain command finds it: the one ``STRONGAI_DATABASE_URL`` names, else
-        brain's own database
+    :return: the brain database: the one ``STRONGAI_DATABASE_URL`` names, else brain's default database
     """
     return os.environ.get("STRONGAI_DATABASE_URL") or "postgres://asher@localhost:5432/claude_brain?sslmode=disable"
 

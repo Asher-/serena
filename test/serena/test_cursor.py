@@ -1036,7 +1036,7 @@ def test_a_failed_find_job_messages_its_error() -> None:
     sent: list[tuple[str, str]] = []
     job = CursorFindJob(lambda symbols: "", lambda body, subject_uri: sent.append((body, subject_uri)))
 
-    job.run(lambda progress: [1 / 0])
+    job.run(lambda progress: [1 / 0], lambda: 1)
 
     assert job.phase == "failed"
     assert "\nerror: ZeroDivisionError: division by zero" in job.status()
@@ -1048,10 +1048,10 @@ def test_a_find_job_whose_message_cannot_be_sent_keeps_its_result() -> None:
 
     job = CursorFindJob(lambda symbols: "the candidates", lambda body, subject_uri: [1 / 0])
 
-    job.run(lambda progress: [])
+    job.run(lambda progress: [], lambda: 1)
 
     assert (job.phase, job.percent, job.result) == ("ended", 100, "the candidates")
-    assert job.status().endswith("ended; 100% of its language servers searched\n\nthe candidates")
+    assert job.status().endswith("ended; 100% of the project's source files searched\n\nthe candidates")
 
 
 def test_a_find_matching_more_than_max_matches_reports_the_name_paths_by_file():

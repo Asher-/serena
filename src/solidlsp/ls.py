@@ -837,6 +837,10 @@ SEARCH_DEADLINE: contextvars.ContextVar[SearchDeadline | None] = contextvars.Con
 """the deadline of the searches the running code makes, at which :meth:`SolidLanguageServer.request_full_symbol_tree` stops;
 None for none"""
 
+FILE_SEARCHED: contextvars.ContextVar[Callable[[], None]] = contextvars.ContextVar("file_searched", default=lambda: None)
+"""the function the symbol-tree walk of the running code calls once for each file whose symbols it takes; by default one that
+does nothing"""
+
 
 class SolidLanguageServer(ABC):
     """
@@ -2928,6 +2932,7 @@ class SolidLanguageServer(ABC):
         )
         for child in file_root_nodes:
             child["parent"] = file_symbol
+        FILE_SEARCHED.get()()
         return file_symbol
 
     def _followed_link_symbols(

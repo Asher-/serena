@@ -232,25 +232,39 @@ class Tool(Component):
 
     def _apply_within_search_deadline(self, apply_fn: ApplyMethodProtocol, **kwargs: Any) -> str:
         """
-        Applies the tool within the call's search deadline (:data:`SEARCH_DEADLINE`), :data:`SEARCH_DEADLINE_MARGIN`
-        seconds before the tool timeout, or with none when the tool timeout is none or negative (no timeout), and puts a
-        notice before the result when the deadline cut a search short.
+        Applies the tool and puts a notice before the result when the call's search deadline (:data:`SEARCH_DEADLINE`) cut a
+        search short.
         """
-        tool_timeout = self.agent.serena_config.tool_timeout
-        deadline: SearchDeadline | None = None
-        if tool_timeout is not None and tool_timeout >= 0:
-            deadline = SearchDeadline(time.monotonic() + tool_timeout - SEARCH_DEADLINE_MARGIN)
-        token = SEARCH_DEADLINE.set(deadline)
-        try:
-            result = apply_fn(**kwargs)
-        finally:
-            SEARCH_DEADLINE.reset(token)
+        result = apply_fn(**kwargs)
+        deadline = SEARCH_DEADLINE.get()
         if deadline is None or not deadline.cut_short:
             return result
         return (
-            f"The search stopped at its deadline, {SEARCH_DEADLINE_MARGIN} s before the tool timeout of {tool_timeout:g} s; "
-            f"these are the matches found before it. Narrow it with relative_path to search the rest.\n\n{result}"
+            f"The search stopped at its deadline, {SEARCH_DEADLINE_MARGIN} s before the tool timeout of "
+            f"{self.agent.serena_config.tool_timeout:g} s; these are the matches found before it. Narrow it with relative_path "
+            f"to search the rest.\n\n{result}"
         )
+
+    def _search_deadline(self) -> SearchDeadline | None:
+        """
+        :return: the search deadline of a call issued now, :data:`SEARCH_DEADLINE_MARGIN` seconds before the tool timeout,
+            or None when the tool timeout is none or negative (no timeout)
+        """
+        tool_timeout = self.agent.serena_config.tool_timeout
+        if tool_timeout is None or tool_timeout < 0:
+            return None
+        return SearchDeadline(time.monotonic() + tool_timeout - SEARCH_DEADLINE_MARGIN)
+
+    def _issue_within_search_deadline(self, log_call: bool, catch_exceptions: bool, mcp_ctx: Context | None, **kwargs) -> "TaskExecutor.Task[str]":  # type: ignore
+        """
+        Issues a call of the tool as :meth:`_issue_call` does, in a copy of the caller's context holding the call's search
+        deadline (:data:`SEARCH_DEADLINE`), which starts as the call's timeout clock starts.
+
+        :return: the issued task, whose future completes with the call's result
+        """
+        context = contextvars.copy_context()
+        context.run(SEARCH_DEADLINE.set, self._search_deadline())
+        return context.run(self._issue_call, log_call, catch_exceptions, mcp_ctx, **kwargs)
 
     def _run_detached(self, work: Callable[[], None], thread_name: str) -> None:
         """
@@ -691,7 +705,7 @@ class Tool(Component):
         """
         try:
             deadline = self.agent.serena_config.tool_timeout
-            task_exec = self._issue_call(log_call, catch_exceptions, mcp_ctx, **kwargs)
+            task_exec = self._issue_within_search_deadline(log_call, catch_exceptions, mcp_ctx, **kwargs)
         except Exception as e:
             return self._error_result(e)
         try:
@@ -713,7 +727,7 @@ class Tool(Component):
         """
         try:
             deadline = self.agent.serena_config.tool_timeout
-            task_exec = await asyncio.to_thread(self._issue_call, log_call, catch_exceptions, mcp_ctx, **kwargs)
+            task_exec = await asyncio.to_thread(self._issue_within_search_deadline, log_call, catch_exceptions, mcp_ctx, **kwargs)
         except Exception as e:
             return self._error_result(e)
         return await self._await_call(task_exec, deadline, catch_exceptions)
