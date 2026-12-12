@@ -904,6 +904,15 @@ class TestAgentGuiLogWindow:
         assert "GUI window is disabled" in caplog.text
         assert "Opening GUI window" not in caplog.text
 
+    def test_an_agent_given_a_viewer_gives_it_its_tool_names(self) -> None:
+        viewer = GuiLogViewer("dashboard")
+
+        agent = self._agent(gui_log_window=False, gui_log_viewer=viewer)
+        agent.on_shutdown(timeout=0.2)
+
+        assert agent.get_exposed_tool_instances() != []
+        assert {tool.get_name() for tool in agent.get_exposed_tool_instances()} <= set(viewer.tool_names)
+
     def test_an_agent_on_macos_opens_no_window_and_logs_that_it_is_unsupported(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:

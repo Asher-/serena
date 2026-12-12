@@ -12,6 +12,7 @@ import pytest
 
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
+from solidlsp.structural.bridge_process import StructuralBridge
 
 
 @pytest.fixture
@@ -33,6 +34,17 @@ def test_shutdown_tears_the_agent_down_and_signals_the_process_to_end(agent: Ser
     agent.shutdown()
 
     assert signals == [(os.getpid(), signal.SIGTERM)]
+
+
+def test_a_shutdown_ending_the_process_releases_the_structural_bridges(agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
+    released: list[bool] = []
+    release_every = StructuralBridge.release_every
+    # each release of every bridge of the process is recorded, then made
+    monkeypatch.setattr(StructuralBridge, "release_every", lambda: released.append(True) or release_every())
+
+    agent.on_shutdown(timeout=0.5, ending_process=True)
+
+    assert released == [True]
 
 
 def test_shutdown_signals_the_process_to_end_even_when_teardown_raises(
@@ -80,9 +92,7 @@ def test_an_agent_ends_its_process_on_descriptor_exhaustion_until_it_has_shut_do
     assert signals == [(os.getpid(), signal.SIGTERM)]
 
 
-def test_descriptor_exhaustion_reported_after_the_agent_shut_down_ends_nothing(
-    agent: SerenaAgent, signals: list[tuple[int, int]]
-) -> None:
+def test_descriptor_exhaustion_reported_after_the_agent_shut_down_ends_nothing(agent: SerenaAgent, signals: list[tuple[int, int]]) -> None:
     """Descriptor exhaustion reported once the agent has shut down ends nothing through it."""
     from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 
