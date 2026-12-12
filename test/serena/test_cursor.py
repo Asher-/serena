@@ -1035,6 +1035,24 @@ def test_a_find_that_reaches_the_tool_deadline_returns_the_matches_found_so_far_
     tool.agent.get_cursor_manager.return_value.register_cursor_at_symbol.assert_not_called()
 
 
+def test_a_find_matching_more_than_max_matches_reports_the_name_paths_by_file():
+    from serena.tools.cursor_tools import CursorFindTool
+
+    tool = object.__new__(CursorFindTool)
+    tool.agent = MagicMock()
+    tool.agent.serena_config.tool_timeout = 240
+    tool.agent.get_cursor_manager.return_value.find_symbols.return_value = [
+        _make_symbol(name="Foo", rel_path="src/a.py"),
+        _make_symbol(name="Foo", rel_path="src/b.py"),
+        _make_symbol(name="Foo", rel_path="src/b.py", name_path="Bar/Foo"),
+    ]
+
+    out = tool.apply(name_path_pattern="Foo", because="x", max_matches=2)
+
+    assert "Matched 3>2 symbols" in out
+    assert '"src/b.py": ["Foo", "Bar/Foo"]' in out.replace("\n", "").replace("  ", "")
+
+
 class TestCursorGrepSurfacesNonSymbolHits:
     """``cursor_grep`` surfaces hits with no enclosing symbol as file-level
     blocks (matched line + number + context) instead of dropping them to a

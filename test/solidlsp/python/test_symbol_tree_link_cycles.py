@@ -7,10 +7,12 @@ cached for the project are bounded by its files; and a stopped server keeps none
 
 import gc
 import logging
+import os
 import weakref
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import psutil
 import pytest
@@ -176,3 +178,46 @@ def test_a_server_started_again_after_a_stop_serves_the_symbols_of_its_files(tmp
         names = [symbol["name"] for symbol in ls.request_document_symbols("main.py").root_symbols]
 
     assert names == ["ordinary"]
+
+
+def test_a_symbol_tree_requested_within_a_missing_or_ignored_path_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "build").mkdir()
+    ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path), ignored_paths=["build"])
+
+    with pytest.raises(FileNotFoundError):
+        ls.request_full_symbol_tree(within_relative_path="missing")
+    with pytest.raises(ValueError, match="ignored"):
+        ls.request_full_symbol_tree(within_relative_path="build")
+
+
+def test_a_workspace_root_that_is_ignored_adds_no_symbol(tmp_path: Path) -> None:
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "out.py").write_text("def built():\n    return 1\n", encoding="utf-8")
+
+    ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path), ignored_paths=["build"], workspace_folders=["build"])
+
+    assert ls.request_full_symbol_tree() == []
+
+
+def test_a_directory_that_cannot_be_listed_adds_no_symbol(tmp_path: Path) -> None:
+    (tmp_path / "locked").mkdir()
+    (tmp_path / "locked").chmod(0)
+    try:
+        ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path))
+        # the root's package symbol holds nothing of the directory it cannot list
+        assert ls.request_full_symbol_tree()[0]["children"] == []
+    finally:
+        (tmp_path / "locked").chmod(0o755)
+
+
+def test_an_entry_with_no_path_relative_to_the_repository_adds_no_symbol(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "main.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+    ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path))
+    relpath = os.path.relpath
+    drive_mismatch = MagicMock(side_effect=ValueError("path is on mount 'D:', start on mount 'C:'"))
+    # the file's entry is on another drive than the repository, as on Windows, so it has no path relative to it
+    monkeypatch.setattr(
+        os.path, "relpath", lambda path, start=os.curdir: drive_mismatch() if path.endswith("main.py") else relpath(path, start)
+    )
+
+    assert ls.request_full_symbol_tree()[0]["children"] == []
