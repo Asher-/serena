@@ -21,6 +21,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Any, ClassVar, Generic, TypeVar
 
 from solidlsp.util import supervise
@@ -170,7 +171,7 @@ class KeptStates(Generic[S]):
         Takes over every live process of this kind an ended instance held, each held for the first use of its command, and
         consumes the outcome of each that has ended. Serena does this when it starts, so a process it never uses is owned.
         Each command's take-over is elected in :data:`PENDING_COMMANDS`, so that its first use waits for that command alone,
-        and a command a first use is taking over already is left to it.
+        and a command a first use is taking over already is left to it, which holds the command's other live processes.
         """
         for states in cls.everywhere():
             if PENDING_COMMANDS.mark(states):
@@ -448,7 +449,8 @@ class Holdings:
     def take_or_take_over(self, states: KeptStates[S]) -> S | None:
         """
         Takes a command's process for its first use, once elected in :data:`PENDING_COMMANDS`, so that it waits for that
-        command's take-over in flight alone.
+        command's take-over in flight alone; then takes over and holds every other live process of the command an ended
+        instance held, so that none is left unowned.
 
         :param states: the state files of the command.
         :return: the state of a live process of that command, now the caller's: one this instance holds, else one an ended
@@ -459,7 +461,11 @@ class Holdings:
         try:
             return self.take(states) or states.take_over()
         finally:
-            PENDING_COMMANDS.clear(states)
+            try:
+                while (state := states.take_over()) is not None:
+                    self.hold(states, state)
+            finally:
+                PENDING_COMMANDS.clear(states)
 
     def _take_one(self, states: KeptStates[S], path: Path) -> S | None:
         """
@@ -658,7 +664,7 @@ class PendingCommands:
     """
 
     def __init__(self) -> None:
-        self._events: dict[str, threading.Event] = {}
+        self._events: dict[str, Event] = {}
         """the event of each command whose take-over is in flight, by its states' key, elected by one setdefault and removed
         as that take-over ends: one entry per take-over in flight"""
 
@@ -668,7 +674,7 @@ class PendingCommands:
         :return: whether the caller is elected to take the command over, its take-over now in flight; False while another
             take-over of the command is in flight.
         """
-        event = threading.Event()
+        event = Event()
         return self._events.setdefault(states.key, event) is event
 
     def clear(self, states: KeptStates[Any]) -> None:

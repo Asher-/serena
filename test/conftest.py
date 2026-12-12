@@ -5,11 +5,7 @@ import platform
 import re
 import shutil as _sh
 import subprocess
-import sys
 import tempfile
-import threading
-import time
-import traceback
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -845,16 +841,3 @@ def find_identifier_pos(
                     return line_idx, match.start() + column_offset
                 current_index += 1
     return None
-
-
-def _await_waiting(thread: threading.Thread) -> None:
-    """
-    Returns once the thread is blocked in a wait of :mod:`threading`, which shows the wait without timing it; fails when
-    the thread has not waited within a minute.
-
-    :param thread: a started thread.
-    """
-    deadline = time.monotonic() + 60.0
-    while ", in wait\n" not in "".join(traceback.format_stack(sys._current_frames()[thread.ident])):
-        assert time.monotonic() < deadline, f"{thread.name} did not wait"
-        time.sleep(0.01)

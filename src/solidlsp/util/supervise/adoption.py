@@ -118,15 +118,17 @@ class Adoption:
         self._kept_records = {Path(record) for record in kept_records}
         self._continuations = continuations
         self._claimed: set[str] = set()
-        """the calls :meth:`claim_calls` claimed that no take-up has answered for yet, given up as :meth:`adopt` ends"""
+        """the calls :meth:`claim_calls` claimed whose record :meth:`adopt` has handed to no thread yet, given up as it ends"""
 
     def adopt(self, skip: Collection[Path] = ()) -> list[threading.Thread]:
         """
-        Takes up every such record, the call of each process still running claimed before this returns; a call
-        :meth:`claim_calls` claimed that no take-up answers for is given up, however this ends.
+        Takes up every such record, each on a thread of its own, so that a ``resume`` of a call waits for its own record
+        alone; the call of each record a continuation answers is claimed before this returns. A call :meth:`claim_calls`
+        claimed whose record no thread takes up is given up, however this ends.
 
         :param skip: the records of processes this instance holds already.
-        :return: the threads waiting on the processes still running, each ending once it has consumed its process's outcome.
+        :return: the threads taking up the records, each ending once it has consumed its process's outcome or given its call
+            up.
         """
         watchers = []
         held = {Path(record) for record in skip}
@@ -171,28 +173,39 @@ class Adoption:
 
     def _adopt_one(self, record: Record, held: set[Path]) -> threading.Thread | None:
         """
-        :param record: a record listed at startup, closed here unless handed to :meth:`_consume`.
+        :param record: a record listed at startup, closed here unless handed to the thread that takes it up.
         :param held: the records of processes this instance holds already.
-        :return: the thread waiting on its process, when it is taken up and still runs.
+        :return: the thread taking up the record, which answers for its call from then on; None when it is left to another.
         """
         with contextlib.ExitStack() as unconsumed:
             unconsumed.callback(record.close)
             if self._left_to_another(record, held):
                 return None
-            try:
-                ended = self._take_up(record)
-            except Exception as e:
-                DescriptorExhaustion.report(e, f"taking up the process of {record.path}")
-                log.exception("Could not take up the process of %s: %s", record.path, e)
-                return None
-            if ended:
-                unconsumed.pop_all()
-                self._consume(record)
-                return None
-            watcher = threading.Thread(target=self._consume, args=(record,), name=f"adopted-{record.path.stem}", daemon=True)
+            if self._continuation(record) is not None:
+                self._calls.claim(record.call_id)
+            watcher = threading.Thread(target=self._take_up_and_consume, args=(record,), name=f"adopted-{record.path.stem}", daemon=True)
             watcher.start()
             unconsumed.pop_all()
+            self._claimed.discard(record.call_id)
             return watcher
+
+    def _take_up_and_consume(self, record: Record) -> None:
+        """
+        Takes up a record, then consumes its process's outcome; when the take-up fails, the record is closed and a claim of
+        its call is given up, so that the call is answered with the restart failure.
+
+        :param record: a record listed at startup and left to no other, closed here.
+        """
+        try:
+            self._take_up(record)
+        except Exception as e:
+            DescriptorExhaustion.report(e, f"taking up the process of {record.path}")
+            log.exception("Could not take up the process of %s: %s", record.path, e)
+            record.close()
+            if record.call_id:
+                self._calls.unclaim(record.call_id)
+            return
+        self._consume(record)
 
     def _take_up(self, record: Record) -> bool:
         """
@@ -208,9 +221,6 @@ class Adoption:
         # a live process held by this instance, so its supervisor does not end it while this instance waits on it
         if not record.outcome().ended:
             _hold(record)
-
-        # the call, now answered for here
-        self._claimed.discard(record.call_id)
 
         # the call, claimed when a continuation answers it, and otherwise answered with the restart failure unless it holds a result
         if self._continuation(record) is not None:

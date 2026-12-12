@@ -135,8 +135,9 @@ def test_startup_adoption_forgets_an_ended_process_whose_spec_names_no_holder(ro
     left.wait()
 
     watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+    for watcher in watchers:
+        watcher.join(60)
 
-    assert watchers == []
     assert not has_row(left.record)
 
 
@@ -150,8 +151,9 @@ def test_startup_adoption_does_not_take_up_a_process_whose_holder_cannot_be_reco
 
     with caplog.at_level(logging.ERROR):
         watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+        for watcher in watchers:
+            watcher.join(60)
     go.fire()
 
-    assert watchers == []
     assert any("Could not take up the process of" in message for message in caplog.messages)
     assert has_row(left.record)

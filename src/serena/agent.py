@@ -2167,33 +2167,45 @@ class SerenaAgent:
         take-over alone.
 
         :param calls: the journal of the calls serena serves.
-        :return: the thread ``adoption``, which ends once every process is taken up.
+        :return: the thread ``adoption``, which ends once every record is handed to a thread ``adopted-…`` that takes it up
+            and every live kept process is held.
         """
         calls.hold_resumes()
         adoption = threading.Thread(target=self._finish_adoption, args=(calls,), name="adoption", daemon=True)
-        adoption.start()
+        try:
+            adoption.start()
+        except BaseException:
+            calls.release_resumes()
+            raise
         return adoption
 
     def _finish_adoption(self, calls: CallJournal) -> None:
         """
-        Claims the calls continuations answer and then serves the held ``brain/resume`` requests, however the claiming ends;
-        then takes over each live kept process, its take-over elected per command, for its command's first use; then, however
-        those steps end, takes up every other record but the viewer's, giving up each claim no take-up answers for
-        (decision://brain/daemon_restart_survival/journal/continuation).
+        Claims the calls continuations answer and then serves the held ``brain/resume`` requests, however the claiming, or
+        what precedes it, ends; then takes up every record but the viewer's and the kept processes', each on a thread of its
+        own, giving up each claim no take-up answers for (decision://brain/daemon_restart_survival/journal/continuation);
+        then, however that ends, takes over each live kept process, its take-over elected per command, for its command's
+        first use.
         """
-        kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
-        viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
-        held = [viewer.record] if viewer is not None else []
-        adoption = supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records)
+        try:
+            kept_records = LanguageServerStates.named_records() | BridgeStates.named_records()
+            viewer = manager.viewer_process if (manager := self._dashboard_manager) is not None else None
+            held = [viewer.record] if viewer is not None else []
+            adoption = supervise.Adoption(calls, (LANGUAGE_SERVER_KIND, BRIDGE_KIND), kept_records)
+        except BaseException:
+            calls.release_resumes()
+            raise
         try:
             try:
                 adoption.claim_calls(skip=held)
             finally:
                 calls.release_resumes()
-            LanguageServerStates.hold_everywhere()
-            BridgeStates.hold_everywhere()
         finally:
-            adoption.adopt(skip=held)
+            try:
+                adoption.adopt(skip=held)
+            finally:
+                LanguageServerStates.hold_everywhere()
+                BridgeStates.hold_everywhere()
 
     def open_dashboard(self) -> bool:
         """

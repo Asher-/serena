@@ -11,7 +11,6 @@ import functools
 import json
 import logging
 import shutil
-import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from contextlib import suppress
@@ -19,6 +18,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, TypeVar
 
 import anyio
@@ -262,7 +262,7 @@ class CallJournal:
         leaves the call with none open"""
         self._closed = False
         """whether this instance closed the journal; a later close does nothing"""
-        self._resumable = threading.Event()
+        self._resumable = Event()
         """set while a resume may be served: cleared by :meth:`hold_resumes` and set again by :meth:`release_resumes`"""
         self._resumable.set()
 
@@ -419,12 +419,15 @@ class CallJournal:
 
     def unclaim(self, call_id: str) -> None:
         """
-        Gives up this instance's claim of a call it will not answer: the call is answered as a call no live instance
-        answers, with its journaled answer or else the restart failure, and a ``resume`` waiting on it is answered so.
+        Gives up this instance's claim of a call it will not answer, if it holds one: the call is answered as a call no live
+        instance answers, with its journaled answer or else the restart failure, and a ``resume`` waiting on it is answered
+        so. A call this instance does not claim is left as it is.
 
-        :param call_id: a call this instance claimed and has not answered.
+        :param call_id: a call this instance has not answered.
         """
-        self._on_owner(call_id, lambda owner: owner.open.pop(call_id).set_result(self._lose(owner, call_id)))
+        self._on_owner(
+            call_id, lambda owner: owner.open.pop(call_id).set_result(self._lose(owner, call_id)) if call_id in owner.open else None
+        )
 
     def hold_resumes(self) -> None:
         """

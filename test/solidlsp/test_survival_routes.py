@@ -38,7 +38,7 @@ from solidlsp.ls_survival import (
 from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
-from test.conftest import _await_waiting
+from test.event_waits import observed_event_waits
 from test.solidlsp.util.supervise_routes.support import ROW_STATES, has_row, starts_killed_with_test, states_left_at_forget, write_record
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
@@ -737,7 +737,8 @@ def test_a_hold_whose_fifo_a_first_use_takes_before_the_hold_opens_it_leaves_the
     process.wait()
 
 
-def test_a_first_use_waits_for_its_own_commands_take_over_alone(tmp_path: Path) -> None:
+def test_a_first_use_waits_for_its_own_commands_take_over_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = observed_event_waits(monkeypatch, ls_survival)
     held_states = LanguageServerStates(["held"], str(tmp_path))
     other_states = LanguageServerStates(["other"], str(tmp_path))
     taking = threading.Thread(target=Holdings().take_or_take_over, args=(held_states,))
@@ -746,7 +747,7 @@ def test_a_first_use_waits_for_its_own_commands_take_over_alone(tmp_path: Path) 
     try:
         assert Holdings().take_or_take_over(other_states) is None
         taking.start()
-        _await_waiting(taking)
+        assert waits.get(timeout=60) is taking
     finally:
         PENDING_COMMANDS.clear(held_states)
     taking.join()
@@ -766,9 +767,9 @@ def test_awaiting_a_command_with_no_take_over_in_flight_returns_at_once(tmp_path
 
 def test_startup_leaves_a_command_a_first_use_is_taking_over_to_it(tmp_path: Path) -> None:
     states = LanguageServerStates(["taken by its first use"], str(tmp_path))
-    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
-    state = LanguageServerState(record=str(process.record), instance_pid=1, instance_start="1.000000", initialize_result={})
-    states.save(state)
+    held = [supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True) for _ in range(2)]
+    for process in held:
+        states.save(LanguageServerState(record=str(process.record), instance_pid=1, instance_start="1.000000", initialize_result={}))
 
     assert PENDING_COMMANDS.mark(states)
     try:
@@ -776,10 +777,13 @@ def test_startup_leaves_a_command_a_first_use_is_taking_over_to_it(tmp_path: Pat
     finally:
         PENDING_COMMANDS.clear(states)
 
-    # the state is left as the ended instance named it, for the first use taking the command over
-    assert states.paths() == [states.path_of(state)] and HOLDINGS.take(states) is None
-    process.kill()
-    process.wait()
+    # both are left as the ended instance named them; the first use takes one over and holds the other
+    assert HOLDINGS.take(states) is None
+    state = HOLDINGS.take_or_take_over(states)
+    assert state is not None and HOLDINGS.take(states) is not None
+    for process in held:
+        process.kill()
+        process.wait()
 
 
 def test_a_first_use_leaves_a_held_state_an_ended_instance_names(tmp_path: Path) -> None:
