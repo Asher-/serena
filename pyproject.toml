@@ -43,6 +43,7 @@ dependencies = [
   "pygls==2.1.1", # used to implement an msl language server
   "lsprotocol==2025.0.0",
   "libcst==1.7.0", # Python structural backend: byte-identical round-trip parse/serialize
+  "psycopg[binary]==3.3.10", # posts the messages of detached jobs to brain's agent_messages
   "libclang==18.1.1", # C++ structural backend: AST-anchored source-range rewriter via clang.cindex
   "markdown-it-py==3.0.0", # Markdown structural backend: source-mapped CommonMark tokenizer
   "mdit-py-plugins==0.5.0", # Markdown structural backend: tables, front-matter, footnote extensions

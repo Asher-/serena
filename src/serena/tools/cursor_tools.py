@@ -10,21 +10,24 @@ LSP-addressable (symbol-level) activity.
 """
 
 import difflib
-import time
+import logging
+import secrets
 from collections import defaultdict
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from serena.code_editor import LandedEditError
 from serena.cursor import CursorManager, EdgeType, PlaintextCursorState, ReadRung, StructuralCursorState
 from serena.symbol import LanguageServerSymbol
 from serena.tools import SUCCESS_RESULT
-from serena.tools.tools_base import Tool, ToolMarkerNamesProjectRoot, ToolMarkerSymbolicEdit, ToolMarkerSymbolicRead
+from serena.tools.tools_base import Tool, ToolCallError, ToolMarkerNamesProjectRoot, ToolMarkerSymbolicEdit, ToolMarkerSymbolicRead
+from serena.util.brain_messages import send_session_message
 from serena.util.file_lifecycle import StaleWriteError
 from serena.util.line_numbers import to_display_line, to_internal_line
 from serena.util.staleness import UNCONDITIONAL, ExpectedVersion, check_stale, read_file_version
 from serena.util.text_utils import MatchedConsecutiveLines
-from solidlsp.ls import SearchDeadline
+from solidlsp.ls import SEARCH_DEADLINE
 from solidlsp.ls_types import SymbolKind
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 
@@ -511,61 +514,61 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
         :param max_answer_chars: maximum characters for the candidate-list output; -1 means use default.
         :return: a cursor view (unique match) or a JSON-formatted candidate list.
         """
-        if include_body:
-            depth = 0
-        assert max_matches != 0, "max_matches must be > 0 or equal to -1."
-        parsed_include_kinds: Sequence[SymbolKind] | None = [SymbolKind(k) for k in include_kinds] if include_kinds else None
-        parsed_exclude_kinds: Sequence[SymbolKind] | None = [SymbolKind(k) for k in exclude_kinds] if exclude_kinds else None
-        # the search stops a margin before the tool deadline, so that what it found is returned before the call times out
-        deadline = SearchDeadline(time.monotonic() + self.agent.serena_config.tool_timeout - 5)
-        symbols = self.agent.get_cursor_manager().find_symbols(
-            name_path_pattern,
-            relative_path=relative_path or None,
-            include_kinds=parsed_include_kinds,
-            exclude_kinds=parsed_exclude_kinds,
-            substring_matching=substring_matching,
-            deadline=deadline,
-        )
-        notice = (
-            f"The search stopped at the tool deadline of {self.agent.serena_config.tool_timeout:g} s; these are the matches found "
-            "before it. Narrow it with relative_path to search the rest.\n\n"
-            if deadline.cut_short
-            else ""
-        )
-        if not symbols:
-            return f"why: {because}\n\n{notice}No symbols found matching '{name_path_pattern}'."
-        if len(symbols) == 1 and not deadline.cut_short:
-            view_args = (cursor_id, edge_types, include_body, offset_line, max_lines, max_bytes, continuation)
-            return self._unique_match_view(symbols[0], because, *view_args)
-        return notice + self._candidates_report(symbols, because, depth, include_body, max_matches, max_answer_chars)
+        search = _SymbolSearch(name_path_pattern, relative_path, include_kinds, exclude_kinds, substring_matching)
+        report = _CandidatesFormat(because, 0 if include_body else depth, include_body, max_matches, max_answer_chars)
+        if not relative_path:
+            return self._start_find_job(search, report)
+        return self._find_now(search, report, _CursorView(cursor_id, edge_types, offset_line, max_lines, max_bytes, continuation))
 
-    def _unique_match_view(
-        self,
-        symbol: LanguageServerSymbol,
-        because: str,
-        cursor_id: str,
-        edge_types: list[str],
-        include_body: bool,
-        offset_line: int,
-        max_lines: int,
-        max_bytes: int,
-        continuation: str,
-    ) -> str:
+    def _find_now(self, search: "_SymbolSearch", report: "_CandidatesFormat", view: "_CursorView") -> str:
+        """
+        :return: the report of a search within a path, run within the call: the view of a cursor started on the one symbol it
+            found, unless the call's search deadline (:data:`SEARCH_DEADLINE`) cut it short, and the candidates otherwise
+        """
+        symbols = search.found_by(self.agent.get_cursor_manager())
+        if not symbols:
+            return f"why: {report.because}\n\nNo symbols found matching '{search.name_path_pattern}'."
+        deadline = SEARCH_DEADLINE.get()
+        if len(symbols) == 1 and (deadline is None or not deadline.cut_short):
+            return self._unique_match_view(symbols[0], report.because, report.include_body, view)
+        return self._candidates_report(symbols, report)
+
+    def _start_find_job(self, search: "_SymbolSearch", report: "_CandidatesFormat") -> str:
+        """
+        Starts a search of the whole project as a detached job (convention://global/tool/long_running), whose status
+        :class:`CursorFindStatusTool` reports and which, when it ends, is sent by message to the calling Claude Code session.
+
+        :return: the job's receipt
+        """
+        from serena.mcp import call_session_id
+
+        session_id = call_session_id()
+        job = CursorFindJob(
+            lambda symbols: self._candidates_report(symbols, report),
+            None if session_id is None else lambda body, subject_uri: send_session_message(session_id, body, subject_uri),
+        )
+        CURSOR_FIND_JOBS[job.uri] = job
+        self._run_detached(lambda: job.run(lambda progress: search.found_by(self.agent.get_cursor_manager(), progress)), "cursor-find")
+        return (
+            f"why: {report.because}\n\nThe search of the whole project runs as job {job.uri}. Its result is sent to this "
+            "session by message when it ends; cursor_find_status reports the job's progress meanwhile."
+        )
+
+    def _unique_match_view(self, symbol: LanguageServerSymbol, because: str, include_body: bool, view: "_CursorView") -> str:
         """Starts a cursor on the one symbol a search found, recording the search's goal on it, and returns the cursor's view."""
         manager = self.agent.get_cursor_manager()
         cid, state = manager.register_cursor_at_symbol(
-            symbol, cursor_id=cursor_id or None, edge_types=_parse_edge_types(edge_types) if edge_types else None
+            symbol, cursor_id=view.cursor_id or None, edge_types=_parse_edge_types(view.edge_types) if view.edge_types else None
         )
         state.last_reasoning = because
         # register_cursor_at_symbol creates a cursor with include_body=False; the multi-candidate path honors it as well
         if include_body:
             state.include_body = True
-        view = manager.format_cursor_view(cid, offset_line=offset_line, max_lines=max_lines, max_bytes=max_bytes, continuation=continuation)
-        return f"Found unique match; started cursor {cid}.\n\n{view}"
+        return f"Found unique match; started cursor {cid}.\n\n" + manager.format_cursor_view(
+            cid, offset_line=view.offset_line, max_lines=view.max_lines, max_bytes=view.max_bytes, continuation=view.continuation
+        )
 
-    def _candidates_report(
-        self, symbols: list[LanguageServerSymbol], because: str, depth: int, include_body: bool, max_matches: int, max_answer_chars: int
-    ) -> str:
+    def _candidates_report(self, symbols: list[LanguageServerSymbol], report: "_CandidatesFormat") -> str:
         """
         :return: the report of the symbols a search found, more than one or found before the search was cut short, as
             :meth:`apply` documents it
@@ -574,17 +577,164 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
         rel_path_to_name_paths: defaultdict[str, list[str]] = defaultdict(list)
         for s in symbols:
             rel_path_to_name_paths[s.location.relative_path or "unknown"].append(s.get_name_path())
-        if 0 < max_matches < n_matches:
-            summary = f"Matched {n_matches}>{max_matches} symbols; refine your pattern or use cursor_start with a specific name path."
-            return f"why: {because}\n\n{summary}\n{self._to_json(rel_path_to_name_paths)}"
-        to_dict_args: dict[str, Any] = dict(kind=True, relative_path=True, body_location=True, depth=depth, body=include_body)
-        candidate_dicts = [s.to_dict(children_name=True, children_name_path=False, **to_dict_args) for s in symbols]
+        if 0 < report.max_matches < n_matches:
+            return (
+                f"why: {report.because}\n\nMatched {n_matches}>{report.max_matches} symbols; refine your pattern or use "
+                f"cursor_start with a specific name path.\n{self._to_json(rel_path_to_name_paths)}"
+            )
         result = (
-            f"why: {because}\n\nFound {n_matches} matching symbols; pick one and call cursor_start on its name path.\n"
-            f"{self._to_json(candidate_dicts)}"
+            f"why: {report.because}\n\nFound {n_matches} matching symbols; pick one and call cursor_start on its name path.\n"
+            f"{self._to_json([report.candidate(s) for s in symbols])}"
         )
-        shortened = f"Candidates (shortened):\n{self._to_json(rel_path_to_name_paths)}"
-        return self._limit_length(result, max_answer_chars, shortened_result_factories=[lambda: shortened])
+        return self._limit_length(
+            result,
+            report.max_answer_chars,
+            shortened_result_factories=[lambda: f"Candidates (shortened):\n{self._to_json(rel_path_to_name_paths)}"],
+        )
+
+
+@dataclass
+class _SymbolSearch:
+    """What a cursor_find looks for, and where (see :meth:`CursorFindTool.apply`)."""
+
+    name_path_pattern: str
+    relative_path: str
+    include_kinds: list[int]
+    exclude_kinds: list[int]
+    substring_matching: bool
+
+    def found_by(self, manager: CursorManager, progress: Callable[[str, int, int], None] | None = None) -> list[LanguageServerSymbol]:
+        """
+        :return: the symbols the search finds through ``manager``, whose ``progress`` it reports as
+            :meth:`CursorManager.find_symbols` does
+        """
+        return manager.find_symbols(
+            self.name_path_pattern,
+            relative_path=self.relative_path or None,
+            include_kinds=[SymbolKind(k) for k in self.include_kinds] if self.include_kinds else None,
+            exclude_kinds=[SymbolKind(k) for k in self.exclude_kinds] if self.exclude_kinds else None,
+            substring_matching=self.substring_matching,
+            progress=progress,
+        )
+
+
+@dataclass
+class _CandidatesFormat:
+    """How a cursor_find reports the symbols it found (see :meth:`CursorFindTool.apply`)."""
+
+    because: str
+    depth: int
+    include_body: bool
+    max_matches: int
+    max_answer_chars: int
+
+    def __post_init__(self) -> None:
+        assert self.max_matches != 0, "max_matches must be > 0 or equal to -1."
+
+    def candidate(self, symbol: LanguageServerSymbol) -> LanguageServerSymbol.OutputDict:
+        """:return: the entry of a candidate symbol in the list of candidates"""
+        return symbol.to_dict(
+            kind=True,
+            relative_path=True,
+            body_location=True,
+            depth=self.depth,
+            body=self.include_body,
+            children_name=True,
+            children_name_path=False,
+        )
+
+
+@dataclass
+class _CursorView:
+    """The cursor a cursor_find starts on a unique match, and the window of its view (see :meth:`CursorFindTool.apply`)."""
+
+    cursor_id: str
+    edge_types: list[str]
+    offset_line: int
+    max_lines: int
+    max_bytes: int
+    continuation: str
+
+
+class CursorFindJob:
+    """
+    A search of the whole project by cursor_find, run detached (convention://global/tool/long_running): its phase, its
+    progress over the language servers it searches, its error and its result, which its status reports and which is sent by
+    message to the Claude Code session that started it when it ends.
+    """
+
+    def __init__(self, report: Callable[[list[LanguageServerSymbol]], str], notify: Callable[[str, str], None] | None) -> None:
+        """
+        :param report: makes the job's result of the symbols the search found
+        :param notify: sends a message, given its body and the URI it is about, to the session that started the job; None when
+            no session is known
+        """
+        self.uri = f"job://serena/cursor_find/{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}-{secrets.token_hex(4)}"
+        self.phase = "searching"
+        """searching, ended or failed"""
+        self.percent = 0
+        """the share of the language servers searched, in percent"""
+        self.current_unit = ""
+        """the language of the language server being searched"""
+        self.error = ""
+        self.result = ""
+        self._report = report
+        self._notify = notify
+
+    def run(self, search: Callable[[Callable[[str, int, int], None]], list[LanguageServerSymbol]]) -> None:
+        """
+        Runs the search, given the callback its progress is reported to, and sends the job's status to its session as it ends.
+        """
+        try:
+            self.result = self._report(search(self._progress))
+            self.percent, self.current_unit, self.phase = 100, "", "ended"
+        except Exception as e:
+            self.error, self.phase = f"{e.__class__.__name__}: {e}", "failed"
+        if self._notify is None:
+            return
+        try:
+            self._notify(self.status(), self.uri)
+        except Exception as e:
+            logging.getLogger(__name__).error(f"The status of {self.uri} could not be sent to its session: {e}", exc_info=e)
+
+    def _progress(self, language: str, done: int, total: int) -> None:
+        """Records that the search searched ``done`` of ``total`` language servers and searches that of ``language``."""
+        self.current_unit = language
+        self.percent = done * 100 // total
+
+    def status(self) -> str:
+        """:return: the job's phase, progress and error, and its result once it has ended"""
+        return (
+            f"cursor_find job {self.uri}: {self.phase}; {self.percent}% of its language servers searched"
+            + (f"; searching {self.current_unit}" if self.current_unit else "")
+            + (f"\nerror: {self.error}" if self.error else "")
+            + (f"\n\n{self.result}" if self.result else "")
+        )
+
+
+CURSOR_FIND_JOBS: dict[str, CursorFindJob] = {}
+"""the cursor_find jobs by URI: each until a status call has reported it ended"""
+
+
+class CursorFindStatusTool(Tool, ToolMarkerSymbolicRead):
+    """
+    Reports the status of a search of the whole project that cursor_find runs as a job: its phase, the share of its language
+    servers searched, the one being searched and its error, and, once it has ended, its result.
+    """
+
+    def apply(self, job_uri: str) -> str:
+        """
+        Reports the status of a cursor_find job. Once the job has ended, its status is reported once and the job dropped.
+
+        :param job_uri: the job's URI, as cursor_find returned it
+        :return: the job's phase, progress and error, and its result once it has ended
+        """
+        job = CURSOR_FIND_JOBS.get(job_uri)
+        if job is None:
+            raise ToolCallError(f"Error: no cursor_find job {job_uri}: it never ran here, or its end was already reported.")
+        if job.phase != "searching":
+            CURSOR_FIND_JOBS.pop(job_uri, None)
+        return job.status()
 
 
 class CursorGrepTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):

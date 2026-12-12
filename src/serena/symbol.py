@@ -16,7 +16,7 @@ from sensai.util.string import ToStringMixin
 
 import serena.jetbrains.jetbrains_types as jb
 from solidlsp import SolidLanguageServer, ls_types
-from solidlsp.ls import LSPFileBuffer, SearchDeadline
+from solidlsp.ls import SEARCH_DEADLINE, LSPFileBuffer
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
 from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
 from solidlsp.ls_utils import TextUtils
@@ -749,15 +749,20 @@ class LanguageServerSymbolRetriever:
         exclude_kinds: Sequence[SymbolKind] | None = None,
         substring_matching: bool = False,
         within_relative_path: str | None = None,
-        deadline: SearchDeadline | None = None,
+        progress: Callable[[str, int, int], None] | None = None,
     ) -> list[LanguageServerSymbol]:
-        """Finds the symbols a name path pattern (see :class:`NamePathMatcher`) matches, filtered by path and kind, before ``deadline``."""
+        """
+        Finds the symbols a name path pattern (see :class:`NamePathMatcher`) matches, filtered by path and kind.
+
+        :param progress: called before each language server is searched, with its language, the number of servers searched
+            and the number of all servers searched
+        """
         symbols: list[LanguageServerSymbol] = []
-        for lang_server in self._language_servers_for(within_relative_path):
-            if deadline is not None and deadline.has_passed():
-                break
-            symbol_roots = lang_server.request_full_symbol_tree(within_relative_path=within_relative_path, deadline=deadline)
-            for root in symbol_roots:
+        lang_servers = list(self._language_servers_for(within_relative_path))
+        for done, lang_server in enumerate(lang_servers):
+            if progress is not None:
+                progress(lang_server.language_id, done, len(lang_servers))
+            for root in lang_server.request_full_symbol_tree(within_relative_path=within_relative_path):
                 symbols.extend(
                     LanguageServerSymbol(root).find(
                         name_path_pattern, include_kinds=include_kinds, exclude_kinds=exclude_kinds, substring_matching=substring_matching
@@ -797,22 +802,36 @@ class LanguageServerSymbolRetriever:
             substring_matching=substring_matching,
             within_relative_path=within_relative_path,
         )
-        if len(symbol_candidates) == 1:
-            return symbol_candidates[0]
-        elif len(symbol_candidates) == 0:
-            raise ValueError(f"No symbol matching '{name_path_pattern}' found")
-        else:
-            # There are multiple candidates.
-            # If only one of the candidates has the given pattern as its exact name path, return that one
-            exact_matches = [s for s in symbol_candidates if s.get_name_path() == name_path_pattern]
-            if len(exact_matches) == 1:
-                return exact_matches[0]
-            # otherwise, raise an error
-            include_rel_path = within_relative_path is not None
+        return self._unique_candidate(symbol_candidates, name_path_pattern, within_relative_path)
+
+    def _unique_candidate(
+        self, candidates: list[LanguageServerSymbol], name_path_pattern: str, within_relative_path: str | None
+    ) -> LanguageServerSymbol:
+        """
+        :param candidates: the symbols a search for ``name_path_pattern`` found
+        :return: the one candidate, or else the one candidate whose name path is the pattern itself
+        :raises ValueError: when there is no such candidate, or when the search's deadline (:data:`SEARCH_DEADLINE`) cut it
+            short, so that a candidate it found is not known to be unique
+        """
+        deadline = SEARCH_DEADLINE.get()
+        if deadline is not None and deadline.cut_short:
             raise ValueError(
-                f"Found multiple {len(symbol_candidates)} symbols matching '{name_path_pattern}'. "
-                "They are: \n" + json.dumps([s.to_dict(kind=True, relative_path=include_rel_path) for s in symbol_candidates], indent=2)
+                f"No unique symbol matching '{name_path_pattern}' was found before the search stopped at its deadline; "
+                "narrow it with relative_path to search the rest"
             )
+        if len(candidates) == 1:
+            return candidates[0]
+        if not candidates:
+            raise ValueError(f"No symbol matching '{name_path_pattern}' found")
+        # if only one of the candidates has the given pattern as its exact name path, return that one
+        exact_matches = [s for s in candidates if s.get_name_path() == name_path_pattern]
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        include_rel_path = within_relative_path is not None
+        raise ValueError(
+            f"Found multiple {len(candidates)} symbols matching '{name_path_pattern}'. "
+            "They are: \n" + json.dumps([s.to_dict(kind=True, relative_path=include_rel_path) for s in candidates], indent=2)
+        )
 
     def find_by_location(self, location: LanguageServerSymbolLocation) -> LanguageServerSymbol | None:
         if location.relative_path is None:

@@ -2,8 +2,11 @@
 
 import asyncio
 import contextvars
+import functools
 import inspect
 import json
+import threading
+import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -28,6 +31,7 @@ from serena.repl.facade import SUCCESS_RESULT
 from serena.util.class_decorators import singleton
 from serena.util.inspection import iter_subclasses
 from serena.util.text_utils import TextOutputUtils
+from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 
@@ -47,6 +51,10 @@ AGENT_ID_ARGUMENT = "_serena_agent_id"
 
 SESSION_ID_ARGUMENT = "_serena_session_id"
 """the reserved tool-call argument carrying the calling Claude Code session's session id, which a PreToolUse hook adds"""
+
+SEARCH_DEADLINE_MARGIN = 5
+"""the seconds by which a tool call's search deadline (:data:`SEARCH_DEADLINE`) precedes the tool timeout, so that the call
+returns what its searches found before it times out"""
 
 
 class Component(ABC):
@@ -219,7 +227,53 @@ class Tool(Component):
         apply_fn = getattr(self, "apply")
         if apply_fn is None:
             raise RuntimeError(f"apply not defined in {self}. Did you forget to implement it?")
-        return apply_fn
+        # wrapped so that it keeps apply's signature, which a reader of the tool's parameters (e.g. agno) inspects
+        return cast(ApplyMethodProtocol, functools.wraps(apply_fn)(functools.partial(self._apply_within_search_deadline, apply_fn)))
+
+    def _apply_within_search_deadline(self, apply_fn: ApplyMethodProtocol, **kwargs: Any) -> str:
+        """
+        Applies the tool within the call's search deadline (:data:`SEARCH_DEADLINE`), :data:`SEARCH_DEADLINE_MARGIN`
+        seconds before the tool timeout, or with none when the tool timeout is none or negative (no timeout), and puts a
+        notice before the result when the deadline cut a search short.
+        """
+        tool_timeout = self.agent.serena_config.tool_timeout
+        deadline: SearchDeadline | None = None
+        if tool_timeout is not None and tool_timeout >= 0:
+            deadline = SearchDeadline(time.monotonic() + tool_timeout - SEARCH_DEADLINE_MARGIN)
+        token = SEARCH_DEADLINE.set(deadline)
+        try:
+            result = apply_fn(**kwargs)
+        finally:
+            SEARCH_DEADLINE.reset(token)
+        if deadline is None or not deadline.cut_short:
+            return result
+        return (
+            f"The search stopped at its deadline, {SEARCH_DEADLINE_MARGIN} s before the tool timeout of {tool_timeout:g} s; "
+            f"these are the matches found before it. Narrow it with relative_path to search the rest.\n\n{result}"
+        )
+
+    def _run_detached(self, work: Callable[[], None], thread_name: str) -> None:
+        """
+        Runs ``work`` on a thread of its own, which outlives the call, in a copy of the call's context with no search
+        deadline, holding the project of the call's session until the work ends, so that no release stops the project's
+        language servers under it.
+
+        :param work: the work
+        :param thread_name: the name of the thread
+        """
+        from serena.agent import _CALL_HOLD_VAR, _SESSION_KEY_VAR
+
+        hold = self.agent._pin_session_project_for_call(_SESSION_KEY_VAR.get())
+
+        def run() -> None:
+            _CALL_HOLD_VAR.set(hold)
+            SEARCH_DEADLINE.set(None)
+            try:
+                work()
+            finally:
+                self.agent._unpin_project_for_call(hold)
+
+        threading.Thread(target=contextvars.copy_context().run, args=(run,), name=thread_name, daemon=True).start()
 
     @classmethod
     def can_edit(cls) -> bool:

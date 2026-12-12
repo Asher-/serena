@@ -6,6 +6,7 @@ These tests mock the LSP layer to test cursor logic in isolation.
 
 import os
 import tempfile
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +22,9 @@ from serena.cursor import (
 from serena.symbol import LanguageServerSymbol, LanguageServerSymbolLocation, PositionInFile
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
+
+if TYPE_CHECKING:
+    from serena.agent import SerenaAgent
 
 # ── Cross-platform test root ────────────────────────────────────────────
 # Use the real temp directory so that file URIs resolve on all platforms
@@ -1000,39 +1004,54 @@ class TestCursorFindIncludeBody:
     def test_include_body_true_sets_state_include_body(self):
         sym = _make_symbol(name="Foo")
         tool, state = self._make_tool_with_unique_match(sym)
-        tool.apply(name_path_pattern="Foo", because="x", include_body=True)
+        tool.apply(name_path_pattern="Foo", because="x", include_body=True, relative_path="src")
         assert state.include_body is True
 
     def test_include_body_false_leaves_state_default(self):
         sym = _make_symbol(name="Foo")
         tool, state = self._make_tool_with_unique_match(sym)
-        tool.apply(name_path_pattern="Foo", because="x", include_body=False)
+        tool.apply(name_path_pattern="Foo", because="x", include_body=False, relative_path="src")
         assert state.include_body is False
 
 
-def test_a_find_that_reaches_the_tool_deadline_returns_the_matches_found_so_far_and_says_so():
+@pytest.mark.python
+def test_a_find_that_reaches_the_tool_deadline_returns_the_matches_found_so_far_and_says_so(
+    python_serena_agent: "SerenaAgent", monkeypatch: pytest.MonkeyPatch
+) -> None:
     from serena.tools.cursor_tools import CursorFindTool
 
-    def find_until_the_deadline(*args, deadline, **kwargs):
-        # the search finds one symbol, then meets the deadline passed
-        deadline.at = 0.0
-        assert deadline.has_passed()
-        found = _make_symbol(name="Foo", rel_path="src/a.py")
-        found.to_dict.return_value = {"name_path": "Foo", "relative_path": "src/a.py"}
-        return [found]
+    # a tool timeout of 5 s puts the call's search deadline, 5 s before it, at the call's start: the walk stops at once
+    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", 5)
+    out = python_serena_agent.get_tool(CursorFindTool).apply_ex(name_path_pattern="UserService", because="x", relative_path="test_repo")
 
-    tool = object.__new__(CursorFindTool)
-    tool.agent = MagicMock()
-    tool.agent.serena_config.tool_timeout = 240
-    tool.agent.get_cursor_manager.return_value.find_symbols.side_effect = find_until_the_deadline
-
-    out = tool.apply(name_path_pattern="Foo", because="x", max_answer_chars=100000)
-
-    # the one match found is reported as a candidate, not as the unique match, under the notice that the search stopped
-    assert "The search stopped at the tool deadline of 240 s; these are the matches found before it." in out
+    assert "The search stopped at its deadline, 5 s before the tool timeout of 5 s; these are the matches found before it." in out
     assert "Narrow it with relative_path to search the rest." in out
-    assert "src/a.py" in out
-    tool.agent.get_cursor_manager.return_value.register_cursor_at_symbol.assert_not_called()
+    assert "No symbols found matching 'UserService'." in out
+    assert "started cursor" not in out
+
+
+def test_a_failed_find_job_messages_its_error() -> None:
+    from serena.tools.cursor_tools import CursorFindJob
+
+    sent: list[tuple[str, str]] = []
+    job = CursorFindJob(lambda symbols: "", lambda body, subject_uri: sent.append((body, subject_uri)))
+
+    job.run(lambda progress: [1 / 0])
+
+    assert job.phase == "failed"
+    assert "\nerror: ZeroDivisionError: division by zero" in job.status()
+    assert sent == [(job.status(), job.uri)]
+
+
+def test_a_find_job_whose_message_cannot_be_sent_keeps_its_result() -> None:
+    from serena.tools.cursor_tools import CursorFindJob
+
+    job = CursorFindJob(lambda symbols: "the candidates", lambda body, subject_uri: [1 / 0])
+
+    job.run(lambda progress: [])
+
+    assert (job.phase, job.percent, job.result) == ("ended", 100, "the candidates")
+    assert job.status().endswith("ended; 100% of its language servers searched\n\nthe candidates")
 
 
 def test_a_find_matching_more_than_max_matches_reports_the_name_paths_by_file():
@@ -1047,7 +1066,7 @@ def test_a_find_matching_more_than_max_matches_reports_the_name_paths_by_file():
         _make_symbol(name="Foo", rel_path="src/b.py", name_path="Bar/Foo"),
     ]
 
-    out = tool.apply(name_path_pattern="Foo", because="x", max_matches=2)
+    out = tool.apply(name_path_pattern="Foo", because="x", max_matches=2, relative_path="src")
 
     assert "Matched 3>2 symbols" in out
     assert '"src/b.py": ["Foo", "Bar/Foo"]' in out.replace("\n", "").replace("  ", "")

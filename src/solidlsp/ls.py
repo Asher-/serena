@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import hashlib
@@ -830,6 +831,11 @@ class SearchDeadline:
         if monotonic() >= self.at:
             self.cut_short = True
         return self.cut_short
+
+
+SEARCH_DEADLINE: contextvars.ContextVar[SearchDeadline | None] = contextvars.ContextVar("search_deadline", default=None)
+"""the deadline of the searches the running code makes, at which :meth:`SolidLanguageServer.request_full_symbol_tree` stops;
+None for none"""
 
 
 class SolidLanguageServer(ABC):
@@ -2786,9 +2792,7 @@ class SolidLanguageServer(ABC):
 
         return document_symbols
 
-    def request_full_symbol_tree(
-        self, within_relative_path: str | None = None, deadline: SearchDeadline | None = None
-    ) -> list[ls_types.UnifiedSymbolInformation]:
+    def request_full_symbol_tree(self, within_relative_path: str | None = None) -> list[ls_types.UnifiedSymbolInformation]:
         """
         Builds the tree of symbols of the project's files, or of those within a relative path: a Package (4) symbol per
         directory and a File (2) symbol per file, each symbol holding its children and each but the root packages its
@@ -2796,10 +2800,12 @@ class SolidLanguageServer(ABC):
         in trusted projects, each real directory being entered at most once (see :func:`walk_following_links`). May be
         slow, the more so the first time and without ``within_relative_path``.
 
+        The walk stops at the deadline :data:`SEARCH_DEADLINE` holds, returning the symbols found by then.
+
         :param within_relative_path: a file, whose symbols alone are considered, or a directory, whose files alone are
-        :param deadline: the deadline at which the walk stops, returning the symbols found by then; None for no deadline
         :return: the root symbols: the top-level packages, or the file's top-level symbols
         """
+        deadline = SEARCH_DEADLINE.get()
         if within_relative_path:
             return self._symbol_roots_within(within_relative_path, deadline)
         workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)

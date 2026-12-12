@@ -5,9 +5,11 @@ a trusted project's symbol tree holds each file once however its links loop or a
 cached for the project are bounded by its files; and a stopped server keeps none of the saved symbols it served alive.
 """
 
+import contextvars
 import gc
 import logging
 import os
+import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +21,7 @@ import pytest
 
 from solidlsp import ls_types
 from solidlsp.language_servers.pyright_server import PyrightServer
+from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import _create_ls, start_ls_context
 from test.solidlsp.util.scripted_process import function_symbol, scripted_process
@@ -221,3 +224,25 @@ def test_an_entry_with_no_path_relative_to_the_repository_adds_no_symbol(tmp_pat
     )
 
     assert ls.request_full_symbol_tree()[0]["children"] == []
+
+
+def test_a_walk_whose_deadline_has_passed_adds_no_symbol(tmp_path: Path) -> None:
+    (tmp_path / "main.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+    ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path))
+    deadline = SearchDeadline(time.monotonic())
+
+    symbols = contextvars.copy_context().run(lambda: (SEARCH_DEADLINE.set(deadline), ls.request_full_symbol_tree())[1])
+
+    # the root's package symbol holds nothing: the walk stopped at its first entry, and says it was cut short
+    assert symbols[0]["children"] == []
+    assert deadline.cut_short
+
+
+def test_a_directory_overview_stops_at_its_deadline(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "main.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+    ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path))
+    deadline = SearchDeadline(time.monotonic())
+
+    assert contextvars.copy_context().run(lambda: (SEARCH_DEADLINE.set(deadline), ls.request_dir_overview("pkg"))[1]) == {}
+    assert deadline.cut_short

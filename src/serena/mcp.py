@@ -117,6 +117,15 @@ class SerenaMCPRequestContext:
 _CALL_SESSION_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("serena_call_session_id", default=None)
 """the session id of the tool call being run, taken out of its raw arguments by :class:`_AgentAwareMCPTool`"""
 
+
+def call_session_id() -> str | None:
+    """
+    :return: the session id of the Claude Code session whose tool call is running (see :data:`_CALL_SESSION_ID_VAR`); None when
+        the call carries none
+    """
+    return _CALL_SESSION_ID_VAR.get()
+
+
 _CALL_AGENT_ID_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("serena_call_agent_id", default=None)
 """the agent id of the tool call being run, taken out of its raw arguments by :class:`_AgentAwareMCPTool`"""
 

@@ -464,7 +464,7 @@ def test_cursor_find_without_a_relative_path_returns_the_typed_timeout_while_the
     agent: SerenaAgent, gate: _Gate, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    ``cursor_find`` with no ``relative_path`` asks every language server for its full symbol tree. Against a language
+    ``cursor_find`` within the project's root directory asks every language server for its full symbol tree. Against a language
     server that never answers, the call is answered at the deadline with the typed timeout state, not with an untyped
     ``TimeoutError`` that names neither the tool nor the deadline.
     """
@@ -474,7 +474,10 @@ def test_cursor_find_without_a_relative_path_returns_the_typed_timeout_while_the
 
     agent.serena_config.tool_timeout = 5.0
     result = find.apply_ex(
-        name_path_pattern="anything", because="to observe the deadline", mcp_ctx=_ForwardedMcpContext.for_session("session-a")
+        name_path_pattern="anything",
+        because="to observe the deadline",
+        relative_path=".",
+        mcp_ctx=_ForwardedMcpContext.for_session("session-a"),
     )
 
     assert gate.entered.is_set() and not gate.release.is_set()

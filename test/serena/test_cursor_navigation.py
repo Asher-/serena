@@ -5,18 +5,29 @@ Tests CursorManager against a live Python LSP, and exercises the cursor MCP tool
 through SerenaAgent.get_tool() against the Python test repository.
 """
 
+import contextvars
 import os
 import re
+import threading
+import time
+import uuid
 from collections.abc import Iterator
 
+import psycopg
 import pytest
 
-from serena.agent import SerenaAgent
+from serena.agent import _CALL_HOLD_VAR, SerenaAgent
 from serena.cursor import ALL_EDGE_TYPES, DEFAULT_EDGE_TYPES, CursorManager, CursorState, EdgeType, NeighborSymbol
+from serena.mcp import _CALL_SESSION_ID_VAR
 from serena.project import Project
+from serena.repl.api.lsp_api import LspApi
+from serena.symbol import LanguageServerSymbolRetriever
 from serena.tools.cursor_tools import (
+    CURSOR_FIND_JOBS,
     CursorCloseTool,
     CursorConfigureTool,
+    CursorFindJob,
+    CursorFindStatusTool,
     CursorFindTool,
     CursorHistoryTool,
     CursorInsertAfterTool,
@@ -28,6 +39,9 @@ from serena.tools.cursor_tools import (
     CursorReplaceBodyTool,
     CursorStartTool,
 )
+from serena.tools.tools_base import ToolCallError
+from serena.util.brain_messages import _dsn
+from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import project_with_ls_context
 
@@ -472,7 +486,13 @@ class TestCursorFindAndOverview:
     def test_cursor_find_unique_starts_cursor(self, python_serena_agent: SerenaAgent) -> None:
         """cursor_find with a unique match starts a cursor and returns its view."""
         find_tool = python_serena_agent.get_tool(CursorFindTool)
-        result = find_tool.apply(because="test fixture: exercising the tool behaviour", name_path_pattern="/UserService", cursor_id="find-unique", edge_types=["contains"])
+        result = find_tool.apply(
+            because="test fixture: exercising the tool behaviour",
+            name_path_pattern="/UserService",
+            relative_path="test_repo",
+            cursor_id="find-unique",
+            edge_types=["contains"],
+        )
         assert "started cursor" in result
         assert "UserService" in result
         assert "contains v" in result
@@ -480,15 +500,21 @@ class TestCursorFindAndOverview:
     def test_cursor_find_multiple_returns_candidates(self, python_serena_agent: SerenaAgent) -> None:
         """cursor_find with a non-unique pattern returns a candidate list without starting a cursor."""
         find_tool = python_serena_agent.get_tool(CursorFindTool)
-        result = find_tool.apply(because="test fixture: exercising the tool behaviour", name_path_pattern="__init__")
+        result = find_tool.apply(
+            because="test fixture: exercising the tool behaviour", name_path_pattern="__init__", relative_path="test_repo"
+        )
         # Many __init__ methods exist; the result should list candidates and NOT start a cursor.
         assert "started cursor" not in result
         assert "matching symbols" in result or "Candidates" in result
 
     def test_cursor_find_no_match(self, python_serena_agent: SerenaAgent) -> None:
-        """cursor_find returns a clear message when no symbol matches."""
+        """cursor_find returns a clear message when no symbol matches, its walk running to its end within the call's deadline."""
         find_tool = python_serena_agent.get_tool(CursorFindTool)
-        result = find_tool.apply(because="test fixture: exercising the tool behaviour", name_path_pattern="__absolutely_no_such_symbol__")
+        result = find_tool.get_apply_fn()(
+            because="test fixture: exercising the tool behaviour",
+            name_path_pattern="__absolutely_no_such_symbol__",
+            relative_path="test_repo",
+        )
         assert "No symbols found" in result
 
     def test_cursor_find_substring(self, python_serena_agent: SerenaAgent) -> None:
@@ -721,6 +747,7 @@ class TestCursorNarration:
         result = find_tool.apply(
             name_path_pattern="/UserService",
             because="to confirm UserService is the canonical user-state owner",
+            relative_path="test_repo",
             cursor_id="why-test-4",
             edge_types=["contains"],
         )
@@ -1146,3 +1173,164 @@ class TestCursorEditTools:
 
         with pytest.raises(ValueError, match="no relative path"):
             replace_tool.apply(cursor_id="no-loc", body="irrelevant", expect_version="*")
+
+
+# ===========================================================================
+# Search deadlines and detached cursor_find jobs
+# ===========================================================================
+
+
+def test_a_tool_call_with_no_tool_timeout_searches_with_no_deadline(
+    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", -1)
+
+    out = python_serena_agent.get_tool(CursorFindTool).get_apply_fn()(
+        name_path_pattern="/UserService", because="x", relative_path="test_repo"
+    )
+
+    assert "started cursor" in out
+    assert "stopped at its deadline" not in out
+
+
+def test_a_find_cut_short_reports_its_one_match_as_a_candidate(python_serena_agent: SerenaAgent) -> None:
+    tool = python_serena_agent.get_tool(CursorFindTool)
+    deadline = SearchDeadline(time.monotonic() + 600)
+    # an earlier search of the call met the deadline: a symbol found now is not known to be the only one
+    deadline.cut_short = True
+
+    out = contextvars.copy_context().run(
+        lambda: (
+            SEARCH_DEADLINE.set(deadline),
+            tool.apply(name_path_pattern="/UserService", because="x", relative_path=os.path.join("test_repo", "services.py")),
+        )[1]
+    )
+
+    assert "Found 1 matching symbols" in out
+    assert "started cursor" not in out
+
+
+def test_find_unique_stopped_by_its_deadline_says_so(python_project: Project) -> None:
+    retriever = LanguageServerSymbolRetriever(python_project)
+    deadline = SearchDeadline(time.monotonic())
+
+    with pytest.raises(ValueError, match="No unique symbol matching 'UserService' was found before the search stopped at its deadline"):
+        contextvars.copy_context().run(lambda: (SEARCH_DEADLINE.set(deadline), retriever.find_unique("UserService"))[1])
+    assert deadline.cut_short
+
+
+def test_cursor_start_with_no_path_stops_at_its_deadline(python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
+    # a tool timeout of 5 s puts the call's search deadline, 5 s before it, at the call's start
+    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", 5)
+
+    out = python_serena_agent.get_tool(CursorStartTool).apply_ex(name_path="UserService", because="x")
+
+    assert "No unique symbol matching 'UserService' was found before the search stopped at its deadline" in out
+
+
+def test_the_repl_find_symbol_stops_at_its_deadline(python_serena_agent: SerenaAgent) -> None:
+    deadline = SearchDeadline(time.monotonic())
+
+    symbols = contextvars.copy_context().run(
+        lambda: (SEARCH_DEADLINE.set(deadline), LspApi(python_serena_agent).find_symbol("UserService"))[1]
+    )
+
+    assert symbols.symbols == []
+    assert deadline.cut_short
+
+
+def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_kept(python_serena_agent: SerenaAgent) -> None:
+    tool = python_serena_agent.get_tool(CursorFindTool)
+    session_id = f"serena-test-{uuid.uuid4()}"
+
+    out = contextvars.copy_context().run(
+        lambda: (_CALL_SESSION_ID_VAR.set(session_id), tool.apply(name_path_pattern="/UserService", because="x"))[1]
+    )
+    job = CURSOR_FIND_JOBS[re.search(r"job://serena/cursor_find/[^.\s]+", out).group()]
+    [thread.join(120) for thread in threading.enumerate() if thread.name == "cursor-find"]
+    status = python_serena_agent.get_tool(CursorFindStatusTool).apply(job_uri=job.uri)
+
+    assert "The search of the whole project runs as job" in out
+    assert status.startswith(f"cursor_find job {job.uri}: ended; 100% of its language servers searched")
+    assert "test_repo/services.py" in status
+    # reported once it has ended, the job is dropped
+    assert job.uri not in CURSOR_FIND_JOBS
+    with psycopg.connect(_dsn(), autocommit=True) as connection:
+        messages = connection.execute(
+            "SELECT body, from_address, event_kind, subject_uris FROM public.agent_messages WHERE to_address = %s",
+            (f"session:{session_id}",),
+        ).fetchall()
+        connection.execute("DELETE FROM public.agent_messages WHERE to_address = %s", (f"session:{session_id}",))
+    assert messages == [(status, "service:serena", "job.ended", [job.uri])]
+
+
+def test_a_find_job_reports_the_language_servers_it_has_searched(python_project: Project, python_serena_agent: SerenaAgent) -> None:
+    retriever = LanguageServerSymbolRetriever(python_project)
+    job = CursorFindJob(lambda symbols: "", None)
+    CURSOR_FIND_JOBS[job.uri] = job
+
+    retriever.find("UserService", progress=job._progress)
+    status = python_serena_agent.get_tool(CursorFindStatusTool).apply(job_uri=job.uri)
+
+    assert status == f"cursor_find job {job.uri}: searching; 0% of its language servers searched; searching python"
+    # a job still searching is kept for the next status call
+    assert CURSOR_FIND_JOBS.pop(job.uri) is job
+
+
+def test_the_status_of_an_unknown_find_job_is_refused(python_serena_agent: SerenaAgent) -> None:
+    tool = python_serena_agent.get_tool(CursorFindStatusTool)
+    # a job started by a call carrying no session is sent to none; once its end is reported, it is unknown
+    out = python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="/UserService", because="x")
+    job = CURSOR_FIND_JOBS[re.search(r"job://serena/cursor_find/[^.\s]+", out).group()]
+    [thread.join(120) for thread in threading.enumerate() if thread.name == "cursor-find"]
+
+    assert tool.apply(job_uri=job.uri).startswith(f"cursor_find job {job.uri}: ended")
+    with pytest.raises(ToolCallError, match=f"no cursor_find job {job.uri}: it never ran here, or its end was already reported"):
+        tool.apply(job_uri=job.uri)
+    with pytest.raises(ToolCallError, match="no cursor_find job job://serena/cursor_find/none"):
+        tool.apply(job_uri="job://serena/cursor_find/none")
+
+
+def test_a_detached_run_releases_its_project_hold_when_it_ends(python_serena_agent: SerenaAgent) -> None:
+    tool = python_serena_agent.get_tool(CursorFindTool)
+    sent: list = []
+
+    tool._run_detached(lambda: sent.append((_CALL_HOLD_VAR.get(), SEARCH_DEADLINE.get())), "cursor-find")
+    [thread.join(60) for thread in threading.enumerate() if thread.name == "cursor-find"]
+    hold = sent[0][0]
+    # the release, posted to the project's holders owner, has run once a later work there has
+    hold.project.holders_owner.run(lambda: None)
+
+    assert hold.project is python_serena_agent.get_active_project()
+    assert sent[0][1] is None
+    assert id(hold) not in python_serena_agent._projects_held_by_calls
+
+
+def test_a_max_matches_of_zero_is_refused(python_serena_agent: SerenaAgent) -> None:
+    with pytest.raises(AssertionError, match="max_matches must be > 0 or equal to -1."):
+        python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="x", because="x", relative_path="test_repo", max_matches=0)
+
+
+def test_a_unique_candidate_is_the_one_whose_name_path_is_the_pattern(python_project: Project) -> None:
+    retriever = LanguageServerSymbolRetriever(python_project)
+    symbols = retriever.find("UserService") + retriever.find("get_user")
+
+    assert len(symbols) > 1
+    assert retriever._unique_candidate(symbols, "UserService", None).get_name_path() == "UserService"
+
+
+def test_no_unique_candidate_among_none_or_several_raises(python_project: Project) -> None:
+    retriever = LanguageServerSymbolRetriever(python_project)
+
+    with pytest.raises(ValueError, match="No symbol matching '__init__' found"):
+        retriever._unique_candidate([], "__init__", None)
+    with pytest.raises(ValueError, match="Found multiple .* symbols matching '__init__'"):
+        retriever._unique_candidate(retriever.find("__init__"), "__init__", None)
+
+
+def test_a_tool_with_no_apply_is_refused(python_serena_agent: SerenaAgent) -> None:
+    tool = CursorFindTool(python_serena_agent)
+    tool.apply = None  # type: ignore[method-assign,assignment]
+
+    with pytest.raises(RuntimeError, match="apply not defined in"):
+        tool.get_apply_fn()

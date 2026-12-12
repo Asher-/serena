@@ -1,6 +1,5 @@
 """Tests how symbol lookup in one file answers when the file's language server is unavailable."""
 
-import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -8,7 +7,6 @@ import pytest
 
 from serena.ls_manager import LanguageUnavailableError
 from serena.symbol import LanguageServerSymbolRetriever
-from solidlsp.ls import SearchDeadline
 from solidlsp.ls_config import LanguageServerId
 
 
@@ -35,16 +33,3 @@ def test_a_file_whose_requested_language_server_failed_raises(tmp_path: Path) ->
     with pytest.raises(LanguageUnavailableError):
         retriever.find("f", within_relative_path="m.py")
 
-
-def test_a_find_stops_reading_language_servers_once_its_deadline_passed(tmp_path: Path) -> None:
-    retriever = _retriever(tmp_path, LanguageUnavailableError("no language server"))
-    first, second = MagicMock(), MagicMock()
-    # the first server's walk reaches the deadline
-    first.request_full_symbol_tree.side_effect = lambda within_relative_path, deadline: setattr(deadline, "at", 0.0) or []
-    retriever._ls_manager.iter_language_servers.return_value = [first, second]
-    deadline = SearchDeadline(time.monotonic() + 60)
-
-    assert retriever.find("f", deadline=deadline) == []
-
-    second.request_full_symbol_tree.assert_not_called()
-    assert deadline.cut_short
