@@ -172,7 +172,9 @@ def test_a_shell_command_running_at_the_kill_has_its_real_outcome_delivered_to_r
     _first_instance_killed_while(root, "shell-1", "shell", f"while [ ! -e {marker} ]; do sleep 0.01; done; echo out; echo err >&2; exit 3")
 
     journal = _journal()
-    watchers = _adoption(journal).adopt()
+    adoption = _adoption(journal)
+    adoption.claim_calls()
+    watchers = adoption.adopt()
     resumed: list[CallResult] = []
     resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-1")))
     resumer.start()
@@ -212,7 +214,9 @@ def test_a_shell_command_whose_output_cannot_be_read_has_its_call_answered_with_
     Path(record.stdout).chmod(0)
 
     journal = _journal()
-    watchers = _adoption(journal).adopt()
+    adoption = _adoption(journal)
+    adoption.claim_calls()
+    watchers = adoption.adopt()
     answer = journal.resume("shell-4")
     for watcher in watchers:
         watcher.join(_DEADLINE_SECONDS)

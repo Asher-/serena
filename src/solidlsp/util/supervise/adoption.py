@@ -90,6 +90,12 @@ class Calls(Protocol):
             journaled as its result.
         """
 
+    def unclaim(self, call_id: str) -> None:
+        """
+        :param call_id: a call this instance has not answered; a claim of it is given up, and the call is answered as one
+            no live instance answers. A call this instance does not claim is left as it is.
+        """
+
 
 class Adoption:
     """
@@ -122,9 +128,9 @@ class Adoption:
 
     def adopt(self, skip: Collection[Path] = ()) -> list[threading.Thread]:
         """
-        Takes up every such record, each on a thread of its own, so that a ``resume`` of a call waits for its own record
-        alone; the call of each record a continuation answers is claimed before this returns. A call :meth:`claim_calls`
-        claimed whose record no thread takes up is given up, however this ends.
+        Takes up every such record, each on a thread of its own, so that a ``resume`` of a call :meth:`claim_calls` claimed
+        waits for its own record alone. A call :meth:`claim_calls` claimed whose record no thread takes up is given up,
+        however this ends.
 
         :param skip: the records of processes this instance holds already.
         :return: the threads taking up the records, each ending once it has consumed its process's outcome or given its call
@@ -181,8 +187,6 @@ class Adoption:
             unconsumed.callback(record.close)
             if self._left_to_another(record, held):
                 return None
-            if self._continuation(record) is not None:
-                self._calls.claim(record.call_id)
             watcher = threading.Thread(target=self._take_up_and_consume, args=(record,), name=f"adopted-{record.path.stem}", daemon=True)
             watcher.start()
             unconsumed.pop_all()
@@ -222,10 +226,9 @@ class Adoption:
         if not record.outcome().ended:
             _hold(record)
 
-        # the call, claimed when a continuation answers it, and otherwise answered with the restart failure unless it holds a result
-        if self._continuation(record) is not None:
-            self._calls.claim(record.call_id)
-        elif record.call_id:
+        # the call: one a continuation answers, which claim_calls claimed, is answered by it once the process ends; any
+        # other is answered with the restart failure unless it holds a result
+        if self._continuation(record) is None and record.call_id:
             self._calls.resume(record.call_id)
         return record.outcome().ended
 
