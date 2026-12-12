@@ -99,8 +99,9 @@ class Adoption:
     record naming none is waited on and discarded, and its call, if it has one, is answered with the restart failure
     (decision://brain/daemon_restart_survival/journal/continuation). Every live process taken up whose spec names a
     holder names this instance its holder before its call is answered for; one whose holder could not be recorded is
-    left for a later instance, and its call, which this instance does not answer, is answered with the restart failure. A kept process no state names can never be taken over, so it is stopped.
-    Every record is discarded once its outcome has been consumed.
+    left for a later instance, and its call, which this instance does not answer, is answered with the restart failure. A
+    kept process no state names can never be taken over, so it is stopped. Every record is discarded once its outcome has
+    been consumed.
     """
 
     def __init__(
@@ -153,11 +154,20 @@ class Adoption:
         held = {Path(record) for record in skip}
         for record in records():
             with record:
-                if record.path in held or record.path in self._kept_records or record.waiting.started_by_a_live_instance():
+                if self._left_to_another(record, held):
                     continue
                 if self._continuation(record) is not None:
                     self._calls.claim(record.call_id)
                     self._claimed.add(record.call_id)
+
+    def _left_to_another(self, record: Record, held: set[Path]) -> bool:
+        """
+        :param record: a record listed at startup.
+        :param held: the records of processes this instance holds already.
+        :return: whether adoption leaves the record alone: its process is held here already, a kept process's state names
+            it, or a live instance started it.
+        """
+        return record.path in held or record.path in self._kept_records or record.waiting.started_by_a_live_instance()
 
     def _adopt_one(self, record: Record, held: set[Path]) -> threading.Thread | None:
         """
@@ -167,7 +177,7 @@ class Adoption:
         """
         with contextlib.ExitStack() as unconsumed:
             unconsumed.callback(record.close)
-            if record.path in held or record.path in self._kept_records or record.waiting.started_by_a_live_instance():
+            if self._left_to_another(record, held):
                 return None
             try:
                 ended = self._take_up(record)

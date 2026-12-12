@@ -195,6 +195,23 @@ def test_a_call_lost_with_its_instance_is_answered_with_the_restart_and_the_same
     assert next_instance.resume("call-1") == lost
 
 
+def test_a_resume_of_a_call_given_up_is_answered_with_the_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = observed_waits(monkeypatch)
+    _ended_instance({"call-1": None})
+    journal = _journal()
+    journal.claim("call-1")
+    resume = _Resume(journal, "call-1")
+    resume.start()
+    _await_wait(resume, waits)
+
+    journal.unclaim("call-1")
+    resume.join()
+
+    [answer] = resume.answers
+    assert answer.is_error and "restarted" in answer.text
+    assert journal.resume("call-1") == answer
+
+
 @pytest.mark.parametrize("call_id", ["absent", "../absent", ""])
 def test_a_call_the_journal_does_not_hold_is_refused(call_id: str) -> None:
     with pytest.raises(NoCallError):

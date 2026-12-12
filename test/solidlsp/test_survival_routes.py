@@ -754,6 +754,34 @@ def test_a_first_use_waits_for_its_own_commands_take_over_alone(tmp_path: Path) 
     assert not taking.is_alive()
 
 
+def test_awaiting_a_command_with_no_take_over_in_flight_returns_at_once(tmp_path: Path) -> None:
+    states = LanguageServerStates(["idle"], str(tmp_path))
+
+    PENDING_COMMANDS.await_clear(states)
+
+    # nothing was in flight, so the next take-over of the command is elected
+    assert PENDING_COMMANDS.mark(states)
+    PENDING_COMMANDS.clear(states)
+
+
+def test_startup_leaves_a_command_a_first_use_is_taking_over_to_it(tmp_path: Path) -> None:
+    states = LanguageServerStates(["taken by its first use"], str(tmp_path))
+    process = supervise.Popen(["/bin/sleep", "300"], call_id="", keep=True, held=True)
+    state = LanguageServerState(record=str(process.record), instance_pid=1, instance_start="1.000000", initialize_result={})
+    states.save(state)
+
+    assert PENDING_COMMANDS.mark(states)
+    try:
+        LanguageServerStates.hold_everywhere()
+    finally:
+        PENDING_COMMANDS.clear(states)
+
+    # the state is left as the ended instance named it, for the first use taking the command over
+    assert states.paths() == [states.path_of(state)] and HOLDINGS.take(states) is None
+    process.kill()
+    process.wait()
+
+
 def test_a_first_use_leaves_a_held_state_an_ended_instance_names(tmp_path: Path) -> None:
     states = LanguageServerStates(["foreign"], str(tmp_path))
     state = LanguageServerState(record=str(tmp_path / "test" / "process" / "foreign.json"), instance_pid=1, instance_start="1.000000")

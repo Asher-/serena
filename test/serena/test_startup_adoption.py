@@ -363,6 +363,51 @@ def test_held_resumes_are_served_when_claiming_the_calls_fails(root: Path, monke
     assert not resuming.is_alive()
 
 
+def test_a_claimed_call_whose_holder_cannot_be_recorded_is_answered_with_the_restart(
+    root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = scratch / "go"
+    _first_instance_killed_while(root, "shell-6", "shell", f"while [ ! -e {marker} ]; do sleep 0.01; done; echo done")
+    journal = _journal()
+    adoption = _adoption(journal)
+    monkeypatch.setattr("solidlsp.util.supervise.adoption._hold", mock.Mock(side_effect=OSError("unrecorded")))
+
+    adoption.claim_calls()
+    adoption.adopt()
+    resumed: list[CallResult] = []
+    resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-6")))
+    resumer.start()
+    resumer.join(_DEADLINE_SECONDS)
+    marker.touch()
+
+    # the call claimed before its take-up failed is given up, not left waiting
+    assert not resumer.is_alive()
+    assert resumed[0].is_error and "restarted" in resumed[0].text
+
+
+def test_claimed_calls_are_answered_when_holding_the_kept_commands_fails(
+    root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = scratch / "go"
+    _first_instance_killed_while(root, "shell-7", "shell", f"while [ ! -e {marker} ]; do sleep 0.01; done; echo done")
+    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
+    journal = _journal()
+    monkeypatch.setattr(LanguageServerStates, "hold_everywhere", mock.Mock(side_effect=OSError("unreadable")))
+    journal.hold_resumes()
+
+    with pytest.raises(OSError):
+        agent._finish_adoption(journal)
+    resumed: list[CallResult] = []
+    resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-7")))
+    resumer.start()
+    marker.touch()
+    resumer.join(_DEADLINE_SECONDS)
+
+    # the call claimed before the holds failed is still taken up, and answered by its process's real outcome
+    assert not resumer.is_alive()
+    assert json.loads(resumed[0].text)["stdout"] == "done\n"
+
+
 def test_a_listening_server_is_created_while_adoption_runs(root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     unstoppable = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"]
     instance = subprocess.Popen(
