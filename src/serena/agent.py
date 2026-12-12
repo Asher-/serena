@@ -3391,8 +3391,9 @@ class SerenaAgent:
 
     def get_active_project(self) -> Project | None:
         """
-        :return: the active project or None if no project is active, once the activation of the startup project run off the
-            main thread (see :meth:`_init_backend_and_interface`) has ended, which a caller other than that activation waits for
+        :return: the active project or None if no project is active; once the activation of the startup project run off the
+            main thread (see :meth:`_init_backend_and_interface`) has started, a caller other than that activation waits for it
+            to end, while before it starts (see :meth:`_start_serving`) a caller is answered at once
         """
         startup_activation = self._startup_activation
         if startup_activation is not None and startup_activation.ident is not None and startup_activation is not threading.current_thread():
