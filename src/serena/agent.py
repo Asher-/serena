@@ -4,6 +4,7 @@ The Serena Model Context Protocol (MCP) Server
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import functools
+import itertools
 import os
 import platform
 import queue
@@ -1534,10 +1535,9 @@ class SerenaAgent:
         self._startup_activation_target: str | None = None
         # the activation of a startup project whose project.yml is first written, run off the main thread once serving starts
         self._startup_activation: threading.Thread | None = None
-        # whether that activation ended before the shutdown began, guarded by the lock, under which the shutdown and the
-        # activation decide which of the two ends the projects and services (see on_shutdown)
-        self._startup_activation_ended = False
-        self._startup_activation_lock = threading.Lock()
+        # the tickets the shutdown and that activation each take once when they finish; taking one is a single atomic step,
+        # and the one taking the second ends the projects and services (see on_shutdown)
+        self._startup_activation_finishers = itertools.count()
         self._has_shut_down = False
 
     def _load_serena_config(self, serena_config: SerenaConfig | None, on_language_servers_idle_stopped: Callable[[Project], None]) -> None:
@@ -1681,14 +1681,11 @@ class SerenaAgent:
 
     def _end_shutdown_begun_meanwhile(self) -> None:
         """
-        Ends the projects and services if the shutdown began while the startup activation ran off the main thread, which then
-        left them to it (see :meth:`on_shutdown`); otherwise records that the activation ended first.
+        Ends the projects and services if the shutdown, which began while the startup activation ran off the main thread,
+        finished first and so left them to it (see :meth:`on_shutdown`).
         """
-        with self._startup_activation_lock:
-            if not self._has_shut_down:
-                self._startup_activation_ended = True
-                return
-        self._end_projects_and_services()
+        if next(self._startup_activation_finishers) == 1:
+            self._end_projects_and_services()
 
     def _init_toolsets(self, project: str | None) -> None:
         """
@@ -4507,8 +4504,7 @@ class SerenaAgent:
             than stopped, so each outlives the process and is the next instance's (pg://brain/daemon/restart/readoption)
         """
         log.info("SerenaAgent is shutting down ...")
-        with self._startup_activation_lock:
-            self._has_shut_down = True
+        self._has_shut_down = True
         if ending_process:
             StructuralBridge.release_every()
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)
@@ -4519,9 +4515,8 @@ class SerenaAgent:
         # ends the projects and services itself when it ends
         if self._startup_activation is not None and self._startup_activation.ident is not None:
             self._startup_activation.join(timeout)
-            with self._startup_activation_lock:
-                if not self._startup_activation_ended:
-                    return
+            if next(self._startup_activation_finishers) == 0:
+                return
         self._end_projects_and_services(timeout)
 
     def _end_projects_and_services(self, timeout: float = 2.0) -> None:

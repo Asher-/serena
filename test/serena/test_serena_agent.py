@@ -11,6 +11,7 @@ from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
+from unittest.mock import MagicMock
 
 import pytest
 import tiktoken
@@ -19,7 +20,7 @@ from _pytest.mark import Mark, MarkDecorator, ParameterSet
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
 from serena.analytics import RegisteredTokenCountEstimator, ToolUsageStats
 from serena.config.context_mode import SerenaAgentContext
-from serena.config.serena_config import AgentInterface, ProjectConfig, RegisteredProject, SerenaConfig
+from serena.config.serena_config import AgentInterface, ModeSelectionDefinition, ProjectConfig, RegisteredProject, SerenaConfig
 from serena.lsp.lsp_diagnostics import DiagnosticsContext
 from serena.project import Project
 from serena.tools import (
@@ -2028,3 +2029,37 @@ class TestPromptProvision:
             assert activation_error not in result7, f"Expected activation error to no longer be reported in result:\n{result7}"
         finally:
             agent.on_shutdown(timeout=5)
+
+
+def test_a_session_is_given_the_active_projects_activation_message_once(tmp_path: Path) -> None:
+    (tmp_path / "main.py").write_text("print('Python')", encoding="utf-8")
+    agent = SerenaAgent(
+        project=str(tmp_path),
+        serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)),
+        modes=ModeSelectionDefinition(default_modes=["editing"]),
+    )
+    try:
+        # both prompts are given to one session, the first while the startup project may still be activated off the main thread
+        first = TestPromptProvision._call_tool(agent, InitialInstructionsTool, session_id="session1")
+        second = TestPromptProvision._call_tool(agent, InitialInstructionsTool, session_id="session1")
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+    assert "<active-project>" in first and '<mode name="editing">' in first
+    assert "<active-project>" not in second
+
+
+def test_a_session_with_no_active_project_is_told_why_the_startup_activation_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ProjectConfig, "_languages_detected_in_tree", MagicMock(side_effect=OSError("the tree cannot be read")))
+    agent = SerenaAgent(
+        project=str(tmp_path),
+        serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False, log_level=logging.ERROR)),
+    )
+    try:
+        prompt = TestPromptProvision._call_tool(agent, InitialInstructionsTool, session_id="session1")
+    finally:
+        agent.on_shutdown(timeout=0.1)
+
+    assert "No project is active (the tree cannot be read)." in prompt
