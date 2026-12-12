@@ -42,7 +42,9 @@ def test_a_session_message_is_written_for_the_session_it_names(messages_database
         messages = connection.execute(
             "SELECT sender_agent_id, body, to_address, from_address, event_kind, subject_uris FROM public.agent_messages"
         ).fetchall()
-    assert messages == [("serena", "the job ended", "session:the-session", "service:serena", "job.ended", ["job://serena/cursor_find/test"])]
+    assert messages == [
+        ("serena", "the job ended", "session:the-session", "service:serena", "job.ended", ["job://serena/cursor_find/test"])
+    ]
 
 
 def test_the_brain_database_defaults_to_brains_own(monkeypatch: pytest.MonkeyPatch) -> None:

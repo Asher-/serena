@@ -255,7 +255,9 @@ class Tool(Component):
             return None
         return SearchDeadline(time.monotonic() + tool_timeout - SEARCH_DEADLINE_MARGIN)
 
-    def _issue_within_search_deadline(self, log_call: bool, catch_exceptions: bool, mcp_ctx: Context | None, **kwargs) -> "TaskExecutor.Task[str]":  # type: ignore
+    def _issue_within_search_deadline(
+        self, log_call: bool, catch_exceptions: bool, mcp_ctx: Context | None, **kwargs: Any
+    ) -> "TaskExecutor.Task[str]":
         """
         Issues a call of the tool as :meth:`_issue_call` does, in a copy of the caller's context holding the call's search
         deadline (:data:`SEARCH_DEADLINE`), which starts as the call's timeout clock starts.
@@ -657,10 +659,12 @@ class Tool(Component):
             if log_call:
                 log.info(f"Result: {result}")
 
+            # the caches saved by a task of their own, queued behind this call on the same executor, so that the save
+            # runs once the call is answered and not within the call's timeout
             try:
                 ls_manager = self.agent.get_language_server_manager()
                 if ls_manager is not None:
-                    ls_manager.save_all_caches()
+                    self.agent.issue_task(ls_manager.save_all_caches, name="save_all_caches")
             except Exception as e:
                 log.error(f"Error saving language server cache: {e}")
 

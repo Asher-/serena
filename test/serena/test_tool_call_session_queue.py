@@ -588,6 +588,8 @@ def test_the_cache_save_after_a_call_starts_no_server_in_place_of_one_found_not_
     probe = _activated(_DaemonWideQueueProbeTool(agent), monkeypatch)
 
     probe.apply_ex()
+    # the save runs as a task queued behind the call: a task queued after the call runs once it has
+    agent.issue_task(lambda: None).result()
 
     assert factory.created == [held]
     held.save_cache.assert_not_called()

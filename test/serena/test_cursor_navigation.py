@@ -1300,7 +1300,7 @@ def test_the_oldest_find_job_is_dropped_past_the_bound(python_serena_agent: Sere
 
     out = [tool.apply(name_path_pattern="/UserService", because="x") for _ in range(3)]
 
-    assert list(cursor_tools.CURSOR_FIND_JOBS) == [re.search(r"job://serena/cursor_find/[^.\s]+", o).group() for o in out[1:]]
+    assert list(cursor_tools.CURSOR_FIND_JOBS) == re.findall(r"job://serena/cursor_find/[^.\s]+", "\n".join(out[1:]))
 
 
 @pytest.mark.python
