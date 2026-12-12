@@ -212,6 +212,13 @@ class TestProjectConfigLoad:
         assert ProjectConfig._write_detected_languages(str(self.yml_path), ["python"]) == []
         assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
 
+    def test_detection_keeps_a_language_set_in_the_legacy_key(self):
+        self.yml_path.write_text("languages:\n  - go\n", encoding="utf-8")
+
+        # a language set under the legacy key alone is kept, and nothing is written over it
+        assert ProjectConfig._write_detected_languages(str(self.yml_path), ["python"]) == []
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
+
     def test_an_unnamed_project_takes_its_folder_name(self):
         self.yml_path.write_text("languages:\n  - python\n", encoding="utf-8")
 

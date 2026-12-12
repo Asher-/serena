@@ -1486,7 +1486,7 @@ class SerenaAgent:
         self._mode_overrides_by_session: dict[str | int, ModeSelectionDefinition] = {}
 
     def _init_session_stores(self, project_activation_callback: Callable[[], None] | None, project_activation_error: str | None) -> None:
-        """Keeps the project activation callback and initial error, and creates the stores and registries the sessions share."""
+        """Creates the state the sessions share: the project activation callback and initial error, the stores and the registries."""
         self._project_activation_callback = project_activation_callback
         self._project_activation_error: str | None = project_activation_error
         self._claude_session_processes = self._new_claude_session_processes()
@@ -1509,7 +1509,7 @@ class SerenaAgent:
         self._prompt_params: SerenaAgent.PromptParams | None = None
 
     def _init_fallback_state(self) -> None:
-        """Creates the state of callers with no session in scope, and that of the startup activation."""
+        """Creates the state of callers with no session in scope."""
         # fallback active project for non-MCP callers (CLI, dashboard, scripts, tests) that have no session
         # in scope; the property setter writes here when _SESSION_KEY_VAR is unset.
         self._legacy_active_project: Project | None = None
@@ -1526,6 +1526,9 @@ class SerenaAgent:
         # one-time warning tracker for sessions that arrive without an
         # X-Forwarded-Mcp-Session-Id header (legacy direct-stdio path).
         self._warned_missing_forwarded_session_keys: dict[str | int, object] = {}
+
+    def _init_startup_activation_state(self) -> None:
+        """Creates the state of the startup project's activation, and that by which it and the shutdown decide who ends what."""
         # the project can surface the real cause instead of a generic "No active project".
         self._startup_activation_error: Exception | None = None
         self._startup_activation_target: str | None = None
@@ -1620,6 +1623,7 @@ class SerenaAgent:
 
     def _init_backend_and_interface(self, project: str | None) -> None:
         """Determines the session's language backend and agent interface, from the startup project's configuration when it has one."""
+        self._init_startup_activation_state()
         # a startup project whose project.yml is not yet written is registered and activated off the main thread once serving
         # starts, since the first write may scan the tree for its languages; it brings no project-specific setting before then
         registered_project_to_activate: RegisteredProject | None = None
@@ -1661,7 +1665,7 @@ class SerenaAgent:
     def _activate_at_startup(self, project: str, update_active: bool) -> None:
         """
         Activates the startup project, keeping its failure for the first tool call that needs the project. Run off the main
-        thread, it ends the projects and services itself if the shutdown began while it ran (see :meth:`on_shutdown`).
+        thread, it then settles with the shutdown (see :meth:`_end_shutdown_begun_meanwhile`).
         """
         try:
             self.activate_project_from_path_or_name(project, update_active_modes=update_active, update_active_tools=update_active)
@@ -1672,9 +1676,14 @@ class SerenaAgent:
             self._startup_activation_error = e
             self._startup_activation_target = project
 
-        # the shutdown begun while the activation ran, which leaves the projects and services to it
-        if threading.current_thread() is not self._startup_activation:
-            return
+        if threading.current_thread() is self._startup_activation:
+            self._end_shutdown_begun_meanwhile()
+
+    def _end_shutdown_begun_meanwhile(self) -> None:
+        """
+        Ends the projects and services if the shutdown began while the startup activation ran off the main thread, which then
+        left them to it (see :meth:`on_shutdown`); otherwise records that the activation ended first.
+        """
         with self._startup_activation_lock:
             if not self._has_shut_down:
                 self._startup_activation_ended = True
@@ -3651,6 +3660,37 @@ class SerenaAgent:
         """
         return self._session_registry.get_session(session_id)
 
+    def _mode_prompts_to_provide(self, session_id: str) -> list[str]:
+        """
+        Marks the active modes' prompts as provided to the session.
+
+        :param session_id: the Serena session the prompts are for
+        :return: the rendered prompts of the active modes that must (still) be provided to the session, excluding modes already
+            provided in a previously provided project activation message (if any)
+        """
+        relevant_modes = []
+        for mode in self.get_active_modes().get_modes(include_background_base_modes=True):
+            if mode.has_prompt():
+                if not self._project_prompt_status.is_mode_prompt_already_provided(mode.name, session_id):
+                    relevant_modes.append(mode)
+        self._project_prompt_status.mark_mode_prompts_as_provided(session_id)
+        return [self._render_prompt(mode.prompt, tag="mode", tag_name_attr=mode.name) for mode in relevant_modes]
+
+    def _project_prompt_section(self, session_id: str) -> str:
+        """
+        :param session_id: the Serena session the prompt is for
+        :return: the project activation message, once the startup activation has ended, if it hasn't yet been provided to the
+            session; the startup activation error for a session that has activated no project, since one session's activation
+            does not activate a project for another; otherwise nothing
+        """
+        if self.get_active_project() is not None and not self._project_prompt_status.is_project_activation_message_already_provided(
+            session_id
+        ):
+            return "\n\n" + self._format_prompt_tag(self.get_project_activation_message(session_id), tag="active-project")
+        if self._active_project is None and self._project_activation_error:
+            return f"\n\nNo project is active ({self._project_activation_error})."
+        return ""
+
     def create_system_prompt(self) -> str:
         """
         Returns the 'Serena Instructions Manual', i.e. Serena's system prompt.
@@ -3665,31 +3705,15 @@ class SerenaAgent:
         global_memories = self._create_global_memory_manager().list_global_memories()
         global_memories_str = dict_string(global_memories.to_dict()) if len(global_memories) > 0 else ""
 
-        # determine modes for which prompts must (still) be provided, excluding modes that were already provided in a
-        # previously provided project activation message (if any)
-        relevant_modes = []
-        for mode in self.get_active_modes().get_modes(include_background_base_modes=True):
-            if mode.has_prompt():
-                if not self._project_prompt_status.is_mode_prompt_already_provided(mode.name, session_id):
-                    relevant_modes.append(mode)
-        self._project_prompt_status.mark_mode_prompts_as_provided(session_id)
-
         prompt_params = self._get_prompt_params()
         system_prompt = self.prompt_factory.create_system_prompt(
             context_system_prompt=self._render_prompt(self._context.prompt, tag="context"),
-            mode_system_prompts=[self._render_prompt(mode.prompt, tag="mode", tag_name_attr=mode.name) for mode in relevant_modes],
+            mode_system_prompts=self._mode_prompts_to_provide(session_id),
             available_tools=prompt_params.available_tools,
             available_markers=prompt_params.available_markers,
             global_memories_list=global_memories_str,
             tool_names=prompt_params.tool_names_mapping,
-        )
-
-        # provide the project activation message if it hasn't yet been provided; the startup activation error is reported to
-        # every session that has activated no project, since one session's activation does not activate a project for another
-        if self._active_project is not None and not self._project_prompt_status.is_project_activation_message_already_provided(session_id):
-            system_prompt += "\n\n" + self._format_prompt_tag(self.get_project_activation_message(session_id), tag="active-project")
-        elif self._active_project is None and self._project_activation_error:
-            system_prompt += f"\n\nNo project is active ({self._project_activation_error})."
+        ) + self._project_prompt_section(session_id)
 
         # inform about the session id
         system_prompt += "\n\n" + self._format_prompt_tag(

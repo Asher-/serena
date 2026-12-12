@@ -440,7 +440,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         :return: ``languages`` when written; empty when the file names a language
         """
         config = load_yaml(project_yml_path)
-        if config.get("language_servers"):
+        if config.get("language_servers") or config.get("languages"):
             return []
         config.pop("languages", None)
         config["language_servers"] = languages
