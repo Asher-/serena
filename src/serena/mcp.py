@@ -90,7 +90,9 @@ class ProcessEndingServer(uvicorn.Server):
 async def serve_over_http(mcp_server: FastMCP, agent: SerenaAgent, transport: str, host: str, port: int) -> None:
     """
     Serves an MCP server over HTTP on a :class:`ProcessEndingServer` until the server ends. Uvicorn is given no logging
-    configuration, so that its defaults do not replace the process's.
+    configuration, so that its defaults do not replace the process's. The agent's jobs are cancelled as the server
+    ends: the interpreter joins their workers before it runs any exit handler, and would wait for a job left running to
+    run to its end.
 
     :param mcp_server: the MCP server
     :param agent: the agent the MCP server serves
@@ -106,7 +108,11 @@ async def serve_over_http(mcp_server: FastMCP, agent: SerenaAgent, transport: st
     else:
         raise ValueError(f"Unsupported HTTP transport: {transport!r}")
     config = uvicorn.Config(app, host=host, port=port, log_config=None, log_level=None)
-    await ProcessEndingServer(config, agent).serve()
+    try:
+        await ProcessEndingServer(config, agent).serve()
+    finally:
+        for job in agent.job_service.jobs():
+            agent.job_service.cancel(job.uri)
 
 
 @dataclass

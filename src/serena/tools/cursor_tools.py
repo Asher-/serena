@@ -478,7 +478,7 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
 
         With ``detach``, the search runs as a job: its URI is returned at once, no cursor
         is started, and the job's candidate list is sent to the calling session by message
-        when it ends, if the call names its session; ``job_status`` reports the job's
+        when it ends uncancelled, if the call names its session; ``job_status`` reports the job's
         progress meanwhile, and ``job_cancel`` cancels it.
 
         ``because`` is required and articulates your **goal in
@@ -544,7 +544,7 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
     def _start_find_job(self, search: "_SymbolSearch", report: "_CandidatesFormat") -> str:
         """
         Starts the search as a detached job (convention://global/tool/long_running), which job_status reports and job_cancel
-        cancels and which, when it ends, is sent by message to the calling Claude Code session if the call names it.
+        cancels and which, when it ends uncancelled, is sent by message to the calling Claude Code session if the call names it.
 
         :return: the job's receipt
         """
@@ -672,7 +672,7 @@ class CursorFindJob(Job):
     """
     A search by cursor_find run detached: its progress over the project's source files and the language server it searches,
     and its result, which, if the call that started it named its Claude Code session, is sent to that session by message
-    when it ends.
+    when it ends uncancelled.
     """
 
     def __init__(
@@ -704,7 +704,7 @@ class CursorFindJob(Job):
     def run(self) -> None:
         """
         Counts the project's source files, then runs the search within the job's deadline, counting each file it searches
-        (:data:`FILE_SEARCHED`), and sends the job's status to its session as it ends.
+        (:data:`FILE_SEARCHED`), and sends the job's status to its session as it ends, unless it was cancelled.
         """
         self.phase = "running"
         deadline_token = SEARCH_DEADLINE.set(self._deadline)
@@ -720,7 +720,7 @@ class CursorFindJob(Job):
             FILE_SEARCHED.reset(token)
             SEARCH_DEADLINE.reset(deadline_token)
         try:
-            if self._notify is not None:
+            if self._notify is not None and self.phase != "cancelled":
                 self._notify(self.status(), self.uri)
                 self.delivered = True
         except Exception as e:

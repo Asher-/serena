@@ -48,11 +48,12 @@ class BrainMcpMessageSender(MessageSender):
 
     async def _send(self, session_id: str, body: str, subject_uri: str) -> str:
         """
-        Calls ``message_send`` with the message, addressed to ``session:<session_id>``.
+        Calls ``message_send`` with the message, addressed to ``session:<session_id>``, waiting at most 30 s
+        for each answer of brain-mcp.
 
         :return: the id of the message sent, as brain-mcp's answer names it
         """
-        async with mcp.Client(self._url) as client:
+        async with mcp.Client(self._url, read_timeout_seconds=30) as client:
             result = await client.call_tool(
                 "message_send",
                 {

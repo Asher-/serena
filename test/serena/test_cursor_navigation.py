@@ -1302,16 +1302,19 @@ def test_a_find_job_reports_the_share_of_files_searched(python_project: Project)
 @pytest.mark.python
 def test_a_cancelled_find_job_stops_at_its_next_file(python_project: Project) -> None:
     retriever = LanguageServerSymbolRetriever(python_project)
+    sent: list[str] = []
     job = CursorFindJob(
         lambda progress: (job.cancel(), retriever.find("UserService", progress=progress))[1],
         lambda: 1,
         lambda symbols: f"{len(symbols)} found",
-        None,
+        lambda body, subject_uri: sent.append(body),
     )
 
     job.run()
 
     assert (job.phase, job.result) == ("cancelled", "0 found")
+    # a cancelled job sends no message, and is kept for job_status
+    assert (sent, job.delivered) == ([], False)
 
 
 @pytest.mark.python

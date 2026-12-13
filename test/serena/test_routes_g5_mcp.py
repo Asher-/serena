@@ -48,11 +48,14 @@ def test_serve_over_http_serves_the_transports_app(monkeypatch: pytest.MonkeyPat
         served.append(self)
 
     monkeypatch.setattr(ProcessEndingServer, "serve", serve)
-    stub = _StubMCPServer()
-    asyncio.run(serve_over_http(stub, MagicMock(), transport, "127.0.0.1", 1))  # type: ignore[arg-type]
+    stub, agent, job = _StubMCPServer(), MagicMock(), MagicMock()
+    agent.job_service.jobs.return_value = [job]
+    asyncio.run(serve_over_http(stub, agent, transport, "127.0.0.1", 1))  # type: ignore[arg-type]
     assert stub.called == [transport]
     assert served[0].config.app is _app
     assert served[0].config.log_config is None
+    # the agent's jobs are cancelled as the server ends
+    agent.job_service.cancel.assert_called_once_with(job.uri)
 
 
 def test_serve_over_http_refuses_another_transport() -> None:
