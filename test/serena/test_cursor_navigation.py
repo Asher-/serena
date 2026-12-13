@@ -1203,6 +1203,17 @@ def test_a_tool_call_with_no_tool_timeout_searches_with_no_deadline(
     assert "stopped at its deadline" not in out
 
 
+def test_a_call_with_no_tool_timeout_issues_its_search_with_no_deadline(
+    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", None)
+
+    out = python_serena_agent.get_tool(CursorFindTool).apply_ex(name_path_pattern="/UserService", because="x", relative_path="test_repo")
+
+    assert "started cursor" in out
+    assert "stopped at its deadline" not in out
+
+
 def test_a_find_cut_short_reports_its_one_match_as_a_candidate(python_serena_agent: SerenaAgent) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
     deadline = SearchDeadline(time.monotonic() + 600)
