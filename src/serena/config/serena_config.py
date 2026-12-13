@@ -1840,6 +1840,11 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     """
     timeout for tool calls in seconds; if a tool takes longer than this, it is aborted and an error is returned.
     """
+    brain_mcp_url: str = "http://127.0.0.1:7677/mcp"
+    """
+    the URL of brain-mcp's streamable HTTP endpoint, whose ``message_send`` tool sends a detached job's end to the Claude Code
+    session that started it.
+    """
     language_server_idle_timeout: float = 1800.0
     """
     seconds without a tool call on a project after which its language servers are stopped; they restart on the next call

@@ -127,18 +127,13 @@ class ListDirTool(Tool, FsApiMixin):
         :param include_hidden: set True to include hidden dot-prefixed entries (skipped by default)
         :return: a typed listing, or a typed not-found / not-a-directory state (never an exception)
         """
-        return (
-            self._api()
-            .lifecycle()
-            .list_dir(
-                relative_path,
-                recursive=recursive,
-                max_entries=max_entries,
-                include_ignored=include_ignored,
-                include_hidden=include_hidden,
-            )
-            .render()
-        )
+        return self._api().lifecycle().list_dir(
+            relative_path,
+            recursive=recursive,
+            max_entries=max_entries,
+            include_ignored=include_ignored,
+            include_hidden=include_hidden,
+        ).render()
 
 
 class FindFileTool(Tool, FsApiMixin):
@@ -148,7 +143,9 @@ class FindFileTool(Tool, FsApiMixin):
     hidden files are skipped and symlinked directories are not traversed.
     """
 
-    def apply(self, pattern: str, relative_path: str = ".", max_results: int = 1000, include_ignored: bool = False) -> str:
+    def apply(
+        self, pattern: str, relative_path: str = ".", max_results: int = 1000, include_ignored: bool = False
+    ) -> str:
         """
         Find files by path pattern under a directory.
 
@@ -159,12 +156,9 @@ class FindFileTool(Tool, FsApiMixin):
         :param include_ignored: set True to include gitignored files (skipped by default)
         :return: a typed list of matching project-relative paths
         """
-        return (
-            self._api()
-            .lifecycle()
-            .find_file(pattern, relative_path=relative_path, max_results=max_results, include_ignored=include_ignored)
-            .render()
-        )
+        return self._api().lifecycle().find_file(
+            pattern, relative_path=relative_path, max_results=max_results, include_ignored=include_ignored
+        ).render()
 
 
 class ReplaceContentTool(EditingToolWithDiagnostics, ToolMarkerOptional, EditApiMixin):

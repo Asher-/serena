@@ -5,7 +5,6 @@ import contextvars
 import functools
 import inspect
 import json
-import threading
 import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Iterator
@@ -38,6 +37,7 @@ from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
     from serena.code_editor import CodeEditor
+    from serena.jobs import Job
     from serena.symbol import LanguageServerSymbolRetriever
     from serena.task_executor import TaskExecutor
     from serena.util.file_lifecycle import WritePrecondition
@@ -268,31 +268,27 @@ class Tool(Component):
         context.run(SEARCH_DEADLINE.set, self._search_deadline())
         return context.run(self._issue_call, log_call, catch_exceptions, mcp_ctx, **kwargs)
 
-    def _run_detached(self, work: Callable[[], None], thread_name: str) -> threading.Thread:
+    def _run_detached(self, job: "Job") -> None:
         """
-        Runs ``work`` on a thread of its own, which outlives the call, in a copy of the call's context with no search
-        deadline, holding the project of the call's session until the work ends, so that no release stops the project's
-        language servers under it.
+        Submits a job to the agent's job service, run in a copy of the call's context with no search deadline, holding the
+        project of the call's session until the job ends, so that no release stops the project's language servers under it.
 
-        :param work: the work
-        :param thread_name: the name of the thread
-        :return: the started thread
+        :param job: the job
         """
         from serena.agent import _CALL_HOLD_VAR, _SESSION_KEY_VAR
 
         hold = self.agent._pin_session_project_for_call(_SESSION_KEY_VAR.get())
 
-        def run() -> None:
+        def submit() -> None:
             _CALL_HOLD_VAR.set(hold)
             SEARCH_DEADLINE.set(None)
-            try:
-                work()
-            finally:
-                self.agent._unpin_project_for_call(hold)
+            self.agent.job_service.submit(job, lambda: self.agent._unpin_project_for_call(hold))
 
-        thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name=thread_name, daemon=True)
-        thread.start()
-        return thread
+        try:
+            contextvars.copy_context().run(submit)
+        except RuntimeError as e:
+            self.agent._unpin_project_for_call(hold)
+            raise ToolCallError(f"Error: {e}") from e
 
     @classmethod
     def can_edit(cls) -> bool:

@@ -19,9 +19,6 @@ _RECORDED = {
     "cursor_close": ["cursor_id"],
     "cursor_configure": ["cursor_id"],
     "cursor_find": ["name_path_pattern", "because"],
-    # added by fact://serena/high_severity_fixes/rulings/session_b6b2dc45/cursor_find_channel/20261212: the status of a
-    # whole-project cursor_find, which runs as a job
-    "cursor_find_status": ["job_uri"],
     "cursor_grep": ["substring_pattern", "because"],
     "cursor_history": ["cursor_id"],
     "cursor_insert_after": ["cursor_id", "body", "expect_version"],
@@ -44,6 +41,11 @@ _RECORDED = {
     "get_current_config": [],
     "get_language_server_status": [],
     "initial_instructions": [],
+    # added by fact://serena/high_severity_fixes/rulings/session_7ffb8e5b/cursor_find_redesign/20261212: the tools of the jobs
+    # tools run detached
+    "job_cancel": ["job_uri"],
+    "job_list": [],
+    "job_status": ["job_uri"],
     "list_dir": [],
     "onboarding": [],
     "rename_file": ["source", "destination"],

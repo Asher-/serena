@@ -10,10 +10,8 @@ import os
 import re
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import Iterator
 
-import psycopg
 import pytest
 
 from serena.agent import _CALL_HOLD_VAR, SerenaAgent
@@ -22,13 +20,10 @@ from serena.mcp import _CALL_SESSION_ID_VAR
 from serena.project import Project
 from serena.repl.api.lsp_api import LspApi
 from serena.symbol import LanguageServerSymbolRetriever
-from serena.tools import cursor_tools
 from serena.tools.cursor_tools import (
-    CURSOR_FIND_JOBS,
     CursorCloseTool,
     CursorConfigureTool,
     CursorFindJob,
-    CursorFindStatusTool,
     CursorFindTool,
     CursorHistoryTool,
     CursorInsertAfterTool,
@@ -40,8 +35,9 @@ from serena.tools.cursor_tools import (
     CursorReplaceBodyTool,
     CursorStartTool,
 )
+from serena.tools.job_tools import JobStatusTool
 from serena.tools.tools_base import ToolCallError
-from serena.util.brain_messages import _dsn
+from serena.util.brain_messages import MessageSender
 from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import project_with_ls_context
@@ -1240,68 +1236,80 @@ def test_the_repl_find_symbol_stops_at_its_deadline(python_serena_agent: SerenaA
     assert deadline.cut_short
 
 
-def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_kept(python_serena_agent: SerenaAgent) -> None:
+class _RecordingSender(MessageSender):
+    """A message sender that records the messages sent to it."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, str]] = []
+
+    def send_session_message(self, session_id: str, body: str, subject_uri: str) -> str:
+        self.sent.append((session_id, body, subject_uri))
+        return "the-message"
+
+
+def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_kept(
+    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
     session_id = f"serena-test-{uuid.uuid4()}"
+    sender = _RecordingSender()
+    monkeypatch.setattr(python_serena_agent, "message_sender", sender)
 
     out = contextvars.copy_context().run(
-        lambda: (_CALL_SESSION_ID_VAR.set(session_id), tool.apply(name_path_pattern="/UserService", because="x"))[1]
+        lambda: (_CALL_SESSION_ID_VAR.set(session_id), tool.apply(name_path_pattern="/UserService", because="x", detach=True))[1]
     )
-    job = CURSOR_FIND_JOBS[re.search(r"job://serena/cursor_find/[^.\s]+", out).group()]
+    job = python_serena_agent.job_service.get(re.search(r"job://serena/cursor_find/[^.\s]+", out).group())
     assert job.ended.wait(120)
-    status = python_serena_agent.get_tool(CursorFindStatusTool).apply(job_uri=job.uri)
-    with psycopg.connect(_dsn()) as connection:
-        sent = connection.execute(
-            "SELECT body, from_address, event_kind, subject_uris FROM public.agent_messages WHERE to_address = %s",
-            (f"session:{session_id}",),
-        ).fetchall()
+    status = python_serena_agent.get_tool(JobStatusTool).apply(job_uri=job.uri)
 
-    assert "The search of the whole project runs as job" in out
-    assert status.startswith(f"cursor_find job {job.uri}: ended; 100% of the project's source files searched")
+    assert "The search runs as job" in out
+    assert status.startswith(f"job {job.uri}: ended; 100% done")
     assert "test_repo/services.py" in status
     # reported once it has ended, the job is dropped
-    assert job.uri not in CURSOR_FIND_JOBS
-    assert sent == [(status, "service:serena", "job.ended", [job.uri])]
+    assert python_serena_agent.job_service.get(job.uri) is None
+    assert sender.sent == [(session_id, status, job.uri)]
 
 
-def test_a_find_job_reports_the_language_servers_it_has_searched(python_project: Project, python_serena_agent: SerenaAgent) -> None:
+def test_a_find_job_reports_the_language_servers_it_has_searched(python_project: Project) -> None:
     retriever = LanguageServerSymbolRetriever(python_project)
-    job = CursorFindJob(lambda symbols: "", None)
-    CURSOR_FIND_JOBS[job.uri] = job
+    job = CursorFindJob(lambda progress: [], lambda: 1, lambda symbols: "", None)
 
     retriever.find("UserService", progress=job._progress)
-    status = python_serena_agent.get_tool(CursorFindStatusTool).apply(job_uri=job.uri)
 
-    assert status == f"cursor_find job {job.uri}: searching; 0% of the project's source files searched; searching python"
-    # a job still searching is kept for the next status call
-    assert CURSOR_FIND_JOBS.pop(job.uri) is job
+    assert job.status() == f"job {job.uri}: queued; 0% done; working on python"
 
 
 @pytest.mark.python
 def test_a_find_job_reports_the_share_of_files_searched(python_project: Project) -> None:
     retriever = LanguageServerSymbolRetriever(python_project)
-    job = CursorFindJob(lambda symbols: "", None)
     sent: list[str] = []
-
-    job.run(
+    job = CursorFindJob(
         lambda progress: (retriever.find("UserService", progress=progress), sent.append(job.status()))[0],
         lambda: len(python_project.gather_source_files()),
+        lambda symbols: "",
+        None,
     )
 
-    # every source file searched, the job still searching reports at most 99%
-    assert sent == [f"cursor_find job {job.uri}: searching; 99% of the project's source files searched; searching python"]
-    assert job.status().startswith(f"cursor_find job {job.uri}: ended; 100% of the project's source files searched")
+    job.run()
+
+    # every source file searched, the job still running reports at most 99%
+    assert sent == [f"job {job.uri}: running; 99% done; working on python"]
+    assert job.status().startswith(f"job {job.uri}: ended; 100% done")
 
 
-def test_the_oldest_find_job_is_dropped_past_the_bound(python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
-    tool = python_serena_agent.get_tool(CursorFindTool)
-    monkeypatch.setattr(cursor_tools, "CURSOR_FIND_JOBS", OrderedDict())
-    monkeypatch.setattr(cursor_tools, "CURSOR_FIND_JOBS_MAX", 2)
-    monkeypatch.setattr(tool, "_run_detached", lambda work, thread_name: None)
+@pytest.mark.python
+def test_a_cancelled_find_job_stops_at_its_next_file(python_project: Project) -> None:
+    retriever = LanguageServerSymbolRetriever(python_project)
+    job = CursorFindJob(
+        lambda progress: (job.cancel(), retriever.find("UserService", progress=progress))[1],
+        lambda: 1,
+        lambda symbols: f"{len(symbols)} found",
+        None,
+    )
 
-    out = [tool.apply(name_path_pattern="/UserService", because="x") for _ in range(3)]
+    job.run()
 
-    assert list(cursor_tools.CURSOR_FIND_JOBS) == re.findall(r"job://serena/cursor_find/[^.\s]+", "\n".join(out[1:]))
+    assert (job.phase, job.result) == ("cancelled", "0 found")
 
 
 @pytest.mark.python
@@ -1317,30 +1325,31 @@ def test_a_call_queued_behind_another_keeps_the_deadline_of_its_issue(
 
 
 def test_the_status_of_an_unknown_find_job_is_refused(python_serena_agent: SerenaAgent) -> None:
-    tool = python_serena_agent.get_tool(CursorFindStatusTool)
+    tool = python_serena_agent.get_tool(JobStatusTool)
     # a job started by a call carrying no session is sent to none; once its end is reported, it is unknown
-    out = python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="/UserService", because="x")
-    job = CURSOR_FIND_JOBS[re.search(r"job://serena/cursor_find/[^.\s]+", out).group()]
+    out = python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="/UserService", because="x", detach=True)
+    job = python_serena_agent.job_service.get(re.search(r"job://serena/cursor_find/[^.\s]+", out).group())
     assert job.ended.wait(120)
 
-    assert tool.apply(job_uri=job.uri).startswith(f"cursor_find job {job.uri}: ended")
-    with pytest.raises(ToolCallError, match=f"no cursor_find job {job.uri}: it never ran here, or its end was already reported"):
+    assert tool.apply(job_uri=job.uri).startswith(f"job {job.uri}: ended")
+    with pytest.raises(ToolCallError, match=f"no job {job.uri}: it never ran here, or its end was already reported"):
         tool.apply(job_uri=job.uri)
-    with pytest.raises(ToolCallError, match="no cursor_find job job://serena/cursor_find/none"):
+    with pytest.raises(ToolCallError, match="no job job://serena/cursor_find/none"):
         tool.apply(job_uri="job://serena/cursor_find/none")
 
 
 def test_a_detached_run_releases_its_project_hold_when_it_ends(python_serena_agent: SerenaAgent) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
     sent: list = []
+    job = CursorFindJob(lambda progress: (sent.append(_CALL_HOLD_VAR.get()), [])[1], lambda: 1, lambda symbols: "", None)
 
-    tool._run_detached(lambda: sent.append((_CALL_HOLD_VAR.get(), SEARCH_DEADLINE.get())), "cursor-find").join(60)
-    hold = sent[0][0]
+    tool._run_detached(job)
+    assert job.ended.wait(60)
+    hold = sent[0]
     # the release, posted to the project's holders owner, has run once a later work there has
     hold.project.holders_owner.run(lambda: None)
 
     assert hold.project is python_serena_agent.get_active_project()
-    assert sent[0][1] is None
     assert id(hold) not in python_serena_agent._projects_held_by_calls
 
 

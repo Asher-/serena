@@ -52,6 +52,7 @@ from serena.dashboard.dashboard_api import DashboardServingListener, DashboardSh
 from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from serena.jetbrains.launcher import PluginServerLaunchers
+from serena.jobs import JobService
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
 from serena.ls_manager import FileChangeEventsLost, LanguageServerManager
 from serena.memories.memory_manager import MemoryManager
@@ -83,6 +84,7 @@ from serena.tools import (
     ToolRegistry,
     tools_base,
 )
+from serena.util.brain_messages import BrainMcpMessageSender, MessageSender
 from serena.util.claude_session_processes import ClaudeProcess, ClaudeSessionProcesses
 from serena.util.gui import system_has_usable_display
 from serena.util.inspection import iter_subclasses
@@ -1605,6 +1607,9 @@ class SerenaAgent:
         # cross-session tool calls run in parallel; within a session, tasks remain serial
         # (the session's executor has a single worker thread). Torn down on session eviction.
         self._task_executors_by_session: dict[str | int, TaskExecutor] = {}
+        # the jobs tools run detached, and the sender of their ends to the sessions that started them
+        self.job_service = JobService()
+        self.message_sender: MessageSender = BrainMcpMessageSender(self.serena_config.brain_mcp_url)
 
         # Initialize the prompt factory
         self.prompt_factory = SerenaPromptFactory()
@@ -4445,6 +4450,7 @@ class SerenaAgent:
             StructuralBridge.release_every()
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)
         self._language_server_idle_stop.shutdown()
+        self.job_service.shutdown()
         self._stop_viewers(timeout)
         held = self._held_projects()
         for project in held:

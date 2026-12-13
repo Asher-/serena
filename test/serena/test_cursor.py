@@ -1034,9 +1034,9 @@ def test_a_failed_find_job_messages_its_error() -> None:
     from serena.tools.cursor_tools import CursorFindJob
 
     sent: list[tuple[str, str]] = []
-    job = CursorFindJob(lambda symbols: "", lambda body, subject_uri: sent.append((body, subject_uri)))
+    job = CursorFindJob(lambda progress: [1 / 0], lambda: 1, lambda symbols: "", lambda body, subject_uri: sent.append((body, subject_uri)))
 
-    job.run(lambda progress: [1 / 0], lambda: 1)
+    job.run()
 
     assert job.phase == "failed"
     assert "\nerror: ZeroDivisionError: division by zero" in job.status()
@@ -1046,12 +1046,12 @@ def test_a_failed_find_job_messages_its_error() -> None:
 def test_a_find_job_whose_message_cannot_be_sent_keeps_its_result() -> None:
     from serena.tools.cursor_tools import CursorFindJob
 
-    job = CursorFindJob(lambda symbols: "the candidates", lambda body, subject_uri: [1 / 0])
+    job = CursorFindJob(lambda progress: [], lambda: 1, lambda symbols: "the candidates", lambda body, subject_uri: [1 / 0])
 
-    job.run(lambda progress: [], lambda: 1)
+    job.run()
 
     assert (job.phase, job.percent, job.result) == ("ended", 100, "the candidates")
-    assert job.status().endswith("ended; 100% of the project's source files searched\n\nthe candidates")
+    assert job.status().endswith("ended; 100% done\n\nthe candidates")
 
 
 def test_a_find_matching_more_than_max_matches_reports_the_name_paths_by_file():
