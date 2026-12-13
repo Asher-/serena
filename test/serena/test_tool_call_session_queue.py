@@ -228,7 +228,7 @@ class _GatedLanguageServer:
     def __init__(self, gate: _Gate) -> None:
         self._gate = gate
 
-    def request_full_symbol_tree(self, within_relative_path: str | None = None) -> list:
+    def request_full_symbol_tree(self, within_relative_path: str | None = None, named: str | None = None) -> list:
         self._gate.hold()
         return []
 

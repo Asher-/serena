@@ -1049,7 +1049,8 @@ def test_names_indexed_and_not_yet_saved_are_read_back(tmp_path: Path) -> None:
         store.index("a.py", "hash-a", ["Name"])
         assert store.files_naming("Name") == ["a.py"]
         assert store.indexed_files() == {"a.py": "hash-a"}
-        store.submit()
+        store.close()
+        store.reopen()
         assert store.files_naming("Name") == ["a.py"]
     finally:
         store.close()
@@ -1059,7 +1060,8 @@ def test_the_names_indexed_for_new_content_of_a_file_replace_those_of_its_old_co
     path = tmp_path / "store.sqlite"
     store = SymbolStore(path, version=(1,), loader=_LOADER)
     store.index("a.py", "hash-old", ["Old"])
-    store.submit()
+    store.close()
+    store.reopen()
     store.index("a.py", "hash-new", ["New"])
     assert store.files_naming("Old") == []
     store.close()
