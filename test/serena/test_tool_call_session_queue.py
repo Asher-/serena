@@ -719,6 +719,23 @@ def test_an_awaited_call_whose_task_raises_a_tool_call_error_passes_it_on_when_e
     assert raised.value.get_error_message() == "Error: refused"
 
 
+def test_a_call_whose_task_raises_a_tool_call_error_passes_it_on_when_exceptions_are_not_caught(
+    agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A call through ``Tool.apply_ex`` with ``catch_exceptions=False``, whose tool raises a ``ToolCallError``, raises that error
+    to the caller rather than answering it.
+    """
+    agent.serena_config.tool_timeout = 10.0
+    refusal = ToolCallError("Error: refused")
+    refusing = _activated(_RaisingProbeTool(agent, refusal), monkeypatch)
+
+    with pytest.raises(ToolCallError) as raised:
+        refusing.apply_ex(catch_exceptions=False, mcp_ctx=_ForwardedMcpContext.for_session("session-a"))
+
+    assert raised.value.get_error_message() == "Error: refused"
+
+
 def test_a_call_abandoned_at_its_deadline_is_answered_with_the_timeout_unless_its_task_completed_in_the_meantime(
     agent: SerenaAgent,
 ) -> None:
