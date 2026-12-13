@@ -758,12 +758,7 @@ class LanguageServerSymbolRetriever:
             and the number of all servers searched
         """
         symbols: list[LanguageServerSymbol] = []
-        # the name the sought symbols have, which spares the walk the files whose indexed symbols do not have it
-        named = (
-            None
-            if substring_matching
-            else NamePathMatcher.PatternComponent.from_string(name_path_pattern.strip(NAME_PATH_SEP).split(NAME_PATH_SEP)[-1]).name
-        )
+        named = self._name_sought(name_path_pattern, substring_matching)
         lang_servers = list(self._language_servers_for(within_relative_path))
         for done, lang_server in enumerate(lang_servers):
             if progress is not None:
@@ -775,6 +770,16 @@ class LanguageServerSymbolRetriever:
                     )
                 )
         return symbols
+
+    @staticmethod
+    def _name_sought(name_path_pattern: str, substring_matching: bool) -> str | None:
+        """
+        :return: the name every symbol a name path pattern matches has, which spares a walk the files whose indexed symbols
+            do not have it; None for a pattern matching substrings, whose symbols have no one name
+        """
+        if substring_matching:
+            return None
+        return NamePathMatcher.PatternComponent.from_string(name_path_pattern.strip(NAME_PATH_SEP).split(NAME_PATH_SEP)[-1]).name
 
     def _language_servers_for(self, within_relative_path: str | None) -> Iterable[SolidLanguageServer]:
         """

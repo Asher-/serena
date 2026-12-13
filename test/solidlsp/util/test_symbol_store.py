@@ -1043,6 +1043,28 @@ def test_the_names_indexed_for_files_are_read_by_the_next_store_on_its_file(tmp_
         reopened.close()
 
 
+def test_a_forgotten_file_loses_its_entry_and_its_names_at_the_next_save(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    store = SymbolStore(path, version=(1,), loader=_LOADER)
+    store.put("a.py", "hash-a", _entry("a"))
+    store.index("a.py", "hash-a", ["Shared"])
+    store.index("b.py", "hash-b", ["Shared"])
+    store.close()
+    store.reopen()
+
+    # a file name holding a lone surrogate, which no UTF-8 text holds, was never stored and is passed over
+    store.forget(["a.py", "\udc80.py"])
+    store.close()
+
+    reopened = SymbolStore(path, version=(1,), loader=_LOADER)
+    try:
+        assert reopened.get("a.py") is None
+        assert reopened.files_naming("Shared") == ["b.py"]
+        assert reopened.indexed_files() == {"b.py": "hash-b"}
+    finally:
+        reopened.close()
+
+
 def test_names_indexed_and_not_yet_saved_are_read_back(tmp_path: Path) -> None:
     store = SymbolStore(tmp_path / "store.sqlite", version=(1,), loader=_LOADER)
     try:

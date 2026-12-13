@@ -118,6 +118,37 @@ def test_a_job_past_the_bound_is_refused_while_none_has_ended(monkeypatch: pytes
     service.shutdown()
 
 
+def test_a_dropped_job_gives_its_room_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "JOBS_MAX", 1)
+    service = JobService(workers=1)
+    first, second = _GatedJob(), _GatedJob()
+    service.submit(first, lambda: None)
+
+    service.drop(first.uri)
+    service.submit(second, lambda: None)
+
+    assert service.jobs() == [second]
+    first.gate.set()
+    service.shutdown()
+
+
+def test_a_job_dropped_twice_gives_its_room_back_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "JOBS_MAX", 2)
+    service = JobService(workers=1)
+    first = _GatedJob()
+    service.submit(first, lambda: None)
+
+    service.drop(first.uri)
+    service.drop(first.uri)
+    service.submit(_GatedJob(), lambda: None)
+    service.submit(_GatedJob(), lambda: None)
+
+    with pytest.raises(RuntimeError, match="2 jobs are queued or running"):
+        service.submit(_GatedJob(), lambda: None)
+    first.gate.set()
+    service.shutdown()
+
+
 @pytest.fixture
 def agent() -> Iterator[SerenaAgent]:
     """A minimal agent with no active project."""

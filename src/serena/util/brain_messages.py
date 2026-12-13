@@ -1,7 +1,6 @@
 """
 The clients through which serena sends a message to a Claude Code session: brain's message API, the ``message_send`` tool of
-brain-mcp, which brain delivers to the session as a cross-session message, as it delivers its own ``audit.closed`` and
-``job.ended`` notifications.
+brain-mcp, which records the message for the session it is addressed to.
 """
 
 import asyncio

@@ -26,6 +26,8 @@ class _Row:
     """the pickled entry; None when only the names are held"""
     names: frozenset[str] | None = None
     """the names of the symbols the file's content defines; None when only the entry is held"""
+    gone: bool = False
+    """whether the file is gone, so that its entry and its names are removed"""
 
 
 class SymbolStore:
@@ -34,9 +36,10 @@ class SymbolStore:
     itself, held as one row per file in a sqlite database in WAL mode, and an index of the names of the symbols each file's
     content defines, held for the files whose names were given, each with the hash of the content they were taken from.
 
-    A read takes a connection from a bounded pool of reading connections that belong to no thread, reads one row, gives
-    the connection back and unpickles one entry; a read that meets a database another connection holds, or any other
-    database error, is a miss. A save writes only the rows put
+    A read takes a connection from a bounded pool of reading connections that belong to no thread, reads its rows and gives
+    the connection back. A read of an entry reads one row and unpickles one entry; one that meets a database another
+    connection holds, or any other database error, is a miss. A read of the files indexed misses the same way, giving only
+    the files whose names are held for a save; a read of the files naming a name raises the database's error. A save writes only the rows put
     since the last save. The writes of the store in a process go through one writer thread the store owns, started by
     the first save that has rows to write, until the store is closed, and through the calling thread afterwards; a write
     that meets a database another connection holds keeps its rows for the next save and does not wait. Closing the
@@ -123,6 +126,18 @@ class SymbolStore:
         row = _Row(content_hash, data, frozenset(name for name in names if self._is_storable(name)))
         self._unwritten[key] = row
         self._pending[key] = row
+
+    def forget(self, keys: Iterable[str]) -> None:
+        """
+        Removes, by the next save, the entry and the indexed names of each file of the keys, which is gone.
+
+        :param keys: the relative paths of the files
+        """
+        for key in keys:
+            if self._is_storable(key):
+                row = _Row("", None, gone=True)
+                self._unwritten[key] = row
+                self._pending[key] = row
 
     def files_naming(self, name: str) -> list[str]:
         """
@@ -308,13 +323,7 @@ class SymbolStore:
         """
         connection.execute("BEGIN IMMEDIATE")
         try:
-            connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
-            connection.execute("CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, content_hash TEXT NOT NULL, entry BLOB NOT NULL)")
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS names (key TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (key, name)) WITHOUT ROWID"
-            )
-            connection.execute("CREATE INDEX IF NOT EXISTS names_by_name ON names (name)")
-            connection.execute("CREATE TABLE IF NOT EXISTS indexed (key TEXT PRIMARY KEY, content_hash TEXT NOT NULL)")
+            self._create_tables(connection)
             recorded = connection.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
             if recorded is None or recorded[0] != self._version:
                 for table in ("entries", "names", "indexed"):
@@ -324,19 +333,45 @@ class SymbolStore:
                 "INSERT OR REPLACE INTO entries (key, content_hash, entry) VALUES (?, ?, ?)",
                 [(key, row.content_hash, row.data) for key, row in batch.items() if row.data is not None],
             )
-            named = {key: row for key, row in batch.items() if row.names is not None}
-            connection.executemany("DELETE FROM names WHERE key = ?", [(key,) for key in named])
-            connection.executemany(
-                "INSERT INTO names (key, name) VALUES (?, ?)", [(key, name) for key, row in named.items() for name in row.names or ()]
-            )
-            connection.executemany(
-                "INSERT OR REPLACE INTO indexed (key, content_hash) VALUES (?, ?)", [(key, row.content_hash) for key, row in named.items()]
-            )
+            self._write_names(batch, connection)
+            gone = [(key,) for key, row in batch.items() if row.gone]
+            for table in ("entries", "names", "indexed"):
+                connection.executemany(f"DELETE FROM {table} WHERE key = ?", gone)
             connection.execute("COMMIT")
         except BaseException:
             with contextlib.suppress(sqlite3.Error):
                 connection.execute("ROLLBACK")
             raise
+
+    @staticmethod
+    def _create_tables(connection: sqlite3.Connection) -> None:
+        """
+        Creates the tables of the store that do not exist yet.
+        """
+        connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, content_hash TEXT NOT NULL, entry BLOB NOT NULL)")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS names (key TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (key, name)) WITHOUT ROWID"
+        )
+        connection.execute("CREATE INDEX IF NOT EXISTS names_by_name ON names (name)")
+        connection.execute("CREATE TABLE IF NOT EXISTS indexed (key TEXT PRIMARY KEY, content_hash TEXT NOT NULL)")
+
+    @staticmethod
+    def _write_names(batch: dict[str, _Row], connection: sqlite3.Connection) -> None:
+        """
+        Replaces the indexed names of each file of the batch whose names are held by those held.
+
+        :param batch: the rows being written
+        :param connection: the connection to write through, within the write's transaction
+        """
+        named = {key: row for key, row in batch.items() if row.names is not None}
+        connection.executemany("DELETE FROM names WHERE key = ?", [(key,) for key in named])
+        connection.executemany(
+            "INSERT INTO names (key, name) VALUES (?, ?)", [(key, name) for key, row in named.items() for name in row.names or ()]
+        )
+        connection.executemany(
+            "INSERT OR REPLACE INTO indexed (key, content_hash) VALUES (?, ?)", [(key, row.content_hash) for key, row in named.items()]
+        )
 
     def _log_unwritten(self, batch: dict[str, _Row], error: Exception, deferred: bool) -> None:
         if deferred:

@@ -846,17 +846,21 @@ does nothing"""
 class _FilesNaming:
     """
     The files a walk for the symbols of a name takes the symbols of: those whose indexed content defines a symbol of the
-    name, and those whose current content is not indexed.
+    name, those whose current content is not indexed, and those named by the name, whose file symbol has it.
     """
 
-    def __init__(self, indexed: dict[str, str], naming: frozenset[str] | None) -> None:
+    def __init__(self, name: str, indexed: dict[str, str], naming: frozenset[str] | None) -> None:
         """
+        :param name: the name
         :param indexed: maps the relative path of each indexed file to the hash of the content indexed
         :param naming: the relative paths of the indexed files whose content defines a symbol of the name; None when they
             are not known, so that every file is admitted
         """
+        self._name = name
         self._indexed = indexed
         self._naming = naming
+        self._met: set[str] = set()
+        """the relative paths of the files the walk met"""
 
     @classmethod
     def of(cls, store: SymbolStore, name: str) -> "_FilesNaming":
@@ -871,7 +875,7 @@ class _FilesNaming:
         except sqlite3.Error as error:
             log.debug("Reading the files naming %s missed, so that every file is read: %s", name, error)
             naming = None
-        return cls(indexed, naming)
+        return cls(name, indexed, naming)
 
     def admits(self, relative_file_path: str, content_hash: str) -> bool:
         """
@@ -879,7 +883,21 @@ class _FilesNaming:
         :param content_hash: the hash of the file's current content
         :return: whether the walk takes the file's symbols
         """
-        return self._naming is None or relative_file_path in self._naming or self._indexed.get(relative_file_path) != content_hash
+        self._met.add(relative_file_path)
+        return (
+            self._naming is None
+            or relative_file_path in self._naming
+            or self._indexed.get(relative_file_path) != content_hash
+            or os.path.splitext(os.path.basename(relative_file_path))[0] == self._name
+        )
+
+    def gone(self, within_relative_path: str) -> list[str]:
+        """
+        :param within_relative_path: the relative path of the directory a walk ran to its end within; empty for the project
+        :return: the relative paths of the indexed files within it that the walk did not meet, which are gone
+        """
+        prefix = os.path.join(os.path.normpath(within_relative_path), "") if within_relative_path else ""
+        return [key for key in self._indexed if key.startswith(prefix) and key not in self._met]
 
 
 class SolidLanguageServer(ABC):
@@ -1274,9 +1292,7 @@ class SolidLanguageServer(ABC):
         key = self._canonicalize_published_diagnostics_uri(uri)
 
         # the publication stored before its awaiters are woken, so an awaiter that registers after the wake-up finds it
-        self._published_diagnostics[key] = _PublishedDiagnostics(
-            next(self._published_diagnostics_generations), tuple(normalized_diagnostics)
-        )
+        self._published_diagnostics[key] = _PublishedDiagnostics(next(self._published_diagnostics_generations), tuple(normalized_diagnostics))
         arrival = self._published_diagnostics_arrivals.pop(key, None)
         if arrival is not None:
             arrival.set()
@@ -2855,21 +2871,26 @@ class SolidLanguageServer(ABC):
         :param within_relative_path: a file, whose symbols alone are considered, or a directory, whose files alone are
         :param named: the name of the symbols sought, for which a walk takes the symbols of the files whose indexed content
             defines a symbol of the name and of the files whose current content is not indexed, and leaves out every other
-            file; None to take the symbols of every file
+            file; None to take the symbols of every file. A walk for a name that runs to its end forgets the indexed files
+            within its path it did not meet, which are gone.
         :return: the root symbols: the top-level packages, or the file's top-level symbols
         """
         deadline = SEARCH_DEADLINE.get()
         reads = None if named is None else _FilesNaming.of(self._raw_document_symbols_store, named)
         if within_relative_path:
-            return self._symbol_roots_within(within_relative_path, deadline, reads)
-        workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
-        return list(
-            walk_following_links(
-                workspace_roots,
-                lambda admit: [symbol for root in workspace_roots for symbol in self._directory_symbols(root, admit, deadline, reads)],
-                functools.partial(self._followed_link_symbols, deadline=deadline, reads=reads),
+            roots = self._symbol_roots_within(within_relative_path, deadline, reads)
+        else:
+            workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
+            roots = list(
+                walk_following_links(
+                    workspace_roots,
+                    lambda admit: [symbol for root in workspace_roots for symbol in self._directory_symbols(root, admit, deadline, reads)],
+                    functools.partial(self._followed_link_symbols, deadline=deadline, reads=reads),
+                )
             )
-        )
+        if reads is not None and not (deadline is not None and deadline.cut_short):
+            self._raw_document_symbols_store.forget(reads.gone(within_relative_path or ""))
+        return roots
 
     def _symbol_roots_within(
         self, within_relative_path: str, deadline: SearchDeadline | None, reads: "_FilesNaming | None"
@@ -2976,13 +2997,13 @@ class SolidLanguageServer(ABC):
     ) -> ls_types.UnifiedSymbolInformation | None:
         """
         :return: the file symbol of a file, holding shallow copies of its document's root symbols, held by its package; None
-            when ``reads`` does not admit the file's content
+            when ``reads`` does not admit the file's content. The copies are shallow so that linking them to the file symbol
+            leaves the cached ones (#2126).
         """
         with self._open_file_context(rel_path, open_in_ls=False) as file_data:
             if reads is not None and not reads.admits(rel_path, file_data.content_hash):
                 FILE_SEARCHED.get()()
                 return None
-            # shallow copies of the document root symbols, so that linking them to the file symbol leaves the cached ones #2126
             file_root_nodes = [r.copy() for r in self.request_document_symbols(rel_path, file_data).root_symbols]
             file_range = self._get_range_from_file_content(file_data.contents)
         file_symbol = ls_types.UnifiedSymbolInformation(

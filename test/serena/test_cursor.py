@@ -351,7 +351,6 @@ class TestResolveNeighbors:
 
         cid, _ = manager.start_cursor("MyClass", edge_types=ALL_EDGE_TYPES)
         return manager, cid, mock_ls
-
     @patch("serena.cursor.LanguageServerSymbolRetriever")
     def test_contains_edge_resolves_children(self, mock_retriever_cls):
         children = [
@@ -550,6 +549,7 @@ class TestResolveNeighbors:
 
 class TestFormatting:
     @patch("serena.cursor.LanguageServerSymbolRetriever")
+
     def test_format_cursor_view_anchor(self, mock_retriever_cls):
         manager = _make_manager()
         sym = _make_symbol(name="MyClass", kind_name="Class", rel_path="src/m.py", line=10, name_path="MyClass")
@@ -704,6 +704,7 @@ class TestFormatting:
         assert "@ Leaf :Class" in view
 
 
+
 # ── CursorManager: opt-in projection toggles ─────────────────────────────
 
 
@@ -812,6 +813,7 @@ class TestProjectionToggles:
         assert "gist" not in view  # gist absent
 
 
+
 # ── CursorManager: per-edge LSP timing instrumentation ──────────────────
 
 
@@ -898,7 +900,6 @@ class TestResolveNeighborsTiming:
 
         timing_records = [r for r in caplog.records if r.name == "cursor.lsp_timing"]
         assert timing_records == []
-
 
 # ── CursorManager: find_symbols / register_cursor_at_symbol / reanchor_cursor ──
 
@@ -1115,7 +1116,9 @@ class TestCursorGrepSurfacesNonSymbolHits:
 
     def test_only_non_symbol_hits_surface_with_content(self):
         tool, _ = self._make_tool(groups=[], unsymboled=[("m.go", [self._hit(65, " rfaStart := compute()")])])
-        out = tool.apply(substring_pattern="rfaStart", because="x", relative_path="m.go", max_answer_chars=1000000)
+        out = tool.apply(
+            substring_pattern="rfaStart", because="x", relative_path="m.go", max_answer_chars=1000000
+        )
         # the matched line CONTENT is surfaced -- not a bare count, not a dead-end
         assert "rfaStart := compute()" in out
         assert "65:" in out
@@ -1140,7 +1143,9 @@ class TestCursorGrepSurfacesNonSymbolHits:
         )
         manager.register_cursor_at_symbol.return_value = ("c1", state)
         manager.format_cursor_view.return_value = "@ Foo :Function@m.go:1:"
-        out = tool.apply(substring_pattern="Foo", because="x", relative_path="", max_answer_chars=1000000)
+        out = tool.apply(
+            substring_pattern="Foo", because="x", relative_path="", max_answer_chars=1000000
+        )
         # symbol-anchored hit
         assert "@ Foo :Function@m.go:1:" in out
         assert "1: Foo()" in out
