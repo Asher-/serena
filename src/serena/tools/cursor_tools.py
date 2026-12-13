@@ -722,6 +722,7 @@ class CursorFindJob(Job):
         try:
             if self._notify is not None:
                 self._notify(self.status(), self.uri)
+                self.delivered = True
         except Exception as e:
             logging.getLogger(__name__).error(f"The status of {self.uri} could not be sent to its session: {e}", exc_info=e)
 

@@ -16,6 +16,7 @@ import pytest
 
 from serena.agent import _CALL_HOLD_VAR, SerenaAgent
 from serena.cursor import ALL_EDGE_TYPES, DEFAULT_EDGE_TYPES, CursorManager, CursorState, EdgeType, NeighborSymbol
+from serena.jobs import Job
 from serena.mcp import _CALL_SESSION_ID_VAR
 from serena.project import Project
 from serena.repl.api.lsp_api import LspApi
@@ -1246,27 +1247,31 @@ class _RecordingSender(MessageSender):
         return "the-message"
 
 
-def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_kept(
+def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_no_longer_kept(
     python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
     session_id = f"serena-test-{uuid.uuid4()}"
     sender = _RecordingSender()
     monkeypatch.setattr(python_serena_agent, "message_sender", sender)
+    submitted: list[Job] = []
+    submit = python_serena_agent.job_service.submit
+    monkeypatch.setattr(python_serena_agent.job_service, "submit", lambda job, release: (submitted.append(job), submit(job, release)))
 
     out = contextvars.copy_context().run(
         lambda: (_CALL_SESSION_ID_VAR.set(session_id), tool.apply(name_path_pattern="/UserService", because="x", detach=True))[1]
     )
-    job = python_serena_agent.job_service.get(re.search(r"job://serena/cursor_find/[^.\s]+", out).group())
+    job = submitted[0]
     assert job.ended.wait(120)
-    status = python_serena_agent.get_tool(JobStatusTool).apply(job_uri=job.uri)
 
-    assert "The search runs as job" in out
-    assert status.startswith(f"job {job.uri}: ended; 100% done")
-    assert "test_repo/services.py" in status
-    # reported once it has ended, the job is dropped
+    assert f"The search runs as job {job.uri}" in out
+    assert job.status().startswith(f"job {job.uri}: ended; 100% done")
+    assert "test_repo/services.py" in job.status()
+    assert sender.sent == [(session_id, job.status(), job.uri)]
+    # its end delivered by message, the job is no longer kept, and job_status refuses it
     assert python_serena_agent.job_service.get(job.uri) is None
-    assert sender.sent == [(session_id, status, job.uri)]
+    with pytest.raises(ToolCallError, match="its end was already reported"):
+        python_serena_agent.get_tool(JobStatusTool).apply(job_uri=job.uri)
 
 
 def test_a_find_job_reports_the_language_servers_it_has_searched(python_project: Project) -> None:

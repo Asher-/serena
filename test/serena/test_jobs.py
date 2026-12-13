@@ -93,28 +93,33 @@ def test_shutdown_cancels_every_job_and_ends_the_workers() -> None:
     assert running.ended.is_set() and queued.ended.is_set()
 
 
-def test_a_job_past_the_bound_drops_the_oldest_ended_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(jobs, "JOBS_MAX", 2)
-    service = JobService(workers=2)
-    ended, running, third = _GatedJob(), _GatedJob(), _GatedJob()
-    service.submit(ended, lambda: None)
-    ended.gate.set()
-    assert ended.ended.wait(10)
-    service.submit(running, lambda: None)
+def test_a_job_whose_status_was_delivered_stops_being_kept_as_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "JOBS_MAX", 1)
+    service = JobService(workers=1)
+    delivered, next_job = _GatedJob(), _GatedJob()
+    service.submit(delivered, lambda: None)
+    delivered.delivered = True
+    delivered.gate.set()
+    assert delivered.ended.wait(10)
 
-    service.submit(third, lambda: None)
+    service.submit(next_job, lambda: None)
 
-    assert [job.uri for job in service.jobs()] == [running.uri, third.uri]
+    assert service.jobs() == [next_job]
+    next_job.gate.set()
     service.shutdown()
 
 
-def test_a_job_past_the_bound_is_refused_while_none_has_ended(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_job_past_the_bound_is_refused_while_an_ended_one_is_unreported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jobs, "JOBS_MAX", 1)
     service = JobService(workers=1)
-    service.submit(_GatedJob(), lambda: None)
+    ended = _GatedJob()
+    service.submit(ended, lambda: None)
+    ended.gate.set()
+    assert ended.ended.wait(10)
 
-    with pytest.raises(RuntimeError, match="1 jobs are queued or running"):
+    with pytest.raises(RuntimeError, match="1 jobs are kept; report one that has ended with job_status"):
         service.submit(_GatedJob(), lambda: None)
+    assert service.jobs() == [ended]
     service.shutdown()
 
 
@@ -143,7 +148,7 @@ def test_a_job_dropped_twice_gives_its_room_back_once(monkeypatch: pytest.Monkey
     service.submit(_GatedJob(), lambda: None)
     service.submit(_GatedJob(), lambda: None)
 
-    with pytest.raises(RuntimeError, match="2 jobs are queued or running"):
+    with pytest.raises(RuntimeError, match="2 jobs are kept"):
         service.submit(_GatedJob(), lambda: None)
     first.gate.set()
     service.shutdown()

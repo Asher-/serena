@@ -19,15 +19,18 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class _Row:
-    """A file's cached entry, pickled, and the names of its symbols, with the hash of the file content they were taken from."""
+    """
+    What is held of a file in one of its two slots, with the hash of the file content it was taken from: in its entry slot
+    its cached entry, pickled, and in its names slot the names of its symbols; or, in either, that the file is gone.
+    """
 
     content_hash: str
     data: bytes | None
-    """the pickled entry; None when only the names are held"""
+    """the pickled entry; None in the names slot, and for a file that is gone"""
     names: frozenset[str] | None = None
-    """the names of the symbols the file's content defines; None when only the entry is held"""
+    """the names of the symbols the file's content defines; None in the entry slot, and for a file that is gone"""
     gone: bool = False
-    """whether the file is gone, so that its entry and its names are removed"""
+    """whether the file is gone, so that what the slot holds of it is removed"""
 
 
 class SymbolStore:
@@ -63,10 +66,10 @@ class SymbolStore:
         self._readers = _ReadPool(self._read_uri)
         self._version = pickle.dumps(version)
         self._loader = loader
-        self._pending: dict[str, _Row] = {}
-        """the rows put and not yet handed to a write"""
-        self._unwritten: dict[str, _Row] = {}
-        """the newest row of each file whose write has not yet ended, which reads are served from"""
+        self._pending: dict[tuple[str, str], _Row] = {}
+        """the rows put and not yet handed to a write, by the file's key and slot ("entry" or "names")"""
+        self._unwritten: dict[tuple[str, str], _Row] = {}
+        """the newest row of each slot of a file whose write has not yet ended, which reads are served from"""
         self._writer = _Writer(self)
         """the current writer, which reopen replaces once it has ended"""
 
@@ -78,7 +81,7 @@ class SymbolStore:
         """
         if not self._is_storable(key):
             return None
-        row = self._unwritten.get(key)
+        row = self._unwritten.get((key, "entry"))
         if row is None or row.data is None:
             row = self._read_row(key)
         if row is None or row.data is None:
@@ -102,16 +105,14 @@ class SymbolStore:
         if not self._is_storable(key):
             log.warning("Not caching the symbols of %r in %s, as no UTF-8 text holds its name", key, self._path)
             return
-        held = self._unwritten.get(key)
-        row = _Row(content_hash, pickle.dumps(entry), held.names if held is not None and held.content_hash == content_hash else None)
-        self._unwritten[key] = row
-        self._pending[key] = row
+        row = _Row(content_hash, pickle.dumps(entry))
+        self._unwritten[(key, "entry")] = row
+        self._pending[(key, "entry")] = row
 
     def index(self, key: str, content_hash: str, names: Iterable[str]) -> None:
         """
         Holds the names of the symbols a file's content defines, to be written by the next save, as :meth:`files_naming`
-        and :meth:`indexed_files` read them. While an entry put for other content of the file is unwritten, the names are
-        not held. A key or a name that no UTF-8 text holds is left out.
+        and :meth:`indexed_files` read them. A key or a name that no UTF-8 text holds is left out.
 
         :param key: the relative path of the file
         :param content_hash: the hash of the file content the names were taken from
@@ -119,13 +120,9 @@ class SymbolStore:
         """
         if not self._is_storable(key):
             return
-        held = self._unwritten.get(key)
-        if held is not None and held.data is not None and held.content_hash != content_hash:
-            return
-        data = held.data if held is not None and held.content_hash == content_hash else None
-        row = _Row(content_hash, data, frozenset(name for name in names if self._is_storable(name)))
-        self._unwritten[key] = row
-        self._pending[key] = row
+        row = _Row(content_hash, None, frozenset(name for name in names if self._is_storable(name)))
+        self._unwritten[(key, "names")] = row
+        self._pending[(key, "names")] = row
 
     def forget(self, keys: Iterable[str]) -> None:
         """
@@ -133,11 +130,10 @@ class SymbolStore:
 
         :param keys: the relative paths of the files
         """
-        for key in keys:
-            if self._is_storable(key):
-                row = _Row("", None, gone=True)
-                self._unwritten[key] = row
-                self._pending[key] = row
+        row = _Row("", None, gone=True)
+        for slot in [(key, kind) for key in keys if self._is_storable(key) for kind in ("entry", "names")]:
+            self._unwritten[slot] = row
+            self._pending[slot] = row
 
     def files_naming(self, name: str) -> list[str]:
         """
@@ -178,10 +174,10 @@ class SymbolStore:
 
     def _held_index_rows(self) -> dict[str, _Row]:
         """
-        :return: the row of each file whose names are held for a save, or which is held forgotten, which a read of the
-            database made afterwards finds unwritten or written
+        :return: the row held in the names slot of each file, its names or that it is gone, which a read of the database
+            made afterwards finds unwritten or written
         """
-        return {key: row for key, row in list(self._unwritten.items()) if row.names is not None or row.gone}
+        return {key: row for (key, kind), row in list(self._unwritten.items()) if kind == "names"}
 
     def _query(self, query: str, parameters: tuple[Any, ...]) -> list[Any]:
         """
@@ -251,11 +247,11 @@ class SymbolStore:
         """
         return self._writer
 
-    def _take_pending(self) -> dict[str, _Row]:
+    def _take_pending(self) -> dict[tuple[str, str], _Row]:
         """
         :return: the pending rows, which are pending no longer; a row put meanwhile stays pending
         """
-        batch: dict[str, _Row] = {}
+        batch: dict[tuple[str, str], _Row] = {}
         for key in list(self._pending):
             row = self._pending.pop(key, None)
             if row is not None:
@@ -298,7 +294,7 @@ class SymbolStore:
             raise
         return connection
 
-    def _write(self, batch: dict[str, _Row], connection: sqlite3.Connection | None = None) -> None:
+    def _write(self, batch: dict[tuple[str, str], _Row], connection: sqlite3.Connection | None = None) -> None:
         """
         Writes the rows in one transaction, without waiting for a database another connection holds. Rows not written
         as the database was held, or as the write raised, go back to the pending rows, unless a newer row of the file
@@ -321,7 +317,7 @@ class SymbolStore:
         finally:
             self._settle(batch, dirty)
 
-    def _write_rows(self, batch: dict[str, _Row], connection: sqlite3.Connection) -> None:
+    def _write_rows(self, batch: dict[tuple[str, str], _Row], connection: sqlite3.Connection) -> None:
         """
         :param batch: the rows to write in one transaction, after removing those of another version
         :param connection: the connection to write through
@@ -336,12 +332,12 @@ class SymbolStore:
                 connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('version', ?)", (self._version,))
             connection.executemany(
                 "INSERT OR REPLACE INTO entries (key, content_hash, entry) VALUES (?, ?, ?)",
-                [(key, row.content_hash, row.data) for key, row in batch.items() if row.data is not None],
+                [(key, row.content_hash, row.data) for (key, _), row in batch.items() if row.data is not None],
+            )
+            connection.executemany(
+                "DELETE FROM entries WHERE key = ?", [(key,) for (key, kind), row in batch.items() if kind == "entry" and row.gone]
             )
             self._write_names(batch, connection)
-            gone = [(key,) for key, row in batch.items() if row.gone]
-            for table in ("entries", "names", "indexed"):
-                connection.executemany(f"DELETE FROM {table} WHERE key = ?", gone)
             connection.execute("COMMIT")
         except BaseException:
             with contextlib.suppress(sqlite3.Error):
@@ -362,29 +358,32 @@ class SymbolStore:
         connection.execute("CREATE TABLE IF NOT EXISTS indexed (key TEXT PRIMARY KEY, content_hash TEXT NOT NULL)")
 
     @staticmethod
-    def _write_names(batch: dict[str, _Row], connection: sqlite3.Connection) -> None:
+    def _write_names(batch: dict[tuple[str, str], _Row], connection: sqlite3.Connection) -> None:
         """
-        Replaces the indexed names of each file of the batch whose names are held by those held.
+        Replaces the indexed names of each file of the batch whose names slot is held by those held, and removes those of
+        each file held gone.
 
         :param batch: the rows being written
         :param connection: the connection to write through, within the write's transaction
         """
-        named = {key: row for key, row in batch.items() if row.names is not None}
-        connection.executemany("DELETE FROM names WHERE key = ?", [(key,) for key in named])
+        held = {key: row for (key, kind), row in batch.items() if kind == "names"}
+        connection.executemany("DELETE FROM names WHERE key = ?", [(key,) for key in held])
+        connection.executemany("DELETE FROM indexed WHERE key = ?", [(key,) for key, row in held.items() if row.gone])
         connection.executemany(
-            "INSERT INTO names (key, name) VALUES (?, ?)", [(key, name) for key, row in named.items() for name in row.names or ()]
+            "INSERT INTO names (key, name) VALUES (?, ?)", [(key, name) for key, row in held.items() for name in row.names or ()]
         )
         connection.executemany(
-            "INSERT OR REPLACE INTO indexed (key, content_hash) VALUES (?, ?)", [(key, row.content_hash) for key, row in named.items()]
+            "INSERT OR REPLACE INTO indexed (key, content_hash) VALUES (?, ?)",
+            [(key, row.content_hash) for key, row in held.items() if not row.gone],
         )
 
-    def _log_unwritten(self, batch: dict[str, _Row], error: Exception, deferred: bool) -> None:
+    def _log_unwritten(self, batch: dict[tuple[str, str], _Row], error: Exception, deferred: bool) -> None:
         if deferred:
             log.info("Deferring %d rows to the next save of %s, which another connection holds", len(batch), self._path)
         else:
             log.error("Failed to save %d document symbol entries to %s: %s", len(batch), self._path, error)
 
-    def _settle(self, batch: dict[str, _Row], dirty: bool) -> None:
+    def _settle(self, batch: dict[tuple[str, str], _Row], dirty: bool) -> None:
         """
         Ends the write of the rows, leaving alone each file a newer row was put for. A get of a file whose newer row is
         put while its written row is settled may read the written row from the database, which then carries the older
@@ -486,7 +485,7 @@ class _Link:
     offered: deciding it is one atomic step.
     """
 
-    def __init__(self, batch: dict[str, _Row] | None = None, is_first: bool = False, is_end: bool = False) -> None:
+    def __init__(self, batch: dict[tuple[str, str], _Row] | None = None, is_first: bool = False, is_end: bool = False) -> None:
         """
         :param batch: the accepted rows; None for the first link and the end
         :param is_first: whether this is the link the chain begins with, which accepts nothing
@@ -532,7 +531,7 @@ class _Writer:
         self._is_ended = False
         """whether the end of the chain was appended"""
 
-    def send(self, batch: dict[str, _Row]) -> bool:
+    def send(self, batch: dict[tuple[str, str], _Row]) -> bool:
         """
         Hands the batch to the thread, starting it on the first batch.
 
@@ -627,7 +626,7 @@ class _Writer:
             if connection is not None:
                 connection.close()
 
-    def _take(self) -> dict[str, _Row] | None:
+    def _take(self) -> dict[tuple[str, str], _Row] | None:
         """
         :return: the next batch, which its link lets go of, once one is accepted; None at the end of the chain
         """
@@ -648,7 +647,7 @@ class _Writer:
             log.debug("Cannot keep %s open for writing: %s", self._store._path, error)
             return None
 
-    def _write(self, batch: dict[str, _Row], connection: sqlite3.Connection | None) -> None:
+    def _write(self, batch: dict[tuple[str, str], _Row], connection: sqlite3.Connection | None) -> None:
         try:
             self._store._write(batch, connection)
         except Exception as error:

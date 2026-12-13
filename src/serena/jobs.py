@@ -17,8 +17,7 @@ JOB_WORKERS = 2
 """the number of jobs that run at once; a job submitted while that many run waits, first in, first out"""
 
 JOBS_MAX = 64
-"""the most jobs a :class:`JobService` keeps; a job submitted past it drops the oldest ended one, and is refused when none has
-ended"""
+"""the most jobs a :class:`JobService` keeps; a job submitted past it is refused"""
 
 
 class Job(ABC):
@@ -40,6 +39,8 @@ class Job(ABC):
         self.result = ""
         self.ended = threading.Event()
         """set by the service once the job has ended, in any phase, and the hold of its work was released"""
+        self.delivered = False
+        """whether the job's status was sent to its session by message as it ended"""
 
     @abstractmethod
     def run(self) -> None:
@@ -71,15 +72,14 @@ class Job(ABC):
 
 class JobService:
     """
-    Runs jobs on a fixed pool of worker threads, keeping at most :data:`JOBS_MAX` of them for the job tools. The threads of
-    all sessions' executors change the jobs it keeps with no lock: a job is kept only once it has taken one of the
-    :data:`JOBS_MAX` tokens of room, and a job stops being kept by a removal from the map of kept jobs, whose winner alone
-    takes or gives back its token; a token taken from the list of free ones and a removal from the map are each a single
-    call no other thread's call interleaves, so no two threads hold the same token and no more than :data:`JOBS_MAX` jobs
-    are ever kept. Each job is recorded in the order of ended jobs as it ends, and removed from it as it stops being kept,
-    so that the room of the oldest ended job is taken from that order without a look at any other job. Its jobs are read
-    from a copy. Shutting it down cancels every job and joins the workers, so no worker
-    outlives the service.
+    Runs jobs on a fixed pool of worker threads, keeping at most :data:`JOBS_MAX` of them for the job tools. A job is kept
+    until its end is delivered: as it ends when its status was sent to its session by message, and otherwise when job_status
+    reports its end. The threads of all sessions' executors change the jobs it keeps with no lock: a job is kept only once
+    it has taken one of the :data:`JOBS_MAX` tokens of room, and a job stops being kept by a removal from the map of kept
+    jobs, whose winner alone gives back its token; a token taken from the list of free ones and a removal from the map are
+    each a single call no other thread's call interleaves, so no two threads hold the same token and no more than
+    :data:`JOBS_MAX` jobs are ever kept. Its jobs are read from a copy. Shutting it down cancels every job and joins the
+    workers, so no worker outlives the service.
     """
 
     def __init__(self, workers: int = JOB_WORKERS) -> None:
@@ -91,8 +91,6 @@ class JobService:
         self._futures: dict[str, Future[None]] = {}
         self._room: list[None] = [None] * JOBS_MAX
         """the free tokens of room, one for each job the service may keep besides those it keeps"""
-        self._ended: OrderedDict[str, None] = OrderedDict()
-        """the URIs of the kept jobs that have ended, in the order they ended"""
 
     def submit(self, job: Job, release: Callable[[], None]) -> None:
         """
@@ -100,7 +98,7 @@ class JobService:
 
         :param job: the job
         :param release: called once the job has ended, or was cancelled before it started, before :attr:`Job.ended` is set
-        :raises RuntimeError: if :data:`JOBS_MAX` jobs are kept and none of them has ended
+        :raises RuntimeError: if :data:`JOBS_MAX` jobs are kept
         """
         self._make_room()
         self._jobs[job.uri] = job
@@ -116,12 +114,17 @@ class JobService:
         """:return: the jobs the service keeps, in the order they were submitted"""
         return list(self._jobs.values())
 
-    def drop(self, uri: str) -> None:
-        """Stops keeping the job of the URI, giving its token of room back."""
-        if self._jobs.pop(uri, None) is not None:
-            self._room.append(None)
-        self._ended.pop(uri, None)
+    def drop(self, uri: str) -> bool:
+        """
+        Stops keeping the job of the URI, giving its token of room back.
+
+        :return: whether this call stopped keeping it; False if the service kept no job of the URI
+        """
         self._futures.pop(uri, None)
+        if self._jobs.pop(uri, None) is None:
+            return False
+        self._room.append(None)
+        return True
 
     def cancel(self, uri: str) -> Job | None:
         """
@@ -145,33 +148,27 @@ class JobService:
 
     def _end(self, job: Job, done: "Future[None]", release: Callable[[], None]) -> None:
         """
-        Ends a job whose work has run or was cancelled before it started: releases what its work held, records it in the
-        order of ended jobs, then sets its end.
+        Ends a job whose work has run or was cancelled before it started: releases what its work held, stops keeping it if
+        its status was delivered, then sets its end.
         """
         try:
             if done.cancelled():
                 job.cancelled_before_start()
             release()
         finally:
-            self._ended[job.uri] = None
+            if job.delivered:
+                self.drop(job.uri)
             job.ended.set()
 
     def _make_room(self) -> None:
         """
-        Takes a token of room for a job: a free one, or else that of the oldest ended job, which stops being kept.
+        Takes a free token of room for a job.
 
-        :raises RuntimeError: if :data:`JOBS_MAX` jobs are kept and none of them has ended
+        :raises RuntimeError: if :data:`JOBS_MAX` jobs are kept
         """
         try:
             self._room.pop()
-            return
         except IndexError:
-            pass
-        while True:
-            try:
-                uri, _ = self._ended.popitem(last=False)
-            except KeyError:
-                raise RuntimeError(f"{JOBS_MAX} jobs are queued or running; cancel one with job_cancel or wait for one to end") from None
-            if self._jobs.pop(uri, None) is not None:
-                self._futures.pop(uri, None)
-                return
+            raise RuntimeError(
+                f"{JOBS_MAX} jobs are kept; report one that has ended with job_status, or cancel one with job_cancel and report it"
+            ) from None

@@ -2859,7 +2859,8 @@ class SolidLanguageServer(ABC):
 
         :param within_relative_path: a file, whose symbols alone are considered, or a directory, whose files alone are
         :param named: the name of the symbols sought, for which a walk takes the symbols of the files whose indexed content
-            defines a symbol of the name and of the files whose current content is not indexed, and leaves out every other
+            defines a symbol of the name, of the files whose current content is not indexed and of the files the name names
+            (whose file symbol has it), and leaves out every other file, unless the index cannot be read, when it takes every
             file; None to take the symbols of every file
         :return: the root symbols: the top-level packages, or the file's top-level symbols
         """

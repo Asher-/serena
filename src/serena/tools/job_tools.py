@@ -19,10 +19,8 @@ class JobStatusTool(Tool, ToolMarkerSymbolicRead):
         :return: the job's phase, progress and error, and its result once it has ended
         """
         job = self.agent.job_service.get(job_uri)
-        if job is None:
+        if job is None or (job.ended.is_set() and not self.agent.job_service.drop(job_uri)):
             raise ToolCallError(f"Error: no job {job_uri}: it never ran here, or its end was already reported.")
-        if job.ended.is_set():
-            self.agent.job_service.drop(job_uri)
         return job.status()
 
 

@@ -1118,13 +1118,13 @@ def test_an_entry_and_the_names_of_one_content_of_a_file_are_both_saved(tmp_path
         reopened.close()
 
 
-def test_names_indexed_for_other_content_than_an_unsaved_entry_of_the_file_are_not_held(tmp_path: Path) -> None:
+def test_names_indexed_for_other_content_than_the_files_entry_are_held_with_that_contents_hash(tmp_path: Path) -> None:
     store = SymbolStore(tmp_path / "store.sqlite", version=(1,), loader=_LOADER)
     try:
         store.put("a.py", "hash-new", _entry("a"))
         store.index("a.py", "hash-old", ["Old"])
-        assert store.files_naming("Old") == []
-        assert store.indexed_files() == {}
+        # the hash tells a walk the names are not those of the current content, so it reads the file
+        assert store.indexed_files() == {"a.py": "hash-old"}
         assert store.get("a.py") == ("hash-new", _entry("a"))
     finally:
         store.close()
