@@ -76,7 +76,9 @@ class JobService:
     :data:`JOBS_MAX` tokens of room, and a job stops being kept by a removal from the map of kept jobs, whose winner alone
     takes or gives back its token; a token taken from the list of free ones and a removal from the map are each a single
     call no other thread's call interleaves, so no two threads hold the same token and no more than :data:`JOBS_MAX` jobs
-    are ever kept. Its jobs are read from a copy. Shutting it down cancels every job and joins the workers, so no worker
+    are ever kept. Each job is recorded in the order of ended jobs as it ends, and removed from it as it stops being kept,
+    so that the room of the oldest ended job is taken from that order without a look at any other job. Its jobs are read
+    from a copy. Shutting it down cancels every job and joins the workers, so no worker
     outlives the service.
     """
 
@@ -89,6 +91,8 @@ class JobService:
         self._futures: dict[str, Future[None]] = {}
         self._room: list[None] = [None] * JOBS_MAX
         """the free tokens of room, one for each job the service may keep besides those it keeps"""
+        self._ended: OrderedDict[str, None] = OrderedDict()
+        """the URIs of the kept jobs that have ended, in the order they ended"""
 
     def submit(self, job: Job, release: Callable[[], None]) -> None:
         """
@@ -116,6 +120,7 @@ class JobService:
         """Stops keeping the job of the URI, giving its token of room back."""
         if self._jobs.pop(uri, None) is not None:
             self._room.append(None)
+        self._ended.pop(uri, None)
         self._futures.pop(uri, None)
 
     def cancel(self, uri: str) -> Job | None:
@@ -138,16 +143,17 @@ class JobService:
             self.cancel(job.uri)
         self._executor.shutdown(wait=True, cancel_futures=True)
 
-    @staticmethod
-    def _end(job: Job, done: "Future[None]", release: Callable[[], None]) -> None:
+    def _end(self, job: Job, done: "Future[None]", release: Callable[[], None]) -> None:
         """
-        Ends a job whose work has run or was cancelled before it started: releases what its work held, then sets its end.
+        Ends a job whose work has run or was cancelled before it started: releases what its work held, records it in the
+        order of ended jobs, then sets its end.
         """
         try:
             if done.cancelled():
                 job.cancelled_before_start()
             release()
         finally:
+            self._ended[job.uri] = None
             job.ended.set()
 
     def _make_room(self) -> None:
@@ -161,8 +167,11 @@ class JobService:
             return
         except IndexError:
             pass
-        for job in self.jobs():
-            if job.ended.is_set() and self._jobs.pop(job.uri, None) is job:
-                self._futures.pop(job.uri, None)
+        while True:
+            try:
+                uri, _ = self._ended.popitem(last=False)
+            except KeyError:
+                raise RuntimeError(f"{JOBS_MAX} jobs are queued or running; cancel one with job_cancel or wait for one to end") from None
+            if self._jobs.pop(uri, None) is not None:
+                self._futures.pop(uri, None)
                 return
-        raise RuntimeError(f"{JOBS_MAX} jobs are queued or running; cancel one with job_cancel or wait for one to end")

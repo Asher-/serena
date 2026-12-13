@@ -27,12 +27,9 @@ from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.util.file_system import IgnoreSpecs
 from solidlsp import ls_types
 from solidlsp.ls import (
-    SEARCH_DEADLINE,
     DocumentSymbols,
     LSPFileBuffer,
-    SearchDeadline,
     SolidLanguageServer,
-    _FilesNaming,
     _PerFileCache,
     _Weigher,
     _WeightBound,
@@ -891,36 +888,15 @@ def test_a_walk_for_a_name_takes_the_file_the_name_names(tmp_path: Path) -> None
         assert _files_in(server.request_full_symbol_tree(named="module_0")) == ["module_0.py"]
 
 
-def test_a_walk_for_a_name_run_to_its_end_forgets_a_file_that_is_gone(tmp_path: Path) -> None:
+def test_a_deleted_file_the_server_forgets_is_gone_from_its_saved_symbols_and_index(tmp_path: Path) -> None:
     root = _indexed_project(tmp_path / "project", 3)
     (root / "module_2.py").unlink()
 
     with _running(root) as server:
-        server.request_full_symbol_tree(named="function_1")
+        server.forget_files(["module_2.py"])
     with _running(root) as server:
         assert set(server._raw_document_symbols_store.indexed_files()) == {"module_0.py", "module_1.py"}
-
-
-def test_the_files_gone_from_a_walk_are_the_indexed_files_within_its_path_it_did_not_meet() -> None:
-    naming = _FilesNaming("name", {"d/met.py": "h", "d/unmet.py": "h", "other.py": "h"}, frozenset())
-    naming.admits("d/met.py", "h")
-
-    assert naming.gone("d") == ["d/unmet.py"]
-    assert naming.gone("") == ["d/unmet.py", "other.py"]
-
-
-def test_a_walk_for_a_name_cut_short_forgets_no_file(tmp_path: Path) -> None:
-    root = _indexed_project(tmp_path / "project", 3)
-    (root / "module_2.py").unlink()
-
-    with _running(root) as server:
-        token = SEARCH_DEADLINE.set(SearchDeadline(float("-inf")))
-        try:
-            server.request_full_symbol_tree(named="function_1")
-        finally:
-            SEARCH_DEADLINE.reset(token)
-    with _running(root) as server:
-        assert set(server._raw_document_symbols_store.indexed_files()) == {"module_0.py", "module_1.py", "module_2.py"}
+        assert server._raw_document_symbols_store.get("module_2.py") is None
 
 
 def test_a_walk_for_a_name_takes_a_file_changed_since_its_symbols_were_saved(tmp_path: Path) -> None:

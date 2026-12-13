@@ -1235,7 +1235,8 @@ class LanguageServerFileChangeNotifier:
 
     def _notify(self, events: list[tuple[str, FileChangeType]]) -> int:
         """
-        Notifies every language server managed for this project of the given changes.
+        Notifies every language server managed for this project of the given changes, and has each forget what it saved
+        of the deleted files.
 
         :return: the number of change events notified, counting a notification that failed, which is logged
         """
@@ -1246,11 +1247,13 @@ class LanguageServerFileChangeNotifier:
         ]
         params: DidChangeWatchedFilesParams = {"changes": changes}
         created_paths = [rel_path for rel_path, change_type in events if change_type == FileChangeType.Created]
+        deleted_paths = [rel_path for rel_path, change_type in events if change_type == FileChangeType.Deleted]
         for ls in self._language_server_manager.iter_language_servers():
             try:
                 ls.server.notify.did_change_watched_files(params)
             except Exception as e:
                 log.error("Failed to notify language server of watched file changes", exc_info=e)
+            ls.forget_files(deleted_paths)
             self._refresh_created_files(ls, created_paths)
         return len(events)
 

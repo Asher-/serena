@@ -1054,6 +1054,9 @@ def test_a_forgotten_file_loses_its_entry_and_its_names_at_the_next_save(tmp_pat
 
     # a file name holding a lone surrogate, which no UTF-8 text holds, was never stored and is passed over
     store.forget(["a.py", "\udc80.py"])
+    # forgotten before the save as after it
+    assert store.files_naming("Shared") == ["b.py"]
+    assert store.indexed_files() == {"b.py": "hash-b"}
     store.close()
 
     reopened = SymbolStore(path, version=(1,), loader=_LOADER)

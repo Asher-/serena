@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
+from watchdog.events import FileDeletedEvent
 
 from serena.agent import SerenaAgent
 from serena.ls_manager import FileChangeRecordListener, LanguageServerManager
@@ -260,6 +261,26 @@ def test_find_symbol_tool_reflects_external_change_to_open_buffer(tmp_path):
     of Serena's own edit tools.
     """
     SymbolPositionStaleAfterExternalEditTestCase().run(tmp_path)
+
+
+def test_a_file_deleted_outside_serena_is_forgotten_by_its_language_server(tmp_path):
+    repo_root = tmp_path / "repo"
+    shutil.copytree(get_repo_path(LanguageServerId.PYTHON), repo_root)
+    rel_path = os.path.join("test_repo", "services.py")
+    with agent_for_project_context(LanguageServerId.PYTHON, str(repo_root)) as agent:
+        project = agent.get_active_project_or_raise()
+        reports = _ChangeReports(agent.get_language_server_manager_or_raise())
+        ls = next(iter(agent.get_language_server_manager_or_raise().iter_language_servers()))
+        ls.request_document_symbols(rel_path)
+        assert rel_path in ls._raw_document_symbols_store.indexed_files()
+
+        (repo_root / rel_path).unlink()
+        # the event the watch reports for the deletion, given as well where the watch's own report is slow or missing
+        agent.get_language_server_manager_or_raise()._file_change_notifier._inbox.put(FileDeletedEvent(str(repo_root / rel_path)))
+        reports.await_change(rel_path, FileChangeType.Deleted)
+        project.ls_sync_file_system_changes()
+
+        assert rel_path not in ls._raw_document_symbols_store.indexed_files()
 
 
 @pytest.mark.csharp

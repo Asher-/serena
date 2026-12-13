@@ -859,8 +859,6 @@ class _FilesNaming:
         self._name = name
         self._indexed = indexed
         self._naming = naming
-        self._met: set[str] = set()
-        """the relative paths of the files the walk met"""
 
     @classmethod
     def of(cls, store: SymbolStore, name: str) -> "_FilesNaming":
@@ -883,21 +881,12 @@ class _FilesNaming:
         :param content_hash: the hash of the file's current content
         :return: whether the walk takes the file's symbols
         """
-        self._met.add(relative_file_path)
         return (
             self._naming is None
             or relative_file_path in self._naming
             or self._indexed.get(relative_file_path) != content_hash
             or os.path.splitext(os.path.basename(relative_file_path))[0] == self._name
         )
-
-    def gone(self, within_relative_path: str) -> list[str]:
-        """
-        :param within_relative_path: the relative path of the directory a walk ran to its end within; empty for the project
-        :return: the relative paths of the indexed files within it that the walk did not meet, which are gone
-        """
-        prefix = os.path.join(os.path.normpath(within_relative_path), "") if within_relative_path else ""
-        return [key for key in self._indexed if key.startswith(prefix) and key not in self._met]
 
 
 class SolidLanguageServer(ABC):
@@ -2871,26 +2860,21 @@ class SolidLanguageServer(ABC):
         :param within_relative_path: a file, whose symbols alone are considered, or a directory, whose files alone are
         :param named: the name of the symbols sought, for which a walk takes the symbols of the files whose indexed content
             defines a symbol of the name and of the files whose current content is not indexed, and leaves out every other
-            file; None to take the symbols of every file. A walk for a name that runs to its end forgets the indexed files
-            within its path it did not meet, which are gone.
+            file; None to take the symbols of every file
         :return: the root symbols: the top-level packages, or the file's top-level symbols
         """
         deadline = SEARCH_DEADLINE.get()
         reads = None if named is None else _FilesNaming.of(self._raw_document_symbols_store, named)
         if within_relative_path:
-            roots = self._symbol_roots_within(within_relative_path, deadline, reads)
-        else:
-            workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
-            roots = list(
-                walk_following_links(
-                    workspace_roots,
-                    lambda admit: [symbol for root in workspace_roots for symbol in self._directory_symbols(root, admit, deadline, reads)],
-                    functools.partial(self._followed_link_symbols, deadline=deadline, reads=reads),
-                )
+            return self._symbol_roots_within(within_relative_path, deadline, reads)
+        workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
+        return list(
+            walk_following_links(
+                workspace_roots,
+                lambda admit: [symbol for root in workspace_roots for symbol in self._directory_symbols(root, admit, deadline, reads)],
+                functools.partial(self._followed_link_symbols, deadline=deadline, reads=reads),
             )
-        if reads is not None and not (deadline is not None and deadline.cut_short):
-            self._raw_document_symbols_store.forget(reads.gone(within_relative_path or ""))
-        return roots
+        )
 
     def _symbol_roots_within(
         self, within_relative_path: str, deadline: SearchDeadline | None, reads: "_FilesNaming | None"
@@ -3909,6 +3893,14 @@ class SolidLanguageServer(ABC):
             self._raw_document_symbols_store.submit()
         else:
             self._raw_document_symbols_store.close()
+
+    def forget_files(self, relative_file_paths: list[str]) -> None:
+        """
+        Removes, by the next save, the saved symbols and indexed names of the files, which were deleted.
+
+        :param relative_file_paths: the relative paths of the deleted files
+        """
+        self._raw_document_symbols_store.forget(relative_file_paths)
 
     def request_workspace_symbol(self, query: str) -> list[ls_types.UnifiedSymbolInformation] | None:
         """

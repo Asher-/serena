@@ -159,7 +159,8 @@ class SymbolStore:
     def indexed_files(self) -> dict[str, str]:
         """
         :return: maps the relative path of each file whose names are indexed to the hash of the content they were taken
-            from; only the files whose names are held for a save if the store cannot be read now
+            from, leaving out the files forgotten since the last save; only the files whose names are held for a save if
+            the store cannot be read now
         """
         held = self._held_index_rows()
         query = "SELECT i.key, i.content_hash FROM indexed i, meta m WHERE m.key = 'version' AND m.value = ?"
@@ -168,15 +169,19 @@ class SymbolStore:
         except sqlite3.Error as error:
             log.debug("Reading the indexed files of %s missed: %s", self._path, error)
             indexed = {}
-        indexed.update({key: row.content_hash for key, row in held.items()})
+        for key, row in held.items():
+            if row.gone:
+                indexed.pop(key, None)
+            else:
+                indexed[key] = row.content_hash
         return indexed
 
     def _held_index_rows(self) -> dict[str, _Row]:
         """
-        :return: the row of each file whose names are held for a save, which a read of the database made afterwards finds
-            unwritten or written
+        :return: the row of each file whose names are held for a save, or which is held forgotten, which a read of the
+            database made afterwards finds unwritten or written
         """
-        return {key: row for key, row in list(self._unwritten.items()) if row.names is not None}
+        return {key: row for key, row in list(self._unwritten.items()) if row.names is not None or row.gone}
 
     def _query(self, query: str, parameters: tuple[Any, ...]) -> list[Any]:
         """

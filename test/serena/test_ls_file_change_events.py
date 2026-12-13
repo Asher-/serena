@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 from pathspec import PathSpec
-from watchdog.events import EVENT_TYPE_CREATED, EventsLostEvent, FileModifiedEvent, FileMovedEvent, FileSystemEvent
+from watchdog.events import EVENT_TYPE_CREATED, EventsLostEvent, FileDeletedEvent, FileModifiedEvent, FileMovedEvent, FileSystemEvent
 from watchdog.observers.api import BaseObserver
 
 from serena.agent import _SESSION_KEY_VAR, SerenaAgent
@@ -309,6 +309,19 @@ def test_deleted_file_is_delivered_as_deleted(watched: _ProjectUnderWatch) -> No
     (watched.root / "existing.py").unlink()
 
     assert watched.sync(("existing.py", FileChangeType.Deleted)) == [(watched.uri("existing.py"), FileChangeType.Deleted)]
+
+
+def test_a_deleted_file_is_forgotten_by_each_language_server(watched: _ProjectUnderWatch) -> None:
+    (watched.root / "existing.py").unlink()
+    # the event the watch reports for the deletion, given as well where the watch's own report is slow or missing
+    watched.manager._file_change_notifier._inbox.put(FileDeletedEvent(str(watched.root / "existing.py")))
+
+    watched.sync(("existing.py", FileChangeType.Deleted))
+
+    watched.language_server.mock.forget_files.assert_called_once_with(["existing.py"])
+    # a sync with no change recorded since tells no language server anything
+    assert watched.sync() == []
+    watched.language_server.mock.forget_files.assert_called_once()
 
 
 def test_renamed_file_is_delivered_as_deleted_and_created(watched: _ProjectUnderWatch) -> None:
