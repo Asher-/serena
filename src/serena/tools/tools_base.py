@@ -463,15 +463,13 @@ class Tool(Component):
         from serena.agent import _ACTIVE_PROJECT_VAR, _CALL_HOLD_VAR
 
         call_hold = self.agent._pin_session_project_for_call(session_key)
-        if call_hold is not None:
-            _CALL_HOLD_VAR.set(call_hold)
-            if call_hold.project is not None:
-                _ACTIVE_PROJECT_VAR.set(call_hold.project)
+        _CALL_HOLD_VAR.set(call_hold)
+        if call_hold.project is not None:
+            _ACTIVE_PROJECT_VAR.set(call_hold.project)
         try:
             return self._apply_call(log_call, catch_exceptions, session_key, forwarded_project_root, kwargs)
         finally:
-            if call_hold is not None:
-                self.agent._unpin_project_for_call(call_hold)
+            self.agent._unpin_project_for_call(call_hold)
 
     def _forwarded_headers(self, mcp_ctx: Context) -> "_ForwardedHeaders":
         """

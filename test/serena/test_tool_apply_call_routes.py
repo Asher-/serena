@@ -117,3 +117,18 @@ def test_a_call_whose_cache_save_fails_keeps_its_answer(agent: SerenaAgent, monk
     # the save runs as a task queued behind the call: a task queued after the call runs once it has
     agent.issue_task(lambda: None).result()
     manager.save_all_caches.assert_called_once_with()
+
+
+def test_a_call_whose_cache_save_cannot_be_issued_keeps_its_answer(agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
+    _with_manager(agent, monkeypatch)
+    issue_task = agent.issue_task
+
+    def refuse_the_save(task, name=None, **kwargs):  # type: ignore[no-untyped-def]
+        if name == "save_all_caches":
+            raise RuntimeError("the session's queue is shut down")
+        return issue_task(task, name=name, **kwargs)
+
+    monkeypatch.setattr(agent, "issue_task", refuse_the_save)
+    tool = _activated(_FailingThenRunningTool(agent, []), monkeypatch)
+
+    assert tool.apply_ex() == "ran"

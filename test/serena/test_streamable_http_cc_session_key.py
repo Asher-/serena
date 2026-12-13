@@ -322,6 +322,74 @@ class TestForwardedHeaderTier:
 # --- tier 3: header absent, fall back to id(mcp_ctx.session) -------------
 
 
+class _UnreadableHeaders(dict[str, str]):
+    """A header map whose reads of the names given raise, as a request torn down under the call does."""
+
+    def __init__(self, unreadable: tuple[str, ...], **headers: str) -> None:
+        super().__init__(headers)
+        self._unreadable = tuple(name.lower() for name in unreadable)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key.lower() in self._unreadable:
+            raise RuntimeError(f"{key} cannot be read")
+        return _CaseInsensitiveHeaders(self).get(key, default)
+
+
+class TestUnreadableForwardedHeaders:
+    """A forwarded header that cannot be read is passed over, never failing the call."""
+
+    def test_a_request_whose_headers_cannot_be_read_is_passed_over_for_the_next(self, tool: _NoOpProbeTool) -> None:
+        token = _reset_pipe_var()
+        try:
+            ctx = _make_mcp_ctx(forwarded_header="cc-session-on-the-next-request", header_attr_path="request.headers")
+            ctx.request_context = MagicMock()
+            ctx.request_context.request.headers = _UnreadableHeaders(("x-forwarded-mcp-session-id",))
+
+            tool.apply_ex(mcp_ctx=ctx, log_call=False)
+
+            assert tool.observed_session_keys == ["cc-session-on-the-next-request"]
+        finally:
+            _PIPE_SESSION_ID_VAR.reset(token)
+
+    def test_a_project_directory_that_cannot_be_read_leaves_the_session_keyed_on_its_forwarded_id(self, tool: _NoOpProbeTool) -> None:
+        token = _reset_pipe_var()
+        try:
+            ctx = _make_mcp_ctx(forwarded_header=None)
+            ctx.request_context.request.headers = _UnreadableHeaders(
+                ("x-forwarded-project-dir",), **{"x-forwarded-mcp-session-id": "cc-session-with-no-readable-directory"}
+            )
+
+            tool.apply_ex(mcp_ctx=ctx, log_call=False)
+
+            assert tool.observed_session_keys == ["cc-session-with-no-readable-directory"]
+        finally:
+            _PIPE_SESSION_ID_VAR.reset(token)
+
+
+class TestClientInfo:
+    """The calling client is recorded by its title, else its name and version, when it changes."""
+
+    def test_a_calling_client_is_recorded_by_name_and_version_once_it_changes(
+        self, tool: _NoOpProbeTool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mcp.types import Implementation
+
+        monkeypatch.setattr(type(tool), "_last_tool_call_client_str", None)
+        token = _reset_pipe_var()
+        try:
+            session = _FakeSession()
+            session.client_params = MagicMock(clientInfo=Implementation(name="client", version="1.0"))
+            ctx = _make_mcp_ctx(forwarded_header="cc-session-of-a-client", session=session)
+
+            tool.apply_ex(mcp_ctx=ctx, log_call=False)
+            recorded = tool.get_last_tool_call_client_str()
+            tool.apply_ex(mcp_ctx=ctx, log_call=False)
+
+            assert (recorded, tool.get_last_tool_call_client_str()) == ("client 1.0", "client 1.0")
+        finally:
+            _PIPE_SESSION_ID_VAR.reset(token)
+
+
 class TestLegacyIdFallbackTier:
     """Tier-3 behaviour: legacy clients that don't go through the multiplexer
     (no ``X-Forwarded-Mcp-Session-Id``) must fall back to

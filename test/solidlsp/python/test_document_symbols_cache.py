@@ -912,3 +912,11 @@ def test_a_walk_for_a_name_skips_a_file_the_language_server_answered_nothing_for
     (root / "empty.py").write_text("def function_1():\n    return 1\n", encoding="utf-8")
     with _running(root) as server:
         assert _files_in(server.request_full_symbol_tree(named="function_1")) == ["empty.py", "module_1.py"]
+
+
+def test_a_walk_for_a_name_over_an_index_that_cannot_be_read_takes_every_file(tmp_path: Path) -> None:
+    root = _indexed_project(tmp_path / "project", 2)
+    with _running(root) as server:
+        # the index's database replaced by a file that is no database
+        (server.cache_dir / server.RAW_DOCUMENT_SYMBOL_STORE_FILENAME).write_bytes(b"no database")
+        assert _files_in(server.request_full_symbol_tree(named="function_1")) == ["module_0.py", "module_1.py"]

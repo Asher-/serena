@@ -1366,6 +1366,23 @@ def test_a_detached_run_releases_its_project_hold_when_it_ends(python_serena_age
     assert id(hold) not in python_serena_agent._projects_held_by_calls
 
 
+def test_a_detached_run_the_job_service_refuses_is_answered_with_its_error_and_holds_nothing(
+    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held_before = dict(python_serena_agent._projects_held_by_calls)
+
+    def refuse(job: object, release: object) -> None:
+        raise RuntimeError("64 jobs are queued or running")
+
+    monkeypatch.setattr(python_serena_agent.job_service, "submit", refuse)
+
+    with pytest.raises(ToolCallError, match="Error: 64 jobs are queued or running"):
+        python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="UserService", because="x", detach=True)
+    # the release, posted to the project's holders owner, has run once a later work there has
+    python_serena_agent.get_active_project_or_raise().holders_owner.run(lambda: None)
+    assert python_serena_agent._projects_held_by_calls == held_before
+
+
 def test_a_max_matches_of_zero_is_refused(python_serena_agent: SerenaAgent) -> None:
     with pytest.raises(AssertionError, match="max_matches must be > 0 or equal to -1."):
         python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="x", because="x", relative_path="test_repo", max_matches=0)

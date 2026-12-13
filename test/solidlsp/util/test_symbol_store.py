@@ -1129,3 +1129,19 @@ def test_the_names_of_a_database_that_cannot_be_read_are_refused_and_its_indexed
             store.files_naming("Name")
     finally:
         store.close()
+
+
+def test_names_of_a_key_or_name_no_utf8_text_holds_are_left_out_and_the_others_are_saved(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    store = SymbolStore(path, version=(1,), loader=_LOADER)
+    # a file name and a symbol name each holding a lone surrogate, which no UTF-8 text holds
+    store.index("\udc80.py", "hash-u", ["Name"])
+    store.index("a.py", "hash-a", ["Name", "\udc80"])
+    store.close()
+
+    reopened = SymbolStore(path, version=(1,), loader=_LOADER)
+    try:
+        assert reopened.files_naming("Name") == ["a.py"]
+        assert reopened.indexed_files() == {"a.py": "hash-a"}
+    finally:
+        reopened.close()

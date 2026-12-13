@@ -1,11 +1,17 @@
 """Tests the in-process job service through which tools run work detached."""
 
 import threading
+from collections.abc import Iterator
 
 import pytest
 
 from serena import jobs
+from serena.agent import SerenaAgent
+from serena.config.serena_config import SerenaConfig
 from serena.jobs import Job, JobService
+from serena.tools.job_tools import JobCancelTool, JobListTool, JobStatusTool
+from serena.tools.tools_base import ToolCallError
+from test.serena.ends import config_closed_with_test
 
 
 class _GatedJob(Job):
@@ -110,3 +116,48 @@ def test_a_job_past_the_bound_is_refused_while_none_has_ended(monkeypatch: pytes
     with pytest.raises(RuntimeError, match="1 jobs are queued or running"):
         service.submit(_GatedJob(), lambda: None)
     service.shutdown()
+
+
+@pytest.fixture
+def agent() -> Iterator[SerenaAgent]:
+    """A minimal agent with no active project."""
+    a = SerenaAgent(serena_config=config_closed_with_test(SerenaConfig(gui_log_window=False, web_dashboard=False)))
+    yield a
+    a.on_shutdown(timeout=0.5)
+
+
+def test_the_status_of_a_running_job_reports_it_and_keeps_it(agent: SerenaAgent) -> None:
+    job = _GatedJob()
+    agent.job_service.submit(job, lambda: None)
+    assert job.started.wait(10)
+
+    status = agent.get_tool(JobStatusTool).apply(job_uri=job.uri)
+    job.gate.set()
+
+    assert status == f"job {job.uri}: running; 0% done"
+    assert agent.job_service.get(job.uri) is job
+
+
+def test_the_job_list_names_each_job_or_says_there_is_none(agent: SerenaAgent) -> None:
+    tool = agent.get_tool(JobListTool)
+    assert tool.apply() == "No jobs."
+
+    job = _GatedJob()
+    agent.job_service.submit(job, lambda: None)
+    assert job.started.wait(10)
+    listed = tool.apply()
+    job.gate.set()
+
+    assert listed == f"job {job.uri}: running; 0% done"
+
+
+def test_a_job_cancelled_by_the_tool_stops_and_an_unknown_one_is_refused(agent: SerenaAgent) -> None:
+    tool = agent.get_tool(JobCancelTool)
+    job = _GatedJob()
+    agent.job_service.submit(job, lambda: None)
+    assert job.started.wait(10)
+
+    assert tool.apply(job_uri=job.uri).startswith(f"job {job.uri}: cancelled")
+    assert job.ended.wait(10)
+    with pytest.raises(ToolCallError, match="no job job://serena/test/none"):
+        tool.apply(job_uri="job://serena/test/none")
