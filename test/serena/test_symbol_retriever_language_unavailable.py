@@ -32,4 +32,3 @@ def test_a_file_whose_requested_language_server_failed_raises(tmp_path: Path) ->
 
     with pytest.raises(LanguageUnavailableError):
         retriever.find("f", within_relative_path="m.py")
-

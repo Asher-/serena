@@ -12,7 +12,7 @@ LSP-addressable (symbol-level) activity.
 import difflib
 import logging
 import secrets
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -555,9 +555,9 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             lambda symbols: self._candidates_report(symbols, report),
             None if session_id is None else lambda body, subject_uri: send_session_message(session_id, body, subject_uri),
         )
-        if len(CURSOR_FIND_JOBS) >= CURSOR_FIND_JOBS_MAX:
-            CURSOR_FIND_JOBS.pop(next(iter(CURSOR_FIND_JOBS)), None)
         CURSOR_FIND_JOBS[job.uri] = job
+        while len(CURSOR_FIND_JOBS) > CURSOR_FIND_JOBS_MAX:
+            CURSOR_FIND_JOBS.popitem(last=False)
         self._run_detached(
             lambda: job.run(
                 lambda progress: search.found_by(self.agent.get_cursor_manager(), progress),
@@ -750,9 +750,11 @@ class CursorFindJob:
 CURSOR_FIND_JOBS_MAX = 64
 """the most cursor_find jobs :data:`CURSOR_FIND_JOBS` keeps"""
 
-CURSOR_FIND_JOBS: dict[str, CursorFindJob] = {}
+CURSOR_FIND_JOBS: OrderedDict[str, CursorFindJob] = OrderedDict()
 """the cursor_find jobs by URI, in the order they were registered: each until a status call has reported it ended, and at
-most :data:`CURSOR_FIND_JOBS_MAX`, registering a job past that bound dropping the oldest"""
+most :data:`CURSOR_FIND_JOBS_MAX`, registering a job past that bound dropping the oldest. The threads of all sessions'
+executors change it with no synchronization: each change is a single step of the ordered dict, which no other thread's step
+interleaves."""
 
 
 class CursorFindStatusTool(Tool, ToolMarkerSymbolicRead):
@@ -770,7 +772,10 @@ class CursorFindStatusTool(Tool, ToolMarkerSymbolicRead):
         """
         job = CURSOR_FIND_JOBS.get(job_uri)
         if job is None:
-            raise ToolCallError(f"Error: no cursor_find job {job_uri}: it never ran here, or its end was already reported.")
+            raise ToolCallError(
+                f"Error: no cursor_find job {job_uri}: it never ran here, or its end was already reported, or more than "
+                f"{CURSOR_FIND_JOBS_MAX} later jobs displaced it; a displaced job still sends its result by message."
+            )
         if job.phase != "searching":
             CURSOR_FIND_JOBS.pop(job_uri, None)
         return job.status()
