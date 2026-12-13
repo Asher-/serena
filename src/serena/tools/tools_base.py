@@ -432,20 +432,17 @@ class Tool(Component):
         session_key = (
             pipe_session_id if pipe_session_id is not None or mcp_ctx is None else self._session_key(mcp_ctx, headers, session_id, agent_id)
         )
-        if mcp_ctx is not None:
-            self._record_client_info(mcp_ctx)
+        self._record_client_info(mcp_ctx)
 
         # the call issued to the executor of its session, from a context binding that session and marking it MCP-bound
+        task = functools.partial(self._run_call, log_call, catch_exceptions, session_key, headers.project_root, kwargs)
+
         def issue() -> "TaskExecutor.Task[str]":
             if mcp_ctx is not None or pipe_session_id is not None:
                 _MCP_CALL_IN_FLIGHT.set(True)
             if session_key is not None:
                 _SESSION_KEY_VAR.set(session_key)
-            return self.agent.issue_task(
-                functools.partial(self._run_call, log_call, catch_exceptions, session_key, headers.project_root, kwargs),
-                name=self.__class__.__name__,
-                timeout=self.agent.serena_config.tool_timeout,
-            )
+            return self.agent.issue_task(task, name=self.__class__.__name__, timeout=self.agent.serena_config.tool_timeout)
 
         return contextvars.copy_context().run(issue)
 
@@ -547,12 +544,14 @@ class Tool(Component):
             log.info(f"Failed to derive MCP session key: {e}.")
             return None
 
-    def _record_client_info(self, mcp_ctx: Context) -> None:
+    def _record_client_info(self, mcp_ctx: Context | None) -> None:
         """
         Records the calling client's title, or its name and version, when it differs from the last call's.
 
-        :param mcp_ctx: the MCP context of the call
+        :param mcp_ctx: the MCP context of the call; None for a call not over MCP, whose client is not recorded
         """
+        if mcp_ctx is None:
+            return
         try:
             client_params = mcp_ctx.session.client_params
             if client_params is not None:

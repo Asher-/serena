@@ -479,8 +479,8 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
 
         Without a ``relative_path``, the whole project is searched by a job: its URI is
         returned at once, no cursor is started, and the job's candidate list is sent to
-        the calling session by message when it ends; ``cursor_find_status`` reports the
-        job's progress meanwhile.
+        the calling session by message when it ends, if the call names its session;
+        ``cursor_find_status`` reports the job's progress meanwhile.
 
         ``because`` is required and articulates your **goal in
         understanding**: the semantic question the search lets you
@@ -545,7 +545,8 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
     def _start_find_job(self, search: "_SymbolSearch", report: "_CandidatesFormat") -> str:
         """
         Starts a search of the whole project as a detached job (convention://global/tool/long_running), whose status
-        :class:`CursorFindStatusTool` reports and which, when it ends, is sent by message to the calling Claude Code session.
+        :class:`CursorFindStatusTool` reports and which, when it ends, is sent by message to the calling Claude Code session if the
+        call names it.
 
         :return: the job's receipt
         """
@@ -567,8 +568,9 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             "cursor-find",
         )
         return (
-            f"why: {report.because}\n\nThe search of the whole project runs as job {job.uri}. Its result is sent to this "
-            "session by message when it ends; cursor_find_status reports the job's progress meanwhile."
+            f"why: {report.because}\n\nThe search of the whole project runs as job {job.uri}. "
+            + ("Its result is sent to this session by message when it ends; " if session_id is not None else "")
+            + "cursor_find_status reports the job's progress meanwhile."
         )
 
     def _unique_match_view(self, symbol: LanguageServerSymbol, because: str, include_body: bool, view: "_CursorView") -> str:
@@ -757,8 +759,8 @@ CURSOR_FIND_JOBS_MAX = 64
 CURSOR_FIND_JOBS: OrderedDict[str, CursorFindJob] = OrderedDict()
 """the cursor_find jobs by URI, in the order they were registered: each until a status call has reported it ended, and at
 most :data:`CURSOR_FIND_JOBS_MAX`, registering a job past that bound dropping the oldest. The threads of all sessions'
-executors change it with no synchronization: each change is a single step of the ordered dict, which no other thread's step
-interleaves."""
+executors change it with no synchronization: each insertion and removal is a single step of the ordered dict, which no other
+thread's step interleaves; two registrations past the bound at once may each drop a job, leaving it below the bound."""
 
 
 class CursorFindStatusTool(Tool, ToolMarkerSymbolicRead):
