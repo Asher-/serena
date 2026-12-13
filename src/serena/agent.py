@@ -4511,7 +4511,8 @@ class SerenaAgent:
         """
         Marks the agent as ending with its process. From then on, the end of a session releases the structural bridges and
         language servers it drops rather than stopping them, so each outlives the process and is the next instance's
-        (pg://brain/daemon/restart/readoption). Safe to call from a signal handler: it only sets a flag.
+        (pg://brain/daemon/restart/readoption), and a job that ends sends no message. Safe to call from a signal
+        handler: it only sets a flag.
         """
         self._ending_process = True
 

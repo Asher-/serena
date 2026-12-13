@@ -45,7 +45,7 @@ class JobCancelTool(Tool, ToolMarkerSymbolicRead):
 
     def apply(self, job_uri: str) -> str:
         """
-        Cancels a job; job_status then reports its end.
+        Cancels a job; its end is then sent by message to the session that started it, or else reported by job_status.
 
         :param job_uri: the job's URI, as the tool that started it returned it
         :return: the job's status as the cancel left it

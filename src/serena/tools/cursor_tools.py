@@ -478,7 +478,7 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
 
         With ``detach``, the search runs as a job: its URI is returned at once, no cursor
         is started, and the job's candidate list is sent to the calling session by message
-        when it ends uncancelled, if the call names its session; ``job_status`` reports the job's
+        when it ends, if the call names its session; ``job_status`` reports the job's
         progress meanwhile, and ``job_cancel`` cancels it.
 
         ``because`` is required and articulates your **goal in
@@ -544,7 +544,8 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
     def _start_find_job(self, search: "_SymbolSearch", report: "_CandidatesFormat") -> str:
         """
         Starts the search as a detached job (convention://global/tool/long_running), which job_status reports and job_cancel
-        cancels and which, when it ends uncancelled, is sent by message to the calling Claude Code session if the call names it.
+        cancels and which, when it ends, is sent by message to the calling Claude Code session if the call names it and the agent
+        is not shutting down.
 
         :return: the job's receipt
         """
@@ -557,7 +558,9 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
             lambda symbols: self._candidates_report(symbols, report),
             None
             if session_id is None
-            else lambda body, subject_uri: self.agent.message_sender.send_session_message(session_id, body, subject_uri),
+            else lambda body, subject_uri: None
+            if self.agent._ending_process or self.agent._has_shut_down
+            else self.agent.message_sender.send_session_message(session_id, body, subject_uri),
         )
         self._run_detached(job)
         return (
@@ -672,7 +675,7 @@ class CursorFindJob(Job):
     """
     A search by cursor_find run detached: its progress over the project's source files and the language server it searches,
     and its result, which, if the call that started it named its Claude Code session, is sent to that session by message
-    when it ends uncancelled.
+    when it ends.
     """
 
     def __init__(
@@ -680,14 +683,14 @@ class CursorFindJob(Job):
         search: Callable[[Callable[[str, int, int], None]], list[LanguageServerSymbol]],
         files: Callable[[], int],
         report: Callable[[list[LanguageServerSymbol]], str],
-        notify: Callable[[str, str], None] | None,
+        notify: Callable[[str, str], str | None] | None,
     ) -> None:
         """
         :param search: the search, given the callback its progress over its language servers is reported to
         :param files: counts the project's source files
         :param report: makes the job's result of the symbols the search found
-        :param notify: sends a message, given its body and the URI it is about, to the session that started the job; None when
-            no session is known
+        :param notify: sends a message, given its body and the URI it is about, to the session that started the job, and
+            returns the id of the message, None when it sent none; None when no session is known
         """
         super().__init__("cursor_find")
         self._search = search
@@ -704,7 +707,7 @@ class CursorFindJob(Job):
     def run(self) -> None:
         """
         Counts the project's source files, then runs the search within the job's deadline, counting each file it searches
-        (:data:`FILE_SEARCHED`), and sends the job's status to its session as it ends, unless it was cancelled.
+        (:data:`FILE_SEARCHED`), and sends the job's status to its session as it ends.
         """
         self.phase = "running"
         deadline_token = SEARCH_DEADLINE.set(self._deadline)
@@ -720,9 +723,8 @@ class CursorFindJob(Job):
             FILE_SEARCHED.reset(token)
             SEARCH_DEADLINE.reset(deadline_token)
         try:
-            if self._notify is not None and self.phase != "cancelled":
-                self._notify(self.status(), self.uri)
-                self.delivered = True
+            if self._notify is not None:
+                self.delivered = self._notify(self.status(), self.uri) is not None
         except Exception as e:
             logging.getLogger(__name__).error(f"The status of {self.uri} could not be sent to its session: {e}", exc_info=e)
 

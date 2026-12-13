@@ -111,6 +111,7 @@ async def serve_over_http(mcp_server: FastMCP, agent: SerenaAgent, transport: st
     try:
         await ProcessEndingServer(config, agent).serve()
     finally:
+        agent.mark_ending_process()
         for job in agent.job_service.jobs():
             agent.job_service.cancel(job.uri)
 

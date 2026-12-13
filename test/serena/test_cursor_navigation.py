@@ -1307,14 +1307,13 @@ def test_a_cancelled_find_job_stops_at_its_next_file(python_project: Project) ->
         lambda progress: (job.cancel(), retriever.find("UserService", progress=progress))[1],
         lambda: 1,
         lambda symbols: f"{len(symbols)} found",
-        lambda body, subject_uri: sent.append(body),
+        lambda body, subject_uri: (sent.append(body), "the-message")[1],
     )
 
     job.run()
 
     assert (job.phase, job.result) == ("cancelled", "0 found")
-    # a cancelled job sends no message, and is kept for job_status
-    assert (sent, job.delivered) == ([], False)
+    assert (sent, job.delivered) == ([job.status()], True)
 
 
 @pytest.mark.python
@@ -1329,13 +1328,21 @@ def test_a_call_queued_behind_another_keeps_the_deadline_of_its_issue(
     assert "The search stopped at its deadline of 2 s" in out
 
 
-def test_the_status_of_an_unknown_find_job_is_refused(python_serena_agent: SerenaAgent) -> None:
+@pytest.mark.parametrize("session_id", [None, "the-session"])
+def test_the_status_of_an_unknown_find_job_is_refused(
+    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch, session_id: str | None
+) -> None:
     tool = python_serena_agent.get_tool(JobStatusTool)
-    # a job started by a call carrying no session is sent to none; once its end is reported, it is unknown
+    sender = _RecordingSender()
+    monkeypatch.setattr(python_serena_agent, "message_sender", sender)
+    # a job is sent to no session when its call carried none or the process is ending; once its end is reported, it is unknown
+    monkeypatch.setattr("serena.mcp.call_session_id", lambda: session_id)
+    monkeypatch.setattr(python_serena_agent, "_ending_process", session_id is not None)
     out = python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="/UserService", because="x", detach=True)
     job = python_serena_agent.job_service.get(re.search(r"job://serena/cursor_find/[^.\s]+", out).group())
     assert job.ended.wait(120)
 
+    assert sender.sent == []
     assert tool.apply(job_uri=job.uri).startswith(f"job {job.uri}: ended")
     with pytest.raises(ToolCallError, match=f"no job {job.uri}: it never ran here, or its end was already reported"):
         tool.apply(job_uri=job.uri)
