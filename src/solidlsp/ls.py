@@ -2724,7 +2724,8 @@ class SolidLanguageServer(ABC):
                 if held.root_symbols:
                     log.debug("Updating cached document symbols for %s (hash=%s)", relative_file_path, content_hash)
                     self._document_symbols_cache.put(relative_file_path, content_hash, held)
-                    self._raw_document_symbols_store.index(relative_file_path, content_hash, (s["name"] for s in held.iter_symbols()))
+                # indexed even when empty, so that a walk for a name skips the file until its content changes
+                self._raw_document_symbols_store.index(relative_file_path, content_hash, (s["name"] for s in held.iter_symbols()))
             absolute_path = os.path.join(self.repository_root_path, relative_file_path)
             return held.bound(file_data.split_lines(), absolute_path, pathlib.Path(absolute_path).as_uri())
 

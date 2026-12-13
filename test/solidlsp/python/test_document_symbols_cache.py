@@ -897,3 +897,18 @@ def test_a_walk_for_a_name_takes_the_files_whose_symbols_were_served_since_the_l
         with _counting(server) as counts:
             assert _files_in(server.request_full_symbol_tree(named="function_2")) == ["module_2.py"]
     assert counts == {"requests": 0, "builds": 0}
+
+
+def test_a_walk_for_a_name_skips_a_file_the_language_server_answered_nothing_for_until_it_changes(tmp_path: Path) -> None:
+    root = _project(tmp_path / "project", 2)
+    (root / "empty.py").write_text("# no symbol\n", encoding="utf-8")
+    with _running(root) as server:
+        server.request_full_symbol_tree()
+
+    with _running(root) as server, _counting(server) as counts:
+        assert _files_in(server.request_full_symbol_tree(named="function_1")) == ["module_1.py"]
+    assert counts["requests"] == 0
+
+    (root / "empty.py").write_text("def function_1():\n    return 1\n", encoding="utf-8")
+    with _running(root) as server:
+        assert _files_in(server.request_full_symbol_tree(named="function_1")) == ["empty.py", "module_1.py"]
