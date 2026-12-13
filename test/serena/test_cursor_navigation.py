@@ -221,6 +221,7 @@ class TestEdgeTypeConfiguration:
         """A new cursor starts with no edges resolved — the agent opts in."""
         assert DEFAULT_EDGE_TYPES == frozenset()
         assert DEFAULT_EDGE_TYPES <= ALL_EDGE_TYPES
+
     def test_configure_subset(self, cursor_manager: CursorManager) -> None:
         """Cursor can be configured to only follow a subset of edge types."""
         cid, _ = cursor_manager.start_cursor("UserService")
@@ -246,6 +247,7 @@ class TestFormatting:
         assert "trail: 0 steps" not in view
         # contains collapses to an inline list under the ``contains v`` arrow
         assert "contains v" in view
+
     def test_format_trail_empty(self, cursor_manager: CursorManager) -> None:
         """format_trail reports no trail at starting position."""
         cid, _ = cursor_manager.start_cursor("UserService")
@@ -353,9 +355,13 @@ class TestCursorToolsIntegration:
     def test_cursor_move_and_history(self, python_serena_agent: SerenaAgent) -> None:
         """cursor_move navigates to a neighbor; cursor_history shows the trail."""
         start_tool = python_serena_agent.get_tool(CursorStartTool)
-        start_tool.apply(because="test fixture: exercising the tool behaviour", name_path="UserService", cursor_id="nav-test", edge_types=["contains"])
+        start_tool.apply(
+            because="test fixture: exercising the tool behaviour", name_path="UserService", cursor_id="nav-test", edge_types=["contains"]
+        )
         move_tool = python_serena_agent.get_tool(CursorMoveTool)
-        move_result = move_tool.apply(because="test fixture: exercising the tool behaviour", cursor_id="nav-test", target_name="create_user")
+        move_result = move_tool.apply(
+            because="test fixture: exercising the tool behaviour", cursor_id="nav-test", target_name="create_user"
+        )
         assert "create_user" in move_result
 
         history_tool = python_serena_agent.get_tool(CursorHistoryTool)
@@ -416,7 +422,9 @@ class TestCursorToolsIntegration:
         history_tool = python_serena_agent.get_tool(CursorHistoryTool)
 
         # Start at a class
-        start_tool.apply(because="test fixture: exercising the tool behaviour", name_path="UserService", cursor_id="full-nav", edge_types=["contains"])
+        start_tool.apply(
+            because="test fixture: exercising the tool behaviour", name_path="UserService", cursor_id="full-nav", edge_types=["contains"]
+        )
         # Move to a method
         move_tool.apply(because="test fixture: exercising the tool behaviour", cursor_id="full-nav", target_name="create_user")
 
@@ -446,7 +454,12 @@ class TestCursorToolsIntegration:
         start_tool = python_serena_agent.get_tool(CursorStartTool)
         configure_tool = python_serena_agent.get_tool(CursorConfigureTool)
 
-        start_tool.apply(because="test fixture: exercising the tool behaviour", name_path="User", cursor_id="inherit-test", relative_path=os.path.join("test_repo", "models.py"))
+        start_tool.apply(
+            because="test fixture: exercising the tool behaviour",
+            name_path="User",
+            cursor_id="inherit-test",
+            relative_path=os.path.join("test_repo", "models.py"),
+        )
 
         # Configure to only show inheritance edges
         result = configure_tool.apply(
@@ -528,7 +541,9 @@ class TestCursorFindAndOverview:
     def test_cursor_overview(self, python_serena_agent: SerenaAgent) -> None:
         """cursor_overview lists top-level symbols in a file."""
         overview_tool = python_serena_agent.get_tool(CursorOverviewTool)
-        result = overview_tool.apply(because="test fixture: exercising the tool behaviour", relative_path=os.path.join("test_repo", "services.py"))
+        result = overview_tool.apply(
+            because="test fixture: exercising the tool behaviour", relative_path=os.path.join("test_repo", "services.py")
+        )
         assert "Top-level symbols" in result
         assert "UserService" in result
         assert "ItemService" in result
@@ -562,7 +577,6 @@ class TestCursorFindAndOverview:
         overview_tool = python_serena_agent.get_tool(CursorOverviewTool)
         with pytest.raises(FileNotFoundError):
             overview_tool.apply(because="test fixture: exercising the tool behaviour", relative_path="does/not/exist.py")
-
 
 
 class TestCursorGrep:
@@ -667,7 +681,6 @@ class TestCursorGrep:
         # cursor_look on the reported id must succeed (cursor is registered)
         view = look_tool.apply(cursor_id=cursor_ids[0])
         assert "create_user" in view
-
 
 
 class TestCursorNarration:
@@ -1321,7 +1334,7 @@ def test_a_call_queued_behind_another_keeps_the_deadline_of_its_issue(
     python_serena_agent.issue_task(lambda: time.sleep(3), name="test")
     out = python_serena_agent.get_tool(CursorFindTool).apply_ex(name_path_pattern="UserService", because="x", relative_path="test_repo")
 
-    assert "The search stopped at its deadline, 5 s before the tool timeout of 7 s" in out
+    assert "The search stopped at its deadline of 2 s" in out
 
 
 def test_the_status_of_an_unknown_find_job_is_refused(python_serena_agent: SerenaAgent) -> None:

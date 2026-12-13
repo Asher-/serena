@@ -351,6 +351,7 @@ class TestResolveNeighbors:
 
         cid, _ = manager.start_cursor("MyClass", edge_types=ALL_EDGE_TYPES)
         return manager, cid, mock_ls
+
     @patch("serena.cursor.LanguageServerSymbolRetriever")
     def test_contains_edge_resolves_children(self, mock_retriever_cls):
         children = [
@@ -549,7 +550,6 @@ class TestResolveNeighbors:
 
 class TestFormatting:
     @patch("serena.cursor.LanguageServerSymbolRetriever")
-
     def test_format_cursor_view_anchor(self, mock_retriever_cls):
         manager = _make_manager()
         sym = _make_symbol(name="MyClass", kind_name="Class", rel_path="src/m.py", line=10, name_path="MyClass")
@@ -704,7 +704,6 @@ class TestFormatting:
         assert "@ Leaf :Class" in view
 
 
-
 # ── CursorManager: opt-in projection toggles ─────────────────────────────
 
 
@@ -813,7 +812,6 @@ class TestProjectionToggles:
         assert "gist" not in view  # gist absent
 
 
-
 # ── CursorManager: per-edge LSP timing instrumentation ──────────────────
 
 
@@ -900,6 +898,7 @@ class TestResolveNeighborsTiming:
 
         timing_records = [r for r in caplog.records if r.name == "cursor.lsp_timing"]
         assert timing_records == []
+
 
 # ── CursorManager: find_symbols / register_cursor_at_symbol / reanchor_cursor ──
 
@@ -1024,10 +1023,26 @@ def test_a_find_that_reaches_the_tool_deadline_returns_the_matches_found_so_far_
     monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", 5)
     out = python_serena_agent.get_tool(CursorFindTool).apply_ex(name_path_pattern="UserService", because="x", relative_path="test_repo")
 
-    assert "The search stopped at its deadline, 5 s before the tool timeout of 5 s; these are the matches found before it." in out
-    assert "Narrow it with relative_path to search the rest." in out
+    assert "The search stopped at its deadline of 0 s; these are the matches found before it." in out
+    assert "Narrow it with relative_path to search the rest, or search the whole project with cursor_find and detach=true." in out
     assert "No symbols found matching 'UserService'." in out
     assert "started cursor" not in out
+
+
+@pytest.mark.python
+def test_a_find_within_a_call_stops_at_the_cap_of_its_deadline_whatever_the_tool_timeout(
+    python_serena_agent: "SerenaAgent", monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from serena.tools import tools_base
+    from serena.tools.cursor_tools import CursorFindTool
+
+    # a cap of 0 s stops the walk at once, though the tool timeout leaves an hour
+    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", 3600)
+    monkeypatch.setattr(tools_base, "SEARCH_DEADLINE_CAP", 0)
+    out = python_serena_agent.get_tool(CursorFindTool).apply_ex(name_path_pattern="UserService", because="x", relative_path="test_repo")
+
+    assert "The search stopped at its deadline of 0 s; these are the matches found before it." in out
+    assert "No symbols found matching 'UserService'." in out
 
 
 def test_a_failed_find_job_messages_its_error() -> None:
@@ -1100,9 +1115,7 @@ class TestCursorGrepSurfacesNonSymbolHits:
 
     def test_only_non_symbol_hits_surface_with_content(self):
         tool, _ = self._make_tool(groups=[], unsymboled=[("m.go", [self._hit(65, " rfaStart := compute()")])])
-        out = tool.apply(
-            substring_pattern="rfaStart", because="x", relative_path="m.go", max_answer_chars=1000000
-        )
+        out = tool.apply(substring_pattern="rfaStart", because="x", relative_path="m.go", max_answer_chars=1000000)
         # the matched line CONTENT is surfaced -- not a bare count, not a dead-end
         assert "rfaStart := compute()" in out
         assert "65:" in out
@@ -1127,9 +1140,7 @@ class TestCursorGrepSurfacesNonSymbolHits:
         )
         manager.register_cursor_at_symbol.return_value = ("c1", state)
         manager.format_cursor_view.return_value = "@ Foo :Function@m.go:1:"
-        out = tool.apply(
-            substring_pattern="Foo", because="x", relative_path="", max_answer_chars=1000000
-        )
+        out = tool.apply(substring_pattern="Foo", because="x", relative_path="", max_answer_chars=1000000)
         # symbol-anchored hit
         assert "@ Foo :Function@m.go:1:" in out
         assert "1: Foo()" in out

@@ -56,6 +56,10 @@ SEARCH_DEADLINE_MARGIN = 5
 """the seconds by which a tool call's search deadline (:data:`SEARCH_DEADLINE`) precedes the tool timeout, so that the call
 returns what its searches found before it times out"""
 
+SEARCH_DEADLINE_CAP = 115
+"""the most seconds a tool call's searches run within the call, whatever the tool timeout: a call expected to run past two
+minutes runs detached (convention://global/tool/long_running), as cursor_find with detach does"""
+
 
 class Component(ABC):
     def __init__(self, agent: "SerenaAgent"):
@@ -240,20 +244,21 @@ class Tool(Component):
         if deadline is None or not deadline.cut_short:
             return result
         return (
-            f"The search stopped at its deadline, {SEARCH_DEADLINE_MARGIN} s before the tool timeout of "
-            f"{self.agent.serena_config.tool_timeout:g} s; these are the matches found before it. Narrow it with relative_path "
-            f"to search the rest.\n\n{result}"
+            f"The search stopped at its deadline of {min(self.agent.serena_config.tool_timeout - SEARCH_DEADLINE_MARGIN, SEARCH_DEADLINE_CAP):g} s; "
+            "these are the matches found before it. Narrow it with relative_path to search the rest, or search the whole "
+            f"project with cursor_find and detach=true.\n\n{result}"
         )
 
     def _search_deadline(self) -> SearchDeadline | None:
         """
-        :return: the search deadline of a call issued now, :data:`SEARCH_DEADLINE_MARGIN` seconds before the tool timeout,
-            or None when the tool timeout is none or negative (no timeout)
+        :return: the search deadline of a call issued now, :data:`SEARCH_DEADLINE_MARGIN` seconds before the tool timeout and
+            at most :data:`SEARCH_DEADLINE_CAP` seconds after the issue, or None when the tool timeout is none or negative (no
+            timeout)
         """
         tool_timeout = self.agent.serena_config.tool_timeout
         if tool_timeout is None or tool_timeout < 0:
             return None
-        return SearchDeadline(time.monotonic() + tool_timeout - SEARCH_DEADLINE_MARGIN)
+        return SearchDeadline(time.monotonic() + min(tool_timeout - SEARCH_DEADLINE_MARGIN, SEARCH_DEADLINE_CAP))
 
     def _issue_within_search_deadline(
         self, log_call: bool, catch_exceptions: bool, mcp_ctx: Context | None, **kwargs: Any
