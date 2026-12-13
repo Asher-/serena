@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterator
 
 import pytest
@@ -1294,7 +1295,7 @@ def test_a_find_job_reports_the_share_of_files_searched(python_project: Project)
 
 def test_the_oldest_find_job_is_dropped_past_the_bound(python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
-    monkeypatch.setattr(cursor_tools, "CURSOR_FIND_JOBS", {})
+    monkeypatch.setattr(cursor_tools, "CURSOR_FIND_JOBS", OrderedDict())
     monkeypatch.setattr(cursor_tools, "CURSOR_FIND_JOBS_MAX", 2)
     monkeypatch.setattr(tool, "_run_detached", lambda work, thread_name: None)
 
