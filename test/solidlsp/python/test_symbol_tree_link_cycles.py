@@ -231,7 +231,9 @@ def test_a_walk_whose_deadline_has_passed_adds_no_symbol(tmp_path: Path) -> None
     ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path))
     deadline = SearchDeadline(time.monotonic())
 
-    symbols = contextvars.copy_context().run(lambda: (SEARCH_DEADLINE.set(deadline), ls.request_full_symbol_tree())[1])
+    context = contextvars.copy_context()
+    context.run(SEARCH_DEADLINE.set, deadline)
+    symbols = context.run(ls.request_full_symbol_tree)
 
     # the root's package symbol holds nothing: the walk stopped at its first entry, and says it was cut short
     assert symbols[0]["children"] == []
@@ -244,5 +246,7 @@ def test_a_directory_overview_stops_at_its_deadline(tmp_path: Path) -> None:
     ls = _create_ls(LanguageServerId.PYTHON, repo_path=str(tmp_path))
     deadline = SearchDeadline(time.monotonic())
 
-    assert contextvars.copy_context().run(lambda: (SEARCH_DEADLINE.set(deadline), ls.request_dir_overview("pkg"))[1]) == {}
+    context = contextvars.copy_context()
+    context.run(SEARCH_DEADLINE.set, deadline)
+    assert context.run(ls.request_dir_overview, "pkg") == {}
     assert deadline.cut_short

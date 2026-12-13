@@ -2,6 +2,7 @@
 
 import asyncio
 import signal
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -115,10 +116,24 @@ def test_create_mcp_server_applies_every_override_and_listens(monkeypatch: pytes
 def test_create_mcp_server_without_port_applies_no_override(monkeypatch: pytest.MonkeyPatch) -> None:
     config = SimpleNamespace()
     agent = _patch_factory(monkeypatch, config)
-    mcp = SerenaMCPFactory("stdio").create_mcp_server(port=None)
+    factory = SerenaMCPFactory("stdio")
+    mcp = factory.create_mcp_server(port=None)
     assert type(mcp) is serena_mcp.FastMCP
     agent.adopt_processes.assert_not_called()
     assert vars(config) == {}
+
+    async def serve() -> None:
+        async with factory.server_lifespan(mcp):
+            pass
+
+    # the agent is shut down as the one client's session ends, off the event loop's thread
+    agent.on_shutdown.side_effect = lambda: shown.append(threading.current_thread())
+    shown: list[threading.Thread] = []
+    asyncio.run(serve())
+    assert len(shown) == 1 and shown[0] is not threading.current_thread()
+    factory.agent = None
+    asyncio.run(serve())
+    assert len(shown) == 1
 
 
 def test_create_mcp_server_shows_and_reraises_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:

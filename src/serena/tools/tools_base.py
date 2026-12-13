@@ -244,21 +244,20 @@ class Tool(Component):
         if deadline is None or not deadline.cut_short:
             return result
         return (
-            f"The search stopped at its deadline of {min(self.agent.serena_config.tool_timeout - SEARCH_DEADLINE_MARGIN, SEARCH_DEADLINE_CAP):g} s; "
+            f"The search stopped at its deadline of {self._search_deadline():g} s; "
             "these are the matches found before it. Narrow it with relative_path to search the rest, or search the whole "
             f"project with cursor_find and detach=true.\n\n{result}"
         )
 
-    def _search_deadline(self) -> SearchDeadline | None:
+    def _search_deadline(self) -> float:
         """
-        :return: the search deadline of a call issued now, :data:`SEARCH_DEADLINE_MARGIN` seconds before the tool timeout and
-            at most :data:`SEARCH_DEADLINE_CAP` seconds after the issue, or None when the tool timeout is none or negative (no
-            timeout)
+        :return: the seconds from a call's issue to its search deadline: :data:`SEARCH_DEADLINE_MARGIN` before the tool timeout
+            and at most :data:`SEARCH_DEADLINE_CAP`, which is the deadline when the tool timeout is none or negative (no timeout)
         """
         tool_timeout = self.agent.serena_config.tool_timeout
         if tool_timeout is None or tool_timeout < 0:
-            return None
-        return SearchDeadline(time.monotonic() + min(tool_timeout - SEARCH_DEADLINE_MARGIN, SEARCH_DEADLINE_CAP))
+            return SEARCH_DEADLINE_CAP
+        return min(tool_timeout - SEARCH_DEADLINE_MARGIN, SEARCH_DEADLINE_CAP)
 
     def _issue_within_search_deadline(
         self, log_call: bool, catch_exceptions: bool, mcp_ctx: Context | None, **kwargs: Any
@@ -270,7 +269,7 @@ class Tool(Component):
         :return: the issued task, whose future completes with the call's result
         """
         context = contextvars.copy_context()
-        context.run(SEARCH_DEADLINE.set, self._search_deadline())
+        context.run(SEARCH_DEADLINE.set, SearchDeadline(time.monotonic() + self._search_deadline()))
         return context.run(self._issue_call, log_call, catch_exceptions, mcp_ctx, **kwargs)
 
     def _run_detached(self, job: "Job") -> None:

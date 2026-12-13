@@ -10,7 +10,8 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -20,7 +21,7 @@ from serena.jobs import Job
 from serena.mcp import _CALL_SESSION_ID_VAR
 from serena.project import Project
 from serena.repl.api.lsp_api import LspApi
-from serena.symbol import LanguageServerSymbolRetriever
+from serena.symbol import LanguageServerSymbol, LanguageServerSymbolRetriever
 from serena.tools.cursor_tools import (
     CursorCloseTool,
     CursorConfigureTool,
@@ -1166,41 +1167,16 @@ class TestCursorEditTools:
 # ===========================================================================
 
 
-def test_a_tool_call_with_no_tool_timeout_searches_with_no_deadline(
-    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", -1)
-
-    out = python_serena_agent.get_tool(CursorFindTool).get_apply_fn()(
-        name_path_pattern="/UserService", because="x", relative_path="test_repo"
-    )
-
-    assert "started cursor" in out
-    assert "stopped at its deadline" not in out
-
-
-def test_a_call_with_no_tool_timeout_issues_its_search_with_no_deadline(
-    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", None)
-
-    out = python_serena_agent.get_tool(CursorFindTool).apply_ex(name_path_pattern="/UserService", because="x", relative_path="test_repo")
-
-    assert "started cursor" in out
-    assert "stopped at its deadline" not in out
-
-
 def test_a_find_cut_short_reports_its_one_match_as_a_candidate(python_serena_agent: SerenaAgent) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
     deadline = SearchDeadline(time.monotonic() + 600)
     # an earlier search of the call met the deadline: a symbol found now is not known to be the only one
     deadline.cut_short = True
 
-    out = contextvars.copy_context().run(
-        lambda: (
-            SEARCH_DEADLINE.set(deadline),
-            tool.apply(name_path_pattern="/UserService", because="x", relative_path=os.path.join("test_repo", "services.py")),
-        )[1]
+    context = contextvars.copy_context()
+    context.run(SEARCH_DEADLINE.set, deadline)
+    out = context.run(
+        tool.apply, name_path_pattern="/UserService", because="x", relative_path=os.path.join("test_repo", "services.py")
     )
 
     assert "Found 1 matching symbols" in out
@@ -1210,9 +1186,11 @@ def test_a_find_cut_short_reports_its_one_match_as_a_candidate(python_serena_age
 def test_find_unique_stopped_by_its_deadline_says_so(python_project: Project) -> None:
     retriever = LanguageServerSymbolRetriever(python_project)
     deadline = SearchDeadline(time.monotonic())
+    context = contextvars.copy_context()
+    context.run(SEARCH_DEADLINE.set, deadline)
 
     with pytest.raises(ValueError, match="No unique symbol matching 'UserService' was found before the search stopped at its deadline"):
-        contextvars.copy_context().run(lambda: (SEARCH_DEADLINE.set(deadline), retriever.find_unique("UserService"))[1])
+        context.run(retriever.find_unique, "UserService")
     assert deadline.cut_short
 
 
@@ -1228,9 +1206,9 @@ def test_cursor_start_with_no_path_stops_at_its_deadline(python_serena_agent: Se
 def test_the_repl_find_symbol_stops_at_its_deadline(python_serena_agent: SerenaAgent) -> None:
     deadline = SearchDeadline(time.monotonic())
 
-    symbols = contextvars.copy_context().run(
-        lambda: (SEARCH_DEADLINE.set(deadline), LspApi(python_serena_agent).find_symbol("UserService"))[1]
-    )
+    context = contextvars.copy_context()
+    context.run(SEARCH_DEADLINE.set, deadline)
+    symbols = context.run(LspApi(python_serena_agent).find_symbol, "UserService")
 
     assert symbols.symbols == []
     assert deadline.cut_short
@@ -1254,13 +1232,12 @@ def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_no_long
     session_id = f"serena-test-{uuid.uuid4()}"
     sender = _RecordingSender()
     monkeypatch.setattr(python_serena_agent, "message_sender", sender)
-    submitted: list[Job] = []
-    submit = python_serena_agent.job_service.submit
-    monkeypatch.setattr(python_serena_agent.job_service, "submit", lambda job, release: (submitted.append(job), submit(job, release)))
-    out = contextvars.copy_context().run(
-        lambda: (_CALL_SESSION_ID_VAR.set(session_id), tool.apply(name_path_pattern="/UserService", because="x", detach=True))[1]
-    )
-    job = submitted[0]
+    submit = MagicMock(wraps=python_serena_agent.job_service.submit)
+    monkeypatch.setattr(python_serena_agent.job_service, "submit", submit)
+    context = contextvars.copy_context()
+    context.run(_CALL_SESSION_ID_VAR.set, session_id)
+    out = context.run(tool.apply, name_path_pattern="/UserService", because="x", detach=True)
+    job: Job = submit.call_args.args[0]
     assert job.ended.wait(120)
     assert f"The search runs as job {job.uri}" in out
     assert job.status().startswith(f"job {job.uri}: ended; 100% done")
@@ -1285,12 +1262,13 @@ def test_a_find_job_reports_the_language_servers_it_has_searched(python_project:
 def test_a_find_job_reports_the_share_of_files_searched(python_project: Project) -> None:
     retriever = LanguageServerSymbolRetriever(python_project)
     sent: list[str] = []
-    job = CursorFindJob(
-        lambda progress: (retriever.find("UserService", progress=progress), sent.append(job.status()))[0],
-        lambda: len(python_project.gather_source_files()),
-        lambda symbols: "",
-        None,
-    )
+
+    def search(progress: Callable[[str, int, int], None]) -> list[LanguageServerSymbol]:
+        symbols = retriever.find("UserService", progress=progress)
+        sent.append(job.status())
+        return symbols
+
+    job = CursorFindJob(search, lambda: len(python_project.gather_source_files()), lambda symbols: "", None)
 
     job.run()
 
@@ -1302,18 +1280,21 @@ def test_a_find_job_reports_the_share_of_files_searched(python_project: Project)
 @pytest.mark.python
 def test_a_cancelled_find_job_stops_at_its_next_file(python_project: Project) -> None:
     retriever = LanguageServerSymbolRetriever(python_project)
-    sent: list[str] = []
-    job = CursorFindJob(
-        lambda progress: (job.cancel(), retriever.find("UserService", progress=progress))[1],
-        lambda: 1,
-        lambda symbols: f"{len(symbols)} found",
-        lambda body, subject_uri: (sent.append(body), "the-message")[1],
-    )
+    notify = MagicMock(return_value="the-message")
+
+    def search(progress: Callable[[str, int, int], None]) -> list[LanguageServerSymbol]:
+        job.cancel()
+        return retriever.find("UserService", progress=progress)
+
+    job = CursorFindJob(search, lambda: 1, lambda symbols: f"{len(symbols)} found", notify)
 
     job.run()
 
+    # the status names the share of the project the search had covered, none of its files here
     assert (job.phase, job.result) == ("cancelled", "0 found")
-    assert (sent, job.delivered) == ([job.status()], True)
+    assert job.percent < 100
+    notify.assert_called_once_with(job.status(), job.uri)
+    assert job.delivered
 
 
 @pytest.mark.python
@@ -1337,7 +1318,9 @@ def test_the_status_of_an_unknown_find_job_is_refused(
     monkeypatch.setattr(python_serena_agent, "message_sender", sender)
     # a job is sent to no session when its call carried none or the process is ending; once its end is reported, it is unknown
     monkeypatch.setattr("serena.mcp.call_session_id", lambda: session_id)
-    monkeypatch.setattr(python_serena_agent, "_ending_process", session_id is not None)
+    monkeypatch.setattr(python_serena_agent, "_ending_process", False)
+    if session_id is not None:
+        python_serena_agent.mark_ending_process()
     out = python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="/UserService", because="x", detach=True)
     job = python_serena_agent.job_service.get(re.search(r"job://serena/cursor_find/[^.\s]+", out).group())
     assert job.ended.wait(120)
@@ -1353,7 +1336,12 @@ def test_the_status_of_an_unknown_find_job_is_refused(
 def test_a_detached_run_releases_its_project_hold_when_it_ends(python_serena_agent: SerenaAgent) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
     sent: list = []
-    job = CursorFindJob(lambda progress: (sent.append(_CALL_HOLD_VAR.get()), [])[1], lambda: 1, lambda symbols: "", None)
+
+    def search(progress: Callable[[str, int, int], None]) -> list[LanguageServerSymbol]:
+        sent.append(_CALL_HOLD_VAR.get())
+        return []
+
+    job = CursorFindJob(search, lambda: 1, lambda symbols: "", None)
 
     tool._run_detached(job)
     assert job.ended.wait(60)

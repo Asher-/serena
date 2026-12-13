@@ -98,11 +98,15 @@ class JobService:
 
         :param job: the job
         :param release: called once the job has ended, or was cancelled before it started, before :attr:`Job.ended` is set
-        :raises RuntimeError: if :data:`JOBS_MAX` jobs are kept
+        :raises RuntimeError: if :data:`JOBS_MAX` jobs are kept, or the service was shut down; the job is then not kept
         """
         self._make_room()
         self._jobs[job.uri] = job
-        future = self._executor.submit(contextvars.copy_context().run, job.run)
+        try:
+            future = self._executor.submit(contextvars.copy_context().run, job.run)
+        except RuntimeError:
+            self.drop(job.uri)
+            raise
         self._futures[job.uri] = future
         future.add_done_callback(lambda done: self._end(job, done, release))
 
@@ -148,13 +152,13 @@ class JobService:
 
     def _end(self, job: Job, done: "Future[None]", release: Callable[[], None]) -> None:
         """
-        Ends a job whose work has run or was cancelled before it started: releases what its work held, stops keeping it if
-        its status was delivered, then sets its end.
+        Ends a job whose work has run or was cancelled before it started: releases what its work held, marks it cancelled if
+        it never started, stops keeping it if its status was delivered, then sets its end.
         """
         try:
+            release()
             if done.cancelled():
                 job.cancelled_before_start()
-            release()
         finally:
             if job.delivered:
                 self.drop(job.uri)

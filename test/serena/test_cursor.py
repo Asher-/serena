@@ -1031,14 +1031,15 @@ def test_a_find_that_reaches_the_tool_deadline_returns_the_matches_found_so_far_
 
 
 @pytest.mark.python
+@pytest.mark.parametrize("tool_timeout", [3600, None])
 def test_a_find_within_a_call_stops_at_the_cap_of_its_deadline_whatever_the_tool_timeout(
-    python_serena_agent: "SerenaAgent", monkeypatch: pytest.MonkeyPatch
+    python_serena_agent: "SerenaAgent", monkeypatch: pytest.MonkeyPatch, tool_timeout: float | None
 ) -> None:
     from serena.tools import tools_base
     from serena.tools.cursor_tools import CursorFindTool
 
-    # a cap of 0 s stops the walk at once, though the tool timeout leaves an hour
-    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", 3600)
+    # a cap of 0 s stops the walk at once, though the tool timeout leaves an hour or there is none
+    monkeypatch.setattr(python_serena_agent.serena_config, "tool_timeout", tool_timeout)
     monkeypatch.setattr(tools_base, "SEARCH_DEADLINE_CAP", 0)
     out = python_serena_agent.get_tool(CursorFindTool).apply_ex(name_path_pattern="UserService", because="x", relative_path="test_repo")
 
@@ -1049,20 +1050,20 @@ def test_a_find_within_a_call_stops_at_the_cap_of_its_deadline_whatever_the_tool
 def test_a_failed_find_job_messages_its_error() -> None:
     from serena.tools.cursor_tools import CursorFindJob
 
-    sent: list[tuple[str, str]] = []
-    job = CursorFindJob(lambda progress: [1 / 0], lambda: 1, lambda symbols: "", lambda body, subject_uri: sent.append((body, subject_uri)))
+    notify = MagicMock(return_value="the-message")
+    job = CursorFindJob(MagicMock(side_effect=ZeroDivisionError("division by zero")), lambda: 1, lambda symbols: "", notify)
 
     job.run()
 
     assert job.phase == "failed"
     assert "\nerror: ZeroDivisionError: division by zero" in job.status()
-    assert sent == [(job.status(), job.uri)]
+    notify.assert_called_once_with(job.status(), job.uri)
 
 
 def test_a_find_job_whose_message_cannot_be_sent_keeps_its_result() -> None:
     from serena.tools.cursor_tools import CursorFindJob
 
-    job = CursorFindJob(lambda progress: [], lambda: 1, lambda symbols: "the candidates", lambda body, subject_uri: [1 / 0])
+    job = CursorFindJob(lambda progress: [], lambda: 1, lambda symbols: "the candidates", MagicMock(side_effect=ConnectionError))
 
     job.run()
 

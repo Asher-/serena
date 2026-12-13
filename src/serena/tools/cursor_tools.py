@@ -552,15 +552,17 @@ class CursorFindTool(Tool, ToolMarkerSymbolicRead, ToolMarkerNamesProjectRoot):
         from serena.mcp import call_session_id
 
         session_id = call_session_id()
+
+        def notify(body: str, subject_uri: str) -> str | None:
+            assert session_id is not None
+            sender = self.agent.message_sender
+            return None if sender is None else sender.send_session_message(session_id, body, subject_uri)
+
         job = CursorFindJob(
             lambda progress: search.found_by(self.agent.get_cursor_manager(), progress),
             lambda: len(self.agent.get_active_project_or_raise().gather_source_files()),
             lambda symbols: self._candidates_report(symbols, report),
-            None
-            if session_id is None
-            else lambda body, subject_uri: None
-            if self.agent._ending_process or self.agent._has_shut_down
-            else self.agent.message_sender.send_session_message(session_id, body, subject_uri),
+            None if session_id is None else notify,
         )
         self._run_detached(job)
         return (
@@ -715,8 +717,8 @@ class CursorFindJob(Job):
         try:
             self._files_total = self._files()
             self.result = self._report(self._search(self._progress))
-            self.percent, self.current_unit = 100, ""
-            self.phase = "cancelled" if self._deadline.cut_short else "ended"
+            self.current_unit = ""
+            self.phase, self.percent = ("cancelled", self.percent) if self._deadline.cut_short else ("ended", 100)
         except Exception as e:
             self.error, self.phase = f"{e.__class__.__name__}: {e}", "failed"
         finally:
@@ -727,6 +729,14 @@ class CursorFindJob(Job):
                 self.delivered = self._notify(self.status(), self.uri) is not None
         except Exception as e:
             logging.getLogger(__name__).error(f"The status of {self.uri} could not be sent to its session: {e}", exc_info=e)
+
+    def cancelled_before_start(self) -> None:
+        """
+        Marks the job cancelled, and sends its status to its session as :meth:`run` does when it ends.
+        """
+        super().cancelled_before_start()
+        if self._notify is not None:
+            self.delivered = self._notify(self.status(), self.uri) is not None
 
     def cancel(self) -> None:
         """

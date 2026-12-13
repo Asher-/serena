@@ -1566,7 +1566,8 @@ class SerenaAgent:
             Logger.root.setLevel(serena_log_level)
         # the jobs tools run detached, and the sender of their ends to the sessions that started them
         self.job_service = JobService()
-        self.message_sender: MessageSender = BrainMcpMessageSender(self.serena_config.brain_mcp_url)
+        self.message_sender: MessageSender | None = BrainMcpMessageSender(self.serena_config.brain_mcp_url)
+        """the sender of the jobs' ends; None once the agent is shutting down or ending with its process, when none is sent"""
 
     def _init_tools(self, context: SerenaAgentContext | None) -> list[str]:
         """Sets the agent context, creates the tools with their usage statistics, the task executors and the prompt factory."""
@@ -4512,9 +4513,10 @@ class SerenaAgent:
         Marks the agent as ending with its process. From then on, the end of a session releases the structural bridges and
         language servers it drops rather than stopping them, so each outlives the process and is the next instance's
         (pg://brain/daemon/restart/readoption), and a job that ends sends no message. Safe to call from a signal
-        handler: it only sets a flag.
+        handler: it only sets two attributes.
         """
         self._ending_process = True
+        self.message_sender = None
 
     def _stop_dashboard(self, timeout: float) -> None:
         """
@@ -4544,6 +4546,7 @@ class SerenaAgent:
         """
         log.info("SerenaAgent is shutting down ...")
         self._has_shut_down = True
+        self.message_sender = None
         if ending_process:
             StructuralBridge.release_every()
         DescriptorExhaustion.uninstall(self._descriptor_exhaustion_responder)

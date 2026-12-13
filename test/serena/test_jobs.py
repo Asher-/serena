@@ -2,6 +2,7 @@
 
 import threading
 from collections.abc import Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -9,6 +10,7 @@ from serena import jobs
 from serena.agent import SerenaAgent
 from serena.config.serena_config import SerenaConfig
 from serena.jobs import Job, JobService
+from serena.tools.cursor_tools import CursorFindJob
 from serena.tools.job_tools import JobCancelTool, JobListTool, JobStatusTool
 from serena.tools.tools_base import ToolCallError
 from test.serena.ends import config_closed_with_test
@@ -53,7 +55,8 @@ def test_a_job_beyond_the_workers_waits_for_one_to_end() -> None:
 
 def test_a_queued_job_cancelled_ends_before_it_starts() -> None:
     service = JobService(workers=1)
-    first, second = _GatedJob(), _GatedJob()
+    search, notify = MagicMock(), MagicMock(return_value="the-message")
+    first, second = _GatedJob(), CursorFindJob(search, lambda: 1, lambda symbols: "", notify)
     released: list[str] = []
     service.submit(first, lambda: None)
     service.submit(second, lambda: released.append(second.uri))
@@ -62,8 +65,17 @@ def test_a_queued_job_cancelled_ends_before_it_starts() -> None:
     assert service.cancel(second.uri) is second
 
     assert second.ended.wait(10)
-    assert (second.phase, second.started.is_set(), released) == ("cancelled", False, [second.uri])
+    assert (second.phase, second.percent, released) == ("cancelled", 0, [second.uri])
+    search.assert_not_called()
+    # its end delivered by message, the job is no longer kept
+    notify.assert_called_once_with(second.status(), second.uri)
+    assert service.get(second.uri) is None
     service.shutdown()
+
+    # one no session started has no message to send
+    second = CursorFindJob(search, lambda: 1, lambda symbols: "", None)
+    second.cancelled_before_start()
+    assert (second.phase, second.delivered) == ("cancelled", False)
 
 
 def test_a_running_job_cancelled_stops() -> None:
@@ -91,6 +103,9 @@ def test_shutdown_cancels_every_job_and_ends_the_workers() -> None:
     # shutdown returns once the workers have ended
     assert (running.phase, queued.phase) == ("cancelled", "cancelled")
     assert running.ended.is_set() and queued.ended.is_set()
+    with pytest.raises(RuntimeError):
+        service.submit(_GatedJob(), lambda: None)
+    assert service.jobs() == [running, queued]
 
 
 def test_a_job_whose_status_was_delivered_stops_being_kept_as_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:

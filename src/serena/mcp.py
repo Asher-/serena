@@ -20,6 +20,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, Literal, cast
 
+import anyio
 import docstring_parser
 import uvicorn
 from mcp.server.mcpserver import server
@@ -722,7 +723,8 @@ class SerenaMCPFactory:
             if self.transport == "stdio":
                 log.info("MCP server shutting down")
                 if self.agent is not None:
-                    self.agent.on_shutdown()
+                    # on a thread of its own, as it waits for the jobs' workers and the projects to end
+                    await anyio.to_thread.run_sync(self.agent.on_shutdown)
             else:
                 log.info("MCP session closed")
 
