@@ -38,7 +38,7 @@ class Job(ABC):
         self.error = ""
         self.result = ""
         self.ended = threading.Event()
-        """set by the service once the job has ended, in any phase, and the hold of its work was released"""
+        """set by the service once the job has ended, in any phase, and the release given with it at its submission has returned"""
         self.delivered = False
         """whether the job's status was sent to its session by message as it ended"""
 

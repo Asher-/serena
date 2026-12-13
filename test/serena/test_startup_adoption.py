@@ -19,16 +19,21 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 from secrets import token_hex
+from unittest import mock
 
 import pytest
 
+from serena.agent import SerenaAgent
 from serena.call_journal import CallJournal, CallResult
+from serena.config.serena_config import SerenaConfig
+from serena.mcp import SerenaConfigOverrides, SerenaMCPFactory, _JournaledFastMCP
 from serena.util.shell import SHELL_COMMAND_KIND, execute_shell_command
-from solidlsp.ls_survival import LANGUAGE_SERVER_KIND
+from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE
 from test.conftest import SCRATCH_ROOT
-from test.serena.ends import end_with_test
+from test.serena.call_journal_waits import observed_waits
+from test.serena.ends import agent_shut_down_with_test, end_with_test
 from test.solidlsp.util.supervise_routes.support import (
     NOTING_STARTS,
     STARTS_ENV,
@@ -167,7 +172,9 @@ def test_a_shell_command_running_at_the_kill_has_its_real_outcome_delivered_to_r
     _first_instance_killed_while(root, "shell-1", "shell", f"while [ ! -e {marker} ]; do sleep 0.01; done; echo out; echo err >&2; exit 3")
 
     journal = _journal()
-    watchers = _adoption(journal).adopt()
+    adoption = _adoption(journal)
+    adoption.claim_calls()
+    watchers = adoption.adopt()
     resumed: list[CallResult] = []
     resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-1")))
     resumer.start()
@@ -189,8 +196,9 @@ def test_a_shell_command_that_ended_while_no_instance_ran_has_its_outcome_delive
 
     journal = _journal()
     watchers = _adoption(journal).adopt()
+    for watcher in watchers:
+        watcher.join(_DEADLINE_SECONDS)
 
-    assert watchers == []
     assert json.loads(journal.resume("shell-2").text)["stdout"] == "done\n"
     assert _records(root) == []
 
@@ -206,10 +214,13 @@ def test_a_shell_command_whose_output_cannot_be_read_has_its_call_answered_with_
     Path(record.stdout).chmod(0)
 
     journal = _journal()
-    watchers = _adoption(journal).adopt()
+    adoption = _adoption(journal)
+    adoption.claim_calls()
+    watchers = adoption.adopt()
     answer = journal.resume("shell-4")
+    for watcher in watchers:
+        watcher.join(_DEADLINE_SECONDS)
 
-    assert watchers == []
     assert answer.is_error and answer.text.startswith("Error: the result of the shell command could not be read from its record:")
     assert _records(root) == []
 
@@ -270,12 +281,14 @@ _KEPT_STARTER = NOTING_STARTS + textwrap.dedent(
     """
     import sys, time
     from solidlsp.util import supervise
-    supervise.Popen(["/bin/sleep", "300"], call_id="", waiting=supervise.Waiting.of(sys.argv[1]), keep=True)
+    command = sys.argv[2:] or ["/bin/sleep", "300"]
+    supervise.Popen(command, call_id="", waiting=supervise.Waiting.of(sys.argv[1]), keep=True)
     print("started", flush=True)
     time.sleep(300)
     """
 )
-"""An instance that starts a kept process waited on as the kind it is given, and runs on."""
+"""An instance that starts a kept process waited on as the kind it is given, running the command given after the kind, if
+any, else a sleep, and runs on."""
 
 
 def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root: Path) -> None:
@@ -291,10 +304,184 @@ def test_a_kept_process_no_state_names_is_stopped_and_its_record_discarded(root:
     instance.wait()
     pid = SERVICE.show(_records(root)[0].path)["pid"]
 
-    _adoption(_journal()).adopt()
+    for watcher in _adoption(_journal()).adopt():
+        watcher.join(_DEADLINE_SECONDS)
 
     assert _records(root) == []
     assert not supervise.start_time(pid)
+
+
+def _instance_killed_keeping_an_unstoppable_server(root: Path) -> None:
+    """Runs a first instance that keeps a language server which ignores its stop, with no state naming it, and kills it."""
+    unstoppable = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"]
+    instance = subprocess.Popen(
+        [sys.executable, "-c", _KEPT_STARTER, LANGUAGE_SERVER_KIND, *unstoppable],
+        env={**os.environ, supervise.ROOT_ENV: str(root)},
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert instance.stdout is not None and instance.stdout.readline() == "started\n"
+    os.killpg(instance.pid, signal.SIGKILL)
+    instance.wait()
+
+
+def test_adoption_takes_up_every_record_an_ended_instance_left(root: Path) -> None:
+    _instance_killed_keeping_an_unstoppable_server(root)
+    [record] = _records(root)
+    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
+
+    SerenaAgent.adopt_processes(agent, _journal()).join()
+    # the thread that took up this test's record, named for it
+    for thread in [thread for thread in threading.enumerate() if thread.name == f"adopted-{record.path.stem}"]:
+        thread.join()
+
+    # the kept server no state names is stopped, and its record discarded
+    assert _records(root) == []
+
+
+def test_a_call_a_continuation_answers_is_claimed_before_resumes_are_served(
+    root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    go = _go(scratch)
+    _first_instance_killed_while(root, "shell-5", "shell", f'read line < "{go}"; echo done')
+    waits = observed_waits(monkeypatch)
+    journal = _journal()
+    adoption = _adoption(journal)
+
+    adoption.claim_calls()
+    resumed: list[CallResult] = []
+    resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-5")))
+    resumer.start()
+    assert waits.get(timeout=_DEADLINE_SECONDS) is resumer
+    held = list(resumed)
+    watchers = adoption.adopt()
+    _let_on(go)
+    resumer.join(_DEADLINE_SECONDS)
+    for watcher in watchers:
+        watcher.join(_DEADLINE_SECONDS)
+
+    # the claimed call is answered by its process's real outcome, not by the restart
+    assert held == []
+    assert json.loads(resumed[0].text)["stdout"] == "done\n"
+
+
+@pytest.mark.parametrize("how", [(supervise.Adoption, "claim_calls"), (LanguageServerStates, "named_records")])
+def test_held_resumes_are_served_when_claiming_the_calls_fails(root: Path, monkeypatch: pytest.MonkeyPatch, how: tuple[type, str]) -> None:
+    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
+    journal = _journal()
+    monkeypatch.setattr(*how, mock.Mock(side_effect=OSError("unreadable")))
+    journal.hold_resumes()
+
+    with pytest.raises(OSError):
+        agent._finish_adoption(journal)
+    resuming = threading.Thread(target=journal.await_resumable)
+    resuming.start()
+    resuming.join(_DEADLINE_SECONDS)
+
+    assert not resuming.is_alive()
+
+
+def test_held_resumes_are_served_when_the_adoption_thread_cannot_start(root: Path) -> None:
+    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
+    journal = _journal()
+
+    with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), pytest.raises(RuntimeError):
+        agent.adopt_processes(journal)
+    resuming = threading.Thread(target=journal.await_resumable)
+    resuming.start()
+    resuming.join(_DEADLINE_SECONDS)
+
+    assert not resuming.is_alive()
+
+
+def test_a_claimed_call_whose_holder_cannot_be_recorded_is_answered_with_the_restart(
+    root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _first_instance_killed_while(root, "shell-6", "shell", "sleep 300")
+    journal = _journal()
+    adoption = _adoption(journal)
+    monkeypatch.setattr("solidlsp.util.supervise.adoption._hold", mock.Mock(side_effect=OSError("unrecorded")))
+
+    adoption.claim_calls()
+    watchers = adoption.adopt()
+    resumed: list[CallResult] = []
+    resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-6")))
+    resumer.start()
+    resumer.join(_DEADLINE_SECONDS)
+    for watcher in watchers:
+        watcher.join(_DEADLINE_SECONDS)
+
+    # the call claimed before its take-up failed is given up, not left waiting
+    assert not resumer.is_alive()
+    assert resumed[0].is_error and "restarted" in resumed[0].text
+
+
+def test_claims_whose_records_adoption_never_reaches_are_given_up(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _first_instance_killed_while(root, "shell-8", "shell", "sleep 300")
+    journal = _journal()
+    adoption = _adoption(journal)
+    adoption.claim_calls()
+    monkeypatch.setattr("solidlsp.util.supervise.adoption.records", mock.Mock(side_effect=OSError("unreadable")))
+
+    with pytest.raises(OSError):
+        adoption.adopt()
+    resumed: list[CallResult] = []
+    resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-8")))
+    resumer.start()
+    resumer.join(_DEADLINE_SECONDS)
+
+    # the call claimed, whose record adopt never reached, is given up, not left waiting
+    assert not resumer.is_alive()
+    assert resumed[0].is_error and "restarted" in resumed[0].text
+
+
+def test_claimed_calls_are_answered_when_holding_the_kept_commands_fails(
+    root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    go = _go(scratch)
+    _first_instance_killed_while(root, "shell-7", "shell", f'read line < "{go}"; echo done')
+    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
+    journal = _journal()
+    monkeypatch.setattr(LanguageServerStates, "hold_everywhere", mock.Mock(side_effect=OSError("unreadable")))
+    journal.hold_resumes()
+
+    with pytest.raises(OSError):
+        agent._finish_adoption(journal)
+    resumed: list[CallResult] = []
+    resumer = threading.Thread(target=lambda: resumed.append(journal.resume("shell-7")))
+    resumer.start()
+    _let_on(go)
+    resumer.join(_DEADLINE_SECONDS)
+
+    # the call claimed before the holds failed is still taken up, and answered by its process's real outcome
+    assert not resumer.is_alive()
+    assert json.loads(resumed[0].text)["stdout"] == "done\n"
+
+
+def test_a_listening_server_is_created_while_adoption_runs(root: Path, scratch: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _instance_killed_keeping_an_unstoppable_server(root)
+    [record] = _records(root)
+    monkeypatch.setattr(supervise, "OWNER", supervise.OWNER)
+    # adoption waits, at its first step, until the line the test writes once the server is returned
+    go = _go(scratch)  # decision://serena/daemon_restart_survival_serena/listening_server_test_claim_held_open
+    monkeypatch.setattr(supervise.Adoption, "claim_calls", mock.Mock(side_effect=lambda skip=(): go.read_text()))
+    adoptions: list[threading.Thread] = []
+    adopt = SerenaAgent.adopt_processes
+    monkeypatch.setattr(SerenaAgent, "adopt_processes", lambda agent, calls: adoptions.append(adopt(agent, calls)) or adoptions[-1])
+    factory = SerenaMCPFactory("sse")
+    overrides = SerenaConfigOverrides(enable_web_dashboard=False, enable_gui_log_window=False)
+    assert isinstance(factory.create_mcp_server(port=0, overrides=overrides), _JournaledFastMCP)
+    agent_shut_down_with_test(factory.agent)
+
+    # the server was returned while the adoption it started still runs
+    assert [adoption.is_alive() for adoption in adoptions] == [True]
+    _let_on(go)
+    # the take-over the server started, which ends the process that ignores its stop
+    adoptions[0].join()
+    for thread in [thread for thread in threading.enumerate() if thread.name == f"adopted-{record.path.stem}"]:
+        thread.join()
+    assert _records(root) == []
 
 
 def test_a_shell_command_names_the_call_it_serves_and_its_continuation(root: Path, scratch: Path) -> None:

@@ -5,7 +5,8 @@ pipe forwarder starts, and with ``HOME`` under the test's own directory, so the 
 too. The tests take the arms of the command that no other test takes: the setting aside of an oversized operator log,
 the registration of the SIGUSR1 fault handler, the ignored SIGPIPE it serves with, the resolution of ``--project-from-cwd``, the refusal of a pipe project that
 is not a directory, the registration of the session-end route on the daemon's server (pg://serena/session/eviction), the
-warning on a positional project argument, and the serving of the server beside a pipe listener.
+warning on a positional project argument, the mode selection and configuration overrides it hands the factory, and the
+serving of the server beside a pipe listener.
 """
 
 from __future__ import annotations
@@ -26,8 +27,9 @@ from mcp.server.mcpserver import MCPServer as FastMCP
 
 from serena.agent import SerenaAgent
 from serena.cli import TopLevelCommands
-from serena.config.serena_config import SerenaConfig, SerenaPaths
-from serena.mcp import SessionEndRoute, SessionStartRoute
+from serena.config.serena_config import AgentInterface, ModeSelectionDefinitionWithAddedModes, SerenaConfig, SerenaPaths
+from serena.language_backend import LanguageBackendRegistry
+from serena.mcp import SerenaConfigOverrides, SessionEndRoute, SessionStartRoute
 from serena.mcp import build_pipe_listener as _build_pipe_listener
 from serena.mcp import serve_over_http as _serve_over_http
 from serena.pipe_protocol import PipeEnvelope, PipeHandshake
@@ -275,6 +277,33 @@ class TestDaemonServer:
         assert result.exit_code == 0, repr(result.exception)
         assert daemon.activated_project == str(project_dir.resolve())
         assert "Positional project arg is deprecated" in caplog.text
+
+    def test_the_flags_given_are_passed_as_configuration_overrides(self, daemon: _Daemon) -> None:
+        result = daemon.invoke(
+            *("--transport", "streamable-http", "--language-backend", LanguageBackendRegistry.get_instance().get_keys()[0]),
+            *("--agent-interface", "REPL", "--enable-web-dashboard", "false", "--enable-gui-log-window", "false"),
+            *("--open-web-dashboard", "false", "--log-level", "DEBUG", "--trace-lsp-communication", "true", "--tool-timeout", "5"),
+        )
+
+        assert result.exit_code == 0, repr(result.exception)
+        assert daemon.factory_cls.return_value.create_mcp_server.call_args.kwargs["overrides"] == SerenaConfigOverrides(
+            language_backend=LanguageBackendRegistry.get_instance().resolve(LanguageBackendRegistry.get_instance().get_keys()[0]),
+            agent_interface=AgentInterface.REPL,
+            enable_web_dashboard=False,
+            open_web_dashboard=False,
+            enable_gui_log_window=False,
+            log_level="DEBUG",
+            trace_lsp_communication=True,
+            tool_timeout=5.0,
+        )
+
+    def test_the_modes_given_are_passed_as_the_mode_selection(self, daemon: _Daemon) -> None:
+        result = daemon.invoke("--transport", "streamable-http", "--mode", "planning", "--add-mode", "one-shot")
+
+        assert result.exit_code == 0, repr(result.exception)
+        assert daemon.factory_cls.return_value.create_mcp_server.call_args.kwargs[
+            "mode_selection_def"
+        ] == ModeSelectionDefinitionWithAddedModes(default_modes=("planning",), added_modes=("one-shot",))
 
 
 @pytest.fixture

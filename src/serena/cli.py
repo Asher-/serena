@@ -6,6 +6,7 @@ import faulthandler
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -60,6 +61,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _MAX_CONTENT_WIDTH = 200
+_PROJECT_ROOT_LOG_LINE = re.compile(r"(?:Activating .+? at |Project root: )(/.+?)\s*$")
+"""a line of serena's log naming the root of a project it activated or first configured"""
 _LOG_LEVEL_CHOICE = click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
 _MODES_EXPLANATION = """\b\nBuilt-in mode names or paths to custom mode YAMLs with which to 
 override the default_modes defined in the global Serena configuration or 
@@ -145,6 +148,23 @@ def _command_agent(**agent_kwargs: Any) -> Iterator["SerenaAgent"]:
         yield agent
     finally:
         agent.on_shutdown()
+
+
+def _project_roots_in_logs() -> set[str]:
+    """
+    :return: the root of every project serena's logs say it activated or first configured, read from every log serena
+        kept: the operator log with its rotations, and the logs of each day under serena's home directory
+    """
+    roots: set[str] = set()
+    for log_path in [
+        *sorted((Path.home() / "Library" / "Logs" / "serena").glob("serena.log*")),
+        *sorted(Path(SerenaPaths().serena_user_home_dir, "logs").glob("*/*.txt")),
+    ]:
+        with log_path.open(encoding="utf-8", errors="replace") as log_file:
+            for line in log_file:
+                if ("Activating " in line or "Project root: " in line) and (match := _PROJECT_ROOT_LOG_LINE.search(line)):
+                    roots.add(match.group(1))
+    return roots
 
 
 @contextmanager
@@ -511,7 +531,7 @@ class TopLevelCommands(AutoRegisteringGroup):
         trace_lsp_communication: bool | None,
         tool_timeout: float | None,
     ) -> None:
-        from serena.mcp import SerenaMCPFactory, register_session_routes, serve_over_http
+        from serena.mcp import SerenaConfigOverrides, SerenaMCPFactory, register_session_routes, serve_over_http
 
         # initialize logging, using INFO level initially (will later be adjusted by SerenaAgent according to the config);
         # the root logger's records are delivered, without a lock, as each log call is made (a blocked sink blocks it), to
@@ -632,15 +652,17 @@ class TopLevelCommands(AutoRegisteringGroup):
         factory = SerenaMCPFactory(transport=transport, context=context, project=project_file, memory_log_handler=memory_log_handler)
         server = factory.create_mcp_server(
             mode_selection_def=mode_selection_def,
-            language_backend=LanguageBackendRegistry.get_instance().resolve(language_backend) if language_backend else None,
-            agent_interface=AgentInterface.from_str(agent_interface) if agent_interface else None,
             port=None if transport == "stdio" else port,
-            enable_web_dashboard=enable_web_dashboard,
-            open_web_dashboard=open_web_dashboard,
-            enable_gui_log_window=enable_gui_log_window,
-            log_level=log_level,
-            trace_lsp_communication=trace_lsp_communication,
-            tool_timeout=tool_timeout,
+            overrides=SerenaConfigOverrides(
+                language_backend=LanguageBackendRegistry.get_instance().resolve(language_backend) if language_backend else None,
+                agent_interface=AgentInterface.from_str(agent_interface) if agent_interface else None,
+                enable_web_dashboard=enable_web_dashboard,
+                open_web_dashboard=open_web_dashboard,
+                enable_gui_log_window=enable_gui_log_window,
+                log_level=log_level,
+                trace_lsp_communication=trace_lsp_communication,
+                tool_timeout=tool_timeout,
+            ),
             project_activation_error=project_activation_error,
         )
         assert factory.agent is not None, "create_mcp_server must populate factory.agent"
@@ -1079,6 +1101,26 @@ class ProjectCommands(AutoRegisteringGroup):
             click.echo(
                 f"Removed project '{registered_project.project_name}' ({registered_project.project_root}) from the project registry."
             )
+
+    @staticmethod
+    @click.command(
+        "detect-languages",
+        help="Detect the languages of each project serena's logs say it has been in whose configuration names none, writing "
+        "the language its source files hold most into its project.yml.",
+        context_settings={"max_content_width": _MAX_CONTENT_WIDTH},
+    )
+    def detect_languages() -> None:
+        with _command_serena_config() as serena_config:
+            for project_root in sorted(_project_roots_in_logs()):
+                if not os.path.isfile(serena_config.get_project_yml_location(project_root)):
+                    continue
+                try:
+                    languages = ProjectConfig.detect_missing_languages(project_root, serena_config)
+                except Exception as e:  # one project that cannot be migrated leaves the others to be
+                    click.echo(f"Skipped {project_root}: {e}", err=True)
+                    continue
+                if languages:
+                    click.echo(f"Configured {project_root} with {', '.join(languages)}.")
 
     @staticmethod
     @click.command(

@@ -37,6 +37,7 @@ from serena.constants import (
     SERENA_CONFIG_TEMPLATE_FILE,
     SERENA_MANAGED_DIR_NAME,
 )
+from serena.util.inspection import compute_language_server_support_composition
 from serena.util.text_utils import GlobMatcher
 from serena.util.yaml import YamlCommentNormalisation, load_yaml, save_yaml, transfer_yaml_comments
 from solidlsp.ls_config import LanguageServerIdLike, LanguageServerRegistry
@@ -363,7 +364,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         :param project_root: the path to the project root
         :param serena_config: the global Serena configuration
         :param project_name: the project's name; if None, the name of the directory containing the project
-        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`)
+        :param languages: the project's languages; if None, those of its main checkout, else the one its source files hold most
         :param save_to_disk: whether to save the project configuration to disk
         """
         if not (project_root := Path(project_root).resolve()).exists():
@@ -383,13 +384,14 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         :param project_root: the resolved root of the project being configured
         :param serena_config: the global Serena configuration
         :param project_name: the project's name; if None, the name of ``project_root``
-        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`)
+        :param languages: the project's languages; if None, those of its main checkout (:meth:`_languages_of_main_checkout`),
+            else the one its source files hold most (:meth:`_languages_detected_in_tree`)
         :return: the project template, with the project's name and languages filled in
         """
         log.info("Project root: %s", project_root)
         if languages is None:
-            # the languages a checkout of the same repository is registered with; the tree itself is never scanned
-            languages_to_use = cls._languages_of_main_checkout(project_root, serena_config)
+            # the languages a checkout of the same repository is registered with, else those the tree's source files name
+            languages_to_use = cls._languages_of_main_checkout(project_root, serena_config) or cls._languages_detected_in_tree(project_root)
         else:
             languages_to_use = [lang.get_key() for lang in languages]
         config_with_comments, _ = cls._load_yaml_dict(PROJECT_TEMPLATE_FILE)
@@ -409,6 +411,56 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         _ProjectFileOwners.run(project_yml_path, lambda: save_yaml(project_yml_path, config_with_comments))
         project_local_yml_path = os.path.join(os.path.dirname(project_yml_path), cls.SERENA_LOCAL_PROJECT_FILE)
         shutil.copy(PROJECT_LOCAL_TEMPLATE_FILE, project_local_yml_path)
+
+    @classmethod
+    def detect_missing_languages(cls, project_root: str | Path, serena_config: "SerenaConfig") -> list[str]:
+        """
+        Writes the language a project's source files hold most into its configuration file when the file names none, as
+        one an earlier serena wrote may.
+
+        :param project_root: the root of a project that has a configuration file
+        :param serena_config: the global Serena configuration
+        :return: the keys of the languages written; empty when the file names a language or no source file names one
+        """
+        project_yml_path = serena_config.get_project_yml_location(str(project_root))
+        if cls.load(project_root, serena_config=serena_config).language_servers:
+            return []
+        if languages := cls._languages_detected_in_tree(Path(project_root).resolve()):
+            return _ProjectFileOwners.run(project_yml_path, functools.partial(cls._write_detected_languages, project_yml_path, languages))
+        return []
+
+    @staticmethod
+    def _write_detected_languages(project_yml_path: str, languages: list[str]) -> list[str]:
+        """
+        Writes ``languages`` into the project's configuration file, removing the legacy key the loader ignores beside it,
+        unless the file names a language by then.
+
+        :param project_yml_path: the path of the project's configuration file
+        :param languages: the keys of the language servers detected in the project's tree
+        :return: ``languages`` when written; empty when the file names a language
+        """
+        config = load_yaml(project_yml_path)
+        if config.get("language_servers") or config.get("languages"):
+            return []
+        config.pop("languages", None)
+        config["language_servers"] = languages
+        save_yaml(project_yml_path, config)
+        return languages
+
+    @classmethod
+    def _languages_detected_in_tree(cls, project_root: Path) -> list[str]:
+        """
+        :param project_root: the resolved root of a project
+        :return: the key of the language server reading the most of the project's source files, by their extensions, ties
+            going to the server :class:`LanguageServerId` lists first; empty when no server reads one
+        """
+        with LogTime("Language detection in the project's tree", logger=log):
+            composition = compute_language_server_support_composition(str(project_root))
+        if not composition:
+            log.warning("No source file of a supported language was found in %s; the project is configured with no language", project_root)
+            return []
+        # max keeps the first of equal shares, and the composition lists the servers in LanguageServerId's order
+        return [max(composition, key=composition.__getitem__).get_key()]
 
     @classmethod
     def _languages_of_main_checkout(cls, project_root: Path, serena_config: "SerenaConfig") -> list[str]:

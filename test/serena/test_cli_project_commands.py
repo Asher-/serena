@@ -12,6 +12,7 @@ from click.testing import CliRunner
 
 from serena.cli import ProjectCommands, TopLevelCommands, find_project_root
 from serena.config.serena_config import ProjectConfig, SerenaConfig
+from solidlsp.ls_config import LanguageServerId
 from test.serena.ends import config_closed_with_test
 
 pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
@@ -74,16 +75,6 @@ class TestProjectCreate:
         # Verify project.yml was created
         yml_path = os.path.join(temp_project_dir, ".serena", "project.yml")
         assert os.path.exists(yml_path), f"project.yml not found at {yml_path}"
-
-    def test_create_without_a_language_configures_none_without_scanning(self, cli_runner, temp_project_dir_with_python_file):
-        """A project created without --language outside a linked worktree is configured for no language server."""
-        result = cli_runner.invoke(ProjectCommands.create, [temp_project_dir_with_python_file])
-        assert result.exit_code == 0, f"Command failed: {result.output}"
-        assert "Generated project with language servers {N/A}" in result.output
-
-        # Verify project.yml was created
-        yml_path = os.path.join(temp_project_dir_with_python_file, ".serena", "project.yml")
-        assert os.path.exists(yml_path)
 
     def test_create_with_name(self, cli_runner, temp_project_dir):
         """Test project creation with custom name and explicit language."""
@@ -317,13 +308,6 @@ class TestProjectCreateHelper:
         assert isinstance(config, ProjectConfig)
         assert config.project_name == "test-project"
 
-    def test_create_project_helper_without_languages_configures_none(self, temp_project_dir_with_python_file):
-        """_create_project without languages, outside a linked worktree, configures no language server."""
-        config = ProjectCommands._create_project(temp_project_dir_with_python_file, "my-project", (), _loaded_config()).project_config
-        assert isinstance(config, ProjectConfig)
-        assert config.project_name == "my-project"
-        assert config.language_servers == []
-
     def test_create_project_helper_with_languages(self, temp_project_dir):
         """Test _create_project with language specification."""
         config = ProjectCommands._create_project(temp_project_dir, None, ("python", "typescript"), _loaded_config()).project_config
@@ -349,6 +333,62 @@ class TestProjectCreateHelper:
         ProjectCommands._create_project(temp_project_dir, None, ("python",), _loaded_config())
 
         assert _loaded_config().get_registered_project(str(Path(temp_project_dir).resolve())) is not None
+
+
+def test_detect_languages_detects_each_project_the_logs_name_configured_with_no_language(
+    cli_runner, temp_project_dir_with_python_file, tmp_path, monkeypatch
+):
+    # a project whose project.yml an earlier serena wrote with no language, unregistered, and one configured with Go
+    os.makedirs(os.path.join(temp_project_dir_with_python_file, ".serena"))
+    Path(temp_project_dir_with_python_file, ".serena", "project.yml").write_text("languages: []\n", encoding="utf-8")
+    (tmp_path / ".serena").mkdir()
+    (tmp_path / ".serena" / "project.yml").write_text("languages:\n  - go\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("print('Python')", encoding="utf-8")
+    # serena's operator log naming both, as an activation and a first configuration log them
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    (tmp_path / "home" / "Library" / "Logs" / "serena").mkdir(parents=True)
+    (tmp_path / "home" / "Library" / "Logs" / "serena" / "serena.log").write_text(
+        f"INFO  2026-12-01 10:00:00,000 [MainThread] serena.agent:_activate_project:1 - Activating p at {temp_project_dir_with_python_file}\n"
+        f"INFO  2026-12-01 10:00:01,000 [MainThread] serena.config.serena_config:_new_config_dict:1 - Project root: {tmp_path}\n",
+        encoding="utf-8",
+    )
+
+    result = cli_runner.invoke(ProjectCommands.detect_languages)
+    assert result.exit_code == 0, f"Command failed: {result.output}"
+    assert ProjectConfig.load(temp_project_dir_with_python_file, serena_config=_loaded_config()).language_servers == [
+        LanguageServerId.PYTHON
+    ]
+    assert ProjectConfig.load(tmp_path, serena_config=_loaded_config()).language_servers == [LanguageServerId.GO]
+
+
+def test_detect_languages_passes_over_a_project_without_project_yml_and_one_it_cannot_detect(
+    cli_runner, temp_project_dir_with_python_file, tmp_path, monkeypatch
+):
+    # a project an earlier serena wrote with no language, one with no project.yml, and one whose project.yml cannot be read
+    os.makedirs(os.path.join(temp_project_dir_with_python_file, ".serena"))
+    Path(temp_project_dir_with_python_file, ".serena", "project.yml").write_text("languages: []\n", encoding="utf-8")
+    (tmp_path / "bare").mkdir()
+    (tmp_path / "broken" / ".serena").mkdir(parents=True)
+    (tmp_path / "broken" / ".serena" / "project.yml").write_text("languages: [\n", encoding="utf-8")
+    # serena's operator log naming all three, between lines that name no project
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    (tmp_path / "home" / "Library" / "Logs" / "serena").mkdir(parents=True)
+    (tmp_path / "home" / "Library" / "Logs" / "serena" / "serena.log").write_text(
+        "INFO  2026-12-01 09:59:59,000 [MainThread] serena.agent:__init__:1 - Starting Serena server\n"
+        f"INFO  2026-12-01 10:00:00,000 [MainThread] serena.agent:_activate_project:1 - Activating p at {temp_project_dir_with_python_file}\n"
+        f"INFO  2026-12-01 10:00:01,000 [MainThread] serena.agent:_activate_project:1 - Activating q at {tmp_path / 'bare'}\n"
+        f"INFO  2026-12-01 10:00:02,000 [MainThread] serena.agent:_activate_project:1 - Activating r at {tmp_path / 'broken'}\n",
+        encoding="utf-8",
+    )
+
+    result = cli_runner.invoke(ProjectCommands.detect_languages)
+    assert result.exit_code == 0, f"Command failed: {result.output}"
+    # the unreadable project is reported and the others are still migrated; the one with no project.yml is left as it is
+    assert f"Skipped {tmp_path / 'broken'}" in result.output
+    assert ProjectConfig.load(temp_project_dir_with_python_file, serena_config=_loaded_config()).language_servers == [
+        LanguageServerId.PYTHON
+    ]
+    assert not (tmp_path / "bare" / ".serena" / "project.yml").exists()
 
 
 class TestFindProjectRoot:

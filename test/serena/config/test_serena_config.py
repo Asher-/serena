@@ -54,14 +54,15 @@ class TestProjectConfigAutogenerate:
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
 
-    def test_autogenerate_over_source_files_scans_no_tree_and_configures_no_language(self):
-        """A directory that is no linked worktree is given no language, whatever source files it holds."""
-        (self.project_path / "main.py").write_text("print('Python')")
-        (self.project_path / "small.js").write_text("console.log('JS');")
+    def test_a_new_project_takes_the_language_its_files_hold_most_when_first_written(self):
+        for name in ("main.py", "util.py", "small.js"):
+            (self.project_path / name).write_text("content")
 
-        config = ProjectConfig.autogenerate(self.project_path, self.serena_config, save_to_disk=False)
+        config = self.serena_config.add_project_from_path(self.project_path).project_config
 
-        assert config.language_servers == []
+        # the project is configured at once with the language its source files hold most, in memory and in project.yml
+        assert config.language_servers == [LanguageServerId.PYTHON]
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.PYTHON]
 
     def test_autogenerate_takes_the_languages_it_is_given(self):
         config = ProjectConfig.autogenerate(
@@ -191,6 +192,32 @@ class TestProjectConfigLoad:
         assert config.project_name == self.project_path.name
         assert config.language_servers == []
         assert self.yml_path.is_file()
+
+    def test_loading_a_configured_project_scans_no_tree(self):
+        self.yml_path.write_text("languages:\n  - go\n", encoding="utf-8")
+        (self.project_path / "main.py").write_text("print('Python')")
+
+        config = ProjectConfig.load(
+            self.project_path, serena_config=self.serena_config, autogen=ProjectConfigAutoGenerationMode.SYNCHRONOUS
+        )
+
+        # the configured language is kept, though the tree holds only Python, in memory and in project.yml
+        assert config.language_servers == [LanguageServerId.GO]
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
+
+    def test_detection_keeps_a_language_set_while_it_ran(self):
+        self.yml_path.write_text("languages: []\nlanguage_servers:\n  - go\n", encoding="utf-8")
+
+        # a language set between the migration's check and its write is kept, and nothing is written over it
+        assert ProjectConfig._write_detected_languages(str(self.yml_path), ["python"]) == []
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
+
+    def test_detection_keeps_a_language_set_in_the_legacy_key(self):
+        self.yml_path.write_text("languages:\n  - go\n", encoding="utf-8")
+
+        # a language set under the legacy key alone is kept, and nothing is written over it
+        assert ProjectConfig._write_detected_languages(str(self.yml_path), ["python"]) == []
+        assert ProjectConfig.load(self.project_path, serena_config=self.serena_config).language_servers == [LanguageServerId.GO]
 
     def test_an_unnamed_project_takes_its_folder_name(self):
         self.yml_path.write_text("languages:\n  - python\n", encoding="utf-8")

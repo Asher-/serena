@@ -233,12 +233,11 @@ def test_a_live_viewer_an_ended_instance_started_is_adopted_and_no_second_is_sta
     _manager(agent).start()
     journal = CallJournal()
     end_with_test(journal.close)
-    watchers = SerenaAgent.adopt_processes(agent, journal)
+    SerenaAgent.adopt_processes(agent, journal).join()
 
     process = _manager(agent).viewer_process
     assert process is not None and process.pid == first
     assert len(_live_viewers(root)) == 1
-    assert watchers == []
     held = ROW_STATES.of(process.record)
     assert held is not None and (held["holder_pid"], held["holder_start"]) == (os.getpid(), supervise.own_start_time())
 
@@ -250,10 +249,12 @@ def test_a_live_viewer_an_ended_instance_started_is_waited_on_where_this_instanc
     journal = CallJournal()
     end_with_test(journal.close)
 
-    watchers = SerenaAgent.adopt_processes(agent, journal)
+    SerenaAgent.adopt_processes(agent, journal).join()
 
     assert _manager(agent).viewer_process is None
-    assert len(watchers) == 1
+    assert len(_live_viewers(root)) == 1
+    held = ROW_STATES.of(_live_viewers(root)[0].path)
+    assert held is not None and (held["holder_pid"], held["holder_start"]) == (os.getpid(), supervise.own_start_time())
 
 
 def test_the_viewer_process_function_runs_a_viewer_of_the_url_that_watches_no_pid_of_serenas(monkeypatch: pytest.MonkeyPatch) -> None:

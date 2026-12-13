@@ -1113,9 +1113,10 @@ class TestAgentDashboard:
     _TIMEOUT_SECONDS = 5.0
 
     @staticmethod
-    def _agent(listen_address: str) -> SerenaAgent:
+    def _agent(listen_address: str, memory_log_handler: MemoryLogHandler | None = None) -> SerenaAgent:
         """
         :param listen_address: the address the agent's dashboard is to listen on
+        :param memory_log_handler: the memory log handler to give the agent, if any
         :return: an agent with no project and no GUI log window, whose dashboard opens nothing on launch
         """
         config = SerenaConfig(
@@ -1127,7 +1128,27 @@ class TestAgentDashboard:
             log_level=logging.ERROR,
             language_backend=BuiltinLanguageBackend.LSP.get_instance(),
         )
-        return SerenaAgent(project=None, serena_config=config)
+        return SerenaAgent(project=None, serena_config=config, memory_log_handler=memory_log_handler)
+
+    def test_an_agent_given_a_memory_log_handler_serves_its_dashboard_from_it(self) -> None:
+        handler, logged = MemoryLogHandler(), threading.Event()
+        handler.add_emit_callback(lambda message: logged.set())
+        handler.handle(logging.makeLogRecord({"msg": "logged to the given handler", "levelno": logging.INFO}))
+        assert logged.wait(timeout=self._TIMEOUT_SECONDS), "the message was not emitted"
+        agent = self._agent("127.0.0.1", memory_log_handler=handler)
+        try:
+            url = agent.wait_for_dashboard_url()
+            assert url is not None
+            request = urllib.request.Request(
+                urllib.parse.urljoin(url, "/get_log_messages"), data=b"{}", headers={"Content-Type": "application/json"}, method="POST"
+            )
+            with urllib.request.urlopen(request, timeout=self._TIMEOUT_SECONDS) as response:
+                messages = json.load(response)["messages"]
+        finally:
+            agent.on_shutdown(timeout=5)
+            handler.close()
+
+        assert any("logged to the given handler" in message for message in messages)
 
     def test_an_agent_whose_dashboard_binds_reports_a_url_that_is_served(self) -> None:
         agent = self._agent("127.0.0.1")

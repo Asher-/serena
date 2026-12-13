@@ -18,6 +18,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, TypeVar
 
 import anyio
@@ -261,6 +262,9 @@ class CallJournal:
         leaves the call with none open"""
         self._closed = False
         """whether this instance closed the journal; a later close does nothing"""
+        self._resumable = Event()
+        """set while a resume may be served: cleared by :meth:`hold_resumes` and set again by :meth:`release_resumes`"""
+        self._resumable.set()
 
     @staticmethod
     def _remove_legacy_layout(owner: Path) -> None:
@@ -412,6 +416,37 @@ class CallJournal:
         :param call_id: the call.
         """
         self._on_owner(call_id, lambda owner: owner.open.setdefault(call_id, Future()))
+
+    def unclaim(self, call_id: str) -> None:
+        """
+        Gives up this instance's claim of a call it will not answer, if it holds one: the call is answered as a call no live
+        instance answers, with its journaled answer or else the restart failure, and a ``resume`` waiting on it is answered
+        so. A call this instance does not claim is left as it is.
+
+        :param call_id: a call this instance has not answered.
+        """
+        self._on_owner(
+            call_id, lambda owner: owner.open.pop(call_id).set_result(self._lose(owner, call_id)) if call_id in owner.open else None
+        )
+
+    def hold_resumes(self) -> None:
+        """
+        Holds every ``brain/resume`` request until :meth:`release_resumes`, so that a call an ended instance received is
+        claimed before its resumption is served.
+        """
+        self._resumable.clear()
+
+    def release_resumes(self) -> None:
+        """
+        Serves the ``brain/resume`` requests :meth:`hold_resumes` held, and every later one.
+        """
+        self._resumable.set()
+
+    def await_resumable(self) -> None:
+        """
+        Waits, before a ``brain/resume`` request is served, until :meth:`release_resumes` ends a hold in effect.
+        """
+        self._resumable.wait()
 
     def finish(self, call_id: str, result: CallResult) -> None:
         """
@@ -574,20 +609,31 @@ class JournaledCallHandler:
             return await self._handler(ctx, params)
 
         # the call, recorded before its work starts, or answered from the journal when the journal already holds it
-        tool = params.name
         try:
-            fresh = self._journal.receive(call_id, tool, params.arguments)
+            fresh = self._journal.receive(call_id, params.name, params.arguments)
         except NoCallError:
             return _tool_result(CallResult(f"Error: {CALL_ID_HEADER} {call_id!r} cannot name a call of serena's journal", True))
         if not fresh:
+            await anyio.to_thread.run_sync(self._journal.await_resumable, abandon_on_cancel=True)
             return _tool_result(await anyio.to_thread.run_sync(self._journal.resume, call_id, abandon_on_cancel=True))
+        return await self._run_journaled(ctx, params, call_id)
 
-        # the call's work, whose answer is journaled where it ends, however it ends
+    async def _run_journaled(self, ctx: ServerRequestContext, params: CallToolRequestParams, call_id: str) -> CallToolResult:
+        """
+        Runs a call the journal received fresh, its answer journaled where it ends, however it ends.
+
+        :param ctx: the request context of the call
+        :param params: the call's parameters
+        :param call_id: the id of the call
+        :return: the call's answer
+        """
         token = CALL_ID_VAR.set(call_id)
         try:
             response = await self._handler(ctx, params)
         except BaseException as e:
-            self._journal.finish(call_id, CallResult(f"Error: call {call_id} ({tool}) ended before it answered: {type(e).__name__}", True))
+            self._journal.finish(
+                call_id, CallResult(f"Error: call {call_id} ({params.name}) ended before it answered: {type(e).__name__}", True)
+            )
             raise
         finally:
             CALL_ID_VAR.reset(token)
@@ -645,6 +691,7 @@ class CallJournalLayer:
             await _respond(send, {"jsonrpc": "2.0", "id": request_id, "error": error})
             return
         try:
+            await anyio.to_thread.run_sync(self._journal.await_resumable, abandon_on_cancel=True)
             result = await anyio.to_thread.run_sync(self._journal.resume, call_id, abandon_on_cancel=True)
         except NoCallError:
             error = {"code": NO_CALL_CODE, "message": f"the journal of serena holds no call {call_id}"}

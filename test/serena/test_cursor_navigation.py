@@ -1257,13 +1257,11 @@ def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_no_long
     submitted: list[Job] = []
     submit = python_serena_agent.job_service.submit
     monkeypatch.setattr(python_serena_agent.job_service, "submit", lambda job, release: (submitted.append(job), submit(job, release)))
-
     out = contextvars.copy_context().run(
         lambda: (_CALL_SESSION_ID_VAR.set(session_id), tool.apply(name_path_pattern="/UserService", because="x", detach=True))[1]
     )
     job = submitted[0]
     assert job.ended.wait(120)
-
     assert f"The search runs as job {job.uri}" in out
     assert job.status().startswith(f"job {job.uri}: ended; 100% done")
     assert "test_repo/services.py" in job.status()

@@ -26,14 +26,7 @@ from serena.config.serena_config import SerenaPaths
 from serena.constants import SERENA_MANAGED_DIR_NAME
 from serena.util.file_system import IgnoreSpecs
 from solidlsp import ls_types
-from solidlsp.ls import (
-    DocumentSymbols,
-    LSPFileBuffer,
-    SolidLanguageServer,
-    _PerFileCache,
-    _Weigher,
-    _WeightBound,
-)
+from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer, _PerFileCache, _Weigher, _WeightBound
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_process import LanguageServerInterface
 from solidlsp.ls_utils import PathUtils

@@ -566,7 +566,7 @@ class Tool(Component):
         self, log_call: bool, catch_exceptions: bool, session_key: str | int | None, forwarded_project_root: str | None, kwargs: dict
     ) -> str:
         """
-        Applies the tool to ``kwargs`` in its session's active project, then has the caches saved.
+        Applies the tool to ``kwargs`` in its session's active project, then issues the saving of the caches as a task of its own.
 
         :param log_call: whether to log the call and its result
         :param catch_exceptions: whether a failure is answered with its text rather than raised

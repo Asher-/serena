@@ -23,6 +23,7 @@ from serena import call_journal
 from serena.call_journal import CALL_ID_HEADER, RESUME_METHOD, CallJournal, CallJournalLayer, CallResult, NoCallError
 from serena.mcp import _JournaledFastMCP
 from solidlsp.util import supervise
+from test.event_waits import observed_event_waits
 from test.serena.call_journal_waits import observed_waits
 
 _journals: list[CallJournal] = []
@@ -194,6 +195,25 @@ def test_a_call_lost_with_its_instance_is_answered_with_the_restart_and_the_same
     assert next_instance.resume("call-1") == lost
 
 
+def test_a_resume_of_a_call_given_up_is_answered_with_the_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = observed_waits(monkeypatch)
+    _ended_instance({"call-1": None})
+    journal = _journal()
+    journal.claim("call-1")
+    resume = _Resume(journal, "call-1")
+    resume.start()
+    _await_wait(resume, waits)
+
+    journal.unclaim("call-1")
+    resume.join()
+
+    [answer] = resume.answers
+    assert answer.is_error and "restarted" in answer.text
+    # a call this instance no longer claims is left as it is
+    journal.unclaim("call-1")
+    assert journal.resume("call-1") == answer
+
+
 @pytest.mark.parametrize("call_id", ["absent", "../absent", ""])
 def test_a_call_the_journal_does_not_hold_is_refused(call_id: str) -> None:
     with pytest.raises(NoCallError):
@@ -306,6 +326,26 @@ def test_resume_answers_a_call_of_the_ended_instance_in_the_form_of_a_tool_resul
     answer = _resume(_layer(_Listener(b"never reached")), {"call_id": "call-1"})
 
     assert answer == {"jsonrpc": "2.0", "id": 9, "result": {"content": [{"type": "text", "text": "the answer"}], "isError": False}}
+
+
+def test_a_resume_is_served_once_the_held_resumes_are_released(monkeypatch: pytest.MonkeyPatch) -> None:
+    _ended_instance({"call-1": "the answer"})
+    waits = observed_event_waits(monkeypatch, call_journal)
+    journal = _journal()
+    layer: Any = CallJournalLayer(_Listener(b"never reached"), journal, "/mcp")
+    journal.hold_resumes()
+    answered: list[dict[str, Any]] = []
+    resuming = threading.Thread(target=lambda: answered.append(_resume(TestClient(layer), {"call_id": "call-1"})))
+
+    resuming.start()
+    # the only event of the journal a resume waits on is the hold
+    waits.get(timeout=60)
+    held = list(answered)
+    journal.release_resumes()
+    resuming.join()
+
+    assert held == []
+    assert answered[0]["result"]["content"] == [{"type": "text", "text": "the answer"}]
 
 
 def test_resume_answers_a_call_of_the_ended_instance_with_its_structured_content() -> None:
