@@ -8,12 +8,12 @@ through SerenaAgent.get_tool() against the Python test repository.
 import contextvars
 import os
 import re
-import threading
 import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Iterator
 
+import psycopg
 import pytest
 
 from serena.agent import _CALL_HOLD_VAR, SerenaAgent
@@ -41,6 +41,7 @@ from serena.tools.cursor_tools import (
     CursorStartTool,
 )
 from serena.tools.tools_base import ToolCallError
+from serena.util.brain_messages import _dsn
 from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline
 from solidlsp.ls_config import LanguageServerId
 from test.conftest import project_with_ls_context
@@ -1239,29 +1240,28 @@ def test_the_repl_find_symbol_stops_at_its_deadline(python_serena_agent: SerenaA
     assert deadline.cut_short
 
 
-def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_kept(
-    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_kept(python_serena_agent: SerenaAgent) -> None:
     tool = python_serena_agent.get_tool(CursorFindTool)
     session_id = f"serena-test-{uuid.uuid4()}"
-    sent: list = []
-    monkeypatch.setattr(cursor_tools, "send_session_message", lambda *message: sent.append(message))
 
     out = contextvars.copy_context().run(
         lambda: (_CALL_SESSION_ID_VAR.set(session_id), tool.apply(name_path_pattern="/UserService", because="x"))[1]
     )
     job = CURSOR_FIND_JOBS[re.search(r"job://serena/cursor_find/[^.\s]+", out).group()]
-    for thread in threading.enumerate():
-        if thread.name == "cursor-find":
-            thread.join(120)
+    assert job.ended.wait(120)
     status = python_serena_agent.get_tool(CursorFindStatusTool).apply(job_uri=job.uri)
+    with psycopg.connect(_dsn()) as connection:
+        sent = connection.execute(
+            "SELECT body, from_address, event_kind, subject_uris FROM public.agent_messages WHERE to_address = %s",
+            (f"session:{session_id}",),
+        ).fetchall()
 
     assert "The search of the whole project runs as job" in out
     assert status.startswith(f"cursor_find job {job.uri}: ended; 100% of the project's source files searched")
     assert "test_repo/services.py" in status
     # reported once it has ended, the job is dropped
     assert job.uri not in CURSOR_FIND_JOBS
-    assert sent == [(session_id, status, job.uri)]
+    assert sent == [(status, "service:serena", "job.ended", [job.uri])]
 
 
 def test_a_find_job_reports_the_language_servers_it_has_searched(python_project: Project, python_serena_agent: SerenaAgent) -> None:
@@ -1321,9 +1321,7 @@ def test_the_status_of_an_unknown_find_job_is_refused(python_serena_agent: Seren
     # a job started by a call carrying no session is sent to none; once its end is reported, it is unknown
     out = python_serena_agent.get_tool(CursorFindTool).apply(name_path_pattern="/UserService", because="x")
     job = CURSOR_FIND_JOBS[re.search(r"job://serena/cursor_find/[^.\s]+", out).group()]
-    for thread in threading.enumerate():
-        if thread.name == "cursor-find":
-            thread.join(120)
+    assert job.ended.wait(120)
 
     assert tool.apply(job_uri=job.uri).startswith(f"cursor_find job {job.uri}: ended")
     with pytest.raises(ToolCallError, match=f"no cursor_find job {job.uri}: it never ran here, or its end was already reported"):
@@ -1336,10 +1334,7 @@ def test_a_detached_run_releases_its_project_hold_when_it_ends(python_serena_age
     tool = python_serena_agent.get_tool(CursorFindTool)
     sent: list = []
 
-    tool._run_detached(lambda: sent.append((_CALL_HOLD_VAR.get(), SEARCH_DEADLINE.get())), "cursor-find")
-    for thread in threading.enumerate():
-        if thread.name == "cursor-find":
-            thread.join(60)
+    tool._run_detached(lambda: sent.append((_CALL_HOLD_VAR.get(), SEARCH_DEADLINE.get())), "cursor-find").join(60)
     hold = sent[0][0]
     # the release, posted to the project's holders owner, has run once a later work there has
     hold.project.holders_owner.run(lambda: None)

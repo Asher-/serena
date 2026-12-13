@@ -268,7 +268,7 @@ class Tool(Component):
         context.run(SEARCH_DEADLINE.set, self._search_deadline())
         return context.run(self._issue_call, log_call, catch_exceptions, mcp_ctx, **kwargs)
 
-    def _run_detached(self, work: Callable[[], None], thread_name: str) -> None:
+    def _run_detached(self, work: Callable[[], None], thread_name: str) -> threading.Thread:
         """
         Runs ``work`` on a thread of its own, which outlives the call, in a copy of the call's context with no search
         deadline, holding the project of the call's session until the work ends, so that no release stops the project's
@@ -276,6 +276,7 @@ class Tool(Component):
 
         :param work: the work
         :param thread_name: the name of the thread
+        :return: the started thread
         """
         from serena.agent import _CALL_HOLD_VAR, _SESSION_KEY_VAR
 
@@ -289,7 +290,9 @@ class Tool(Component):
             finally:
                 self.agent._unpin_project_for_call(hold)
 
-        threading.Thread(target=contextvars.copy_context().run, args=(run,), name=thread_name, daemon=True).start()
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name=thread_name, daemon=True)
+        thread.start()
+        return thread
 
     @classmethod
     def can_edit(cls) -> bool:
@@ -419,288 +422,299 @@ class Tool(Component):
 
         :return: the issued task, whose future completes with the call's result
         """
-        # derive a per-session key in three tiers, each with its own eviction trigger:
-        #   1. pipe transport (src/serena/pipe.py) supplies the project_root via
-        #      _PIPE_SESSION_ID_VAR -- the project_root IS the session_id under
-        #      plan://Serena:serena/serena-pipe-session-id-is-the-session-id. Eviction
-        #      is driven by pipe-socket disconnect via SerenaAgent.evict_pipe_session,
-        #      NOT by transport GC.
-        #   2. streamable-http with the multiplexer forwarding the inbound CC client's
-        #      Mcp-Session-Id as X-Forwarded-Mcp-Session-Id (per
-        #      plan://Serena:serena/streamable-http-cc-session-id-pass-through-v2)
-        #      -- keyed on the CC session so two CC sessions through one persistent
-        #      multiplexer<->serena session do not collide on _active_projects_by_session.
-        #      The slot persists for the daemon's lifetime; it is no longer evicted
-        #      by a periodic idle-TTL sweeper (removed).
-        #      No connection-close eviction is registered for this tier, so SSE-connection
-        #      churn between the multiplexer and serena does NOT wipe a still-named CC
-        #      owner's per-session slot; the forwarded session's end evicts it
-        #      (SerenaAgent.evict_forwarded_session).
-        #   3. legacy direct-stdio / streamable-http without the multiplexer -- falls back
-        #      to id(connection) and emits a one-time warning per session. Eviction is
-        #      registered at the connection's close (SerenaAgent._register_session_close):
-        #      the SDK unwinds the connection's exit stack, which posts the eviction to the
-        #      session's owner. The connection IS the CC session boundary on this path.
-        from serena.agent import _ACTIVE_PROJECT_VAR, _CALL_HOLD_VAR, _MCP_CALL_IN_FLIGHT, _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR
+        from serena.agent import _MCP_CALL_IN_FLIGHT, _PIPE_SESSION_ID_VAR, _SESSION_KEY_VAR
 
+        # the session key: the pipe's session id on the pipe transport, else derived from the MCP request
         pipe_session_id = _PIPE_SESSION_ID_VAR.get()
-
-        # the calling Claude Code session's session id and the calling subagent's agent id, which a PreToolUse hook adds
-        # as reserved arguments; they are part of the session key and never arguments of the tool's apply
         session_id: str | None = kwargs.pop(SESSION_ID_ARGUMENT, None) or None
         agent_id: str | None = kwargs.pop(AGENT_ID_ARGUMENT, None) or None
-
-        session_key: str | int | None = None
-        # X-Forwarded-Project-Dir captured on the main thread for the no-project self-heal
-        # inside the worker (the task() closure reads it; it is never reassigned there, so no
-        # nonlocal is needed). Stays None on the pipe path and when no project root is forwarded.
-        forwarded_project_root: str | None = None
-        if pipe_session_id is not None:
-            # tier 1: pipe transport. Eviction driven by pipe-socket disconnect (T6 of
-            # plan://Serena:serena/serena-pipe-implementation), so we deliberately skip
-            # the mcp_ctx GC finalizer registration -- it would tie cleanup to the SDK's
-            # transport-layer Session lifetime, the very transport-churn instability the
-            # pipe redesign exists to eliminate.
-            session_key = pipe_session_id
-        elif mcp_ctx is not None:
-            try:
-                # tier 2: read X-Forwarded-Mcp-Session-Id from the inbound HTTP request.
-                # FastMCP exposes the underlying transport request via either
-                # request_context.request or request -- both case-insensitive
-                # Starlette-style header maps. Distinct CC session ids seen on the same
-                # persistent mcp_ctx.session key distinct slots, which the forwarded
-                # session's end evicts (SerenaAgent.evict_forwarded_session).
-                forwarded_cc_session_id: str | None = None
-                req_candidates: list = []
-                request_context = getattr(mcp_ctx, "request_context", None)
-                if request_context is not None:
-                    req_candidates.append(getattr(request_context, "request", None))
-                req_candidates.append(getattr(mcp_ctx, "request", None))
-                for req in req_candidates:
-                    if req is None:
-                        continue
-                    headers = getattr(req, "headers", None)
-                    if headers is None:
-                        continue
-                    try:
-                        candidate = headers.get("x-forwarded-mcp-session-id") or headers.get("X-Forwarded-Mcp-Session-Id")
-                    except Exception:
-                        candidate = None
-                    if candidate:
-                        forwarded_cc_session_id = candidate
-                        # both forwarded-CC headers ride the same request (multiplexer sets
-                        # X-Forwarded-Project-Dir alongside X-Forwarded-Mcp-Session-Id), so read
-                        # the project root here for the active-project self-heal at the gate below.
-                        try:
-                            forwarded_project_root = headers.get("x-forwarded-project-dir") or headers.get("X-Forwarded-Project-Dir")
-                        except Exception:
-                            forwarded_project_root = None
-                        break
-                if forwarded_cc_session_id:
-                    # each Claude Code session holds its own session (pg://serena/session/project/separation), and each
-                    # agent of it its own session within that (pg://serena/session/project/agent); a call carrying a
-                    # session identifier is keyed on it without the forwarded session id, which names the client's
-                    # connection and changes whenever the client reconnects (pg://serena/session/continuity); a call
-                    # carrying no session identifier is keyed on the forwarded session id
-                    session_key = f"session/{session_id}" if session_id is not None else forwarded_cc_session_id
-                    if agent_id is not None:
-                        session_key = f"{session_key}/agent/{agent_id}"
-                else:
-                    # tier 3: legacy direct-stdio / streamable-http without the multiplexer.
-                    # The SDK builds a ServerSession per request and holds the client's Connection for the lifetime
-                    # of the MCP session, so the key follows the Connection and its eviction is the Connection's
-                    # close; a one-time warning per session keeps the legacy path visible in logs.
-                    mcp_connection = getattr(mcp_ctx.session, "_connection", None)
-                    mcp_client = mcp_connection if isinstance(mcp_connection, Connection) else mcp_ctx.session
-                    session_key = id(mcp_client)
-                    if isinstance(mcp_connection, Connection):
-                        self.agent._register_session_close(mcp_connection, session_key)
-                    self.agent._warn_missing_forwarded_session_id_once(session_key)
-            except Exception as e:
-                log.info(f"Failed to derive MCP session key: {e}.")
-
+        headers = _ForwardedHeaders(None, None) if pipe_session_id is not None or mcp_ctx is None else self._forwarded_headers(mcp_ctx)
+        session_key = (
+            pipe_session_id if pipe_session_id is not None or mcp_ctx is None else self._session_key(mcp_ctx, headers, session_id, agent_id)
+        )
         if mcp_ctx is not None:
-            try:
-                client_params = mcp_ctx.session.client_params
-                if client_params is not None:
-                    client_info = cast(Implementation, client_params.clientInfo)
-                    client_str = client_info.title if client_info.title else client_info.name + " " + client_info.version
-                    if client_str != self.get_last_tool_call_client_str():
-                        log.debug(f"Updating client info: {client_info}")
-                        self.set_last_tool_call_client_str(client_str)
-            except Exception as e:
-                log.info(f"Failed to get client info: {e}.")
+            self._record_client_info(mcp_ctx)
 
-        def apply_call() -> str:
-            apply_fn = self.get_apply_fn()
-            try:
-                if not self.is_active():
-                    raise ToolCallError(
-                        f"Error: Tool '{self.get_name_from_cls()}' is not active. Active tools: {self.agent.get_active_tool_names()}"
-                    )
-
-                if log_call:
-                    self._log_tool_application(inspect.currentframe())
-
-                # check whether the tool requires an active project and language server
-                if not isinstance(self, ToolMarkerDoesNotRequireActiveProject):
-                    if self.agent.get_active_project() is None:
-                        # self-heal a stranded session whose per-session active-project slot is
-                        # empty. Exactly two outcomes, and neither of them is a guess:
-                        #  (1) this session EXPLICITLY activated a project earlier -- recorded in
-                        #      _explicit_project_roots_by_session, or, when the daemon has restarted
-                        #      since and wiped that map, in the durable store backing it. Restore
-                        #      THAT root, or fail loud. Consulting only the in-memory map made every
-                        #      daemon restart look like "this session never activated anything"
-                        #      (bug://serena/agent/session/activation/persistence).
-                        #  (2) no record at all: FAIL. The multiplexer forwards the inbound CC
-                        #      client's cwd as X-Forwarded-Project-Dir and serena used to activate it
-                        #      here (the self-reclaim of plan serena-session-state-self-reclaim-impl,
-                        #      commit 5febf634). That convenience IS the reported defect: a caller who
-                        #      meant to work in a worktree gets silently bound to the main checkout
-                        #      and only finds out from the damage. The forwarded root is now offered
-                        #      in the error text as a suggestion the caller may pass deliberately;
-                        #      serena never binds a root it merely inferred.
-                        # Keyed via _SESSION_KEY_VAR set on this worker so concurrent sessions never
-                        # cross-bind. The per-session slot is re-read here unlocked, as it was when this
-                        # task started. Entering the heal branch twice is benign:
-                        # activate_project_from_path_or_name re-registers the same root idempotently, so
-                        # a redundant re-activation cannot corrupt the slot.
-                        healed = False
-                        if session_key is not None and self.agent._active_projects_by_session.get(session_key) is None:
-                            explicit_root = self.agent._explicit_project_roots_by_session.get(session_key)
-                            if explicit_root is None:
-                                # the in-memory map died with the previous process; the durable store
-                                # is what lets a restarted session still be recognised as one that
-                                # chose its own project.
-                                explicit_root = self.agent._explicit_project_root_store.get(session_key)
-                            if explicit_root is not None:
-                                try:
-                                    self.agent.activate_project_from_path_or_name(explicit_root, record_explicit=False)
-                                    healed = self.agent.get_active_project() is not None
-                                except Exception as e:
-                                    log.error(f"Self-heal restore of explicitly-activated project root {explicit_root!r} failed: {e}.")
-                                if not healed:
-                                    # fail loud: never fall through to the forwarded origin here.
-                                    raise ToolCallError(
-                                        f"Error: this MCP session's active project could not be restored. "
-                                        f"It had activated {explicit_root!r}, but re-activation failed and the "
-                                        f"daemon will NOT silently switch you to a different project. "
-                                        f"Call `activate_project({explicit_root!r})` to continue."
-                                    )
-                        if not healed:
-                            suggestion = (
-                                f" Your client's working directory is {forwarded_project_root!r} -- "
-                                f"pass that if it is the project you want."
-                                if forwarded_project_root
-                                else ""
-                            )
-                            raise ToolCallError(
-                                "Error: No active project for this MCP session. "
-                                "Call `activate_project(<absolute path of your project root>)` "
-                                "before any other Serena tool. Serena will not pick a project root "
-                                "for you: binding one it merely inferred is how a session silently "
-                                "ends up operating on the wrong checkout." + suggestion
-                            )
-
-                # refuse a path that no root line could name, before the tool reads or writes it
-                self._refuse_relative_path_outside_root(kwargs)
-
-                # construct apply kwargs, adding session_id if the tool is session-aware
-                apply_kwargs = dict(kwargs)
-
-                # apply the actual tool
-                try:
-                    result = apply_fn(**apply_kwargs)
-                except SolidLSPException as e:
-                    if e.is_language_server_terminated():
-                        affected_language = e.get_affected_language()
-                        if affected_language is not None:
-                            log.error(
-                                f"Language server terminated while executing tool ({e}). Restarting the language server and retrying ..."
-                            )
-                            self.agent.get_language_server_manager_or_raise().restart_language_server(affected_language)
-                            result = apply_fn(**apply_kwargs)
-                        else:
-                            log.error(
-                                f"Language server terminated while executing tool ({e}), but affected language is unknown. Not retrying."
-                            )
-                            raise
-                    else:
-                        raise
-
-                # record tool usage
-                self.agent.record_tool_usage(apply_kwargs, result, self)
-
-            except Exception as exception:
-                # a daemon out of file descriptors fails every call it answers, a refusal among them; ending it lets its
-                # supervisor start a fresh one
-                if DescriptorExhaustion.is_exhaustion(exception):
-                    log.critical(f"Serena ran out of file descriptors while executing tool: {exception}", exc_info=exception)
-                    self.agent.shutdown()
-                    if not catch_exceptions:
-                        raise
-                    return "Error: serena ran out of file descriptors and is restarting; retry the call once it is back."
-
-                # a refusal is answered with its Error: text, as main answers it, unless the caller takes exceptions
-                if isinstance(exception, ToolCallError):
-                    if not catch_exceptions:
-                        raise
-                    return str(exception)
-
-                if not catch_exceptions:
-                    raise
-                log.error(f"Error executing tool: {exception}", exc_info=exception)
-                result = f"Error executing tool: {exception.__class__.__name__} - {exception}"
-
-            if isinstance(self, ToolMarkerNamesProjectRoot):
-                result = self._with_project_root(result, self.agent.get_active_project())
-
-            if log_call:
-                log.info(f"Result: {result}")
-
-            # the caches saved by a task of their own, queued behind this call on the same executor, so that the save
-            # runs once the call is answered and not within the call's timeout
-            try:
-                ls_manager = self.agent.get_language_server_manager()
-                if ls_manager is not None:
-                    self.agent.issue_task(ls_manager.save_all_caches, name="save_all_caches")
-            except Exception as e:
-                log.error(f"Error saving language server cache: {e}")
-
-            return result
-
-        def task() -> str:
-            # pin the project this session holds as the session's executor starts the call, not the one it held when
-            # the call arrived: the executor runs one session's calls one at a time in arrival order, so a call issued
-            # after its session's activate_project runs against the project that activation bound, and every reader
-            # of the active project inside the call sees that one project (pg://serena/session/project/order). The call
-            # holds that project until it ends, so no release stops its language servers under the call
-            # (pg://serena/session/project/instance/shutdown)
-            call_hold = self.agent._pin_session_project_for_call(session_key)
-            if call_hold is not None:
-                _CALL_HOLD_VAR.set(call_hold)
-                if call_hold.project is not None:
-                    _ACTIVE_PROJECT_VAR.set(call_hold.project)
-            try:
-                return apply_call()
-            finally:
-                if call_hold is not None:
-                    self.agent._unpin_project_for_call(call_hold)
-
-        # bind this call's session into the context the task is issued from: issue_task routes the task to the
-        # executor of the bound session, and the task body runs in a copy of this context (see TaskExecutor.Task),
-        # so every reader of the active project inside the call sees the project of *this* session. Marking the
-        # call MCP-bound arms the zero-crossover guards, which refuse any fall-through to the daemon-wide executor
-        # or the legacy single slots while it is in flight.
+        # the call issued to the executor of its session, from a context binding that session and marking it MCP-bound
         def issue() -> "TaskExecutor.Task[str]":
             if mcp_ctx is not None or pipe_session_id is not None:
                 _MCP_CALL_IN_FLIGHT.set(True)
             if session_key is not None:
                 _SESSION_KEY_VAR.set(session_key)
-            return self.agent.issue_task(task, name=self.__class__.__name__, timeout=self.agent.serena_config.tool_timeout)
+            return self.agent.issue_task(
+                functools.partial(self._run_call, log_call, catch_exceptions, session_key, headers.project_root, kwargs),
+                name=self.__class__.__name__,
+                timeout=self.agent.serena_config.tool_timeout,
+            )
 
         return contextvars.copy_context().run(issue)
+
+    def _run_call(
+        self, log_call: bool, catch_exceptions: bool, session_key: str | int | None, forwarded_project_root: str | None, kwargs: dict
+    ) -> str:
+        """
+        Runs the call (:meth:`_apply_call`) holding the project its session holds as the session's executor starts the call,
+        not the one it held when the call arrived: the executor runs one session's calls one at a time in arrival order, so a
+        call issued after its session's activate_project runs against the project that activation bound, and every reader of
+        the active project inside the call sees that one project (pg://serena/session/project/order). The call holds that
+        project until it ends, so no release stops its language servers under the call
+        (pg://serena/session/project/instance/shutdown).
+
+        :return: the call's result
+        """
+        from serena.agent import _ACTIVE_PROJECT_VAR, _CALL_HOLD_VAR
+
+        call_hold = self.agent._pin_session_project_for_call(session_key)
+        if call_hold is not None:
+            _CALL_HOLD_VAR.set(call_hold)
+            if call_hold.project is not None:
+                _ACTIVE_PROJECT_VAR.set(call_hold.project)
+        try:
+            return self._apply_call(log_call, catch_exceptions, session_key, forwarded_project_root, kwargs)
+        finally:
+            if call_hold is not None:
+                self.agent._unpin_project_for_call(call_hold)
+
+    def _forwarded_headers(self, mcp_ctx: Context) -> "_ForwardedHeaders":
+        """
+        Reads the headers the multiplexer forwards on the call's inbound HTTP request. FastMCP exposes that request as
+        ``request_context.request`` or ``request``, each with a case-insensitive Starlette-style header map. The multiplexer
+        sets X-Forwarded-Project-Dir alongside X-Forwarded-Mcp-Session-Id, so the project root is read from the request
+        forwarding the session id.
+
+        :param mcp_ctx: the MCP context of the call
+        :return: the forwarded headers, each None when none is forwarded
+        """
+        try:
+            for req in (getattr(getattr(mcp_ctx, "request_context", None), "request", None), getattr(mcp_ctx, "request", None)):
+                headers = getattr(req, "headers", None)
+                if headers is None:
+                    continue
+                try:
+                    candidate = headers.get("x-forwarded-mcp-session-id") or headers.get("X-Forwarded-Mcp-Session-Id")
+                except Exception:
+                    candidate = None
+                if candidate:
+                    try:
+                        forwarded_project_root = headers.get("x-forwarded-project-dir") or headers.get("X-Forwarded-Project-Dir")
+                    except Exception:
+                        forwarded_project_root = None
+                    return _ForwardedHeaders(candidate, forwarded_project_root)
+        except Exception as e:
+            log.info(f"Failed to derive MCP session key: {e}.")
+        return _ForwardedHeaders(None, None)
+
+    def _session_key(
+        self, mcp_ctx: Context, headers: "_ForwardedHeaders", session_id: str | None, agent_id: str | None
+    ) -> str | int | None:
+        """
+        Derives the key of the session a call over MCP belongs to.
+
+        A call forwarded by the multiplexer, which forwards the inbound Claude Code client's Mcp-Session-Id as
+        X-Forwarded-Mcp-Session-Id (plan://Serena:serena/streamable-http-cc-session-id-pass-through-v2), is keyed on the
+        Claude Code session, so that two Claude Code sessions through one persistent multiplexer-to-serena session do not
+        collide on the agent's per-session slots. Each Claude Code session holds its own session
+        (pg://serena/session/project/separation), and each agent of it its own session within that
+        (pg://serena/session/project/agent). A call carrying a session identifier is keyed on it without the forwarded
+        session id, which names the client's connection and changes whenever the client reconnects
+        (pg://serena/session/continuity); a call carrying none is keyed on the forwarded session id. The slot persists for the
+        daemon's lifetime: no connection-close eviction is registered, so churn of the connection between the multiplexer
+        and serena does not wipe a still-named session's slot; the forwarded session's end evicts it
+        (SerenaAgent.evict_forwarded_session).
+
+        A call over direct stdio or streamable HTTP without the multiplexer is keyed on the client's Connection, which the
+        SDK holds for the lifetime of the MCP session (it builds a ServerSession per request). Its eviction is registered at
+        the connection's close (SerenaAgent._register_session_close): the SDK unwinds the connection's exit stack, which
+        posts the eviction to the session's owner. A one-time warning per session keeps this legacy path visible in logs.
+
+        :param mcp_ctx: the MCP context of the call
+        :param headers: the headers forwarded on the call's request
+        :param session_id: the calling Claude Code session's session id, if the call carries it
+        :param agent_id: the calling subagent's agent id, if the call carries it
+        :return: the session key; None if it cannot be derived
+        """
+        if headers.session_id:
+            session_key = f"session/{session_id}" if session_id is not None else headers.session_id
+            return session_key if agent_id is None else f"{session_key}/agent/{agent_id}"
+        try:
+            mcp_connection = getattr(mcp_ctx.session, "_connection", None)
+            session_key = id(mcp_connection if isinstance(mcp_connection, Connection) else mcp_ctx.session)
+            if isinstance(mcp_connection, Connection):
+                self.agent._register_session_close(mcp_connection, session_key)
+            self.agent._warn_missing_forwarded_session_id_once(session_key)
+            return session_key
+        except Exception as e:
+            log.info(f"Failed to derive MCP session key: {e}.")
+            return None
+
+    def _record_client_info(self, mcp_ctx: Context) -> None:
+        """
+        Records the calling client's title, or its name and version, when it differs from the last call's.
+
+        :param mcp_ctx: the MCP context of the call
+        """
+        try:
+            client_params = mcp_ctx.session.client_params
+            if client_params is not None:
+                client_info = cast(Implementation, client_params.clientInfo)
+                client_str = client_info.title if client_info.title else client_info.name + " " + client_info.version
+                if client_str != self.get_last_tool_call_client_str():
+                    log.debug(f"Updating client info: {client_info}")
+                    self.set_last_tool_call_client_str(client_str)
+        except Exception as e:
+            log.info(f"Failed to get client info: {e}.")
+
+    def _apply_call(
+        self, log_call: bool, catch_exceptions: bool, session_key: str | int | None, forwarded_project_root: str | None, kwargs: dict
+    ) -> str:
+        """
+        Applies the tool to ``kwargs`` in its session's active project, then has the caches saved.
+
+        :param log_call: whether to log the call and its result
+        :param catch_exceptions: whether a failure is answered with its text rather than raised
+        :param session_key: the key of the call's session
+        :param forwarded_project_root: the project root the call's client forwarded, offered when no project is active
+        :param kwargs: the arguments of the tool's apply
+        :return: the call's result
+        """
+        try:
+            if not self.is_active():
+                raise ToolCallError(
+                    f"Error: Tool '{self.get_name_from_cls()}' is not active. Active tools: {self.agent.get_active_tool_names()}"
+                )
+            if log_call:
+                self._log_tool_application(inspect.currentframe())
+            self._heal_active_project(session_key, forwarded_project_root)
+            self._refuse_relative_path_outside_root(kwargs)
+            result = self._apply_restarting_language_server(self.get_apply_fn(), dict(kwargs))
+            self.agent.record_tool_usage(kwargs, result, self)
+        except Exception as exception:
+            result = self._failure_answer(exception, catch_exceptions)
+            if isinstance(exception, ToolCallError) or DescriptorExhaustion.is_exhaustion(exception):
+                return result
+        if isinstance(self, ToolMarkerNamesProjectRoot):
+            result = self._with_project_root(result, self.agent.get_active_project())
+        if log_call:
+            log.info(f"Result: {result}")
+        self._issue_cache_save()
+        return result
+
+    def _heal_active_project(self, session_key: str | int | None, forwarded_project_root: str | None) -> None:
+        """
+        Restores the active project of a session whose per-session slot is empty when the tool requires an active project and
+        none is active, or refuses the call. A session that
+        explicitly activated a project has that project restored (:meth:`_restore_explicit_project`). A session with no such
+        record is refused: serena never binds a project root it merely inferred, as binding the client's forwarded working
+        directory silently bound a caller who meant to work in a worktree to the main checkout. The forwarded root is offered
+        in the refusal as a suggestion the caller may pass deliberately. The slot is read keyed by the call's session, so
+        concurrent sessions never cross-bind; restoring twice is benign, as re-activation registers the same root again.
+
+        :param session_key: the key of the call's session
+        :param forwarded_project_root: the project root the call's client forwarded
+        """
+        if isinstance(self, ToolMarkerDoesNotRequireActiveProject) or self.agent.get_active_project() is not None:
+            return
+        healed = (
+            session_key is not None
+            and self.agent._active_projects_by_session.get(session_key) is None
+            and self._restore_explicit_project(session_key)
+        )
+        if healed:
+            return
+        suggestion = (
+            f" Your client's working directory is {forwarded_project_root!r} -- pass that if it is the project you want."
+            if forwarded_project_root
+            else ""
+        )
+        raise ToolCallError(
+            "Error: No active project for this MCP session. Call `activate_project(<absolute path of your project root>)` "
+            "before any other Serena tool. Serena will not pick a project root for you: binding one it merely inferred is how a "
+            "session silently ends up operating on the wrong checkout." + suggestion
+        )
+
+    def _restore_explicit_project(self, session_key: str | int) -> bool:
+        """
+        Re-activates the project root a session explicitly activated, as the agent's in-memory record holds it or, when the
+        daemon restarted since and that record died with the previous process, as its durable store holds it
+        (bug://serena/agent/session/activation/persistence).
+
+        :param session_key: the key of the session
+        :return: True if the root was restored; False if the session explicitly activated none
+        :raises ToolCallError: if re-activating the root failed; the daemon never switches the session to another project
+        """
+        explicit_root = self.agent._explicit_project_roots_by_session.get(session_key)
+        if explicit_root is None:
+            explicit_root = self.agent._explicit_project_root_store.get(session_key)
+        if explicit_root is None:
+            return False
+        healed = False
+        try:
+            self.agent.activate_project_from_path_or_name(explicit_root, record_explicit=False)
+            healed = self.agent.get_active_project() is not None
+        except Exception as e:
+            log.error(f"Self-heal restore of explicitly-activated project root {explicit_root!r} failed: {e}.")
+        if not healed:
+            raise ToolCallError(
+                f"Error: this MCP session's active project could not be restored. It had activated {explicit_root!r}, but "
+                f"re-activation failed and the daemon will NOT silently switch you to a different project. Call "
+                f"`activate_project({explicit_root!r})` to continue."
+            )
+        return True
+
+    def _apply_restarting_language_server(self, apply_fn: Callable[..., str], apply_kwargs: dict) -> str:
+        """
+        Applies ``apply_fn`` to ``apply_kwargs``, restarting the language server and applying it once more when the language
+        server it used terminated meanwhile and its language is known.
+
+        :return: the result of the application
+        """
+        try:
+            return apply_fn(**apply_kwargs)
+        except SolidLSPException as e:
+            if not e.is_language_server_terminated():
+                raise
+            affected_language = e.get_affected_language()
+            if affected_language is None:
+                log.error(f"Language server terminated while executing tool ({e}), but affected language is unknown. Not retrying.")
+                raise
+            log.error(f"Language server terminated while executing tool ({e}). Restarting the language server and retrying ...")
+            self.agent.get_language_server_manager_or_raise().restart_language_server(affected_language)
+            return apply_fn(**apply_kwargs)
+
+    def _failure_answer(self, exception: Exception, catch_exceptions: bool) -> str:
+        """
+        Answers a failed call. A daemon out of file descriptors fails every call it answers, so it is shut down, letting its
+        supervisor start a fresh one. A refusal is answered with its Error: text, as main answers it.
+
+        :param exception: the failure
+        :param catch_exceptions: whether the failure is answered rather than raised
+        :return: the answer
+        :raises Exception: ``exception``, if it is not to be answered
+        """
+        if DescriptorExhaustion.is_exhaustion(exception):
+            log.critical(f"Serena ran out of file descriptors while executing tool: {exception}", exc_info=exception)
+            self.agent.shutdown()
+            if not catch_exceptions:
+                raise exception
+            return "Error: serena ran out of file descriptors and is restarting; retry the call once it is back."
+        if not catch_exceptions:
+            raise exception
+        if isinstance(exception, ToolCallError):
+            return str(exception)
+        log.error(f"Error executing tool: {exception}", exc_info=exception)
+        return f"Error executing tool: {exception.__class__.__name__} - {exception}"
+
+    def _issue_cache_save(self) -> None:
+        """
+        Issues the saving of the language servers' caches as a task of its own, queued behind the call on the same executor,
+        so that the save runs once the call is answered and not within the call's timeout.
+        """
+        try:
+            ls_manager = self.agent.get_language_server_manager()
+            if ls_manager is not None:
+                self.agent.issue_task(ls_manager.save_all_caches, name="save_all_caches")
+        except Exception as e:
+            log.error(f"Error saving language server cache: {e}")
 
     def apply_ex(self, log_call: bool = True, catch_exceptions: bool = True, mcp_ctx: Context | None = None, **kwargs) -> str:  # type: ignore
         """
@@ -1023,3 +1037,13 @@ class ToolRegistry:
 
     def is_deleted_tool_name(self, tool_name: str) -> bool:
         return tool_name in self._deleted_tools
+
+
+@dataclass(frozen=True)
+class _ForwardedHeaders:
+    """The headers the multiplexer forwards on the inbound HTTP request of a call."""
+
+    session_id: str | None
+    """the inbound Claude Code client's MCP session id (X-Forwarded-Mcp-Session-Id)"""
+    project_root: str | None
+    """the inbound Claude Code client's working directory (X-Forwarded-Project-Dir)"""

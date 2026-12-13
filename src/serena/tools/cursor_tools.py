@@ -12,6 +12,7 @@ LSP-addressable (symbol-level) activity.
 import difflib
 import logging
 import secrets
+import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -701,6 +702,8 @@ class CursorFindJob:
         """the number of the project's source files"""
         self._files_searched = 0
         """the number of files whose symbols the search has taken"""
+        self.ended = threading.Event()
+        """set once the job has ended and its status was sent to its session"""
 
     def run(self, search: Callable[[Callable[[str, int, int], None]], list[LanguageServerSymbol]], files: Callable[[], int]) -> None:
         """
@@ -720,12 +723,13 @@ class CursorFindJob:
             self.error, self.phase = f"{e.__class__.__name__}: {e}", "failed"
         finally:
             FILE_SEARCHED.reset(token)
-        if self._notify is None:
-            return
         try:
-            self._notify(self.status(), self.uri)
+            if self._notify is not None:
+                self._notify(self.status(), self.uri)
         except Exception as e:
             logging.getLogger(__name__).error(f"The status of {self.uri} could not be sent to its session: {e}", exc_info=e)
+        finally:
+            self.ended.set()
 
     def _progress(self, language: str, done: int, total: int) -> None:
         """Records that the search searched ``done`` of ``total`` language servers and searches that of ``language``."""
