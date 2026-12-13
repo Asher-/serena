@@ -758,11 +758,17 @@ class LanguageServerSymbolRetriever:
             and the number of all servers searched
         """
         symbols: list[LanguageServerSymbol] = []
+        # the name the sought symbols have, which spares the walk the files whose indexed symbols do not have it
+        named = (
+            None
+            if substring_matching
+            else NamePathMatcher.PatternComponent.from_string(name_path_pattern.strip(NAME_PATH_SEP).split(NAME_PATH_SEP)[-1]).name
+        )
         lang_servers = list(self._language_servers_for(within_relative_path))
         for done, lang_server in enumerate(lang_servers):
             if progress is not None:
                 progress(lang_server.language_id, done, len(lang_servers))
-            for root in lang_server.request_full_symbol_tree(within_relative_path=within_relative_path):
+            for root in lang_server.request_full_symbol_tree(within_relative_path=within_relative_path, named=named):
                 symbols.extend(
                     LanguageServerSymbol(root).find(
                         name_path_pattern, include_kinds=include_kinds, exclude_kinds=exclude_kinds, substring_matching=substring_matching

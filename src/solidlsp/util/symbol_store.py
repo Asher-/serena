@@ -7,7 +7,7 @@ import queue
 import sqlite3
 import threading
 import urllib.parse
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,16 +19,20 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class _Row:
-    """A file's cached entry, pickled, with the hash of the file content it was cached for."""
+    """A file's cached entry, pickled, and the names of its symbols, with the hash of the file content they were taken from."""
 
     content_hash: str
-    data: bytes
+    data: bytes | None
+    """the pickled entry; None when only the names are held"""
+    names: frozenset[str] | None = None
+    """the names of the symbols the file's content defines; None when only the entry is held"""
 
 
 class SymbolStore:
     """
     A persistent map from the relative path of a file to the hash of the content its entry was cached for and the entry
-    itself, held as one row per file in a sqlite database in WAL mode.
+    itself, held as one row per file in a sqlite database in WAL mode, and an index of the names of the symbols each file's
+    content defines, held for the files whose names were given, each with the hash of the content they were taken from.
 
     A read takes a connection from a bounded pool of reading connections that belong to no thread, reads one row, gives
     the connection back and unpickles one entry; a read that meets a database another connection holds, or any other
@@ -71,8 +75,10 @@ class SymbolStore:
         """
         if not self._is_storable(key):
             return None
-        row = self._unwritten.get(key) or self._read_row(key)
-        if row is None:
+        row = self._unwritten.get(key)
+        if row is None or row.data is None:
+            row = self._read_row(key)
+        if row is None or row.data is None:
             return None
         try:
             return row.content_hash, self._loader.loads(row.data)
@@ -93,9 +99,83 @@ class SymbolStore:
         if not self._is_storable(key):
             log.warning("Not caching the symbols of %r in %s, as no UTF-8 text holds its name", key, self._path)
             return
-        row = _Row(content_hash, pickle.dumps(entry))
+        held = self._unwritten.get(key)
+        row = _Row(content_hash, pickle.dumps(entry), held.names if held is not None and held.content_hash == content_hash else None)
         self._unwritten[key] = row
         self._pending[key] = row
+
+    def index(self, key: str, content_hash: str, names: Iterable[str]) -> None:
+        """
+        Holds the names of the symbols a file's content defines, to be written by the next save, as :meth:`files_naming`
+        and :meth:`indexed_files` read them. While an entry put for other content of the file is unwritten, the names are
+        not held. A key or a name that no UTF-8 text holds is left out.
+
+        :param key: the relative path of the file
+        :param content_hash: the hash of the file content the names were taken from
+        :param names: the names
+        """
+        if not self._is_storable(key):
+            return
+        held = self._unwritten.get(key)
+        if held is not None and held.data is not None and held.content_hash != content_hash:
+            return
+        data = held.data if held is not None and held.content_hash == content_hash else None
+        row = _Row(content_hash, data, frozenset(name for name in names if self._is_storable(name)))
+        self._unwritten[key] = row
+        self._pending[key] = row
+
+    def files_naming(self, name: str) -> list[str]:
+        """
+        :param name: the name of a symbol
+        :return: the relative paths of the files whose indexed content defines a symbol of the name, in order; a file
+            :meth:`indexed_files` reported before the call is reported here as named by the content it reported or by newer
+        :raises sqlite3.Error: if the store cannot be read now
+        """
+        held = self._held_index_rows()
+        query = "SELECT n.key FROM names n, meta m WHERE n.name = ? AND m.key = 'version' AND m.value = ?"
+        found = {key for (key,) in self._query(query, (name, self._version))}
+        for key, row in held.items():
+            if name in (row.names or ()):
+                found.add(key)
+            else:
+                found.discard(key)
+        return sorted(found)
+
+    def indexed_files(self) -> dict[str, str]:
+        """
+        :return: maps the relative path of each file whose names are indexed to the hash of the content they were taken
+            from; only the files whose names are held for a save if the store cannot be read now
+        """
+        held = self._held_index_rows()
+        query = "SELECT i.key, i.content_hash FROM indexed i, meta m WHERE m.key = 'version' AND m.value = ?"
+        try:
+            indexed = dict(self._query(query, (self._version,)))
+        except sqlite3.Error as error:
+            log.debug("Reading the indexed files of %s missed: %s", self._path, error)
+            indexed = {}
+        indexed.update({key: row.content_hash for key, row in held.items()})
+        return indexed
+
+    def _held_index_rows(self) -> dict[str, _Row]:
+        """
+        :return: the row of each file whose names are held for a save, which a read of the database made afterwards finds
+            unwritten or written
+        """
+        return {key: row for key, row in list(self._unwritten.items()) if row.names is not None}
+
+    def _query(self, query: str, parameters: tuple[Any, ...]) -> list[Any]:
+        """
+        :return: the rows the query reads from the database; none if the database does not exist
+        :raises sqlite3.Error: if the database cannot be read now
+        """
+        if not self._path.is_file():
+            return []
+        pool = self._readers
+        connection = pool.take()
+        try:
+            return connection.execute(query, parameters).fetchall()
+        finally:
+            pool.give_back(connection)
 
     @staticmethod
     def _is_storable(key: str) -> bool:
@@ -230,13 +310,27 @@ class SymbolStore:
         try:
             connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
             connection.execute("CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, content_hash TEXT NOT NULL, entry BLOB NOT NULL)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS names (key TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (key, name)) WITHOUT ROWID"
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS names_by_name ON names (name)")
+            connection.execute("CREATE TABLE IF NOT EXISTS indexed (key TEXT PRIMARY KEY, content_hash TEXT NOT NULL)")
             recorded = connection.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
             if recorded is None or recorded[0] != self._version:
-                connection.execute("DELETE FROM entries")
+                for table in ("entries", "names", "indexed"):
+                    connection.execute(f"DELETE FROM {table}")
                 connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('version', ?)", (self._version,))
             connection.executemany(
                 "INSERT OR REPLACE INTO entries (key, content_hash, entry) VALUES (?, ?, ?)",
-                [(key, row.content_hash, row.data) for key, row in batch.items()],
+                [(key, row.content_hash, row.data) for key, row in batch.items() if row.data is not None],
+            )
+            named = {key: row for key, row in batch.items() if row.names is not None}
+            connection.executemany("DELETE FROM names WHERE key = ?", [(key,) for key in named])
+            connection.executemany(
+                "INSERT INTO names (key, name) VALUES (?, ?)", [(key, name) for key, row in named.items() for name in row.names or ()]
+            )
+            connection.executemany(
+                "INSERT OR REPLACE INTO indexed (key, content_hash) VALUES (?, ?)", [(key, row.content_hash) for key, row in named.items()]
             )
             connection.execute("COMMIT")
         except BaseException:

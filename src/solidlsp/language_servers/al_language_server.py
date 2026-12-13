@@ -713,7 +713,7 @@ class ALLanguageServer(SolidLanguageServer):
         return super().is_ignored_dirname(dirname) or dirname in al_ignore_dirs
 
     @override
-    def request_full_symbol_tree(self, within_relative_path: str | None = None) -> list[UnifiedSymbolInformation]:
+    def request_full_symbol_tree(self, within_relative_path: str | None = None, named: str | None = None) -> list[UnifiedSymbolInformation]:
         """
         Override to handle AL's requirement of opening files before requesting symbols.
 
@@ -730,6 +730,7 @@ class ALLanguageServer(SolidLanguageServer):
 
         Args:
             within_relative_path: Restrict search to this file or directory path
+            named: the name of the symbols sought, which AL ignores, as it opens every file to take its symbols
             include_body: Whether to include symbol body content
 
         Returns:

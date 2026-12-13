@@ -840,3 +840,60 @@ def test_a_symbol_limit_below_one_is_refused(setting: str, tmp_path: Path) -> No
 def test_a_cache_weight_bound_below_one_is_refused() -> None:
     with pytest.raises(ValueError, match="weight of at least 1"):
         _weighed_cache(0)
+
+
+def _files_in(tree: list[ls_types.UnifiedSymbolInformation]) -> list[str]:
+    """
+    :return: the relative paths of the file symbols in a symbol tree, in order
+    """
+    files: list[str] = []
+    for symbol in tree:
+        if symbol["kind"] == ls_types.SymbolKind.File:
+            files.append(symbol["location"]["relativePath"])
+        else:
+            files.extend(_files_in(symbol["children"]))
+    return files
+
+
+def _indexed_project(root: Path, file_count: int) -> Path:
+    """
+    :return: a project of :func:`_project` whose every file's symbols a server served and saved before
+    """
+    _project(root, file_count)
+    with _running(root) as server:
+        server.request_full_symbol_tree()
+    return root
+
+
+def test_a_walk_for_a_name_takes_only_the_files_whose_saved_symbols_have_it_without_asking_the_language_server(tmp_path: Path) -> None:
+    root = _indexed_project(tmp_path / "project", 3)
+
+    with _running(root) as server, _counting(server) as counts:
+        assert _files_in(server.request_full_symbol_tree(named="function_1")) == ["module_1.py"]
+    assert counts == {"requests": 0, "builds": 1}
+
+
+def test_a_walk_for_a_name_takes_a_file_changed_since_its_symbols_were_saved(tmp_path: Path) -> None:
+    root = _indexed_project(tmp_path / "project", 3)
+    (root / "module_0.py").write_text("def function_1():\n    return 0\n", encoding="utf-8")
+
+    with _running(root) as server:
+        assert _files_in(server.request_full_symbol_tree(named="function_1")) == ["module_0.py", "module_1.py"]
+
+
+def test_a_walk_for_a_name_takes_a_file_whose_symbols_were_never_served(tmp_path: Path) -> None:
+    root = _indexed_project(tmp_path / "project", 2)
+    (root / "module_9.py").write_text("def function_1():\n    return 9\n", encoding="utf-8")
+
+    with _running(root) as server:
+        assert _files_in(server.request_full_symbol_tree(named="function_1")) == ["module_1.py", "module_9.py"]
+
+
+def test_a_walk_for_a_name_takes_the_files_whose_symbols_were_served_since_the_last_save(tmp_path: Path) -> None:
+    root = _project(tmp_path / "project", 3)
+
+    with _running(root) as server:
+        server.request_full_symbol_tree()
+        with _counting(server) as counts:
+            assert _files_in(server.request_full_symbol_tree(named="function_2")) == ["module_2.py"]
+    assert counts == {"requests": 0, "builds": 0}

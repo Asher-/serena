@@ -1024,3 +1024,106 @@ def test_a_save_meeting_a_held_database_reported_only_by_its_message_writes_its_
 
     assert errors == []
     assert _read_back(path, "a.py") == ("hash-a", _entry("a"))
+
+
+def test_the_names_indexed_for_files_are_read_by_the_next_store_on_its_file(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    store = SymbolStore(path, version=(1,), loader=_LOADER)
+    store.index("a.py", "hash-a", ["Shared", "OnlyA"])
+    store.index("b.py", "hash-b", ["Shared"])
+    store.close()
+
+    reopened = SymbolStore(path, version=(1,), loader=_LOADER)
+    try:
+        assert reopened.files_naming("Shared") == ["a.py", "b.py"]
+        assert reopened.files_naming("OnlyA") == ["a.py"]
+        assert reopened.files_naming("Absent") == []
+        assert reopened.indexed_files() == {"a.py": "hash-a", "b.py": "hash-b"}
+    finally:
+        reopened.close()
+
+
+def test_names_indexed_and_not_yet_saved_are_read_back(tmp_path: Path) -> None:
+    store = SymbolStore(tmp_path / "store.sqlite", version=(1,), loader=_LOADER)
+    try:
+        store.index("a.py", "hash-a", ["Name"])
+        assert store.files_naming("Name") == ["a.py"]
+        assert store.indexed_files() == {"a.py": "hash-a"}
+        store.submit()
+        assert store.files_naming("Name") == ["a.py"]
+    finally:
+        store.close()
+
+
+def test_the_names_indexed_for_new_content_of_a_file_replace_those_of_its_old_content(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    store = SymbolStore(path, version=(1,), loader=_LOADER)
+    store.index("a.py", "hash-old", ["Old"])
+    store.submit()
+    store.index("a.py", "hash-new", ["New"])
+    assert store.files_naming("Old") == []
+    store.close()
+
+    reopened = SymbolStore(path, version=(1,), loader=_LOADER)
+    try:
+        assert reopened.files_naming("Old") == []
+        assert reopened.files_naming("New") == ["a.py"]
+        assert reopened.indexed_files() == {"a.py": "hash-new"}
+    finally:
+        reopened.close()
+
+
+def test_an_entry_and_the_names_of_one_content_of_a_file_are_both_saved(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    store = SymbolStore(path, version=(1,), loader=_LOADER)
+    store.put("a.py", "hash-a", _entry("a"))
+    store.index("a.py", "hash-a", ["a"])
+    store.put("b.py", "hash-b", _entry("b"))
+    store.close()
+
+    reopened = SymbolStore(path, version=(1,), loader=_LOADER)
+    try:
+        assert reopened.get("a.py") == ("hash-a", _entry("a"))
+        assert reopened.get("b.py") == ("hash-b", _entry("b"))
+        assert reopened.files_naming("a") == ["a.py"]
+        assert reopened.indexed_files() == {"a.py": "hash-a"}
+    finally:
+        reopened.close()
+
+
+def test_names_indexed_for_other_content_than_an_unsaved_entry_of_the_file_are_not_held(tmp_path: Path) -> None:
+    store = SymbolStore(tmp_path / "store.sqlite", version=(1,), loader=_LOADER)
+    try:
+        store.put("a.py", "hash-new", _entry("a"))
+        store.index("a.py", "hash-old", ["Old"])
+        assert store.files_naming("Old") == []
+        assert store.indexed_files() == {}
+        assert store.get("a.py") == ("hash-new", _entry("a"))
+    finally:
+        store.close()
+
+
+def test_a_store_of_another_version_reads_none_of_the_names_indexed(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    first = SymbolStore(path, version=(1,), loader=_LOADER)
+    first.index("a.py", "hash-a", ["Name"])
+    first.close()
+
+    second = SymbolStore(path, version=(2,), loader=_LOADER)
+    try:
+        assert second.files_naming("Name") == []
+        assert second.indexed_files() == {}
+    finally:
+        second.close()
+
+
+def test_the_names_of_a_database_that_cannot_be_read_are_refused_and_its_indexed_files_are_none(tmp_path: Path) -> None:
+    path = tmp_path / "store.sqlite"
+    path.write_bytes(b"no database")
+    store = SymbolStore(path, version=(1,), loader=_LOADER)
+    try:
+        assert store.indexed_files() == {}
+        with pytest.raises(sqlite3.Error):
+            store.files_naming("Name")
+    finally:
+        store.close()

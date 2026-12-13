@@ -11,6 +11,7 @@ import logging
 import os
 import pathlib
 import shutil
+import sqlite3
 import threading
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict
@@ -842,6 +843,45 @@ FILE_SEARCHED: contextvars.ContextVar[Callable[[], None]] = contextvars.ContextV
 does nothing"""
 
 
+class _FilesNaming:
+    """
+    The files a walk for the symbols of a name takes the symbols of: those whose indexed content defines a symbol of the
+    name, and those whose current content is not indexed.
+    """
+
+    def __init__(self, indexed: dict[str, str], naming: frozenset[str] | None) -> None:
+        """
+        :param indexed: maps the relative path of each indexed file to the hash of the content indexed
+        :param naming: the relative paths of the indexed files whose content defines a symbol of the name; None when they
+            are not known, so that every file is admitted
+        """
+        self._indexed = indexed
+        self._naming = naming
+
+    @classmethod
+    def of(cls, store: SymbolStore, name: str) -> "_FilesNaming":
+        """
+        :param store: the store indexing the names of the files' symbols
+        :param name: the name
+        :return: the files the store's index admits for the name, all files when it cannot be read
+        """
+        indexed = store.indexed_files()
+        try:
+            naming: frozenset[str] | None = frozenset(store.files_naming(name))
+        except sqlite3.Error as error:
+            log.debug("Reading the files naming %s missed, so that every file is read: %s", name, error)
+            naming = None
+        return cls(indexed, naming)
+
+    def admits(self, relative_file_path: str, content_hash: str) -> bool:
+        """
+        :param relative_file_path: the relative path of a file
+        :param content_hash: the hash of the file's current content
+        :return: whether the walk takes the file's symbols
+        """
+        return self._naming is None or relative_file_path in self._naming or self._indexed.get(relative_file_path) != content_hash
+
+
 class SolidLanguageServer(ABC):
     """
     High-level abstraction for language server interaction, which wraps the underlying low-level LSP interface
@@ -1234,7 +1274,9 @@ class SolidLanguageServer(ABC):
         key = self._canonicalize_published_diagnostics_uri(uri)
 
         # the publication stored before its awaiters are woken, so an awaiter that registers after the wake-up finds it
-        self._published_diagnostics[key] = _PublishedDiagnostics(next(self._published_diagnostics_generations), tuple(normalized_diagnostics))
+        self._published_diagnostics[key] = _PublishedDiagnostics(
+            next(self._published_diagnostics_generations), tuple(normalized_diagnostics)
+        )
         arrival = self._published_diagnostics_arrivals.pop(key, None)
         if arrival is not None:
             arrival.set()
@@ -2682,6 +2724,7 @@ class SolidLanguageServer(ABC):
                 if held.root_symbols:
                     log.debug("Updating cached document symbols for %s (hash=%s)", relative_file_path, content_hash)
                     self._document_symbols_cache.put(relative_file_path, content_hash, held)
+                    self._raw_document_symbols_store.index(relative_file_path, content_hash, (s["name"] for s in held.iter_symbols()))
             absolute_path = os.path.join(self.repository_root_path, relative_file_path)
             return held.bound(file_data.split_lines(), absolute_path, pathlib.Path(absolute_path).as_uri())
 
@@ -2796,7 +2839,9 @@ class SolidLanguageServer(ABC):
 
         return document_symbols
 
-    def request_full_symbol_tree(self, within_relative_path: str | None = None) -> list[ls_types.UnifiedSymbolInformation]:
+    def request_full_symbol_tree(
+        self, within_relative_path: str | None = None, named: str | None = None
+    ) -> list[ls_types.UnifiedSymbolInformation]:
         """
         Builds the tree of symbols of the project's files, or of those within a relative path: a Package (4) symbol per
         directory and a File (2) symbol per file, each symbol holding its children and each but the root packages its
@@ -2807,24 +2852,31 @@ class SolidLanguageServer(ABC):
         The walk stops at the deadline :data:`SEARCH_DEADLINE` holds, returning the symbols found by then.
 
         :param within_relative_path: a file, whose symbols alone are considered, or a directory, whose files alone are
+        :param named: the name of the symbols sought, for which a walk takes the symbols of the files whose indexed content
+            defines a symbol of the name and of the files whose current content is not indexed, and leaves out every other
+            file; None to take the symbols of every file
         :return: the root symbols: the top-level packages, or the file's top-level symbols
         """
         deadline = SEARCH_DEADLINE.get()
+        reads = None if named is None else _FilesNaming.of(self._raw_document_symbols_store, named)
         if within_relative_path:
-            return self._symbol_roots_within(within_relative_path, deadline)
+            return self._symbol_roots_within(within_relative_path, deadline, reads)
         workspace_roots = self.config.get_absolute_workspace_folders(self.repository_root_path)
         return list(
             walk_following_links(
                 workspace_roots,
-                lambda admit: [symbol for root in workspace_roots for symbol in self._directory_symbols(root, admit, deadline)],
-                functools.partial(self._followed_link_symbols, deadline=deadline),
+                lambda admit: [symbol for root in workspace_roots for symbol in self._directory_symbols(root, admit, deadline, reads)],
+                functools.partial(self._followed_link_symbols, deadline=deadline, reads=reads),
             )
         )
 
-    def _symbol_roots_within(self, within_relative_path: str, deadline: SearchDeadline | None) -> list[ls_types.UnifiedSymbolInformation]:
+    def _symbol_roots_within(
+        self, within_relative_path: str, deadline: SearchDeadline | None, reads: "_FilesNaming | None"
+    ) -> list[ls_types.UnifiedSymbolInformation]:
         """
         :param within_relative_path: the relative path of a file or directory of the project
         :param deadline: the deadline at which the walk stops; None for no deadline
+        :param reads: the files of a directory whose symbols the walk takes; None for all
         :return: the file's top-level symbols, or the directory's package symbol
         """
         within_abs_path = os.path.join(self.repository_root_path, within_relative_path)
@@ -2838,17 +2890,22 @@ class SolidLanguageServer(ABC):
         return list(
             walk_following_links(
                 [within_abs_path],
-                lambda admit: self._directory_symbols(within_abs_path, admit, deadline),
-                functools.partial(self._followed_link_symbols, deadline=deadline),
+                lambda admit: self._directory_symbols(within_abs_path, admit, deadline, reads),
+                functools.partial(self._followed_link_symbols, deadline=deadline, reads=reads),
             )
         )
 
     def _directory_symbols(
-        self, abs_dir_path: str, admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]], deadline: SearchDeadline | None
+        self,
+        abs_dir_path: str,
+        admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]],
+        deadline: SearchDeadline | None,
+        reads: "_FilesNaming | None",
     ) -> list[ls_types.UnifiedSymbolInformation]:
         """
         :return: the package symbol of a directory, holding the symbols of the entries ``admit`` lets the walk enter (see
-            :func:`walk_following_links`) up to ``deadline``; none when the directory is ignored or cannot be read
+            :func:`walk_following_links`) up to ``deadline``, of the files ``reads`` admits (all for None); none when the
+            directory is ignored or cannot be read
         """
         try:
             rel_dir_path: str | None = str(Path(abs_dir_path).relative_to(self.repository_root_path))
@@ -2865,7 +2922,7 @@ class SolidLanguageServer(ABC):
             return []
         package_symbol = self._package_symbol(abs_dir_path)
         for contained_dir_or_file_entry in contained_dir_or_file_entries:
-            self._add_entry_symbols(contained_dir_or_file_entry, package_symbol, admit, deadline)
+            self._add_entry_symbols(contained_dir_or_file_entry, package_symbol, admit, deadline, reads)
         return [package_symbol]
 
     def _package_symbol(self, abs_dir_path: str) -> ls_types.UnifiedSymbolInformation:
@@ -2890,8 +2947,12 @@ class SolidLanguageServer(ABC):
         package_symbol: ls_types.UnifiedSymbolInformation,
         admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]],
         deadline: SearchDeadline | None,
+        reads: "_FilesNaming | None",
     ) -> None:
-        """Adds the symbols of an entry of a directory to the directory's package symbol, unless ``deadline`` has passed."""
+        """
+        Adds the symbols of an entry of a directory to the directory's package symbol, unless ``deadline`` has passed: of a
+        directory, those of the files within it ``reads`` admits (all for None), and of a file, its own if ``reads`` admits it.
+        """
         if (deadline is not None and deadline.has_passed()) or (not self.config.is_project_trusted and entry.is_symlink()):
             return  # symbolic links are skipped during discovery in untrusted projects
         try:
@@ -2903,19 +2964,23 @@ class SolidLanguageServer(ABC):
             log.debug("Skipping item: %s (because it should be ignored)", contained_dir_or_file_rel_path)
         elif entry.is_dir():
             for admitted_dir in admit([entry], package_symbol):
-                package_symbol["children"].extend(child_symbols := self._directory_symbols(admitted_dir.path, admit, deadline))
+                package_symbol["children"].extend(child_symbols := self._directory_symbols(admitted_dir.path, admit, deadline, reads))
                 for child in child_symbols:
                     child["parent"] = package_symbol
-        elif entry.is_file():
-            package_symbol["children"].append(self._file_symbol(contained_dir_or_file_rel_path, entry, package_symbol))
+        elif entry.is_file() and (file_symbol := self._file_symbol(contained_dir_or_file_rel_path, entry, package_symbol, reads)):
+            package_symbol["children"].append(file_symbol)
 
     def _file_symbol(
-        self, rel_path: str, entry: os.DirEntry, package_symbol: ls_types.UnifiedSymbolInformation
-    ) -> ls_types.UnifiedSymbolInformation:
+        self, rel_path: str, entry: os.DirEntry, package_symbol: ls_types.UnifiedSymbolInformation, reads: "_FilesNaming | None"
+    ) -> ls_types.UnifiedSymbolInformation | None:
         """
-        :return: the file symbol of a file, holding shallow copies of its document's root symbols, held by its package
+        :return: the file symbol of a file, holding shallow copies of its document's root symbols, held by its package; None
+            when ``reads`` does not admit the file's content
         """
         with self._open_file_context(rel_path, open_in_ls=False) as file_data:
+            if reads is not None and not reads.admits(rel_path, file_data.content_hash):
+                FILE_SEARCHED.get()()
+                return None
             # shallow copies of the document root symbols, so that linking them to the file symbol leaves the cached ones #2126
             file_root_nodes = [r.copy() for r in self.request_document_symbols(rel_path, file_data).root_symbols]
             file_range = self._get_range_from_file_content(file_data.contents)
@@ -2941,13 +3006,14 @@ class SolidLanguageServer(ABC):
         holding_package: ls_types.UnifiedSymbolInformation,
         admit: Callable[[list[os.DirEntry], Any], list[os.DirEntry]],
         deadline: SearchDeadline | None,
+        reads: "_FilesNaming | None",
     ) -> list[ls_types.UnifiedSymbolInformation]:
         """
         Links the symbols of a followed link's directory into the package holding the link.
 
         :return: no root symbol
         """
-        child_symbols = self._directory_symbols(link.path, admit, deadline)
+        child_symbols = self._directory_symbols(link.path, admit, deadline, reads)
         holding_package["children"].extend(child_symbols)
         for child in child_symbols:
             child["parent"] = holding_package
