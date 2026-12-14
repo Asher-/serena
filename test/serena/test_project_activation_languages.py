@@ -139,9 +139,7 @@ class TestLanguagesOfANewProject:
 
         assert project_config.language_servers == [LanguageServerId.PYTHON, LanguageServerId.GO]
 
-    def test_a_worktree_whose_main_checkout_is_not_registered_has_no_languages(
-        self, git_layout: Path, tmp_path: Path, no_tree_scan: None
-    ) -> None:
+    def test_a_worktree_whose_main_checkout_is_not_registered_has_no_languages(self, git_layout: Path, tmp_path: Path) -> None:
         config = _serena_config()
         _, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
 
