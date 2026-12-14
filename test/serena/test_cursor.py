@@ -1060,6 +1060,20 @@ def test_a_failed_find_job_messages_its_error() -> None:
     notify.assert_called_once_with(job.status(), job.uri)
 
 
+def test_a_find_job_cancelled_before_its_search_fails_ends_cancelled() -> None:
+    from serena.tools.cursor_tools import CursorFindJob
+
+    notify = MagicMock(return_value="the-message")
+    job = CursorFindJob(MagicMock(side_effect=ZeroDivisionError("division by zero")), lambda: 1, lambda symbols: "", notify)
+
+    job.cancel()
+    job.run()
+
+    assert job.phase == "cancelled"
+    assert "\nerror: ZeroDivisionError: division by zero" in job.status()
+    notify.assert_called_once_with(job.status(), job.uri)
+
+
 def test_a_find_job_whose_message_cannot_be_sent_keeps_its_result() -> None:
     from serena.tools.cursor_tools import CursorFindJob
 

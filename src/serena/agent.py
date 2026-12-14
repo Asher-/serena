@@ -2019,9 +2019,11 @@ class SerenaAgent:
         self, session_key: int | None, project: Project, call_hold: _CallHold | None, cursor_manager: "CursorManager"
     ) -> None:
         """
-        Stores a rebuilt cursor manager on the session's owner (see :meth:`_keep_cursor_manager`).
+        Stores a rebuilt cursor manager on the session's owner (see :meth:`_keep_cursor_manager`). If the session ended before
+        the store, a tool call's manager is one the call alone uses, which closes as the call ends, so that a call outliving
+        its session, such as a detached job, goes on.
 
-        :raises SerialExecutor.Ended: if the session ended before the store; the manager is then dropped
+        :raises SerialExecutor.Ended: if the session ended before the store outside any call; the manager is then dropped
         """
         store_began = False
 
@@ -2033,10 +2035,14 @@ class SerenaAgent:
         try:
             self._session_owner_in_context(session_key).run(store)
         except SerialExecutor.Ended:
+            if store_began:
+                raise
             # the session ended before the store, so nothing keeps the manager
-            if not store_began:
-                self._drop_cursor_manager(cursor_manager)
-            raise
+            if call_hold is not None:
+                self._hold_cursor_manager_for_call(call_hold, cursor_manager)
+            self._drop_cursor_manager(cursor_manager)
+            if call_hold is None:
+                raise
 
     def _keep_cursor_manager(
         self, session_key: int | None, project: Project, call_hold: _CallHold | None, cursor_manager: "CursorManager"

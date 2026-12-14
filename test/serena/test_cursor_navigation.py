@@ -8,6 +8,7 @@ through SerenaAgent.get_tool() against the Python test repository.
 import contextvars
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -15,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from serena.agent import _CALL_HOLD_VAR, SerenaAgent
+from serena.agent import _CALL_HOLD_VAR, _SESSION_KEY_VAR, _SESSION_OWNER_VAR, SerenaAgent, _SessionOwner
 from serena.cursor import ALL_EDGE_TYPES, DEFAULT_EDGE_TYPES, CursorManager, CursorState, EdgeType, NeighborSymbol
 from serena.jobs import Job
 from serena.mcp import _CALL_SESSION_ID_VAR
@@ -42,7 +43,9 @@ from serena.tools.tools_base import ToolCallError
 from serena.util.brain_messages import MessageSender
 from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.util.serial_executor import SerialExecutor
 from test.conftest import project_with_ls_context
+from test.serena.session_owners import run_on_session_owners
 
 pytestmark = pytest.mark.python
 
@@ -1247,6 +1250,45 @@ def test_a_whole_project_find_runs_as_a_job_whose_result_is_messaged_and_no_long
     assert python_serena_agent.job_service.get(job.uri) is None
     with pytest.raises(ToolCallError, match="its end was already reported"):
         python_serena_agent.get_tool(JobStatusTool).apply(job_uri=job.uri)
+
+
+@pytest.mark.python
+def test_a_find_job_whose_session_ends_before_it_searches_ends(python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = f"serena-test-{uuid.uuid4()}"
+    project = python_serena_agent.get_active_project_or_raise()
+    run_on_session_owners(python_serena_agent, lambda: python_serena_agent._set_session_slot(key, project))
+    # the job's search waits, before it asks for a cursor manager, until its session has ended
+    gate, gather = threading.Event(), Project.gather_source_files
+    monkeypatch.setattr(Project, "gather_source_files", lambda self: gate.wait(60) and gather(self))
+    submit = MagicMock(wraps=python_serena_agent.job_service.submit)
+    monkeypatch.setattr(python_serena_agent.job_service, "submit", submit)
+    context = contextvars.copy_context()
+    context.run(_SESSION_KEY_VAR.set, key)
+    context.run(python_serena_agent.get_tool(CursorFindTool).apply, name_path_pattern="UserService", because="x", detach=True)
+    job: Job = submit.call_args.args[0]
+
+    python_serena_agent._evict_session_state(key)
+    gate.set()
+
+    assert job.ended.wait(120)
+    assert job.status().startswith(f"job {job.uri}: ended; 100% done")
+
+
+@pytest.mark.python
+def test_a_cursor_manager_asked_for_outside_a_call_after_its_session_ended_is_refused(python_serena_agent: SerenaAgent) -> None:
+    key = f"serena-test-{uuid.uuid4()}"
+    project = python_serena_agent.get_active_project_or_raise()
+    run_on_session_owners(python_serena_agent, lambda: python_serena_agent._set_session_slot(key, project))
+    # outside any call, as a task of the session that took its owner as it started
+    owner = python_serena_agent._session_owner(key)
+    context = contextvars.copy_context()
+    context.run(_SESSION_KEY_VAR.set, key)
+    context.run(_SESSION_OWNER_VAR.set, _SessionOwner(key, owner))
+
+    python_serena_agent._evict_session_state(key)
+
+    with pytest.raises(SerialExecutor.Ended):
+        context.run(python_serena_agent.get_cursor_manager)
 
 
 def test_a_find_job_reports_the_language_servers_it_has_searched(python_project: Project) -> None:

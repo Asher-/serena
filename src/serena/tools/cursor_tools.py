@@ -720,7 +720,7 @@ class CursorFindJob(Job):
             self.current_unit = ""
             self.phase, self.percent = ("cancelled", self.percent) if self._deadline.cut_short else ("ended", 100)
         except Exception as e:
-            self.error, self.phase = f"{e.__class__.__name__}: {e}", "failed"
+            self.error, self.phase = f"{e.__class__.__name__}: {e}", "cancelled" if self._deadline.at == -math.inf else "failed"
         finally:
             FILE_SEARCHED.reset(token)
             SEARCH_DEADLINE.reset(deadline_token)
