@@ -2025,19 +2025,12 @@ class SerenaAgent:
 
         :raises SerialExecutor.Ended: if the session ended before the store outside any call; the manager is then dropped
         """
-        store_began = False
-
-        def store() -> None:
-            nonlocal store_began
-            store_began = True
-            self._keep_cursor_manager(session_key, project, call_hold, cursor_manager)
-
         try:
-            self._session_owner_in_context(session_key).run(store)
+            self._session_owner_in_context(session_key).run(
+                lambda: self._keep_cursor_manager(session_key, project, call_hold, cursor_manager)
+            )
         except SerialExecutor.Ended:
-            if store_began:
-                raise
-            # the session ended before the store, so nothing keeps the manager
+            # the session ended before the store, which never ran, so nothing keeps the manager
             if call_hold is not None:
                 self._hold_cursor_manager_for_call(call_hold, cursor_manager)
             self._drop_cursor_manager(cursor_manager)
