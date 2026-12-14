@@ -362,7 +362,7 @@ def test_an_adoption_interrupted_while_it_takes_up_a_record_closes_every_record_
     descriptors = psutil.Process().num_fds()
 
     with pytest.raises(_Interruption):
-        supervise.Adoption(_InterruptedClaims(), (), (), continuations).adopt()
+        supervise.Adoption(_InterruptedClaims(), (), (), continuations).claim_calls()
     held = psutil.Process().num_fds()
     for process in left:
         process.kill()

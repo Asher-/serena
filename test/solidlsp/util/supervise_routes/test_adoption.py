@@ -6,6 +6,7 @@ by BRAIN_SUPERVISE: the records startup adoption cannot take up or whose call it
 import errno
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -84,15 +85,24 @@ def test_startup_adoption_answers_a_call_by_its_continuation_or_its_failure_and_
 
 
 def test_startup_adoption_names_this_instance_the_holder_of_a_process_it_takes_up(
-    root: Path, go: _Go, request: pytest.FixtureRequest
+    root: Path, go: _Go, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # the holder the ended instance left named, which would let the supervisor end the process once the grace passes
     journal = _journal_of("held")
     request.addfinalizer(journal.close)  # the journal's owners end with the test
     left = ended_with_test(request, _left(root, "held", "echo", go.wait))
     SERVICE.hold(left.record, 1, "1.000000")
+    # the holder is named on the thread that takes the process up
+    hold, named = RecordService.hold, threading.Event()
+
+    def held(self: RecordService, record: Path | str, pid: int, start: str) -> None:
+        hold(self, record, pid, start)
+        named.set()
+
+    monkeypatch.setattr(RecordService, "hold", held)
 
     watchers = supervise.Adoption(journal, (), (), _echo_continuations()).adopt()
+    assert named.wait(60)
     holder = ROW_STATES.of(left.record)
     go.fire()
     for watcher in watchers:

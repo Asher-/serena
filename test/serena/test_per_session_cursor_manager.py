@@ -60,6 +60,7 @@ def agent() -> Iterator[SerenaAgent]:
     a._session_close_registrations = {}
     a._session_owners = {}
     a._init_ended_session_index()
+    a._init_startup_activation_state()
     a._language_server_idle_stop = MagicMock()
     a._session_keys_by_project = {}
     a._cursor_session_keys_by_project = {}

@@ -156,17 +156,20 @@ class Adoption:
         """
         Claims the call of every record :meth:`adopt` takes up whose continuation answers it, reading no process's outcome,
         so that a ``resume`` of such a call waits for its answer; :meth:`adopt` gives up each claim no take-up answers for.
+        Every record listed is closed, however this ends.
 
         :param skip: the records of processes this instance holds already.
         """
         held = {Path(record) for record in skip}
-        for record in records():
-            with record:
-                if self._left_to_another(record, held):
-                    continue
-                if self._continuation(record) is not None:
+        pending = records()
+        try:
+            for record in pending:
+                if not self._left_to_another(record, held) and self._continuation(record) is not None:
                     self._calls.claim(record.call_id)
                     self._claimed.add(record.call_id)
+        finally:
+            for record in pending:
+                record.close()
 
     def _left_to_another(self, record: Record, held: set[Path]) -> bool:
         """

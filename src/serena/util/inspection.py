@@ -3,13 +3,13 @@
 import logging
 import os
 import shutil
-import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterator
 from typing import TypeVar
 
 from serena.util.file_system import GitignoreParser, scan_directory
 from solidlsp.ls_config import LanguageServerId, LanguageServerIdLike
+from solidlsp.util import supervise
 
 T = TypeVar("T")
 
@@ -72,7 +72,7 @@ def _files_of_tree(repo_path: str) -> list[str]:
     """
     listed = None
     if os.path.exists(os.path.join(repo_path, ".git")) and shutil.which("git") is not None:
-        listed = subprocess.run(
+        listed = supervise.run(
             ["git", "-C", repo_path, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], capture_output=True, check=False
         )
     if listed is not None and listed.returncode == 0:

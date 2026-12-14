@@ -515,7 +515,10 @@ class _RowStates(threading.local):
         session.stdin.write(f"select state from supervise_records where root = {root} and owner = {owner} and id = {identifier};\n")
         session.stdin.write(f"\\echo '{self._DONE}'\n")
         session.stdin.flush()
-        lines = list(iter(session.stdout.readline, f"{self._DONE}\n"))
+        lines: list[str] = []
+        while (line := session.stdout.readline()) != f"{self._DONE}\n":
+            assert line, f"the psql session ended with exit code {session.wait()} before it answered"
+            lines.append(line)
         return json.loads(lines[0]) if lines else None
 
     def _started(self) -> "subprocess.Popen[str]":

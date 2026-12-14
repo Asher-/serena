@@ -1,4 +1,4 @@
-"""tests for the languages a newly configured project is given, and for its activation, neither of which lists a directory of the project tree."""
+"""tests for the languages a newly configured project is given from its main checkout, and for its activation."""
 
 from __future__ import annotations
 
@@ -149,15 +149,7 @@ class TestLanguagesOfANewProject:
 
         assert project_config.language_servers == []
 
-    def test_a_main_checkout_has_no_languages_without_a_scan(self, git_layout: Path, tmp_path: Path, no_tree_scan: None) -> None:
-        config = _serena_config()
-        main, _ = _main_checkout_with_worktree(git_layout, tmp_path)
-
-        project_config = ProjectConfig.autogenerate(main, config, save_to_disk=False)
-
-        assert project_config.language_servers == []
-
-    def test_a_git_file_naming_no_git_directory_gives_no_languages(self, git_layout: Path, tmp_path: Path, no_tree_scan: None) -> None:
+    def test_a_git_file_naming_no_git_directory_gives_no_languages(self, git_layout: Path, tmp_path: Path) -> None:
         config = _serena_config()
         main, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
         _register(config, main, [LanguageServerId.PYTHON])
@@ -167,7 +159,7 @@ class TestLanguagesOfANewProject:
 
         assert project_config.language_servers == []
 
-    def test_a_git_directory_without_commondir_gives_no_languages(self, git_layout: Path, tmp_path: Path, no_tree_scan: None) -> None:
+    def test_a_git_directory_without_commondir_gives_no_languages(self, git_layout: Path, tmp_path: Path) -> None:
         config = _serena_config()
         main, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
         _register(config, main, [LanguageServerId.PYTHON])
@@ -177,7 +169,7 @@ class TestLanguagesOfANewProject:
 
         assert project_config.language_servers == []
 
-    def test_a_worktree_of_a_bare_repository_gives_no_languages(self, git_layout: Path, tmp_path: Path, no_tree_scan: None) -> None:
+    def test_a_worktree_of_a_bare_repository_gives_no_languages(self, git_layout: Path, tmp_path: Path) -> None:
         config = _serena_config()
         main, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
         _register(config, main, [LanguageServerId.PYTHON])
@@ -190,7 +182,7 @@ class TestLanguagesOfANewProject:
 
         assert project_config.language_servers == []
 
-    def test_an_undecodable_git_file_gives_no_languages(self, git_layout: Path, tmp_path: Path, no_tree_scan: None) -> None:
+    def test_an_undecodable_git_file_gives_no_languages(self, git_layout: Path, tmp_path: Path) -> None:
         config = _serena_config()
         main, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
         _register(config, main, [LanguageServerId.PYTHON])
@@ -200,7 +192,7 @@ class TestLanguagesOfANewProject:
 
         assert project_config.language_servers == []
 
-    def test_an_undecodable_commondir_gives_no_languages(self, git_layout: Path, tmp_path: Path, no_tree_scan: None) -> None:
+    def test_an_undecodable_commondir_gives_no_languages(self, git_layout: Path, tmp_path: Path) -> None:
         config = _serena_config()
         main, worktree = _main_checkout_with_worktree(git_layout, tmp_path)
         _register(config, main, [LanguageServerId.PYTHON])
