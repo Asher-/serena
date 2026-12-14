@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -1289,6 +1290,34 @@ def test_a_cursor_manager_asked_for_outside_a_call_after_its_session_ended_is_re
 
     with pytest.raises(SerialExecutor.Ended):
         context.run(python_serena_agent.get_cursor_manager)
+
+
+@pytest.mark.python
+def test_an_end_of_its_session_the_store_of_a_cursor_manager_meets_is_raised(
+    python_serena_agent: SerenaAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = f"serena-test-{uuid.uuid4()}"
+    project = python_serena_agent.get_active_project_or_raise()
+    run_on_session_owners(python_serena_agent, lambda: python_serena_agent._set_session_slot(key, project))
+    context = contextvars.copy_context()
+    context.run(_SESSION_KEY_VAR.set, key)
+    hold = context.run(python_serena_agent._pin_session_project_for_call, key)
+    context.run(_CALL_HOLD_VAR.set, hold)
+    # within a call, the session's end meets the store once it has kept the manager
+    keep = SerenaAgent._keep_cursor_manager
+
+    def kept(self: SerenaAgent, *args: Any) -> None:
+        keep(self, *args)
+        raise SerialExecutor.Ended("ended")
+
+    monkeypatch.setattr(SerenaAgent, "_keep_cursor_manager", kept)
+
+    try:
+        with pytest.raises(SerialExecutor.Ended):
+            context.run(python_serena_agent.get_cursor_manager)
+    finally:
+        python_serena_agent._unpin_project_for_call(hold)
+        python_serena_agent._evict_session_state(key)
 
 
 def test_a_find_job_reports_the_language_servers_it_has_searched(python_project: Project) -> None:
