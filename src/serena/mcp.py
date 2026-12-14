@@ -8,6 +8,7 @@ import atexit
 import contextvars
 import os
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import Future
@@ -91,9 +92,9 @@ class ProcessEndingServer(uvicorn.Server):
 async def serve_over_http(mcp_server: FastMCP, agent: SerenaAgent, transport: str, host: str, port: int) -> None:
     """
     Serves an MCP server over HTTP on a :class:`ProcessEndingServer` until the server ends. Uvicorn is given no logging
-    configuration, so that its defaults do not replace the process's. The agent's jobs are cancelled as the server
-    ends: the interpreter joins their workers before it runs any exit handler, and would wait for a job left running to
-    run to its end.
+    configuration, so that its defaults do not replace the process's. The agent's job service is shut down as the
+    server ends, on a thread of its own: the interpreter joins the jobs' workers before it runs any exit handler, and would
+    wait for a job left running to run to its end.
 
     :param mcp_server: the MCP server
     :param agent: the agent the MCP server serves
@@ -112,9 +113,7 @@ async def serve_over_http(mcp_server: FastMCP, agent: SerenaAgent, transport: st
     try:
         await ProcessEndingServer(config, agent).serve()
     finally:
-        agent.mark_ending_process()
-        for job in agent.job_service.jobs():
-            agent.job_service.cancel(job.uri)
+        threading.Thread(target=agent.job_service.shutdown).start()
 
 
 @dataclass
