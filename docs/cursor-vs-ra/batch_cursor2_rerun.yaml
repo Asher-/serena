@@ -5,11 +5,11 @@ topic_root: topic://project.serena.cursor-vs-ra
 tasks:
   - id: cursor-2
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-2/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-2/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
       strict_mcp_config: true
       allowed_tools:
         - mcp__serena__cursor_start

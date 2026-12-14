@@ -69,7 +69,7 @@ PILOT_RUNS = [
      "jsonl": "/Users/asher/.claude/projects/-Users-asher-Projects-iina/15ab7fff-d78f-4627-baf5-e04ae5f7b98f.jsonl"},
 ]
 
-DEFAULT_TEMPLATE = "/Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/templates/blind-judge-prompt.md"
+DEFAULT_TEMPLATE = "/Users/asher/Projects/claude/serena/docs/cursor-vs-ra/templates/blind-judge-prompt.md"
 DEFAULT_MODEL = "claude-opus-4-7"
 DEFAULT_SEED = 42
 DEFAULT_TOPIC_ROOT = "topic://project.serena.cursor-vs-ra"

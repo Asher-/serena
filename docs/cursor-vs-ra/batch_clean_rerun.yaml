@@ -11,11 +11,11 @@ topic_root: topic://project.serena.cursor-vs-ra
 tasks:
   - id: cursor-1
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-1/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-1/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
       strict_mcp_config: true
       allowed_tools:
         - mcp__serena__cursor_start
@@ -74,11 +74,11 @@ tasks:
 
   - id: ra-0
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-0/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-0/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
       strict_mcp_config: true
       allowed_tools:
         - mcp__serena__find_symbol
@@ -100,11 +100,11 @@ tasks:
 
   - id: ra-1
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-1/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-1/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
       strict_mcp_config: true
       allowed_tools:
         - mcp__serena__find_symbol
@@ -126,11 +126,11 @@ tasks:
 
   - id: ra-2
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-2/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-2/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
       strict_mcp_config: true
       allowed_tools:
         - mcp__serena__find_symbol

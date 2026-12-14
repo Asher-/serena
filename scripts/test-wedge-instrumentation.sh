@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-SERENA_BIN="${SERENA_BIN:-/Users/asher/Dropbox/Projects/claude/serena/.venv/bin/serena}"
+SERENA_BIN="${SERENA_BIN:-/Users/asher/Projects/claude/serena/.venv/bin/serena}"
 PORT="${PORT:-19102}"
 STARTUP_WAIT_S="${STARTUP_WAIT_S:-15}"
 SIGUSR1_DUMP_WAIT_S="${SIGUSR1_DUMP_WAIT_S:-5}"

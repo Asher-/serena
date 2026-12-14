@@ -37,7 +37,7 @@ from test.serena.test_streamable_http_cc_session_key import _make_mcp_ctx
 agent = _agent_fixture
 """the fixture of the binding tests, bound here under its own name so pytest serves it to this module's tests"""
 
-_HOOK = Path(os.environ.get("SERENA_CARRY_AGENT_ID_HOOK", "~/Dropbox/Projects/claude/brain/hooks/carry-serena-agent-id.sh")).expanduser()
+_HOOK = Path(os.environ.get("SERENA_CARRY_AGENT_ID_HOOK", "~/Projects/claude/brain/hooks/carry-serena-agent-id.sh")).expanduser()
 """brain's PreToolUse hook that carries a subagent's agent_id into a serena tool call"""
 
 _TOOL_NAME = "mcp____serena__{}"

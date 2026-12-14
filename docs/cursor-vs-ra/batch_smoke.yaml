@@ -12,8 +12,8 @@ topic_root: topic://project.serena.cursor-vs-ra
 # silent missing-findings.md failure pre-launch.
 #
 # Pass criteria (assert after `orchestrate` exits):
-#   1. /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-smoke/findings.md exists and is non-empty.
-#   2. /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-smoke/findings.md exists and is non-empty.
+#   1. /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-smoke/findings.md exists and is non-empty.
+#   2. /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-smoke/findings.md exists and is non-empty.
 #   3. Each session log shows the agent calling at least one of its arm-specific
 #      tools (cursor_overview / cursor_start ... or get_symbols_overview /
 #      find_symbol ...) — proving the strict-mcp-config gate worked.
@@ -21,11 +21,11 @@ topic_root: topic://project.serena.cursor-vs-ra
 tasks:
   - id: cursor-smoke
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-smoke/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-smoke/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
       strict_mcp_config: true
       allowed_tools:
         - mcp__serena__cursor_start
@@ -46,11 +46,11 @@ tasks:
 
   - id: ra-smoke
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-smoke/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/ra-smoke/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config.json
       strict_mcp_config: true
       allowed_tools:
         - mcp__serena__find_symbol

@@ -37,11 +37,11 @@ topic_root: topic://project.serena.cursor-vs-ra
 tasks:
   - id: cursor-0
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-0/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-0/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config-cursor.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config-cursor.json
       strict_mcp_config: true
       builtin_tools: "Write,ToolSearch"
       settings: /Users/asher/.claude/orchestrate-settings/cursor-arm.json
@@ -114,11 +114,11 @@ tasks:
   - id: cursor-1
     depends_on: [cursor-0]
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-1/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-1/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config-cursor.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config-cursor.json
       strict_mcp_config: true
       builtin_tools: "Write,ToolSearch"
       settings: /Users/asher/.claude/orchestrate-settings/cursor-arm.json
@@ -127,11 +127,11 @@ tasks:
   - id: cursor-2
     depends_on: [cursor-1]
     roots: [topic://project.serena.cursor-vs-ra]
-    findings: /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-2/findings.md
+    findings: /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/runs/cursor-2/findings.md
     skip_preamble: true
     options:
       mcp_config:
-        - /Users/asher/Dropbox/Projects/claude/serena/docs/cursor-vs-ra/mcp-config-cursor.json
+        - /Users/asher/Projects/claude/serena/docs/cursor-vs-ra/mcp-config-cursor.json
       strict_mcp_config: true
       builtin_tools: "Write,ToolSearch"
       settings: /Users/asher/.claude/orchestrate-settings/cursor-arm.json
