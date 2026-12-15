@@ -21,6 +21,7 @@ from serena.cursor import (
 )
 from serena.symbol import LanguageServerSymbol, LanguageServerSymbolLocation, PositionInFile
 from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import PathUtils
 
 if TYPE_CHECKING:
@@ -53,6 +54,8 @@ def _make_symbol(
     sym = MagicMock(spec=LanguageServerSymbol)
     sym.name = name
     sym.symbol_kind_name = kind_name
+    sym.symbol_kind = SymbolKind[kind_name]
+    sym.symbol_root = {"name": name, "kind": SymbolKind[kind_name], "children": []}
     sym.relative_path = rel_path
     sym.line = line
     sym.column = col

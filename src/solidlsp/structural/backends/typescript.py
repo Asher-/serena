@@ -430,9 +430,11 @@ def _install_dependencies_if_needed() -> None:
 class _TsBridge(StructuralBridge):
     """Long-lived ``node bridge.mjs`` process, shared by a single :class:`TypeScriptStructuralLanguage` instance."""
 
-    def __init__(self, entry_path: Path):
-        """:param entry_path: absolute path to the bridge entry script."""
-        super().__init__(["node", str(entry_path)], "typescript")
+    def __init__(self, entry_path: Path, session: str | None = None):
+        """:param entry_path: absolute path to the bridge entry script.
+        :param session: the key of the session the bridge serves, or None for a bridge of no session.
+        """
+        super().__init__(["node", str(entry_path)], "typescript", session)
 
 
 # -----------------------------------------------------------------------------
@@ -567,14 +569,17 @@ class TypeScriptStructuralLanguage(StructuralLanguage):
         self,
         name_resolver: LogicalNameResolver | None = None,
         entry_path: Path | None = None,
+        session: str | None = None,
     ):
         """:param name_resolver: the resolver exposed via :attr:`name_resolver`.
             Defaults to a :class:`TypeScriptLogicalNameResolver` rooted at CWD.
         :param entry_path: explicit path to the bridge entry script. If ``None``,
             uses the bundled ``typescript_bridge/bridge.mjs``.
+        :param session: the key of the session the backend's bridge serves, or None outside any session.
         """
         self._name_resolver = name_resolver or TypeScriptLogicalNameResolver(Path.cwd())
         self._explicit_entry = entry_path
+        self._session = session
         self._bridge: _TsBridge | None = None
 
     # ---- identity ----------------------------------------------------------
@@ -598,7 +603,7 @@ class TypeScriptStructuralLanguage(StructuralLanguage):
             entry = self._explicit_entry or _bridge_entry_path()
             if self._explicit_entry is None:
                 _install_dependencies_if_needed()
-            self._bridge = _TsBridge(entry)
+            self._bridge = _TsBridge(entry, self._session)
         return self._bridge
 
     def close(self) -> None:

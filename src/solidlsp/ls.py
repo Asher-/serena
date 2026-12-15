@@ -377,6 +377,13 @@ class SymbolBody(ToStringMixin):
         """
         return SymbolBody(lines, self._start_line, self._start_col, self._end_line, self._end_col)
 
+    def is_of_same_text_as(self, other: "SymbolBody") -> bool:
+        """
+        :param other: the body of another symbol
+        :return: whether both bodies are ranges of files whose lines are the same; False when either holds only its range
+        """
+        return self._lines is not None and (self._lines is other._lines or self._lines == other._lines)
+
     def get_text(self) -> str:
         assert self._lines is not None, "the text of a body holding only its range cannot be extracted"
         end_line, end_col = self._resolved_end(self._lines)

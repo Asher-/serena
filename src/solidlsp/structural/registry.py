@@ -231,56 +231,56 @@ def _toml_backend_factory() -> "StructuralLanguage":
     return TomlStructuralLanguage()
 
 
-def _swift_backend_factory() -> "StructuralLanguage":
+def _swift_backend_factory(session: str | None) -> "StructuralLanguage":
     # lazy import: the swift bridge subprocess is only spun up when requested
     from solidlsp.structural.backends.swift import SwiftStructuralLanguage
 
-    return SwiftStructuralLanguage()
+    return SwiftStructuralLanguage(session=session)
 
 
-def _typescript_backend_factory() -> "StructuralLanguage":
+def _typescript_backend_factory(session: str | None) -> "StructuralLanguage":
     # lazy import: the typescript bridge subprocess is only spun up when requested
     from solidlsp.structural.backends.typescript import TypeScriptStructuralLanguage
 
-    return TypeScriptStructuralLanguage()
+    return TypeScriptStructuralLanguage(session=session)
 
 
-def _go_backend_factory() -> "StructuralLanguage":
+def _go_backend_factory(session: str | None) -> "StructuralLanguage":
     # lazy import: the go bridge subprocess is only spun up when requested
     from solidlsp.structural.backends.go import GoStructuralLanguage
 
-    return GoStructuralLanguage()
+    return GoStructuralLanguage(session=session)
 
 
-def _rust_backend_factory() -> "StructuralLanguage":
+def _rust_backend_factory(session: str | None) -> "StructuralLanguage":
     # lazy import: the rust bridge subprocess is only spun up when requested
     from solidlsp.structural.backends.rust import RustStructuralLanguage
 
-    return RustStructuralLanguage()
+    return RustStructuralLanguage(session=session)
 
 
-def _java_backend_factory() -> "StructuralLanguage":
+def _java_backend_factory(session: str | None) -> "StructuralLanguage":
     # lazy import: the java bridge subprocess is only spun up when requested
     from solidlsp.structural.backends.java import JavaStructuralLanguage
 
-    return JavaStructuralLanguage()
+    return JavaStructuralLanguage(session=session)
 
 
-def _ruby_backend_factory() -> "StructuralLanguage":
+def _ruby_backend_factory(session: str | None) -> "StructuralLanguage":
     # lazy import: the ruby bridge subprocess is only spun up when requested.
     # Prism ships as a Ruby stdlib module since Ruby 3.3, so no gem install
     # step is needed -- only a recent enough ruby binary on PATH.
     from solidlsp.structural.backends.ruby import RubyStructuralLanguage
 
-    return RubyStructuralLanguage()
+    return RubyStructuralLanguage(session=session)
 
 
-def _csharp_backend_factory() -> "StructuralLanguage":
+def _csharp_backend_factory(session: str | None) -> "StructuralLanguage":
     # lazy import: the csharp bridge subprocess is only spun up when requested
     # and `dotnet build` runs on demand on the first request.
     from solidlsp.structural.backends.csharp import CSharpStructuralLanguage
 
-    return CSharpStructuralLanguage()
+    return CSharpStructuralLanguage(session=session)
 
 
 def _tree_sitter_fallback(relative_path: str) -> "StructuralLanguage | None":
@@ -291,7 +291,7 @@ def _tree_sitter_fallback(relative_path: str) -> "StructuralLanguage | None":
     return tree_sitter_fallback_resolver(relative_path)
 
 
-def default_structural_backend_registry() -> StructuralBackendRegistry:
+def default_structural_backend_registry(session: str | None = None) -> StructuralBackendRegistry:
     """Build the default registry pre-populated with Serena's thirteen structural backends.
 
     The default registry covers the languages that currently have a
@@ -300,6 +300,7 @@ def default_structural_backend_registry() -> StructuralBackendRegistry:
     registered with lazy factories so simply constructing the registry imposes
     no import cost beyond this module itself.
 
+    :param session: the key of the session whose bridges the bridge-backed backends run, or None outside any session.
     :return: a fresh :class:`StructuralBackendRegistry` with defaults registered.
     """
     registry = StructuralBackendRegistry()
@@ -318,7 +319,7 @@ def default_structural_backend_registry() -> StructuralBackendRegistry:
     registry.register("markdown", [".md", ".markdown"], _markdown_backend_factory)
 
     # Swift: SwiftSyntax via subprocess bridge; kept lazy because it spawns a process on first use.
-    registry.register("swift", [".swift"], _swift_backend_factory)
+    registry.register("swift", [".swift"], lambda: _swift_backend_factory(session))
 
     # JSON: in-house round-trip CST backend; no LSP component, structural-only.
     registry.register("json", [".json"], _json_backend_factory)
@@ -330,26 +331,26 @@ def default_structural_backend_registry() -> StructuralBackendRegistry:
     registry.register("toml", [".toml"], _toml_backend_factory)
 
     # TypeScript: TS compiler via Node.js subprocess bridge; lazy because it spawns a process on first use.
-    registry.register("typescript", [".ts", ".mts", ".cts"], _typescript_backend_factory)
+    registry.register("typescript", [".ts", ".mts", ".cts"], lambda: _typescript_backend_factory(session))
 
     # Go: go/ast via subprocess bridge; lazy because it spawns a process on first use.
-    registry.register("go", [".go"], _go_backend_factory)
+    registry.register("go", [".go"], lambda: _go_backend_factory(session))
 
     # Rust: syn via subprocess bridge; lazy because it spawns a process on first use
     # and cargo builds on demand on the first request.
-    registry.register("rust", [".rs"], _rust_backend_factory)
+    registry.register("rust", [".rs"], lambda: _rust_backend_factory(session))
 
     # Java: javaparser-core via subprocess bridge; lazy because it spawns a
     # process on first use and mvn package builds on demand on the first request.
-    registry.register("java", [".java"], _java_backend_factory)
+    registry.register("java", [".java"], lambda: _java_backend_factory(session))
 
     # Ruby: Prism via subprocess bridge; lazy because it spawns a process on
     # first use. Prism is stdlib since Ruby 3.3, so no gem install is needed.
-    registry.register("ruby", [".rb"], _ruby_backend_factory)
+    registry.register("ruby", [".rb"], lambda: _ruby_backend_factory(session))
 
     # C#: Roslyn via subprocess bridge; lazy because it spawns a process on
     # first use and `dotnet build` runs on demand on the first request.
-    registry.register("csharp", [".cs"], _csharp_backend_factory)
+    registry.register("csharp", [".cs"], lambda: _csharp_backend_factory(session))
 
     # tree-sitter fallback rung (spec-v2 §5.8): the unknown-extension resolver,
     # below the explicit thirteen, so any unmapped-but-parseable file still reads

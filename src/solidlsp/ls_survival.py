@@ -251,15 +251,42 @@ class KeptStates(Generic[S]):
             self.remove(state)
             return True
         with record:
-            if not record.outcome().ended and not state.adoptable():
-                log.info("Stopping %s, which no instance can take over", state.record)
-                record.stop()
             if not record.outcome().ended:
-                return False
-            # the state goes before the row, so a crash between leaves no state naming no row
-            self.remove(state)
-            record.discard()
+                if state.adoptable():
+                    return False
+                log.info("Stopping %s, which no instance can take over", state.record)
+            self._end(state, record)
             return True
+
+    def _end(self, state: S, record: supervise.Record) -> None:
+        """
+        Stops the process if it still runs, then removes its state and consumes its outcome.
+
+        :param state: a state this instance has claimed.
+        :param record: the process's record.
+        """
+        if not record.outcome().ended:
+            record.stop()
+        # the state goes before the row, so a crash between leaves no state naming no row
+        self.remove(state)
+        record.discard()
+
+    def stop_held(self, ended: Callable[[S], bool]) -> None:
+        """
+        Stops every process of the command this instance holds for a first use (see :class:`Holdings`) that no first use
+        will come for, as the instance that started it would have.
+
+        :param ended: tells of a state whether the use its process was kept for has ended.
+        """
+        while (state := HOLDINGS.take(self, ended)) is not None:
+            try:
+                record = supervise.Record.load(Path(state.record))
+            except FileNotFoundError:
+                self.remove(state)
+                continue
+            log.info("Stopping %s, whose use has ended", state.record)
+            with record:
+                self._end(state, record)
 
     def claim(self) -> S | None:
         """
@@ -434,34 +461,38 @@ class Holdings:
                 return
         threading.Thread(target=self._watch, args=(states, state, released), name=f"held-{Path(state.record).stem}", daemon=True).start()
 
-    def take(self, states: KeptStates[S]) -> S | None:
+    def take(self, states: KeptStates[S], wanted: Callable[[S], bool] = lambda state: True) -> S | None:
         """
         :param states: the state files of a command.
-        :return: the state of a live process of that command this instance holds, now the caller's, or None. A held
-            process found ended has its outcome consumed.
+        :param wanted: tells of a held state whether the caller takes it; any other stays held.
+        :return: the wanted state of a live process of that command this instance holds, now the caller's, or None. A
+            wanted process found ended has its outcome consumed.
         """
         for path in states.own_paths():
-            state = self._take_one(states, path) if release_path(path).exists() else None
+            if not release_path(path).exists() or (held := states.load(path)) is None or not wanted(held):
+                continue
+            state = self._take_one(states, path)
             if state is not None:
                 return state
         return None
 
-    def take_or_take_over(self, states: KeptStates[S]) -> S | None:
+    def take_or_take_over(self, states: KeptStates[S], wanted: Callable[[S], bool] = lambda state: True) -> S | None:
         """
         Takes a command's process for its first use, once elected in :data:`PENDING_COMMANDS`, so that it waits for that
         command's take-over in flight alone: every live process of the command an ended instance held is first taken over
         and held, so that none is left unowned, and one this instance holds is then taken.
 
         :param states: the state files of the command.
-        :return: the state of a live process of that command, now the caller's: one this instance holds, else one an ended
-            instance held; None when there is none.
+        :param wanted: tells of a held state whether the caller takes it; any other stays held.
+        :return: the wanted state of a live process of that command, now the caller's: one this instance holds, else one an
+            ended instance held; None when there is none.
         """
         while not PENDING_COMMANDS.mark(states):
             PENDING_COMMANDS.await_clear(states)
         try:
             while (state := states.take_over()) is not None:
                 self.hold(states, state)
-            return self.take(states)
+            return self.take(states, wanted)
         finally:
             PENDING_COMMANDS.clear(states)
 

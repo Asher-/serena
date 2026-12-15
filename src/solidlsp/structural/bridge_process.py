@@ -12,7 +12,7 @@ import struct
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
@@ -56,6 +56,15 @@ class BridgeState(KeptState):
 
     stdout_offset: int = 0
     """an offset of the bridge's stdout at a frame's first byte, below which every byte has been consumed."""
+    session: str | None = None
+    """the key of the session the bridge serves, or None for a bridge of no session a next instance could meet again."""
+
+    def adoptable(self) -> bool:
+        """
+        :return: whether the bridge names its session: only that session's first use takes it, and only that session's end
+            stops it, so one naming none would be held for as long as it runs.
+        """
+        return self.session is not None
 
 
 class BridgeStates(KeptStates[BridgeState]):
@@ -71,6 +80,16 @@ class BridgeStates(KeptStates[BridgeState]):
         """
         super().__init__(list(command), processes)
 
+    @classmethod
+    def stop_held_of(cls, ended: Callable[[str], bool]) -> None:
+        """
+        Stops every bridge this instance holds for a session that has ended.
+
+        :param ended: tells of a session key whether the session has ended.
+        """
+        for states in cls.everywhere():
+            states.stop_held(lambda state: state.session is not None and ended(state.session))
+
 
 class StructuralBridge:
     """
@@ -81,11 +100,14 @@ class StructuralBridge:
     _of_this_process: ClassVar[set["StructuralBridge"]] = set()
     """the bridges of this process, each until it is released or closed"""
 
-    def __init__(self, command: Sequence[str], language_key: str) -> None:
+    def __init__(self, command: Sequence[str], language_key: str, session: str | None = None) -> None:
         """
         :param command: the command that starts the bridge.
         :param language_key: the language named by a :class:`ParseError` when the bridge fails.
+        :param session: the key of the session the bridge serves, whose bridge alone it adopts; None for a bridge of no
+            session, which adopts none.
         """
+        self._session = session
         self._command = [str(argument) for argument in command]
         self._language_key = language_key
         self._states = BridgeStates(self._command)
@@ -193,7 +215,7 @@ class StructuralBridge:
             held=True,
         )
         # its spec names this instance holder, so the state names it alone
-        self._state = BridgeState(record=str(process.record), instance_pid=0)
+        self._state = BridgeState(record=str(process.record), instance_pid=0, session=self._session)
         self._state.take()
         self._states.save(self._state)
         self._consumed = 0
@@ -201,10 +223,10 @@ class StructuralBridge:
 
     def _adopt(self) -> supervise.Popen | None:
         """
-        :return: a live bridge this instance took over when it started or an ended instance left, now this instance's,
-            or None when no such bridge answers.
+        :return: a live bridge of this bridge's session that this instance took over when it started or an ended instance
+            left, now this instance's, or None when no such bridge answers.
         """
-        while (state := HOLDINGS.take_or_take_over(self._states)) is not None:
+        while (state := HOLDINGS.take_or_take_over(self._states, lambda held: held.session == self._session)) is not None:
             try:
                 process = supervise.Popen.adopt(Path(state.record), state.stdout_offset)
             except FileNotFoundError:

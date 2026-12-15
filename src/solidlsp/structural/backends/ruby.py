@@ -323,9 +323,11 @@ def _ruby_binary() -> str:
 class _RubyBridge(StructuralBridge):
     """Long-lived ``ruby bridge.rb`` process, shared by a single :class:`RubyStructuralLanguage` instance."""
 
-    def __init__(self, entry_path: Path):
-        """:param entry_path: absolute path to the bridge entry script."""
-        super().__init__([_ruby_binary(), str(entry_path)], "ruby")
+    def __init__(self, entry_path: Path, session: str | None = None):
+        """:param entry_path: absolute path to the bridge entry script.
+        :param session: the key of the session the bridge serves, or None for a bridge of no session.
+        """
+        super().__init__([_ruby_binary(), str(entry_path)], "ruby", session)
 
 
 # -----------------------------------------------------------------------------
@@ -410,14 +412,17 @@ class RubyStructuralLanguage(StructuralLanguage):
         self,
         name_resolver: LogicalNameResolver | None = None,
         entry_path: Path | None = None,
+        session: str | None = None,
     ):
         """:param name_resolver: the resolver exposed via :attr:`name_resolver`.
             Defaults to a :class:`RubyLogicalNameResolver` rooted at CWD.
         :param entry_path: explicit path to the bridge entry script. If
             ``None``, uses the bundled ``ruby_bridge/bridge.rb``.
+        :param session: the key of the session the backend's bridge serves, or None outside any session.
         """
         self._name_resolver = name_resolver or RubyLogicalNameResolver(Path.cwd())
         self._explicit_entry = entry_path
+        self._session = session
         self._bridge: _RubyBridge | None = None
 
     # ---- identity ----------------------------------------------------------
@@ -445,7 +450,7 @@ class RubyStructuralLanguage(StructuralLanguage):
                     source_preview="",
                     detail=f"ruby bridge entry script missing at {entry}",
                 )
-            self._bridge = _RubyBridge(entry)
+            self._bridge = _RubyBridge(entry, self._session)
         return self._bridge
 
     def close(self) -> None:

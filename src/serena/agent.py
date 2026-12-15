@@ -96,6 +96,7 @@ from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerIdLike
 from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
 from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates, StructuralBridge
+from solidlsp.structural.registry import default_structural_backend_registry
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 from solidlsp.util.elected_slot import ElectedSlot
@@ -232,9 +233,15 @@ class _MovesJoin:
         self._release()
 
 
+class CallAlreadyAnsweredError(Exception):
+    """
+    The refusal of a change to a session's state by a call that has been answered without its outcome.
+    """
+
+
 class _SessionOwner:
     """
-    The owner of a session that a call of the session took as it started.
+    The owner of a session that a call of the session took as it started, through which the call changes the session's state.
     """
 
     def __init__(self, session_key: str | int, owner: SerialExecutor) -> None:
@@ -244,6 +251,19 @@ class _SessionOwner:
         """
         self.session_key = session_key
         self.owner = owner
+        self.task: TaskExecutor.Task | None = None
+        """the call's task, set before it is submitted"""
+
+    def refuse_change_of_answered_call(self) -> None:
+        """
+        Must be called on the owner, in the piece of work that makes the change: every call issued after the answer changes
+        the session on the same owner, so a change admitted here precedes each of theirs.
+
+        :raises CallAlreadyAnsweredError: if the call's task was cancelled, at its deadline or otherwise, so that the call was
+            answered without its outcome while its body runs on
+        """
+        if self.task is not None and self.task.future.cancelled():
+            raise CallAlreadyAnsweredError(f"{self.task.name} was answered without its outcome and no longer changes its session")
 
 
 _SESSION_OWNER_VAR: "_contextvars.ContextVar[_SessionOwner | None]" = _contextvars.ContextVar("serena_session_owner", default=None)
@@ -2214,6 +2234,19 @@ class SerenaAgent:
             finally:
                 LanguageServerStates.hold_everywhere()
                 BridgeStates.hold_everywhere()
+                # a session's end discards its record before it stops the bridges held for it, and the bridges are held
+                # before the records are read here, so one of the two stops each bridge of a session ending meanwhile
+                BridgeStates.stop_held_of(self._is_session_unknown)
+
+    def _is_session_unknown(self, session_key: str) -> bool:
+        """
+        :param session_key: the key of a session an ended instance served
+        :return: whether neither this process nor the durable store knows a project the session activated: the session
+            ended while no instance ran, or nothing of it outlived the instance that served it
+        """
+        if session_key in self._explicit_project_roots_by_session:
+            return False
+        return self._explicit_project_root_store.get(session_key) is None
 
     def open_dashboard(self) -> bool:
         """
@@ -2290,7 +2323,7 @@ class SerenaAgent:
         """
         session_key = _SESSION_KEY_VAR.get(None)
         call_hold = _CALL_HOLD_VAR.get()
-        left_project, hold_moved = self._session_owner_in_context(session_key).run(lambda: self._bind_slot(session_key, call_hold, project))
+        left_project, hold_moved = self._change_session(session_key, lambda: self._bind_slot(session_key, call_hold, project))
         self._post_release_decision(left_project)
         if hold_moved and project is not None:
             self._language_server_idle_stop.wait_for_stop(project)
@@ -2432,6 +2465,25 @@ class SerenaAgent:
         if taken is not None and taken.session_key == session_key:
             return taken.owner
         return self._session_owner(session_key)
+
+    def _change_session(self, session_key: str | int | None, change: Callable[[], T]) -> T:
+        """
+        Makes a change to what the calling call binds its session to, on the session's owner (see
+        :meth:`_session_owner_in_context`).
+
+        :param session_key: the key of the session, or None for the callers outside any session
+        :param change: the change
+        :return: what the change returned
+        :raises CallAlreadyAnsweredError: if the calling call was answered without its outcome, the change then not made
+        """
+
+        def change_unless_answered() -> T:
+            taken = _SESSION_OWNER_VAR.get()
+            if taken is not None and taken.session_key == session_key:
+                taken.refuse_change_of_answered_call()
+            return change()
+
+        return self._session_owner_in_context(session_key).run(change_unless_answered)
 
     def _end_session_owner(self, session_key: str | int | None) -> None:
         """
@@ -2669,7 +2721,9 @@ class SerenaAgent:
         from serena.cursor import CursorManager
 
         owner = project.holders_owner
-        use = _CursorManagerUse(CursorManager(project), session_key, owner)
+        # a key that is no text names a connection of this process, which no next instance meets again
+        registry = default_structural_backend_registry(session_key if isinstance(session_key, str) else None)
+        use = _CursorManagerUse(CursorManager(project, registry), session_key, owner)
         self._take_up_cursor_manager(use)
         return use.cursor_manager
 
@@ -3329,6 +3383,7 @@ class SerenaAgent:
         # the keys indexed under the forwarded id, never a key that merely shares its leading characters
         evicted = self._evict_ended(("forwarded", forwarded_session_id))
         self._explicit_project_root_store.discard_owner(forwarded_session_id)
+        self._stop_bridges_held_for(("forwarded", forwarded_session_id))
         return evicted
 
     def evict_claude_session(self, claude_session_id: str) -> list[str]:
@@ -3359,7 +3414,18 @@ class SerenaAgent:
         """
         evicted = self._evict_ended(("claude", claude_session_id))
         self._explicit_project_root_store.discard_owner(f"session/{claude_session_id}")
+        self._stop_bridges_held_for(("claude", claude_session_id))
         return evicted
+
+    def _stop_bridges_held_for(self, ended_id: tuple[str, str]) -> None:
+        """
+        Stops the bridges an ended instance started for an ended session that the session has not used since; an ending
+        process leaves them to the next instance, which finds the session's record gone.
+
+        :param ended_id: the id of the ended session, as :meth:`_ended_ids` gives it
+        """
+        if not self._ending_process:
+            BridgeStates.stop_held_of(lambda session_key: ended_id in self._ended_ids(session_key))
 
     def register_claude_process(self, claude_session_id: str, pid: int, process_start: str) -> None:
         """
@@ -3475,7 +3541,7 @@ class SerenaAgent:
         mode_overrides = ModeSelectionDefinitionWithBaseModes(base_modes=[], default_modes=mode_names)
         session_key = _SESSION_KEY_VAR.get(None)
         if session_key is not None:
-            self._session_owner_in_context(session_key).run(lambda: self._mode_overrides_by_session.update({session_key: mode_overrides}))
+            self._change_session(session_key, lambda: self._mode_overrides_by_session.update({session_key: mode_overrides}))
         else:
             self._mode_overrides = mode_overrides
         self._update_active_modes()
@@ -3894,7 +3960,7 @@ class SerenaAgent:
         session_key = _SESSION_KEY_VAR.get(None)
         active_modes = self._derive_active_modes(self._active_project, self._mode_overrides_of(session_key))
         if session_key is not None:
-            self._session_owner_in_context(session_key).run(lambda: self._active_modes_by_session.update({session_key: active_modes}))
+            self._change_session(session_key, lambda: self._active_modes_by_session.update({session_key: active_modes}))
         else:
             self._active_modes = active_modes
         if log_message:
@@ -3909,7 +3975,7 @@ class SerenaAgent:
         active_tools = self._derive_active_tools(self._calling_active_modes(), self._active_project)
         session_key = _SESSION_KEY_VAR.get(None)
         if session_key is not None:
-            self._session_owner_in_context(session_key).run(lambda: self._active_tools_by_session.update({session_key: active_tools}))
+            self._change_session(session_key, lambda: self._active_tools_by_session.update({session_key: active_tools}))
         else:
             self._active_tools = active_tools
         log.info(f"Active tools ({len(active_tools)}): {', '.join(active_tools.tool_names)}")
@@ -4013,8 +4079,10 @@ class SerenaAgent:
         # the owner queues the task in issue order, so the caller (maybe the MCP event loop) waits on no owner thread
         owner = self._session_owner_in_context(session_key)
         context = _contextvars.copy_context()
-        context.run(_SESSION_OWNER_VAR.set, _SessionOwner(session_key, owner))
+        taken = _SessionOwner(session_key, owner)
+        context.run(_SESSION_OWNER_VAR.set, taken)
         task_obj: TaskExecutor.Task[T] = context.run(TaskExecutor.Task, task, name or getattr(task, "__name__", "task"), logged, timeout)
+        taken.task = task_obj
 
         def submit() -> None:
             try:
@@ -4182,7 +4250,7 @@ class SerenaAgent:
             manager is dropped
         """
         if session_key is not None:
-            self._session_owner_in_context(session_key).post(lambda: self._set_session_cursor_manager(session_key, None))
+            self._change_session(session_key, lambda: self._set_session_cursor_manager(session_key, None))
         else:
             self._session_owner_in_context(None).post(lambda: self._set_legacy_cursor_manager(None))
 
@@ -4200,7 +4268,7 @@ class SerenaAgent:
             self._explicit_project_roots_by_session[session_key] = project.project_root
             self._explicit_project_root_store.set(session_key, project.project_root)
 
-        self._session_owner_in_context(session_key).run(record_root)
+        self._change_session(session_key, record_root)
 
     def _update_modes_on_activation(self, update_active_modes: bool) -> set[str] | None:
         """

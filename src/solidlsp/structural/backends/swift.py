@@ -434,9 +434,11 @@ def _build_bridge_if_needed() -> Path:
 class _SwiftBridge(StructuralBridge):
     """Long-lived ``serena-swift-bridge`` process, shared by a single :class:`SwiftStructuralLanguage` instance."""
 
-    def __init__(self, binary_path: Path):
-        """:param binary_path: absolute path to the serena-swift-bridge executable."""
-        super().__init__([str(binary_path)], "swift")
+    def __init__(self, binary_path: Path, session: str | None = None):
+        """:param binary_path: absolute path to the serena-swift-bridge executable.
+        :param session: the key of the session the bridge serves, or None for a bridge of no session.
+        """
+        super().__init__([str(binary_path)], "swift", session)
 
 
 # -----------------------------------------------------------------------------
@@ -566,14 +568,17 @@ class SwiftStructuralLanguage(StructuralLanguage):
         self,
         name_resolver: LogicalNameResolver | None = None,
         binary_path: Path | None = None,
+        session: str | None = None,
     ):
         """:param name_resolver: the resolver exposed via :attr:`name_resolver`.
             Defaults to a :class:`SwiftLogicalNameResolver` rooted at CWD.
         :param binary_path: explicit path to the bridge binary. If ``None``,
             builds from the package source at first use.
+        :param session: the key of the session the backend's bridge serves, or None outside any session.
         """
         self._name_resolver = name_resolver or SwiftLogicalNameResolver(Path.cwd())
         self._explicit_binary = binary_path
+        self._session = session
         self._bridge: _SwiftBridge | None = None
 
     # ---- identity ----------------------------------------------------------
@@ -595,7 +600,7 @@ class SwiftStructuralLanguage(StructuralLanguage):
     def _get_bridge(self) -> _SwiftBridge:
         if self._bridge is None:
             binary = self._explicit_binary or _build_bridge_if_needed()
-            self._bridge = _SwiftBridge(binary)
+            self._bridge = _SwiftBridge(binary, self._session)
         return self._bridge
 
     def close(self) -> None:

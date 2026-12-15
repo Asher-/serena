@@ -29,7 +29,7 @@ _BOUND = 2.0
 class _FakeCursorManager:
     """a cursor manager over a project double, which records its close"""
 
-    def __init__(self, project: Any) -> None:
+    def __init__(self, project: Any, structural_registry: Any = None) -> None:
         self.project = project
         self.closed = threading.Event()
 
@@ -275,7 +275,7 @@ def test_a_late_store_gets_ended_closes_its_manager_and_starts_no_owner(
 ) -> None:
     constructed: list[_FakeCursorManager] = []
 
-    def construct(of_project: Any) -> _FakeCursorManager:
+    def construct(of_project: Any, structural_registry: Any = None) -> _FakeCursorManager:
         constructed.append(_FakeCursorManager(of_project))
         return constructed[-1]
 

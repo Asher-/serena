@@ -4,6 +4,8 @@ The daemon starts with a soft limit on open file descriptors sized for its work.
 
 import logging
 import resource
+import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -67,3 +69,15 @@ def test_startup_leaves_a_soft_descriptor_limit_already_at_its_target_as_it_is_a
 
     assert kept == _target(hard)
     assert f"soft {_target(hard)}" in _limit_message(caplog)
+
+
+def test_startup_goes_on_where_python_has_no_resource_module() -> None:
+    """Where Python has no ``resource`` module, as on Windows, a daemon's start finds no limit to raise and goes on."""
+    program = (
+        "import sys; sys.modules['resource'] = None; "
+        "from serena.util.descriptor_limit import DescriptorLimit; DescriptorLimit.raise_soft_limit()"
+    )
+
+    started = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120, check=False)
+
+    assert started.returncode == 0, started.stderr

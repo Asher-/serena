@@ -265,6 +265,19 @@ class TestDaemonServer:
         )
         daemon.build_pipe_listener.assert_not_called()
 
+    def test_the_daemon_starts_with_its_soft_descriptor_limit_raised(self, daemon: _Daemon) -> None:
+        resource = pytest.importorskip("resource")
+        original, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+        try:
+            result = daemon.invoke("--transport", "streamable-http")
+            raised, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (original, hard))
+
+        assert result.exit_code == 0, repr(result.exception)
+        assert raised == (10240 if hard == resource.RLIM_INFINITY else min(10240, hard))
+
     def test_a_positional_project_argument_is_activated_with_a_deprecation_warning(
         self, daemon: _Daemon, work_dir: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

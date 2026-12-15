@@ -446,8 +446,8 @@ def _build_bridge_if_needed() -> Path:
 class _CSharpBridge(StructuralBridge):
     """Long-lived ``serena-csharp-bridge`` process, shared by a single :class:`CSharpStructuralLanguage` instance."""
 
-    def __init__(self, dll_path: Path):
-        super().__init__([_dotnet_binary(), "exec", str(dll_path)], "csharp")
+    def __init__(self, dll_path: Path, session: str | None = None):
+        super().__init__([_dotnet_binary(), "exec", str(dll_path)], "csharp", session)
 
 
 # -----------------------------------------------------------------------------
@@ -620,14 +620,17 @@ class CSharpStructuralLanguage(StructuralLanguage):
         self,
         name_resolver: LogicalNameResolver | None = None,
         dll_path: Path | None = None,
+        session: str | None = None,
     ):
         """:param name_resolver: the resolver exposed via :attr:`name_resolver`.
             Defaults to a :class:`CSharpLogicalNameResolver` rooted at CWD.
         :param dll_path: explicit path to the bridge dll. If ``None``,
             uses the bundled bridge built lazily on first use.
+        :param session: the key of the session the backend's bridge serves, or None outside any session.
         """
         self._name_resolver = name_resolver or CSharpLogicalNameResolver(Path.cwd())
         self._explicit_dll = dll_path
+        self._session = session
         self._bridge: _CSharpBridge | None = None
 
     # ---- identity ----------------------------------------------------------
@@ -649,7 +652,7 @@ class CSharpStructuralLanguage(StructuralLanguage):
     def _get_bridge(self) -> _CSharpBridge:
         if self._bridge is None:
             dll = self._explicit_dll or _build_bridge_if_needed()
-            self._bridge = _CSharpBridge(dll)
+            self._bridge = _CSharpBridge(dll, self._session)
         return self._bridge
 
     def close(self) -> None:

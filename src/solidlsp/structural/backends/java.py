@@ -408,8 +408,8 @@ def _build_bridge_if_needed() -> Path:
 class _JavaBridge(StructuralBridge):
     """Long-lived ``serena-java-bridge`` process, shared by a single :class:`JavaStructuralLanguage` instance."""
 
-    def __init__(self, jar_path: Path):
-        super().__init__([_java_binary(), "-jar", str(jar_path)], "java")
+    def __init__(self, jar_path: Path, session: str | None = None):
+        super().__init__([_java_binary(), "-jar", str(jar_path)], "java", session)
 
 
 # -----------------------------------------------------------------------------
@@ -567,14 +567,17 @@ class JavaStructuralLanguage(StructuralLanguage):
         self,
         name_resolver: LogicalNameResolver | None = None,
         jar_path: Path | None = None,
+        session: str | None = None,
     ):
         """:param name_resolver: the resolver exposed via :attr:`name_resolver`.
             Defaults to a :class:`JavaLogicalNameResolver` rooted at CWD.
         :param jar_path: explicit path to the bridge jar. If ``None``,
             uses the bundled bridge built lazily on first use.
+        :param session: the key of the session the backend's bridge serves, or None outside any session.
         """
         self._name_resolver = name_resolver or JavaLogicalNameResolver(Path.cwd())
         self._explicit_jar = jar_path
+        self._session = session
         self._bridge: _JavaBridge | None = None
 
     # ---- identity ----------------------------------------------------------
@@ -596,7 +599,7 @@ class JavaStructuralLanguage(StructuralLanguage):
     def _get_bridge(self) -> _JavaBridge:
         if self._bridge is None:
             jar = self._explicit_jar or _build_bridge_if_needed()
-            self._bridge = _JavaBridge(jar)
+            self._bridge = _JavaBridge(jar, self._session)
         return self._bridge
 
     def close(self) -> None:

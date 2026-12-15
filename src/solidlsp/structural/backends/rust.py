@@ -396,8 +396,8 @@ def _build_bridge_if_needed() -> Path:
 class _RustBridge(StructuralBridge):
     """Long-lived ``serena-rust-bridge`` process, shared by a single :class:`RustStructuralLanguage` instance."""
 
-    def __init__(self, binary_path: Path):
-        super().__init__([str(binary_path)], "rust")
+    def __init__(self, binary_path: Path, session: str | None = None):
+        super().__init__([str(binary_path)], "rust", session)
 
 
 # -----------------------------------------------------------------------------
@@ -534,14 +534,17 @@ class RustStructuralLanguage(StructuralLanguage):
         self,
         name_resolver: LogicalNameResolver | None = None,
         binary_path: Path | None = None,
+        session: str | None = None,
     ):
         """:param name_resolver: the resolver exposed via :attr:`name_resolver`.
             Defaults to a :class:`RustLogicalNameResolver` rooted at CWD.
         :param binary_path: explicit path to the bridge binary. If ``None``,
             uses the bundled bridge built lazily on first use.
+        :param session: the key of the session the backend's bridge serves, or None outside any session.
         """
         self._name_resolver = name_resolver or RustLogicalNameResolver(Path.cwd())
         self._explicit_binary = binary_path
+        self._session = session
         self._bridge: _RustBridge | None = None
 
     # ---- identity ----------------------------------------------------------
@@ -563,7 +566,7 @@ class RustStructuralLanguage(StructuralLanguage):
     def _get_bridge(self) -> _RustBridge:
         if self._bridge is None:
             binary = self._explicit_binary or _build_bridge_if_needed()
-            self._bridge = _RustBridge(binary)
+            self._bridge = _RustBridge(binary, self._session)
         return self._bridge
 
     def close(self) -> None:

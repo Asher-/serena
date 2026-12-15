@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 from serena.call_record import CallRecord
 from serena.ls_manager import LanguageUnavailableError
@@ -25,6 +25,7 @@ from serena.util.text_utils import MatchedConsecutiveLines, TextLine, expand_bra
 from serena.util.windowing import InvalidContinuation, WindowRequest, decode_continuation, window_body
 from solidlsp.ls import DocumentSymbols, SymbolRangeIndex
 from solidlsp.ls_exceptions import SolidLSPException
+from solidlsp.ls_types import UnifiedSymbolInformation
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import (
     CallHierarchyItem,
@@ -568,6 +569,107 @@ class _PatternSearch:
         return self.relative_path or ""
 
 
+class _HeldSymbol:
+    """
+    A symbol as a cursor holds it: within the symbols of its own file, which cursors on the same content of the file share,
+    and without the symbols of any other file, which a search of the project links to the file's through the directories.
+    """
+
+    def __init__(self, symbol: LanguageServerSymbol) -> None:
+        """
+        Links the symbols of the symbol's file to a copy of the file's own symbol that has no parent. The file's own
+        symbol, if it is the symbol, is held as a copy whose parent is an outline (see :meth:`_outline`), and a directory is
+        held as an outline itself.
+
+        :param symbol: the symbol, as the language server's answer links it
+        """
+        self._symbol = symbol
+        self._child_indices: list[int] | None = []
+        """the index of the symbol and of each of its ancestors below the topmost among its parent's children, bottommost
+        first; None if a parent does not have the symbol below it among its children"""
+        self._top = symbol.symbol_root
+        if symbol.symbol_kind == SymbolKind.Package:
+            self._symbol = symbol.__class__(self._outline_with_parent(self._top))
+            self._top = self._symbol.symbol_root
+            return
+
+        while self._top["kind"] != SymbolKind.File and (parent := self._top.get("parent")) is not None:
+            index = next((i for i, child in enumerate(parent["children"]) if child is self._top), None)
+            self._child_indices = None if index is None or self._child_indices is None else [*self._child_indices, index]
+            self._top = parent
+
+        # the file's own symbol keeps its parent in the answer, where a cursor on it may yet be started
+        file = self._top
+        above = file.get("parent")
+        if above is not None:
+            self._top = cast(UnifiedSymbolInformation, {**file, "parent": None})
+            for child in file["children"]:
+                child["parent"] = self._top
+            if file is symbol.symbol_root:
+                self._symbol = symbol.__class__(cast(UnifiedSymbolInformation, {**file, "parent": self._outline(above)}))
+
+    @property
+    def symbol(self) -> LanguageServerSymbol:
+        """:return: the symbol"""
+        return self._symbol
+
+    @staticmethod
+    def _outline(symbol: UnifiedSymbolInformation) -> UnifiedSymbolInformation:
+        """
+        :param symbol: a directory, or the parent of a file
+        :return: a copy of the symbol with a copy of each of its children, none of which has a parent, children or a body,
+            which would keep its file's text
+        """
+
+        def alone(original: UnifiedSymbolInformation) -> UnifiedSymbolInformation:
+            values = {key: value for key, value in original.items() if key not in ("parent", "children", "body")}
+            return cast(UnifiedSymbolInformation, {**values, "parent": None, "children": []})
+
+        outline = alone(symbol)
+        outline["children"] = [alone(child) for child in symbol["children"]]
+        return outline
+
+    @classmethod
+    def _outline_with_parent(cls, symbol: UnifiedSymbolInformation) -> UnifiedSymbolInformation:
+        """
+        :param symbol: a symbol
+        :return: its outline, whose parent, if the symbol has one, is the outline of that parent
+        """
+        outline = cls._outline(symbol)
+        parent = symbol.get("parent")
+        if parent is not None:
+            outline["parent"] = cls._outline(parent)
+        return outline
+
+    def found_among_symbols_of(self, other: "LanguageServerSymbol") -> LanguageServerSymbol | None:
+        """
+        :param other: a symbol another cursor holds
+        :return: this symbol among the symbols of the other's file, if both files are one file of the same content;
+            None otherwise
+        """
+        body, other_body = self._symbol.symbol_root.get("body"), other.symbol_root.get("body")
+        if self._child_indices is None or other.relative_path != self._symbol.relative_path or body is None or other_body is None:
+            return None
+        if not body.is_of_same_text_as(other_body):
+            return None
+
+        # the same way down from the top of the other's tree
+        found = _HeldSymbol(other)._top
+        if found["kind"] != self._top["kind"]:
+            return None
+        for index in reversed(self._child_indices):
+            if index >= len(found["children"]):
+                return None
+            found = found["children"][index]
+        symbol = self._symbol.__class__(found)
+        is_same = (symbol.name, symbol.symbol_kind, symbol.location) == (
+            self._symbol.name,
+            self._symbol.symbol_kind,
+            self._symbol.location,
+        )
+        return symbol if is_same else None
+
+
 class _EnclosingSymbolGroups:
     """Grep hits grouped in discovery order: under their enclosing symbol, or per file when no symbol encloses them.
 
@@ -706,6 +808,18 @@ class CursorManager:
             del self._cursors[next(iter(self._cursors))]
         CallRecord.record_cursor(cursor_id, cursor_file(state))
 
+    def _as_held(self, symbol: LanguageServerSymbol) -> LanguageServerSymbol:
+        """
+        :param symbol: a symbol a cursor is to hold, as the language server's answer links it
+        :return: the symbol among the symbols of its file another cursor holds already, if one does for the file's same
+            content; otherwise the symbol within its own file's symbols alone
+        """
+        held = _HeldSymbol(symbol)
+        for state in reversed(self._cursors.values()):
+            if isinstance(state, CursorState) and (shared := held.found_among_symbols_of(state.current_symbol)) is not None:
+                return shared
+        return held.symbol
+
     def _is_generated_id(self, cursor_id: str) -> bool:
         """
         :param cursor_id: a cursor ID
@@ -829,7 +943,7 @@ class CursorManager:
 
         state = CursorState(
             cursor_id=assigned_id,
-            current_symbol=symbol,
+            current_symbol=self._as_held(symbol),
             current_location=location,
             active_edge_types=edge_types if edge_types is not None else DEFAULT_EDGE_TYPES,
         )
@@ -899,7 +1013,7 @@ class CursorManager:
             symbol = retriever.find_unique(candidate.name, within_relative_path=candidate.relative_path)
             location = symbol.location
 
-        state.record_move(symbol, location)
+        state.record_move(self._as_held(symbol), location)
         return state
 
     def close_cursor(self, cursor_id: str) -> None:
@@ -2268,7 +2382,7 @@ class CursorManager:
             )
         state = CursorState(
             cursor_id=cursor_id,
-            current_symbol=symbol,
+            current_symbol=self._as_held(symbol),
             current_location=location,
             active_edge_types=edge_types if edge_types is not None else DEFAULT_EDGE_TYPES,
         )
@@ -2586,7 +2700,7 @@ class CursorManager:
         within_path = relative_path if relative_path is not None else state.current_location.relative_path
         retriever = self._retriever
         symbol = retriever.find_unique(resolved_name, within_relative_path=within_path)
-        state.current_symbol = symbol
+        state.current_symbol = self._as_held(symbol)
         state.current_location = symbol.location
         return state
 

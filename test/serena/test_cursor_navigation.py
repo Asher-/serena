@@ -6,6 +6,7 @@ through SerenaAgent.get_tool() against the Python test repository.
 """
 
 import contextvars
+import gc
 import os
 import re
 import threading
@@ -41,7 +42,7 @@ from serena.tools.cursor_tools import (
 from serena.tools.job_tools import JobStatusTool
 from serena.tools.tools_base import ToolCallError
 from serena.util.brain_messages import MessageSender
-from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline
+from solidlsp.ls import SEARCH_DEADLINE, SearchDeadline, SymbolBody
 from solidlsp.ls_config import LanguageServerId
 from solidlsp.util.serial_executor import SerialExecutor
 from test.conftest import project_with_ls_context
@@ -1440,3 +1441,76 @@ def test_a_tool_with_no_apply_is_refused(python_serena_agent: SerenaAgent) -> No
 
     with pytest.raises(RuntimeError, match="apply not defined in"):
         tool.get_apply_fn()
+
+
+def _symbols_kept_alive(manager: CursorManager) -> int:
+    """:return: how many symbols' bodies the manager's cursors keep in memory, all of which are closed"""
+
+    def alive() -> int:
+        gc.collect()
+        return sum(isinstance(candidate, SymbolBody) for candidate in gc.get_objects())
+
+    with_cursors = alive()
+    for cursor_id in manager.list_cursors():
+        manager.close_cursor(cursor_id)
+    return with_cursors - alive()
+
+
+def test_the_symbols_cursors_keep_in_memory_are_those_of_their_files_once_each(python_project: Project) -> None:
+    """
+    Cursors on one file keep that file's symbols in memory once, however many they are and however each got there: started
+    in the file, found by a search of the whole project, or moved.
+    """
+    services = os.path.join("test_repo", "services.py")
+    manager = CursorManager(python_project)
+    manager.start_cursor("UserService", relative_path=services)
+    of_one_cursor = _symbols_kept_alive(manager)
+
+    for name in ("UserService", "UserService/create_user", "ItemService", "ItemService/get_item"):
+        manager.start_cursor(name, relative_path=services)
+    [found] = LanguageServerSymbolRetriever(python_project).find("UserService/get_user")
+    manager.register_cursor_at_symbol(found)
+    del found
+    moved, _ = manager.start_cursor("UserService", relative_path=services, edge_types=frozenset({EdgeType.CONTAINS}))
+    manager.move_cursor(moved, "list_users")
+
+    assert of_one_cursor > 0
+    assert _symbols_kept_alive(manager) == of_one_cursor
+
+
+def test_a_cursor_found_by_a_search_of_the_project_shows_its_chain_siblings_and_children(python_project: Project) -> None:
+    services = os.path.join("test_repo", "services.py")
+    manager = CursorManager(python_project)
+    # a second cursor on the file, whose symbols the two then share
+    manager.start_cursor("ItemService", relative_path=services)
+    [found] = LanguageServerSymbolRetriever(python_project).find("UserService")
+    cursor_id, state = manager.register_cursor_at_symbol(found, edge_types=frozenset({EdgeType.CONTAINS}))
+    state.include_siblings = state.include_chain = state.include_body = True
+
+    view = manager.format_cursor_view(cursor_id)
+
+    assert "class UserService" in view
+    assert re.search(r"siblings +.*ItemService", view), view
+    assert re.search(r"contains v .*create_user", view), view
+    assert f"<- {services}" in view
+
+
+@pytest.mark.parametrize("file_first", [True, False])
+def test_a_cursor_on_a_file_shows_its_siblings_beside_a_cursor_on_a_symbol_of_the_file(python_project: Project, file_first: bool) -> None:
+    """
+    Both cursors are on symbols of one search's answer, in either order.
+    """
+    services = os.path.join("test_repo", "services.py")
+    # a search by substring takes every file, so the file's directory holds all its files
+    [class_symbol] = LanguageServerSymbolRetriever(python_project).find("UserServic", substring_matching=True)
+    file_symbol = class_symbol.get_parent()
+    assert file_symbol is not None and file_symbol.relative_path == services
+    manager = CursorManager(python_project)
+    cursor_ids = {}
+    for symbol in [file_symbol, class_symbol] if file_first else [class_symbol, file_symbol]:
+        cursor_ids[symbol.name], state = manager.register_cursor_at_symbol(symbol)
+        state.include_siblings = True
+
+    view = manager.format_cursor_view(cursor_ids["services"])
+
+    assert re.search(r"siblings +.*models", view), view
