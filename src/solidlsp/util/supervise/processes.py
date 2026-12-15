@@ -7,7 +7,7 @@ names as the kernel's event queue reports them.
 import contextvars
 import ctypes
 import errno
-import fcntl
+import importlib
 import os
 import select
 import signal
@@ -15,6 +15,7 @@ import sys
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import psutil
@@ -49,19 +50,24 @@ so it reads no end of file when serena ends, and ``exec`` keeps the pid the supe
 """
 
 _SIGNALS = {
-    "hangup": signal.SIGHUP,
-    "interrupt": signal.SIGINT,
-    "quit": signal.SIGQUIT,
-    "illegal instruction": signal.SIGILL,
-    "abort trap": signal.SIGABRT,
-    "aborted": signal.SIGABRT,
-    "killed": signal.SIGKILL,
-    "bus error": signal.SIGBUS,
-    "segmentation fault": signal.SIGSEGV,
-    "broken pipe": signal.SIGPIPE,
-    "terminated": signal.SIGTERM,
+    name: getattr(signal, constant)
+    for name, constant in (
+        ("hangup", "SIGHUP"),
+        ("interrupt", "SIGINT"),
+        ("quit", "SIGQUIT"),
+        ("illegal instruction", "SIGILL"),
+        ("abort trap", "SIGABRT"),
+        ("aborted", "SIGABRT"),
+        ("killed", "SIGKILL"),
+        ("bus error", "SIGBUS"),
+        ("segmentation fault", "SIGSEGV"),
+        ("broken pipe", "SIGPIPE"),
+        ("terminated", "SIGTERM"),
+    )
+    if hasattr(signal, constant)
 }
-"""The signal numbers of the names a record holds, which are the names Go gives signals."""
+"""The signal numbers of the names a record holds, which are the names Go gives signals, each where the platform's
+signal module has its signal: Windows has no SIGHUP, SIGQUIT, SIGKILL, SIGBUS or SIGPIPE."""
 
 _STOP_SECONDS = 2.0
 """How long a process has to end on its terminate signal before it is killed."""
@@ -70,9 +76,16 @@ _STOP_SECONDS = 2.0
 _F_PUNCHHOLE = 99
 """The fcntl command that frees the blocks of a range of a file on macOS, from <sys/fcntl.h>."""
 
-_F_SETNOSIGPIPE: int | None = getattr(fcntl, "F_SETNOSIGPIPE", 73 if sys.platform == "darwin" else None)
+_FCNTL: ModuleType | None
+"""The fcntl module, or None where Python has none, as on Windows: the one place that decides whether fcntl is there."""
+try:
+    _FCNTL = importlib.import_module("fcntl")
+except ModuleNotFoundError:
+    _FCNTL = None
+
+_F_SETNOSIGPIPE: int | None = None if _FCNTL is None else getattr(_FCNTL, "F_SETNOSIGPIPE", 73 if sys.platform == "darwin" else None)
 """The fcntl command that makes a write on a descriptor with no reader fail with EPIPE alone, raising no SIGPIPE: fcntl's
-own where it exports one, else macOS's from <sys/fcntl.h>, else None where the platform has none."""
+own where it exports one, else macOS's from <sys/fcntl.h>, else None where the platform has none or has no fcntl."""
 
 WITHHOLDS_SIGPIPE: bool = _F_SETNOSIGPIPE is not None
 """Whether a writer this module gives a supervised process withholds SIGPIPE from its writes through a descriptor flag.

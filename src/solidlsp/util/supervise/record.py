@@ -6,7 +6,6 @@ file's consumed blocks.
 
 import contextlib
 import ctypes
-import fcntl
 import logging
 import os
 import signal
@@ -23,6 +22,7 @@ from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
 from solidlsp.util.supervise.processes import (
     _F_PUNCHHOLE,
     _FALLOC_PUNCH_HOLE,
+    _FCNTL,
     _STOP_SECONDS,
     PROCESSES,
     Outcome,
@@ -150,6 +150,17 @@ class _FirstRead:
         self.exits.close()
 
 
+def _killpg(pgid: int, signal_number: int) -> None:
+    """
+    Sends a signal to a process group, as :func:`os.killpg` does; it reads :func:`os.killpg` when called, so this module
+    loads where os has none, as on Windows.
+
+    :param pgid: the process group.
+    :param signal_number: the signal.
+    """
+    os.killpg(pgid, signal_number)
+
+
 @dataclass(frozen=True)
 class Record:
     """
@@ -175,7 +186,7 @@ class Record:
     """the reader of the processes the record names."""
     stopping: RecordStops = field(default=SERVICE, kw_only=True, compare=False, repr=False)
     """what a stop the program sends goes through: this thread's record service."""
-    kill: Callable[[int, int], None] = field(default=os.killpg, kw_only=True, compare=False, repr=False)
+    kill: Callable[[int, int], None] = field(default=_killpg, kw_only=True, compare=False, repr=False)
     """sends a signal to a process group, as :func:`os.killpg` does."""
     registering: Callable[[], _FirstReadExits] = field(default=_FirstReadExits, kw_only=True, compare=False, repr=False)
     """makes the registrations of the exits of the processes the record names: at its first read, and anew for a stop."""
@@ -221,7 +232,7 @@ class Record:
         processes: Processes = PROCESSES,
         *,
         stopping: RecordStops = SERVICE,
-        kill: Callable[[int, int], None] = os.killpg,
+        kill: Callable[[int, int], None] = _killpg,
         registering: Callable[[], _FirstReadExits] = _FirstReadExits,
     ) -> "Record":
         """
@@ -462,6 +473,23 @@ def _punch_hole(libc: Any, descriptor: int, length: int) -> None:
         raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
 
 
+def _free_prefix(fd: int, length: int, platform: str, libc: _LibcLoader) -> None:
+    """
+    Frees the disk blocks of the first ``length`` bytes of a file through the call of the platform that has one, keeping
+    the file's size; a platform with no such call leaves the file as it was.
+
+    :param fd: a descriptor writing to the file.
+    :param length: the length of the prefix, a whole number of blocks.
+    :param platform: the platform whose call frees the blocks, as :data:`sys.platform` names it.
+    :param libc: loads the C library whose fallocate frees them on Linux.
+    """
+    if platform == "darwin":
+        assert _FCNTL is not None
+        _FCNTL.fcntl(fd, _F_PUNCHHOLE, struct.pack("IIqq", 0, 0, 0, length))
+    elif platform.startswith("linux"):
+        _punch_hole(libc(), fd, length)
+
+
 def reclaim(path: str | os.PathLike, consumed: int, platform: str = sys.platform, libc: _LibcLoader = _load_libc) -> None:
     """
     Frees the disk blocks of a stream file that hold only bytes its reader has consumed: every whole block below
@@ -478,12 +506,8 @@ def reclaim(path: str | os.PathLike, consumed: int, platform: str = sys.platform
         fd = os.open(path, os.O_WRONLY)
     try:
         length = consumed // os.fstatvfs(fd).f_frsize * os.fstatvfs(fd).f_frsize
-        if length == 0:
-            return
-        if platform == "darwin":
-            fcntl.fcntl(fd, _F_PUNCHHOLE, struct.pack("IIqq", 0, 0, 0, length))
-        elif platform.startswith("linux"):
-            _punch_hole(libc(), fd, length)
+        if length > 0:
+            _free_prefix(fd, length, platform, libc)
     except OSError as e:
         log.debug("Could not free the consumed prefix of %s: %s", path, e)
     finally:

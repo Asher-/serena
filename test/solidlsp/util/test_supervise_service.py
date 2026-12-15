@@ -236,6 +236,13 @@ def test_a_forked_child_is_answered_and_its_parent_still_is(tmp_path: Path) -> N
     _refused_as_missing(service, missing)
 
 
+def test_a_service_made_where_python_has_no_fork_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(os, "register_at_fork")
+    service = RecordService()
+
+    _refused_as_missing(service, tmp_path / "test" / "process" / "missing.json")
+
+
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # a fork of this process, which runs threads
 def test_a_dropped_services_program_ends_though_a_child_forked_after_it_lives(tmp_path: Path) -> None:
     service = RecordService()

@@ -528,6 +528,27 @@ def test_on_linux_a_reclaim_punches_out_the_whole_blocks_and_a_refusal_leaves_th
     assert stream.read_bytes() == b"x" * 100
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the hole is punched by macOS's fcntl")
+def test_on_macos_a_reclaim_punches_out_the_whole_blocks_and_keeps_the_rest(tmp_path: Path) -> None:
+    stream = tmp_path / "stream"
+    block = os.statvfs(tmp_path).f_frsize
+    stream.write_bytes(b"x" * (block * 3))
+
+    supervise.reclaim(stream, block * 2 + 5, "darwin")
+
+    assert stream.read_bytes() == b"\0" * (block * 2) + b"x" * block
+
+
+def test_on_a_platform_with_no_call_that_frees_blocks_a_reclaim_leaves_the_file(tmp_path: Path) -> None:
+    stream = tmp_path / "stream"
+    block = os.statvfs(tmp_path).f_frsize
+    stream.write_bytes(b"x" * (block * 3))
+
+    supervise.reclaim(stream, block * 2 + 5, "win32")
+
+    assert stream.read_bytes() == b"x" * (block * 3)
+
+
 def test_the_records_leave_out_one_whose_outcome_is_consumed() -> None:
     process = supervise.Popen(["/bin/sleep", "300"], waiting=supervise.Waiting.of("test"), keep=True)
     consumed = process.record.parent / "consumed.json"

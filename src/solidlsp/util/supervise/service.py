@@ -66,7 +66,9 @@ class RecordService:
         """
         self._command = command
         self._current: _Served | _Origin = _Origin()
-        os.register_at_fork(after_in_child=functools.partial(_call_if_alive, weakref.WeakMethod(self._forked)))
+        # a platform with no fork, as Windows is, has no forked child to answer
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=functools.partial(_call_if_alive, weakref.WeakMethod(self._forked)))
 
     def show(self, record: Path | str) -> dict[str, Any]:
         """

@@ -4,7 +4,6 @@ of the FIFO the process reads, and a fresh start's open of that FIFO.
 """
 
 import errno
-import fcntl
 import io
 import os
 import threading
@@ -13,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
-from solidlsp.util.supervise.processes import _F_SETNOSIGPIPE, PROCESSES, WITHHOLDS_SIGPIPE, Processes, _Opener
+from solidlsp.util.supervise.processes import _F_SETNOSIGPIPE, _FCNTL, PROCESSES, WITHHOLDS_SIGPIPE, Processes, _Opener
 from solidlsp.util.supervise.wakeup import Wakeup, _Watching
 
 
@@ -117,8 +116,8 @@ class _FifoWriter(io.RawIOBase):
         self._fd = descriptor
         os.set_blocking(descriptor, False)
         if withholds_sigpipe:
-            assert _F_SETNOSIGPIPE is not None
-            fcntl.fcntl(descriptor, _F_SETNOSIGPIPE, 1)
+            assert _FCNTL is not None and _F_SETNOSIGPIPE is not None
+            _FCNTL.fcntl(descriptor, _F_SETNOSIGPIPE, 1)
         self._ended = ended
         self._waking = waking
         self._room: Wakeup | None = None
