@@ -528,25 +528,61 @@ def test_on_linux_a_reclaim_punches_out_the_whole_blocks_and_a_refusal_leaves_th
     assert stream.read_bytes() == b"x" * 100
 
 
+def _freed(stream: Path, length: int, platform: str, libc: Callable[[], Any]) -> bytes:
+    """:return: the stream's bytes once _free_prefix has freed its first length bytes as the platform does."""
+    fd = os.open(stream, os.O_WRONLY)
+    try:
+        record_module._free_prefix(fd, length, platform, libc)
+    finally:
+        os.close(fd)
+    return stream.read_bytes()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the hole is punched by macOS's fcntl")
-def test_on_macos_a_reclaim_punches_out_the_whole_blocks_and_keeps_the_rest(tmp_path: Path) -> None:
+def test_on_macos_freeing_a_prefix_punches_out_its_blocks_and_keeps_the_rest(tmp_path: Path) -> None:
     stream = tmp_path / "stream"
     block = os.statvfs(tmp_path).f_frsize
     stream.write_bytes(b"x" * (block * 3))
 
-    supervise.reclaim(stream, block * 2 + 5, "darwin")
-
-    assert stream.read_bytes() == b"\0" * (block * 2) + b"x" * block
+    assert _freed(stream, block * 2, "darwin", record_module._load_libc) == b"\0" * (block * 2) + b"x" * block
 
 
-def test_on_a_platform_with_no_call_that_frees_blocks_a_reclaim_leaves_the_file(tmp_path: Path) -> None:
+def test_on_linux_freeing_a_prefix_has_fallocate_punch_it_out(tmp_path: Path) -> None:
+    # the kernel's call stands in, since this host need have no fallocate: what is asserted is the call serena makes of it
     stream = tmp_path / "stream"
-    block = os.statvfs(tmp_path).f_frsize
-    stream.write_bytes(b"x" * (block * 3))
+    stream.write_bytes(b"x" * 8192)
+    calls: list[tuple[int, int, int]] = []
 
-    supervise.reclaim(stream, block * 2 + 5, "win32")
+    class Libc:
+        def fallocate(self, _fd: int, mode: int, offset: ctypes.c_int64, length: ctypes.c_int64) -> int:
+            calls.append((mode, offset.value, length.value))
+            return 0
 
-    assert stream.read_bytes() == b"x" * (block * 3)
+    _freed(stream, 4096, "linux", Libc)
+
+    assert calls == [(supervise._FALLOC_PUNCH_HOLE, 0, 4096)]
+
+
+def test_on_a_platform_with_no_call_that_frees_blocks_freeing_a_prefix_leaves_the_file(tmp_path: Path) -> None:
+    stream = tmp_path / "stream"
+    stream.write_bytes(b"x" * 8192)
+
+    def no_libc() -> Any:
+        raise AssertionError("a platform with no call that frees blocks loads no C library")
+
+    assert _freed(stream, 4096, "win32", no_libc) == b"x" * 8192
+
+
+def test_a_group_kill_signals_the_group_it_names() -> None:
+    leader = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True)
+    try:
+        record_module._killpg(leader.pid, signal.SIGTERM)
+
+        assert leader.wait(timeout=10) == -signal.SIGTERM
+    finally:
+        if leader.poll() is None:
+            leader.kill()
+            leader.wait()
 
 
 def test_the_records_leave_out_one_whose_outcome_is_consumed() -> None:
