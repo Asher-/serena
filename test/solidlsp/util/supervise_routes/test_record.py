@@ -49,6 +49,9 @@ from test.solidlsp.util.supervise_routes.support import (
 
 pytestmark = pytest.mark.skipif(not os.environ.get(supervise.PROGRAM_ENV), reason="BRAIN_SUPERVISE names no program")
 
+_PUNCH_HOLE_KEEPING_SIZE = 3
+"""FALLOC_FL_PUNCH_HOLE (2) with FALLOC_FL_KEEP_SIZE (1), from <linux/falloc.h>."""
+
 
 def _timed_stop(process: supervise.Popen, stop: Callable[[], supervise.Outcome]) -> tuple[float | None, list[Any], list[bool]]:
     """
@@ -523,7 +526,7 @@ def test_on_linux_a_reclaim_punches_out_the_whole_blocks_and_a_refusal_leaves_th
         assert "Could not free" not in caplog.text
         supervise.reclaim(stream, block, "linux", Libc)
 
-    assert calls == [(supervise._FALLOC_PUNCH_HOLE, 0, block * 2), (supervise._FALLOC_PUNCH_HOLE, 0, block)]
+    assert calls == [(_PUNCH_HOLE_KEEPING_SIZE, 0, block * 2), (_PUNCH_HOLE_KEEPING_SIZE, 0, block)]
     assert "Could not free the consumed prefix" in caplog.text
     assert stream.read_bytes() == b"x" * 100
 
@@ -560,7 +563,7 @@ def test_on_linux_freeing_a_prefix_has_fallocate_punch_it_out(tmp_path: Path) ->
 
     _freed(stream, 4096, "linux", Libc)
 
-    assert calls == [(supervise._FALLOC_PUNCH_HOLE, 0, 4096)]
+    assert calls == [(_PUNCH_HOLE_KEEPING_SIZE, 0, 4096)]
 
 
 def test_on_a_platform_with_no_call_that_frees_blocks_freeing_a_prefix_leaves_the_file(tmp_path: Path) -> None:
