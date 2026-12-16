@@ -19,7 +19,7 @@ from solidlsp.structural.backends.ruby import (
     _RubySymbolRef,
     ruby_kind_schema,
 )
-from solidlsp.structural.errors import DeclarationError, NameResolutionError, PatternError
+from solidlsp.structural.errors import DeclarationError, NameResolutionError, ParseError, PatternError
 from solidlsp.structural.registry import default_structural_backend_registry
 from test.solidlsp.structural.harness import assert_round_trip
 
@@ -940,6 +940,12 @@ class TestRegistryExposure:
 
 
 class TestErrorMapping:
+    def test_missing_bridge_entry_script_raises_parse_error(self, tmp_path: _PathForTests) -> None:
+        be = RubyStructuralLanguage(entry_path=tmp_path / "missing_bridge.rb")
+        with pytest.raises(ParseError, match="entry script missing"):
+            list(be.walk_symbols(be.parse("def f\nend\n")))
+        be.close()
+
     def test_remove_missing_symbol_raises(self, backend: RubyStructuralLanguage) -> None:
         tree = backend.parse("class A\nend\n")
         fake = _RubySymbolRef(

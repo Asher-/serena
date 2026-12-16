@@ -630,7 +630,9 @@ class _HeldSymbol:
         """
         top = self.file.top
         while top["kind"] != SymbolKind.File and (parent := top.get("parent")) is not None:
-            index = next((i for i, child in enumerate(parent["children"]) if child is top), None)
+            index = top.get("child_index")
+            if index is not None and not (index < len(parent["children"]) and parent["children"][index] is top):
+                index = None
             self._child_indices = None if index is None or self._child_indices is None else [*self._child_indices, index]
             top = parent
         self.file = _FileSymbols(top)

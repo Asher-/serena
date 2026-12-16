@@ -4228,6 +4228,8 @@ class SerenaAgent:
 
         :param session_key: the calling session's key, or None when no session is in scope, in which case the legacy cursor
             manager is dropped
+        :raises CallAlreadyAnsweredError: if the calling call was answered without its outcome, the manager then kept
+        :raises SerialExecutor.Ended: if the session has ended, the manager then dropped by its end
         """
         if session_key is not None:
             self._change_session(session_key, lambda: self._set_session_cursor_manager(session_key, None))

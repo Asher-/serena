@@ -2834,8 +2834,9 @@ class SolidLanguageServer(ABC):
             #  * ensure that the "parent" field is set correctly
             name_counts: dict[str, int] = defaultdict(lambda: 0)
             unified_symbols = []
-            for symbol in symbols:
+            for child_index, symbol in enumerate(symbols):
                 usymbol = convert_to_unified_symbol(symbol)
+                usymbol["child_index"] = child_index
                 if total_name_counts[usymbol["name"]] > 1:
                     usymbol["overload_idx"] = name_counts[usymbol["name"]]
                 name_counts[usymbol["name"]] += 1

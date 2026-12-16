@@ -236,6 +236,12 @@ class UnifiedSymbolInformation(TypedDict):
     Added for Serena, not part of the LSP.
     """
 
+    child_index: NotRequired[int]
+    """
+    The position of the symbol among its parent's children, or among the file's root symbols, as the document's symbols
+    were built. Added for Serena, not part of the LSP.
+    """
+
 
 class MarkupKind(Enum):
     """Describes the content type that a client supports in various

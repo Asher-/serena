@@ -19,6 +19,7 @@ from solidlsp.structural.backends.swift import (
     swift_kind_schema,
 )
 from solidlsp.structural.errors import DeclarationError, PatternError
+from solidlsp.structural.registry import default_structural_backend_registry
 from test.solidlsp.structural.harness import assert_round_trip
 
 # -----------------------------------------------------------------------------
@@ -335,6 +336,29 @@ class TestPatternMatching:
         pattern = backend.compile_pattern("let $name = $value\n")
         # list() forces the generator; result contents are not asserted (deferred)
         list(backend.find_matches(tree, pattern, scope=None))
+
+
+# -----------------------------------------------------------------------------
+# Registry exposure
+# -----------------------------------------------------------------------------
+
+
+class TestRegistryExposure:
+    def test_swift_registered(self) -> None:
+        reg = default_structural_backend_registry()
+        assert "swift" in reg.registered_languages()
+
+    def test_swift_extension_routed(self) -> None:
+        reg = default_structural_backend_registry()
+        be = reg.for_relative_path("foo.swift")
+        assert be is not None
+        assert be.language_key == "swift"
+
+    def test_swift_extension_case_insensitive(self) -> None:
+        reg = default_structural_backend_registry()
+        be = reg.for_relative_path("Foo.SWIFT")
+        assert be is not None
+        assert be.language_key == "swift"
 
 
 # -----------------------------------------------------------------------------

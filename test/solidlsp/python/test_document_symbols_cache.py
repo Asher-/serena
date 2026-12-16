@@ -831,6 +831,24 @@ def test_a_files_symbols_more_than_the_symbol_budget_are_served_alike_on_every_r
     assert counts["builds"] == 1
 
 
+def test_siblings_sharing_a_name_are_told_apart_by_overload_and_each_child_knows_its_position(tmp_path: Path) -> None:
+    root = _project(tmp_path / "project", 1)
+
+    def _child(name: str, line: int) -> dict[str, Any]:
+        span = {"start": {"line": line, "character": 4}, "end": {"line": line, "character": 10}}
+        return {"name": name, "kind": ls_types.SymbolKind.Variable.value, "range": span, "selectionRange": span}
+
+    with _running(root) as server:
+        server.children = [_child("shared", 1), _child("solo", 1), _child("shared", 1)]
+        (function,) = server.request_document_symbols("module_0.py").root_symbols
+        children = function["children"]
+
+    assert [(child["name"], child.get("overload_idx")) for child in children] == [("shared", 0), ("solo", None), ("shared", 1)]
+    assert [child["child_index"] for child in children] == [0, 1, 2]
+    assert function["child_index"] == 0
+    assert all(child["parent"] is function for child in children)
+
+
 @pytest.mark.parametrize("setting", ["document_symbols_cache_max_symbols", "document_symbols_json_max_bytes"])
 def test_a_symbol_limit_below_one_is_refused(setting: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=setting):

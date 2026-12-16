@@ -6,7 +6,7 @@ These tests mock the LSP layer to test cursor logic in isolation.
 
 import os
 import tempfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,6 +18,7 @@ from serena.cursor import (
     CursorState,
     EdgeType,
     NeighborSymbol,
+    _HeldSymbol,
 )
 from serena.symbol import LanguageServerSymbol, LanguageServerSymbolLocation, PositionInFile
 from solidlsp.ls_exceptions import SolidLSPException
@@ -26,6 +27,7 @@ from solidlsp.ls_utils import PathUtils
 
 if TYPE_CHECKING:
     from serena.agent import SerenaAgent
+    from solidlsp.ls_types import UnifiedSymbolInformation
 
 # ── Cross-platform test root ────────────────────────────────────────────
 # Use the real temp directory so that file URIs resolve on all platforms
@@ -974,6 +976,17 @@ class TestFindAndAnchor:
         # Verify the retriever was called with the new name
         assert mock_retriever_cls.return_value.find_unique.call_args.args == ("new_name",)
 
+    @patch("serena.cursor.LanguageServerSymbolRetriever")
+    def test_start_cursor_without_a_file_reraises_the_missed_lookup_and_holds_nothing(self, mock_retriever_cls):
+        """start_cursor with no relative path has no structural backend to fall to, so the lookup's error is raised."""
+        manager = _make_manager()
+        mock_retriever_cls.return_value.find_unique.side_effect = ValueError("no symbol named Missing")
+
+        with pytest.raises(ValueError, match="no symbol named Missing"):
+            manager.start_cursor("Missing")
+
+        assert manager.list_cursors() == []
+
 
 # ── CursorFindTool: include_body on the unique-match path ─────────────────
 
@@ -1233,3 +1246,36 @@ class TestCursorOverviewFallthrough:
         assert "utf-8" in out
         assert "1 line" in out
         assert "Cannot extract symbols" not in out
+
+
+# ── _HeldSymbol: the way down from the file to a symbol ─────────────────────
+
+
+def _symbol_tree(index_of_method: int | None) -> "UnifiedSymbolInformation":
+    """
+    :param index_of_method: the child_index the method carries, or None for a method that carries none
+    :return: the method of a class of a file, linked as a language server's answer links them
+    """
+    file: dict[str, Any] = {"name": "module", "kind": SymbolKind.File, "children": [], "parent": None, "child_index": 0}
+    cls: dict[str, Any] = {"name": "A", "kind": SymbolKind.Class, "children": [], "parent": file, "child_index": 0}
+    other: dict[str, Any] = {"name": "other", "kind": SymbolKind.Method, "children": [], "parent": cls, "child_index": 0}
+    method: dict[str, Any] = {"name": "m", "kind": SymbolKind.Method, "children": [], "parent": cls}
+    if index_of_method is not None:
+        method["child_index"] = index_of_method
+    file["children"], cls["children"] = [cls], [other, method]
+    return cast("UnifiedSymbolInformation", method)
+
+
+def test_a_held_symbol_notes_the_way_down_from_its_file_by_the_child_index_each_symbol_carries() -> None:
+    held = _HeldSymbol(LanguageServerSymbol(_symbol_tree(1)))
+
+    assert held.file.top["kind"] == SymbolKind.File
+    assert held._child_indices == [1, 0]
+
+
+@pytest.mark.parametrize("index_of_method", [None, 0, 5], ids=["no index", "another child's index", "past the children"])
+def test_a_held_symbol_whose_index_does_not_find_it_among_its_parents_children_knows_no_way_down(index_of_method: int | None) -> None:
+    held = _HeldSymbol(LanguageServerSymbol(_symbol_tree(index_of_method)))
+
+    assert held.file.top["kind"] == SymbolKind.File
+    assert held._child_indices is None

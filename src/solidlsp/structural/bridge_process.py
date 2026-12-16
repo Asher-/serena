@@ -57,7 +57,9 @@ class BridgeState(KeptState):
     stdout_offset: int = 0
     """an offset of the bridge's stdout at a frame's first byte, below which every byte has been consumed."""
     session: str | None = None
-    """the key of the session the bridge serves, or None for a bridge of no session a next instance could meet again."""
+    """the key of the session the bridge serves, or None for a bridge that names no session: one started outside any session
+    or for a connection keyed by no text, or one whose state was written before states named a session. A next instance
+    gives such a bridge to a first use of no session alone, and no session's end stops it."""
 
 
 class BridgeStates(KeptStates[BridgeState]):
