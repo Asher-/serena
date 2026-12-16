@@ -996,8 +996,12 @@ class _CursorPlantingTool(Tool):
     def apply(self, cursor_id: str) -> str:
         from unittest.mock import patch
 
+        def miss(*args: object, **kwargs: object) -> None:
+            raise ValueError("no language-server symbol")
+
         # no language server knows the symbol, so the cursor falls through to the JSON structural backend
-        with patch("serena.cursor.LanguageServerSymbolRetriever"):
+        with patch("serena.cursor.LanguageServerSymbolRetriever") as retriever_cls:
+            retriever_cls.return_value.find_unique.side_effect = miss
             self.agent.get_cursor_manager().start_cursor("key", relative_path="data.json", cursor_id=cursor_id)
         return "planted"
 
@@ -1032,7 +1036,9 @@ class TestSessionContinuityAcrossForwardedIds:
         from test.serena.test_session_project_binding import _Gate, _GatedActivationTool, _project_at
 
         (root / "data.json").write_text('{"key": 1}\n')
-        activation = _GatedActivationTool(agent, _project_at(root, root.name), _Gate.open())
+        project = _project_at(root, root.name)
+        project.read_file.side_effect = lambda relative_path: (root / relative_path).read_text()
+        activation = _GatedActivationTool(agent, project, _Gate.open())
         assert self._call(activation, monkeypatch, forwarded, **ids) == "activated"
 
     def test_a_cursor_of_a_session_is_found_under_its_next_forwarded_id(
