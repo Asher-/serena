@@ -17,6 +17,8 @@ from typing import Any
 import pytest
 
 from serena.call_journal import daemon_owner
+from serena.config.serena_config import SerenaPaths
+from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_survival import LanguageServerStates
 from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates
 from solidlsp.util import supervise
@@ -74,17 +76,21 @@ def project(scratch: Path) -> Path:
 
 @pytest.fixture
 def instances(root: Path, port: int, scratch: Path, starts: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Starts an instance whose calls all arrive, as the multiplexer forwards them, under one session every instance knows."""
     monkeypatch.setenv(supervise.ROOT_ENV, str(root))
+    forwarded_session = f"live-{token_hex(8)}"
     started: list[_Serena] = []
 
     def start() -> _Serena:
         instance = _Serena(port, root, scratch / "serena.log", starts=starts)
         started.append(instance)
+        instance._client.headers["X-Forwarded-Mcp-Session-Id"] = forwarded_session
         return instance
 
     yield start
     for instance in started:
         instance.close()
+    ExplicitProjectRootStore(SerenaPaths().explicit_project_roots_dir).discard(forwarded_session)
 
 
 def _bridges(root: Path) -> list[_Started]:
