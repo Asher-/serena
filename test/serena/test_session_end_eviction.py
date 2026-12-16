@@ -487,6 +487,7 @@ class TestSessionEndRouteForAClaudeSession:
         # session S and its agent A1 activate a project holding data.json and open cursors under F1 and F2
         (tmp_path / "data.json").write_text('{"key": 1}\n')
         project = _activatable_project_at(tmp_path, tmp_path.name)
+        project.read_file.side_effect = lambda relative_path: (tmp_path / relative_path).read_text()
         for caller in (session, of_agent):
             assert call(_RecordingActivationTool(agent, project), "F1", **caller) == "activated"
         _restore_without_language_server(agent, project, monkeypatch)
