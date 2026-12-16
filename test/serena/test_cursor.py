@@ -62,21 +62,19 @@ def _make_symbol(
     sym.body = body
     sym.get_name_path.return_value = name_path or name
     sym.location = LanguageServerSymbolLocation(relative_path=rel_path, line=line, column=col)
-    # symbolic-projection helpers consult these; default to a symbol with no
-    # body extent, no ancestors, and no parent so tests exercising the new
-    # format pass without rewiring every fixture
+    sym.iter_children.return_value = iter([_make_symbol(**child) for child in children or []])
+    _place_alone(sym)
+    return sym
+
+
+def _place_alone(sym: MagicMock) -> None:
+    """Give a mock symbol no body extent, no ancestors and no parent, as the symbolic-projection helpers consult them."""
     # the --- body --- projection numbers each line from the symbol's body-start
     # line; default it to the identifier line so include_body tests get numbers
-    sym.get_body_start_position.return_value = PositionInFile(line=line, col=col or 0) if line is not None else None
+    sym.get_body_start_position.return_value = PositionInFile(line=sym.line, col=sym.column or 0) if sym.line is not None else None
     sym.body_end_position = None
     sym.iter_ancestors.return_value = iter([])
     sym.get_parent.return_value = None
-
-    child_mocks = []
-    for c in children or []:
-        child_mocks.append(_make_symbol(**c))
-    sym.iter_children.return_value = iter(child_mocks)
-    return sym
 
 
 def _make_project(project_root: str = _TEST_PROJECT_ROOT) -> MagicMock:

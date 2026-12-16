@@ -1459,7 +1459,7 @@ def _symbols_kept_alive(manager: CursorManager) -> int:
 def test_the_symbols_cursors_keep_in_memory_are_those_of_their_files_once_each(python_project: Project) -> None:
     """
     Cursors on one file keep that file's symbols in memory once, however many they are and however each got there: started
-    in the file, found by a search of the whole project, or moved.
+    in the file, moved, or on a method found by a search of the whole project.
     """
     services = os.path.join("test_repo", "services.py")
     manager = CursorManager(python_project)
@@ -1478,11 +1478,26 @@ def test_the_symbols_cursors_keep_in_memory_are_those_of_their_files_once_each(p
     assert _symbols_kept_alive(manager) == of_one_cursor
 
 
+def test_cursors_on_top_level_symbols_found_by_searches_of_the_project_keep_their_files_symbols_once(python_project: Project) -> None:
+    """Each search answers with a tree of its own, in which a top-level symbol is below its file's."""
+    retriever = LanguageServerSymbolRetriever(python_project)
+    manager = CursorManager(python_project)
+    manager.register_cursor_at_symbol(retriever.find("UserService")[0])
+    of_one_cursor = _symbols_kept_alive(manager)
+
+    for name in ("UserService", "ItemService", "UserService"):
+        manager.register_cursor_at_symbol(retriever.find(name)[0])
+
+    assert of_one_cursor > 0
+    assert _symbols_kept_alive(manager) == of_one_cursor
+
+
 def test_a_cursor_found_by_a_search_of_the_project_shows_its_chain_siblings_and_children(python_project: Project) -> None:
     services = os.path.join("test_repo", "services.py")
     manager = CursorManager(python_project)
-    # a second cursor on the file, whose symbols the two then share
-    manager.start_cursor("ItemService", relative_path=services)
+    # a second cursor on the file, found by a search of the project too, whose symbols the two then share
+    [other] = LanguageServerSymbolRetriever(python_project).find("ItemService")
+    manager.register_cursor_at_symbol(other)
     [found] = LanguageServerSymbolRetriever(python_project).find("UserService")
     cursor_id, state = manager.register_cursor_at_symbol(found, edge_types=frozenset({EdgeType.CONTAINS}))
     state.include_siblings = state.include_chain = state.include_body = True

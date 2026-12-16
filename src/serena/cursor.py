@@ -698,9 +698,6 @@ class _HeldSymbol:
         """
         assert self._child_indices is not None, "the way down to the symbol is not known"
         found = file.top
-        if not self._child_indices:
-            # the file's own symbol keeps the outline above it, which the shared one lacks
-            found = cast(UnifiedSymbolInformation, {**found, "parent": self.symbol.symbol_root.get("parent")})
         for index in reversed(self._child_indices):
             found = found["children"][index]
         self.symbol, self.file = self.symbol.__class__(found), file
@@ -708,8 +705,9 @@ class _HeldSymbol:
 
 class _HeldFiles:
     """
-    The symbols of the files that cursors hold, so that cursors on the same content of a file share them. A file's symbols
-    are kept by the cursors on them alone, and leave with the last one.
+    The symbols of the files that cursors hold, so that cursors on the same content of a file share them, in each of the
+    forms :class:`_FileSymbolsKey` tells apart. A file's symbols are kept by the cursors on them alone, and leave with the
+    last one.
     """
 
     def __init__(self) -> None:
