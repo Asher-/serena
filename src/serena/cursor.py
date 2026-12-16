@@ -690,30 +690,20 @@ class _HeldSymbol:
         top = self.symbol.__class__(self.file.top)
         return _FileSymbolsKey(path, digest, top.line, top.column)
 
-    def move_into(self, file: _FileSymbols) -> bool:
+    def move_into(self, file: _FileSymbols) -> None:
         """
-        Holds the same symbol among the given symbols in place of its own, if it is there.
+        Holds the same symbol among the given symbols in place of its own.
 
-        :param file: the symbols of a file of the same path and content
-        :return: whether it is there
+        :param file: the symbols that the symbol's :meth:`content_key` names, as another answer holds them
         """
         assert self._child_indices is not None, "the way down to the symbol is not known"
         found = file.top
-        if found["kind"] != self.file.top["kind"]:
-            return False
         if not self._child_indices:
             # the file's own symbol keeps the outline above it, which the shared one lacks
             found = cast(UnifiedSymbolInformation, {**found, "parent": self.symbol.symbol_root.get("parent")})
         for index in reversed(self._child_indices):
-            if index >= len(found["children"]):
-                return False
             found = found["children"][index]
-        symbol = self.symbol.__class__(found)
-        own = (self.symbol.name, self.symbol.symbol_kind, self.symbol.location)
-        if (symbol.name, symbol.symbol_kind, symbol.location) != own:
-            return False
-        self.symbol, self.file = symbol, file
-        return True
+        self.symbol, self.file = self.symbol.__class__(found), file
 
 
 class _HeldFiles:
@@ -736,8 +726,10 @@ class _HeldFiles:
         if key is None:
             return held
         shared = self._files.get(key)
-        if shared is None or not held.move_into(shared):
+        if shared is None:
             self._files[key] = held.file
+        else:
+            held.move_into(shared)
         return held
 
 

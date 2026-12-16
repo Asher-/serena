@@ -1514,3 +1514,28 @@ def test_a_cursor_on_a_file_shows_its_siblings_beside_a_cursor_on_a_symbol_of_th
     view = manager.format_cursor_view(cursor_ids["services"])
 
     assert re.search(r"siblings +.*models", view), view
+
+
+def test_a_cursor_on_a_directory_shows_its_siblings_and_moves_to_one_of_its_files(python_project: Project) -> None:
+    """A file has no line or column, so the move finds it by its name."""
+    # a search by substring takes every file, so each directory holds all its files
+    found = LanguageServerSymbolRetriever(python_project).find("test_rep", substring_matching=True)
+    [directory] = [symbol for symbol in found if symbol.relative_path == "test_repo"]
+    manager = CursorManager(python_project)
+    cursor_id, state = manager.register_cursor_at_symbol(directory, edge_types=frozenset({EdgeType.CONTAINS}))
+    state.include_siblings = True
+
+    view = manager.format_cursor_view(cursor_id)
+    moved = manager.move_cursor(cursor_id, "services")
+
+    assert re.search(r"siblings +.*examples", view), view
+    assert moved.current_symbol.relative_path == os.path.join("test_repo", "services.py")
+
+
+def test_a_move_to_a_name_several_neighbors_contain_names_them(python_project: Project) -> None:
+    services = os.path.join("test_repo", "services.py")
+    manager = CursorManager(python_project)
+    cursor_id, _ = manager.start_cursor("UserService", relative_path=services, edge_types=frozenset({EdgeType.CONTAINS}))
+
+    with pytest.raises(ValueError, match=r"(?s)Ambiguous target '_user'.*create_user.*get_user"):
+        manager.move_cursor(cursor_id, "_user")

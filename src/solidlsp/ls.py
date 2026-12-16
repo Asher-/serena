@@ -377,12 +377,11 @@ class SymbolBody(ToStringMixin):
         """
         return SymbolBody(lines, self._start_line, self._start_col, self._end_line, self._end_col)
 
-    def digest_of_lines(self) -> str | None:
+    def digest_of_lines(self) -> str:
         """
-        :return: the SHA-256 of the lines of the file the body is in, in hexadecimal; None for a body holding only its range
+        :return: the SHA-256 of the lines of the file the body is in, in hexadecimal
         """
-        if self._lines is None:
-            return None
+        assert self._lines is not None, "a body holding only its range has no lines"
         return hashlib.sha256("\n".join(self._lines).encode("utf-8", "surrogatepass")).hexdigest()
 
     def get_text(self) -> str:
