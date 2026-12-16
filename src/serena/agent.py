@@ -95,7 +95,7 @@ from serena.util.logging import MemoryLogHandler
 from serena.util.session_project_roots import ExplicitProjectRootStore
 from solidlsp.ls_config import LanguageServerIdLike
 from solidlsp.ls_survival import LANGUAGE_SERVER_KIND, LanguageServerStates
-from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgeStates, StructuralBridge
+from solidlsp.structural.bridge_process import BRIDGE_KIND, BridgesLeftToSessions, BridgeStates, StructuralBridge
 from solidlsp.structural.registry import default_structural_backend_registry
 from solidlsp.util import subprocess_util, supervise
 from solidlsp.util.descriptor_exhaustion import DescriptorExhaustion
@@ -1434,13 +1434,16 @@ class SerenaAgent:
 
     def _init_ended_session_index(self) -> None:
         """
-        Creates the index of session keys by the ids of the sessions whose end evicts them.
+        Creates the indexes by the ids of the sessions whose end evicts them: of the session keys, and of the bridges ended
+        instances left.
         """
         # the keys under each forwarded session id and each Claude Code session id, filled before a key's owner is published;
         # changed on the calling threads, each change one setdefault, add, discard or pop of a builtin dict or set, a single
         # atomic step under CPython's global interpreter lock (decision://serena/lock_removal/ended_session_index_keyed); an
         # id's set is removed only by the id's eviction
         self._session_keys_by_ended_id: dict[tuple[str, str], set[str]] = {}
+        # created before any end of a session can arrive, so that none meets bridges not yet indexed
+        self._bridges_left_to_sessions = BridgesLeftToSessions(self._ended_ids)
 
     def __init__(
         self,
@@ -2234,19 +2237,6 @@ class SerenaAgent:
             finally:
                 LanguageServerStates.hold_everywhere()
                 BridgeStates.hold_everywhere()
-                # a session's end discards its record before it stops the bridges held for it, and the bridges are held
-                # before the records are read here, so one of the two stops each bridge of a session ending meanwhile
-                BridgeStates.stop_held_of(self._is_session_unknown)
-
-    def _is_session_unknown(self, session_key: str) -> bool:
-        """
-        :param session_key: the key of a session an ended instance served
-        :return: whether neither this process nor the durable store knows a project the session activated: the session
-            ended while no instance ran, or nothing of it outlived the instance that served it
-        """
-        if session_key in self._explicit_project_roots_by_session:
-            return False
-        return self._explicit_project_root_store.get(session_key) is None
 
     def open_dashboard(self) -> bool:
         """
@@ -3383,7 +3373,7 @@ class SerenaAgent:
         # the keys indexed under the forwarded id, never a key that merely shares its leading characters
         evicted = self._evict_ended(("forwarded", forwarded_session_id))
         self._explicit_project_root_store.discard_owner(forwarded_session_id)
-        self._stop_bridges_held_for(("forwarded", forwarded_session_id))
+        self._bridges_left_to_sessions.stop_of(("forwarded", forwarded_session_id))
         return evicted
 
     def evict_claude_session(self, claude_session_id: str) -> list[str]:
@@ -3414,18 +3404,8 @@ class SerenaAgent:
         """
         evicted = self._evict_ended(("claude", claude_session_id))
         self._explicit_project_root_store.discard_owner(f"session/{claude_session_id}")
-        self._stop_bridges_held_for(("claude", claude_session_id))
+        self._bridges_left_to_sessions.stop_of(("claude", claude_session_id))
         return evicted
-
-    def _stop_bridges_held_for(self, ended_id: tuple[str, str]) -> None:
-        """
-        Stops the bridges an ended instance started for an ended session that the session has not used since; an ending
-        process leaves them to the next instance, which finds the session's record gone.
-
-        :param ended_id: the id of the ended session, as :meth:`_ended_ids` gives it
-        """
-        if not self._ending_process:
-            BridgeStates.stop_held_of(lambda session_key: ended_id in self._ended_ids(session_key))
 
     def register_claude_process(self, claude_session_id: str, pid: int, process_start: str) -> None:
         """

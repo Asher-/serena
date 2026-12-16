@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, cast
+from weakref import WeakValueDictionary
 
 from serena.call_record import CallRecord
 from serena.ls_manager import LanguageUnavailableError
@@ -194,6 +195,8 @@ class CursorState:
     :ivar current_location: a snapshot of ``current_symbol``'s location
         captured at cursor-creation / move time.
     :ivar trail: prior positions recorded by :meth:`record_move`.
+    :ivar file_symbols: the symbols of the file ``current_symbol`` is in, kept
+        so that later cursors on the same content share them.
     :ivar active_edge_types: edges resolved when the projection renders
         neighbors. Empty (the default) means no edges are queried.
     :ivar include_body: when ``True``, the projection appends a
@@ -215,6 +218,7 @@ class CursorState:
     current_symbol: LanguageServerSymbol
     current_location: LanguageServerSymbolLocation
     trail: list[CursorTrailEntry] = field(default_factory=list)
+    file_symbols: "_FileSymbols | None" = None
     active_edge_types: frozenset[EdgeType] = DEFAULT_EDGE_TYPES
     include_body: bool = False
     include_chain: bool = False
@@ -569,10 +573,35 @@ class _PatternSearch:
         return self.relative_path or ""
 
 
+@dataclass(eq=False)
+class _FileSymbols:
+    """
+    The symbols of one content of a file, as the cursors on them share them.
+    """
+
+    top: UnifiedSymbolInformation
+    """the file's own symbol, or the topmost one where the answer holds no symbol of the file"""
+
+
+@dataclass(frozen=True)
+class _FileSymbolsKey:
+    """
+    What names the symbols of one content of a file: an answer holds them in one tree under the file's own symbol, or in one
+    tree for each of the file's top-level symbols.
+    """
+
+    relative_path: str
+    digest: str
+    """the digest of the file's lines"""
+    top_line: int | None
+    top_column: int | None
+    """the line and column of the topmost symbol, None for the file's own symbol"""
+
+
 class _HeldSymbol:
     """
-    A symbol as a cursor holds it: within the symbols of its own file, which cursors on the same content of the file share,
-    and without the symbols of any other file, which a search of the project links to the file's through the directories.
+    A symbol as a cursor holds it: within the symbols of its own file, and without the symbols of any other file, which a
+    search of the project links to the file's through the directories.
     """
 
     def __init__(self, symbol: LanguageServerSymbol) -> None:
@@ -581,37 +610,45 @@ class _HeldSymbol:
         symbol, if it is the symbol, is held as a copy whose parent is an outline (see :meth:`_outline`), and a directory is
         held as an outline itself.
 
-        :param symbol: the symbol, as the language server's answer links it
+        :param symbol: the symbol, as the language server's answer links it, whose links the caller alone uses
         """
-        self._symbol = symbol
+        self.symbol = symbol
         self._child_indices: list[int] | None = []
         """the index of the symbol and of each of its ancestors below the topmost among its parent's children, bottommost
         first; None if a parent does not have the symbol below it among its children"""
-        self._top = symbol.symbol_root
+        self.file = _FileSymbols(symbol.symbol_root)
         if symbol.symbol_kind == SymbolKind.Package:
-            self._symbol = symbol.__class__(self._outline_with_parent(self._top))
-            self._top = self._symbol.symbol_root
-            return
+            self.symbol = symbol.__class__(self._outline_with_parent(symbol.symbol_root))
+            self.file = _FileSymbols(self.symbol.symbol_root)
+        else:
+            self._climb_to_file()
+            self._cut_off_above_file()
 
-        while self._top["kind"] != SymbolKind.File and (parent := self._top.get("parent")) is not None:
-            index = next((i for i, child in enumerate(parent["children"]) if child is self._top), None)
+    def _climb_to_file(self) -> None:
+        """
+        Raises the topmost symbol to the file's own, or to the last one that has no parent, noting the way back down.
+        """
+        top = self.file.top
+        while top["kind"] != SymbolKind.File and (parent := top.get("parent")) is not None:
+            index = next((i for i, child in enumerate(parent["children"]) if child is top), None)
             self._child_indices = None if index is None or self._child_indices is None else [*self._child_indices, index]
-            self._top = parent
+            top = parent
+        self.file = _FileSymbols(top)
 
-        # the file's own symbol keeps its parent in the answer, where a cursor on it may yet be started
-        file = self._top
-        above = file.get("parent")
-        if above is not None:
-            self._top = cast(UnifiedSymbolInformation, {**file, "parent": None})
-            for child in file["children"]:
-                child["parent"] = self._top
-            if file is symbol.symbol_root:
-                self._symbol = symbol.__class__(cast(UnifiedSymbolInformation, {**file, "parent": self._outline(above)}))
-
-    @property
-    def symbol(self) -> LanguageServerSymbol:
-        """:return: the symbol"""
-        return self._symbol
+    def _cut_off_above_file(self) -> None:
+        """
+        Puts a copy without a parent in the place of the topmost symbol, which keeps its own parent in the answer, where a
+        cursor on it may yet be started.
+        """
+        top = self.file.top
+        above = top.get("parent")
+        if above is None:
+            return
+        self.file = _FileSymbols(cast(UnifiedSymbolInformation, {**top, "parent": None}))
+        for child in top["children"]:
+            child["parent"] = self.file.top
+        if top is self.symbol.symbol_root:
+            self.symbol = self.symbol.__class__(cast(UnifiedSymbolInformation, {**top, "parent": self._outline(above)}))
 
     @staticmethod
     def _outline(symbol: UnifiedSymbolInformation) -> UnifiedSymbolInformation:
@@ -641,33 +678,67 @@ class _HeldSymbol:
             outline["parent"] = cls._outline(parent)
         return outline
 
-    def found_among_symbols_of(self, other: "LanguageServerSymbol") -> LanguageServerSymbol | None:
+    def content_key(self) -> _FileSymbolsKey | None:
         """
-        :param other: a symbol another cursor holds
-        :return: this symbol among the symbols of the other's file, if both files are one file of the same content;
-            None otherwise
+        :return: what names the symbols the symbol is held within; None where the way down to the symbol or the file's
+            content is not known
         """
-        body, other_body = self._symbol.symbol_root.get("body"), other.symbol_root.get("body")
-        if self._child_indices is None or other.relative_path != self._symbol.relative_path or body is None or other_body is None:
+        path, body = self.symbol.relative_path, self.symbol.symbol_root.get("body")
+        digest = body.digest_of_lines() if body is not None else None
+        if self._child_indices is None or path is None or digest is None:
             return None
-        if not body.is_of_same_text_as(other_body):
-            return None
+        top = self.symbol.__class__(self.file.top)
+        return _FileSymbolsKey(path, digest, top.line, top.column)
 
-        # the same way down from the top of the other's tree
-        found = _HeldSymbol(other)._top
-        if found["kind"] != self._top["kind"]:
-            return None
+    def move_into(self, file: _FileSymbols) -> bool:
+        """
+        Holds the same symbol among the given symbols in place of its own, if it is there.
+
+        :param file: the symbols of a file of the same path and content
+        :return: whether it is there
+        """
+        assert self._child_indices is not None, "the way down to the symbol is not known"
+        found = file.top
+        if found["kind"] != self.file.top["kind"]:
+            return False
+        if not self._child_indices:
+            # the file's own symbol keeps the outline above it, which the shared one lacks
+            found = cast(UnifiedSymbolInformation, {**found, "parent": self.symbol.symbol_root.get("parent")})
         for index in reversed(self._child_indices):
             if index >= len(found["children"]):
-                return None
+                return False
             found = found["children"][index]
-        symbol = self._symbol.__class__(found)
-        is_same = (symbol.name, symbol.symbol_kind, symbol.location) == (
-            self._symbol.name,
-            self._symbol.symbol_kind,
-            self._symbol.location,
-        )
-        return symbol if is_same else None
+        symbol = self.symbol.__class__(found)
+        own = (self.symbol.name, self.symbol.symbol_kind, self.symbol.location)
+        if (symbol.name, symbol.symbol_kind, symbol.location) != own:
+            return False
+        self.symbol, self.file = symbol, file
+        return True
+
+
+class _HeldFiles:
+    """
+    The symbols of the files that cursors hold, so that cursors on the same content of a file share them. A file's symbols
+    are kept by the cursors on them alone, and leave with the last one.
+    """
+
+    def __init__(self) -> None:
+        self._files: WeakValueDictionary[_FileSymbolsKey, _FileSymbols] = WeakValueDictionary()
+
+    def hold(self, symbol: LanguageServerSymbol) -> _HeldSymbol:
+        """
+        :param symbol: a symbol a cursor is to hold, as the language server's answer links it
+        :return: the symbol among the symbols of its file that cursors hold already, if they do for the same content;
+            otherwise the symbol within its own file's symbols, which later cursors then share
+        """
+        held = _HeldSymbol(symbol)
+        key = held.content_key()
+        if key is None:
+            return held
+        shared = self._files.get(key)
+        if shared is None or not held.move_into(shared):
+            self._files[key] = held.file
+        return held
 
 
 class _EnclosingSymbolGroups:
@@ -745,6 +816,7 @@ class CursorManager:
         self._project = project
         # the held cursors, least recently used first
         self._cursors: dict[str, AnyCursorState] = {}
+        self._held_files = _HeldFiles()
         self._next_cursor_id = 1
         # lazy default so test overrides and production both go through one path
         self._structural_registry = structural_registry if structural_registry is not None else default_structural_backend_registry()
@@ -807,18 +879,6 @@ class CursorManager:
         if len(self._cursors) > CursorManager.MAX_CURSORS:
             del self._cursors[next(iter(self._cursors))]
         CallRecord.record_cursor(cursor_id, cursor_file(state))
-
-    def _as_held(self, symbol: LanguageServerSymbol) -> LanguageServerSymbol:
-        """
-        :param symbol: a symbol a cursor is to hold, as the language server's answer links it
-        :return: the symbol among the symbols of its file another cursor holds already, if one does for the file's same
-            content; otherwise the symbol within its own file's symbols alone
-        """
-        held = _HeldSymbol(symbol)
-        for state in reversed(self._cursors.values()):
-            if isinstance(state, CursorState) and (shared := held.found_among_symbols_of(state.current_symbol)) is not None:
-                return shared
-        return held.symbol
 
     def _is_generated_id(self, cursor_id: str) -> bool:
         """
@@ -901,54 +961,50 @@ class CursorManager:
             LSP :class:`CursorState` or a :class:`StructuralCursorState`.
         """
         # validate the cursor id up-front so both resolution paths share the check
+        self._refuse_id_of_held_cursor(cursor_id)
+        try:
+            symbol = self._retriever.find_unique(name_path, within_relative_path=relative_path)
+        except ValueError:
+            # LSP missed; fall through to the structural backend when a file is known.
+            # Without a relative_path we have no way to pick a backend, so the LSP
+            # error is the agent's honest feedback and we re-raise it.
+            state = self._cursor_below_symbols(name_path, relative_path, cursor_id) if relative_path is not None else None
+            if state is None:
+                raise
+            self._hold_cursor(state.cursor_id, state)
+            return state.cursor_id, state
+        return self.register_cursor_at_symbol(symbol, cursor_id, edge_types)
+
+    def _cursor_below_symbols(
+        self, name_path: str, relative_path: str, cursor_id: str | None
+    ) -> StructuralCursorState | PlaintextCursorState | None:
+        """
+        :param name_path: a name path no symbol of the file has
+        :param relative_path: the file
+        :param cursor_id: the cursor's ID, or None to generate one
+        :return: a new cursor, not yet held, on the structural node of the name path; a plaintext cursor on the whole file
+            when neither the language server nor a structural backend claims it; None when there is no such file
+        """
+        structural = self.resolve_structural_name_path(relative_path, name_path)
+        # plaintext floor (spec-v2 §5.1 rung3): land a whole-file cursor rather than dead-ending
+        if structural is None and not self._plaintext_view(relative_path).exists:
+            return None
+        assigned_id = cursor_id if cursor_id is not None else self._generate_cursor_id()
+        if structural is None:
+            return PlaintextCursorState(cursor_id=assigned_id, relative_path=relative_path)
+        return StructuralCursorState(
+            cursor_id=assigned_id, relative_path=relative_path, name_path=structural.name_path, kind=structural.kind
+        )
+
+    def _refuse_id_of_held_cursor(self, cursor_id: str | None) -> None:
+        """
+        :param cursor_id: the ID asked for a new cursor, or None
+        :raises ValueError: if a held cursor has the ID
+        """
         if cursor_id is not None and cursor_id in self._cursors:
             raise ValueError(
                 f"Cursor '{cursor_id}' already exists. Close it first or use a different ID. Active cursors: {list(self._cursors.keys())}"
             )
-
-        retriever = self._retriever
-        try:
-            symbol = retriever.find_unique(name_path, within_relative_path=relative_path)
-        except ValueError as lsp_error:
-            # LSP missed; fall through to the structural backend when a file is known.
-            # Without a relative_path we have no way to pick a backend, so the LSP
-            # error is the agent's honest feedback and we re-raise it.
-            if relative_path is None:
-                raise
-            structural = self.resolve_structural_name_path(relative_path, name_path)
-            if structural is None:
-                # plaintext floor (spec-v2 §5.1 rung3): neither the language server
-                # nor a structural backend claims this file -> land a whole-file
-                # plaintext cursor rather than dead-ending, provided the file exists.
-                view = self._plaintext_view(relative_path)
-                if not view.exists:
-                    raise lsp_error
-                floor_id = cursor_id if cursor_id is not None else self._generate_cursor_id()
-                plain_state = PlaintextCursorState(cursor_id=floor_id, relative_path=relative_path)
-                self._hold_cursor(floor_id, plain_state)
-                return floor_id, plain_state
-            assigned_id = cursor_id if cursor_id is not None else self._generate_cursor_id()
-            struct_state = StructuralCursorState(
-                cursor_id=assigned_id,
-                relative_path=relative_path,
-                name_path=structural.name_path,
-                kind=structural.kind,
-            )
-            self._hold_cursor(assigned_id, struct_state)
-            return assigned_id, struct_state
-
-        location = symbol.location
-
-        assigned_id = cursor_id if cursor_id is not None else self._generate_cursor_id()
-
-        state = CursorState(
-            cursor_id=assigned_id,
-            current_symbol=self._as_held(symbol),
-            current_location=location,
-            active_edge_types=edge_types if edge_types is not None else DEFAULT_EDGE_TYPES,
-        )
-        self._hold_cursor(assigned_id, state)
-        return assigned_id, state
 
     def move_cursor(
         self,
@@ -971,50 +1027,46 @@ class CursorManager:
         # edges, so we raise a targeted error pointing the agent at cursor_start.
         state = self.get_lsp_cursor(cursor_id)
 
-        # First, try to find the target among current neighbors
-        neighbors = self.resolve_neighbors(cursor_id)
-        candidates = [n for n in neighbors if target_name in n.name or n.name in target_name]
+        # the neighbors of the name, which fall back to a search of the name when there is none
+        candidates = [n for n in self.resolve_neighbors(cursor_id) if target_name in n.name or n.name in target_name]
         if target_relative_path:
             candidates = [n for n in candidates if n.relative_path and target_relative_path in n.relative_path]
+        symbol = self._symbol_at_neighbor(candidates[0]) if len(candidates) == 1 else None
+        if symbol is None:
+            name, within_path = target_name, target_relative_path
+            if candidates:
+                candidate = self._only_neighbor_named(target_name, candidates)
+                name, within_path = candidate.name, candidate.relative_path
+            symbol = self._retriever.find_unique(name, within_relative_path=within_path)
 
-        if not candidates:
-            # Fall back to global symbol search
-            retriever = self._retriever
-            symbol = retriever.find_unique(target_name, within_relative_path=target_relative_path)
-            location = symbol.location
-        elif len(candidates) == 1:
-            candidate = candidates[0]
-            retriever = self._retriever
-            if candidate.relative_path and candidate.line is not None and candidate.column is not None:
-                symbol_location = LanguageServerSymbolLocation(
-                    relative_path=candidate.relative_path,
-                    line=candidate.line,
-                    column=candidate.column,
-                )
-                found = retriever.find_by_location(symbol_location)
-                if found:
-                    symbol = found
-                    location = symbol.location
-                else:
-                    symbol = retriever.find_unique(candidate.name, within_relative_path=candidate.relative_path)
-                    location = symbol.location
-            else:
-                symbol = retriever.find_unique(candidate.name, within_relative_path=candidate.relative_path)
-                location = symbol.location
-        else:
-            # Multiple candidates -- try exact name match
-            exact = [n for n in candidates if n.name == target_name]
-            if len(exact) == 1:
-                candidate = exact[0]
-            else:
-                names = [f"  {n.format_compact()}" for n in candidates]
-                raise ValueError(f"Ambiguous target '{target_name}'. Candidates:\n" + "\n".join(names))
-            retriever = self._retriever
-            symbol = retriever.find_unique(candidate.name, within_relative_path=candidate.relative_path)
-            location = symbol.location
-
-        state.record_move(self._as_held(symbol), location)
+        held = self._held_files.hold(symbol)
+        state.record_move(held.symbol, symbol.location)
+        state.file_symbols = held.file
         return state
+
+    def _symbol_at_neighbor(self, neighbor: NeighborSymbol) -> LanguageServerSymbol | None:
+        """
+        :param neighbor: a neighbor of a cursor's symbol
+        :return: the symbol at the neighbor's location; None when the neighbor has no whole location or no symbol is there
+        """
+        if not neighbor.relative_path or neighbor.line is None or neighbor.column is None:
+            return None
+        location = LanguageServerSymbolLocation(relative_path=neighbor.relative_path, line=neighbor.line, column=neighbor.column)
+        return self._retriever.find_by_location(location)
+
+    @staticmethod
+    def _only_neighbor_named(target_name: str, candidates: list[NeighborSymbol]) -> NeighborSymbol:
+        """
+        :param target_name: the name of the symbol to move to
+        :param candidates: the neighbors whose names match it, at least one
+        :return: the only candidate, or the only one of exactly that name
+        :raises ValueError: if neither exists
+        """
+        exact = candidates if len(candidates) == 1 else [n for n in candidates if n.name == target_name]
+        if len(exact) != 1:
+            names = [f"  {n.format_compact()}" for n in candidates]
+            raise ValueError(f"Ambiguous target '{target_name}'. Candidates:\n" + "\n".join(names))
+        return exact[0]
 
     def close_cursor(self, cursor_id: str) -> None:
         """Close and remove a cursor."""
@@ -2373,21 +2425,18 @@ class CursorManager:
             frozenset to opt in. See :meth:`start_cursor` for the full
             rationale (per-symbol LSP cost on large indexed projects).
         """
-        location = symbol.location
-        if cursor_id is None:
-            cursor_id = self._generate_cursor_id()
-        elif cursor_id in self._cursors:
-            raise ValueError(
-                f"Cursor '{cursor_id}' already exists. Close it first or use a different ID. Active cursors: {list(self._cursors.keys())}"
-            )
+        self._refuse_id_of_held_cursor(cursor_id)
+        assigned_id = cursor_id if cursor_id is not None else self._generate_cursor_id()
+        held = self._held_files.hold(symbol)
         state = CursorState(
-            cursor_id=cursor_id,
-            current_symbol=self._as_held(symbol),
-            current_location=location,
+            cursor_id=assigned_id,
+            current_symbol=held.symbol,
+            current_location=symbol.location,
+            file_symbols=held.file,
             active_edge_types=edge_types if edge_types is not None else DEFAULT_EDGE_TYPES,
         )
-        self._hold_cursor(cursor_id, state)
-        return cursor_id, state
+        self._hold_cursor(assigned_id, state)
+        return assigned_id, state
 
     def resolve_structural_name_path(
         self,
@@ -2700,7 +2749,8 @@ class CursorManager:
         within_path = relative_path if relative_path is not None else state.current_location.relative_path
         retriever = self._retriever
         symbol = retriever.find_unique(resolved_name, within_relative_path=within_path)
-        state.current_symbol = self._as_held(symbol)
+        held = self._held_files.hold(symbol)
+        state.current_symbol, state.file_symbols = held.symbol, held.file
         state.current_location = symbol.location
         return state
 

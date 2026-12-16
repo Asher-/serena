@@ -1,17 +1,18 @@
 """
 The structural bridges a restart of serena leaves running each serve the session they were started for
-(pg://serena/resource/bridge/release): the next instance gives a bridge back to that session alone and stops it at that
-session's end, whether the session ended while no instance ran or ends since. The bridges are stand-ins speaking the frame
-protocol every real bridge speaks, started by an instance in a process of its own that is killed as serena is.
+(pg://serena/resource/bridge/release): the next instance leaves each running (pg://brain/daemon/restart/survival), gives it
+back to that session alone and stops it at that session's end, whether the session ended while no instance ran or ends
+since. The bridges are stand-ins speaking the frame protocol every real bridge speaks, started by an instance in a process
+of its own that is killed as serena is.
 """
 
 import contextlib
-import functools
 import os
 import signal
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from secrets import token_hex
 
@@ -21,7 +22,7 @@ import pytest
 from serena.agent import SerenaAgent
 from serena.call_journal import CallJournal
 from serena.config.serena_config import SerenaConfig, SerenaPaths
-from serena.util.session_project_roots import ExplicitProjectRootStore
+from serena.util.claude_session_processes import ClaudeProcess, ClaudeSessionProcesses
 from solidlsp.structural.bridge_process import StructuralBridge
 from solidlsp.util import supervise
 from test.serena.ends import agent_shut_down_with_test, end_with_test
@@ -97,41 +98,75 @@ def _await_end(pid: int) -> None:
         supervise.await_exit(psutil.Process(pid))
 
 
-def test_a_restart_gives_each_bridge_back_to_its_session_and_the_sessions_end_stops_it(
-    request: pytest.FixtureRequest, command: list[str], tmp_path: Path
-) -> None:
-    tag = token_hex(4)
-    live, forwarded, ended, nameless = f"live-{tag}", f"forwarded-{tag}", f"ended-{tag}", ""
-    # a subagent's session, which ends with the Claude Code session it is of
-    subagent = f"session/{tag}/agent/a1"
-    pids = _bridges_of_an_ended_instance(request, command, [live, forwarded, subagent, ended, nameless])
+def _next_instance() -> SerenaAgent:
+    """:return: the instance started after the one that left the bridges, its construction alone done."""
+    return agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
 
-    # the sessions live at the restart have their durable records; the one that ended while no instance ran has none
-    store = ExplicitProjectRootStore(SerenaPaths().explicit_project_roots_dir, registered=lambda session_id: True)
-    for session in (live, forwarded, subagent):
-        store.set(session, str(tmp_path))
-        end_with_test(functools.partial(store.discard, session))
-    agent = agent_shut_down_with_test(SerenaAgent(serena_config=SerenaConfig(gui_log_window=False, web_dashboard=False)))
+
+def _take_over(instance: SerenaAgent) -> None:
+    """Has the instance take over every process the ended one left, as it does when it starts."""
     journal = CallJournal()
     end_with_test(journal.close)
-    agent.adopt_processes(journal).join()
+    instance.adopt_processes(journal).join()
 
-    # the bridge of the session that ended meanwhile and the one that names no session are stopped, the others held
-    _await_end(pids[ended])
-    _await_end(pids[nameless])
-    assert all(_running(pids[session]) for session in (live, forwarded, subagent))
 
-    # the end of a session stops its bridge, by either kind of its end
-    agent.evict_forwarded_session(forwarded)
-    _await_end(pids[forwarded])
-    agent.evict_claude_session(tag)
-    _await_end(pids[subagent])
-
-    # another session's first use starts a bridge of its own, and the live session's takes its own back
-    other, returned = (StructuralBridge(command, "stand-in", session) for session in (f"other-{tag}", live))
+def _first_use(command: list[str], session: str | None) -> int:
+    """:return: the pid of the bridge a first use by the session is answered by, the bridge then closed."""
+    bridge = StructuralBridge(command, "stand-in", session)
     try:
-        assert other.call("pid")["pid"] not in pids.values()
-        assert returned.call("pid")["pid"] == pids[live]
+        return bridge.call("pid")["pid"]
     finally:
-        other.close()
-        returned.close()
+        bridge.close()
+
+
+def test_a_restart_leaves_every_bridge_running_and_gives_each_back_to_its_session(
+    request: pytest.FixtureRequest, command: list[str]
+) -> None:
+    """No session here has a durable record, and one bridge is of no session: a restart takes neither for an end."""
+    session, nameless = f"live-{token_hex(4)}", ""
+    pids = _bridges_of_an_ended_instance(request, command, [session, nameless])
+
+    _take_over(_next_instance())
+
+    assert all(_running(pid) for pid in pids.values())
+    assert _first_use(command, f"other-{session}") not in pids.values()
+    assert _first_use(command, session) == pids[session]
+    assert _first_use(command, None) == pids[nameless]
+
+
+@pytest.mark.parametrize("taken_over_first", [True, False])
+def test_the_end_of_a_session_stops_the_bridges_a_restart_left_to_it_and_no_other(
+    request: pytest.FixtureRequest, command: list[str], taken_over_first: bool
+) -> None:
+    """Either kind of end stops them, a subagent's with its Claude Code session's, also when it arrives before the take-over."""
+    tag = token_hex(4)
+    forwarded, subagent, live = f"forwarded-{tag}", f"session/{tag}/agent/a1", f"live-{tag}"
+    pids = _bridges_of_an_ended_instance(request, command, [forwarded, subagent, live])
+    instance = _next_instance()
+    if taken_over_first:
+        _take_over(instance)
+
+    instance.evict_forwarded_session(forwarded)
+    instance.evict_claude_session(tag)
+
+    _await_end(pids[forwarded])
+    _await_end(pids[subagent])
+    if not taken_over_first:
+        _take_over(instance)
+    assert _first_use(command, live) == pids[live]
+
+
+def test_a_session_whose_process_ended_while_no_instance_ran_has_its_bridge_stopped_by_the_next(
+    request: pytest.FixtureRequest, command: list[str]
+) -> None:
+    tag = token_hex(4)
+    pids = _bridges_of_an_ended_instance(request, command, [f"session/{tag}"])
+    registrations = ClaudeSessionProcesses(Path(SerenaPaths().explicit_project_roots_dir) / "processes", lambda session_id: None)
+    registrations.close()
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as claude:
+        start = time.strftime("%a %b %e %H:%M:%S %Y", time.gmtime(psutil.Process(claude.pid).create_time()))
+        registrations.register(ClaudeProcess(tag, claude.pid, start))
+
+    _take_over(_next_instance())
+
+    _await_end(pids[f"session/{tag}"])

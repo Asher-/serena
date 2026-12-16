@@ -12,7 +12,7 @@ import struct
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
@@ -59,36 +59,76 @@ class BridgeState(KeptState):
     session: str | None = None
     """the key of the session the bridge serves, or None for a bridge of no session a next instance could meet again."""
 
-    def adoptable(self) -> bool:
-        """
-        :return: whether the bridge names its session: only that session's first use takes it, and only that session's end
-            stops it, so one naming none would be held for as long as it runs.
-        """
-        return self.session is not None
-
 
 class BridgeStates(KeptStates[BridgeState]):
-    """The state files of the bridges that run one command. One command runs in as many bridges as serena has sessions."""
+    """
+    The state files of the bridges that run one command for one session, or of those that run it outside any session. One
+    command runs in as many bridges as serena has sessions, and a first use of it takes a bridge of its own session alone.
+    """
 
     KIND = "bridge"
     STATE_TYPE = BridgeState
 
-    def __init__(self, command: Sequence[str], processes: supervise.Processes = supervise.PROCESSES) -> None:
+    def __init__(self, command: Sequence[str], processes: supervise.Processes = supervise.PROCESSES, session: str | None = None) -> None:
         """
         :param command: the command the bridges run.
         :param processes: the reader of the start times of the instances the states name, this one included.
+        :param session: the key of the session the bridges serve, or None for the bridges of no session.
         """
-        super().__init__(list(command), processes)
+        super().__init__(list(command) if session is None else [list(command), session], processes)
 
-    @classmethod
-    def stop_held_of(cls, ended: Callable[[str], bool]) -> None:
+    def session(self) -> str | None:
         """
-        Stops every bridge this instance holds for a session that has ended.
+        :return: the key of the session the bridges serve, as a state names it; None when none is left or they serve none.
+        """
+        return next((state.session for state in self._states()), None)
 
-        :param ended: tells of a session key whether the session has ended.
+    def stop_every(self) -> None:
         """
-        for states in cls.everywhere():
-            states.stop_held(lambda state: state.session is not None and ended(state.session))
+        Stops each of the bridges that no live instance uses, as the instance that started it would have at the end of its
+        session.
+        """
+        while (state := HOLDINGS.take_or_take_over(self)) is not None:
+            try:
+                record = supervise.Record.load(Path(state.record))
+            except FileNotFoundError:
+                self.remove(state)
+                continue
+            log.info("Stopping bridge %s, whose session has ended", state.record)
+            with record:
+                if not record.outcome().ended:
+                    record.stop()
+                # the state goes before the row, so a crash between leaves no state naming no row
+                self.remove(state)
+                record.discard()
+
+
+class BridgesLeftToSessions:
+    """
+    The bridges ended instances left to the sessions they serve, by the ids whose end ends such a session. A bridge is
+    stopped by its session's end alone, whether or not this instance has taken it over yet, and by nothing else.
+    """
+
+    def __init__(self, ended_ids: Callable[[str], Iterable[Hashable]]) -> None:
+        """
+        :param ended_ids: gives, of a session key, the ids whose end ends the session.
+        """
+        self._states_by_ended_id: dict[Hashable, list[BridgeStates]] = {}
+        """filled here, and changed since by the pop of an ended id alone"""
+        for states in BridgeStates.everywhere():
+            assert isinstance(states, BridgeStates)
+            session = states.session()
+            for ended_id in ended_ids(session) if session is not None else ():
+                self._states_by_ended_id.setdefault(ended_id, []).append(states)
+
+    def stop_of(self, ended_id: Hashable) -> None:
+        """
+        Stops the bridges left to the sessions an end has ended, but for those the sessions have used since.
+
+        :param ended_id: the id that ended.
+        """
+        for states in self._states_by_ended_id.pop(ended_id, ()):
+            states.stop_every()
 
 
 class StructuralBridge:
@@ -104,13 +144,13 @@ class StructuralBridge:
         """
         :param command: the command that starts the bridge.
         :param language_key: the language named by a :class:`ParseError` when the bridge fails.
-        :param session: the key of the session the bridge serves, whose bridge alone it adopts; None for a bridge of no
-            session, which adopts none.
+        :param session: the key of the session the bridge serves, whose bridges alone it adopts; None for a bridge of no
+            session, which adopts one of no session.
         """
         self._session = session
         self._command = [str(argument) for argument in command]
         self._language_key = language_key
-        self._states = BridgeStates(self._command)
+        self._states = BridgeStates(self._command, session=session)
         self._process: supervise.Popen | None = None
         self._state: BridgeState | None = None
         self._consumed = 0
@@ -226,7 +266,7 @@ class StructuralBridge:
         :return: a live bridge of this bridge's session that this instance took over when it started or an ended instance
             left, now this instance's, or None when no such bridge answers.
         """
-        while (state := HOLDINGS.take_or_take_over(self._states, lambda held: held.session == self._session)) is not None:
+        while (state := HOLDINGS.take_or_take_over(self._states)) is not None:
             try:
                 process = supervise.Popen.adopt(Path(state.record), state.stdout_offset)
             except FileNotFoundError:

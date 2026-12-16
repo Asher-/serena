@@ -4,8 +4,8 @@ import textwrap
 
 import pytest
 
-_IMPORTERS = ("solidlsp.util.supervise", "serena.dashboard.dashboard_tray_manager")
-"""The supervise package and the importer of it that runs on Windows."""
+_IMPORTERS = ("solidlsp.util.supervise", "serena.dashboard.dashboard_tray_manager", "serena.util.descriptor_limit")
+"""The supervise package, the importer of it that runs on Windows, and the importer of resource that a daemon's start runs."""
 
 _LOAD_AS_ON_WINDOWS = textwrap.dedent(
     """

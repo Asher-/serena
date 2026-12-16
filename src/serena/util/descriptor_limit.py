@@ -9,6 +9,14 @@ from types import ModuleType
 log = logging.getLogger(__name__)
 
 
+_RESOURCE: ModuleType | None
+"""The resource module, or None where Python has none, as on Windows."""
+try:
+    _RESOURCE = importlib.import_module("resource")
+except ModuleNotFoundError:
+    _RESOURCE = None
+
+
 class DescriptorLimit:
     """
     The soft limit on the daemon's open file descriptors, sized for a daemon that holds the pipes of many language servers
@@ -23,23 +31,17 @@ class DescriptorLimit:
         """
         Raises the soft limit on open file descriptors to its target, or to the hard limit where that is lower, and logs
         the soft and hard limits in effect. A soft limit already at least that high is left as it is. Where Python has no
-        ``resource`` module, as on Windows, the process has no such limit, and nothing is changed.
+        ``resource`` module, nothing is changed.
         """
-        try:
-            resource = importlib.import_module("resource")
-        except ModuleNotFoundError:
-            log.info("This platform has no limit on open file descriptors to raise")
+        if _RESOURCE is None:
+            log.info("Python has no resource module here, so the limit on open file descriptors is left as it is")
             return
 
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        target = cls._TARGET if hard == resource.RLIM_INFINITY else min(cls._TARGET, hard)
-        if soft != resource.RLIM_INFINITY and soft < target:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        soft, hard = _RESOURCE.getrlimit(_RESOURCE.RLIMIT_NOFILE)
+        target = cls._TARGET if hard == _RESOURCE.RLIM_INFINITY else min(cls._TARGET, hard)
+        if soft != _RESOURCE.RLIM_INFINITY and soft < target:
+            _RESOURCE.setrlimit(_RESOURCE.RLIMIT_NOFILE, (target, hard))
 
         # the limits in effect
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        log.info("Open file descriptor limits in effect: soft %s, hard %s", cls._shown(soft, resource), cls._shown(hard, resource))
-
-    @staticmethod
-    def _shown(limit: int, resource: ModuleType) -> str:
-        return "unlimited" if limit == resource.RLIM_INFINITY else str(limit)
+        shown = ["unlimited" if limit == _RESOURCE.RLIM_INFINITY else limit for limit in _RESOURCE.getrlimit(_RESOURCE.RLIMIT_NOFILE)]
+        log.info("Open file descriptor limits in effect: soft %s, hard %s", *shown)

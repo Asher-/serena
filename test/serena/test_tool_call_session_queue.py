@@ -762,25 +762,12 @@ def test_a_call_abandoned_at_its_deadline_is_answered_with_the_timeout_unless_it
     assert tool._timeout_result(raised, 2.0) == "Error: ValueError - boom"
 
 
-@pytest.mark.parametrize("held_step", ["_adopt_project_language_backend", "_clear_startup_activation_failure"])
-def test_an_activation_answered_as_timed_out_leaves_its_session_on_the_project_activated_since(
-    agent: SerenaAgent, gate: _Gate, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_step: str
-) -> None:
+def _hold_first_activation(agent: SerenaAgent, gate: _Gate, monkeypatch: pytest.MonkeyPatch, held_step: str) -> threading.Event:
     """
-    An activation of the project ``first`` is held past its deadline and answered as timed out, its session then activates
-    ``second``, and the held activation is released: the session stays on ``second``, in its slot and in its durable record
-    (pg://serena/session/project/order). It is held once before it binds the session's slot and once between that and the
-    rest of the session's state.
-    """
-    roots = {name: tmp_path / name for name in ("first", "second")}
-    for root in roots.values():
-        root.mkdir()
-        _registered_project(root, agent)
-    monkeypatch.setattr(agent, "_start_project_services", lambda project: None)
-    activate = _activated(ActivateProjectTool(agent), monkeypatch)
-    session_a = _ForwardedMcpContext.for_session("session-a")
+    Holds the named step of the first activation on the gate.
 
-    # the step of the first activation holds on the gate, and its end is signalled
+    :return: set once the activation of the project ``first`` has ended
+    """
     step, activate_project = getattr(agent, held_step), agent.activate_project_from_path_or_name
     ended = threading.Event()
 
@@ -798,19 +785,37 @@ def test_an_activation_answered_as_timed_out_leaves_its_session_on_the_project_a
 
     monkeypatch.setattr(agent, held_step, hold_first)
     monkeypatch.setattr(agent, "activate_project_from_path_or_name", signal_end)
+    return ended
+
+
+@pytest.mark.parametrize("held_step", ["_adopt_project_language_backend", "_clear_startup_activation_failure"])
+def test_an_activation_answered_as_timed_out_leaves_its_session_on_the_project_activated_since(
+    agent: SerenaAgent, gate: _Gate, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_step: str
+) -> None:
+    """
+    An activation of the project ``first`` is held past its deadline and answered as timed out, its session then activates
+    ``second``, and the held activation is released: the session stays on ``second``, in its slot and in its durable record
+    (pg://serena/session/project/order). It is held once before it binds the session's slot and once between that and the
+    rest of the session's state.
+    """
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        _registered_project(tmp_path / name, agent)
+    monkeypatch.setattr(agent, "_start_project_services", lambda project: None)
+    activate = _activated(ActivateProjectTool(agent), monkeypatch)
+    ended = _hold_first_activation(agent, gate, monkeypatch, held_step)
 
     agent.serena_config.tool_timeout = 2.0
-    timed_out = activate.apply_ex(project="first", mcp_ctx=session_a)
+    timed_out = activate.apply_ex(project="first", mcp_ctx=_ForwardedMcpContext.for_session("session-a"))
     agent.serena_config.tool_timeout = 10.0
-    activate.apply_ex(project="second", mcp_ctx=session_a)
+    activate.apply_ex(project="second", mcp_ctx=_ForwardedMcpContext.for_session("session-a"))
     gate.release.set()
     ended.wait()
     run_on_session_owners(agent, lambda: None)
 
     assert "timed out" in timed_out
-    slot = agent._active_projects_by_session["session-a"]
-    assert slot.project_name == "second"
-    assert agent._explicit_project_root_store.get("session-a") == str(roots["second"])
+    assert agent._active_projects_by_session["session-a"].project_name == "second"
+    assert agent._explicit_project_root_store.get("session-a") == str(tmp_path / "second")
 
 
 def test_a_language_addition_within_a_session_call_completes_while_the_daemon_wide_queue_is_held(

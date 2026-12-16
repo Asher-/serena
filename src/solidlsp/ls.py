@@ -377,12 +377,13 @@ class SymbolBody(ToStringMixin):
         """
         return SymbolBody(lines, self._start_line, self._start_col, self._end_line, self._end_col)
 
-    def is_of_same_text_as(self, other: "SymbolBody") -> bool:
+    def digest_of_lines(self) -> str | None:
         """
-        :param other: the body of another symbol
-        :return: whether both bodies are ranges of files whose lines are the same; False when either holds only its range
+        :return: the SHA-256 of the lines of the file the body is in, in hexadecimal; None for a body holding only its range
         """
-        return self._lines is not None and (self._lines is other._lines or self._lines == other._lines)
+        if self._lines is None:
+            return None
+        return hashlib.sha256("\n".join(self._lines).encode("utf-8", "surrogatepass")).hexdigest()
 
     def get_text(self) -> str:
         assert self._lines is not None, "the text of a body holding only its range cannot be extracted"

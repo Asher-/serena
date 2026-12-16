@@ -2,16 +2,21 @@
 The daemon starts with a soft limit on open file descriptors sized for its work.
 """
 
+import importlib
 import logging
-import resource
-import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 import pytest
 
+from serena.util import descriptor_limit
 from serena.util.descriptor_limit import DescriptorLimit
+
+if sys.platform != "win32":
+    import resource
+
+_needs_resource = pytest.mark.skipif(sys.platform == "win32", reason="Python has no resource module on Windows")
 
 
 @contextmanager
@@ -40,6 +45,7 @@ def _limit_message(caplog: pytest.LogCaptureFixture) -> str:
     return messages[0]
 
 
+@_needs_resource
 def test_startup_raises_a_low_soft_descriptor_limit_to_its_target_capped_at_the_hard_limit_and_logs_both_limits(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -58,6 +64,7 @@ def test_startup_raises_a_low_soft_descriptor_limit_to_its_target_capped_at_the_
     assert f"hard {'unlimited' if hard == resource.RLIM_INFINITY else hard}" in message, message
 
 
+@_needs_resource
 def test_startup_leaves_a_soft_descriptor_limit_already_at_its_target_as_it_is_and_logs_it(caplog: pytest.LogCaptureFixture) -> None:
     """A daemon started under a soft limit already at its target runs with that limit, and logs it."""
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -71,13 +78,15 @@ def test_startup_leaves_a_soft_descriptor_limit_already_at_its_target_as_it_is_a
     assert f"soft {_target(hard)}" in _limit_message(caplog)
 
 
-def test_startup_goes_on_where_python_has_no_resource_module() -> None:
-    """Where Python has no ``resource`` module, as on Windows, a daemon's start finds no limit to raise and goes on."""
-    program = (
-        "import sys; sys.modules['resource'] = None; "
-        "from serena.util.descriptor_limit import DescriptorLimit; DescriptorLimit.raise_soft_limit()"
-    )
+def test_startup_goes_on_where_python_has_no_resource_module(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Where Python has no ``resource`` module, as on Windows, a daemon's start says so and goes on."""
+    monkeypatch.setitem(sys.modules, "resource", None)
+    try:
+        without_resource = importlib.reload(descriptor_limit)
+        with caplog.at_level(logging.INFO):
+            without_resource.DescriptorLimit.raise_soft_limit()
+    finally:
+        monkeypatch.undo()
+        importlib.reload(descriptor_limit)
 
-    started = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120, check=False)
-
-    assert started.returncode == 0, started.stderr
+    assert "no resource module" in _limit_message(caplog)
