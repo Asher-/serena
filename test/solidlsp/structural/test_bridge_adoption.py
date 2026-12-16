@@ -65,7 +65,7 @@ _INSTANCE = NOTING_STARTS + textwrap.dedent(
     """
     import sys, time
     from solidlsp.structural.bridge_process import StructuralBridge
-    bridge = StructuralBridge(sys.argv[2:], "stand-in", "session-a")
+    bridge = StructuralBridge(sys.argv[2:], "stand-in")
     for _ in range(int(sys.argv[1])):
         bridge.call("echo", value="x" * 65536)
     print(bridge.call("echo", value="first")["pid"], flush=True)
@@ -140,7 +140,7 @@ def test_a_bridge_whose_instance_pid_the_kernel_gave_another_process_is_adopted(
     # the ended instance's pid, now a live process's that started at another time
     [path] = _state_files()
     path.write_text(json.dumps({**json.loads(path.read_text()), "instance_pid": os.getppid()}))
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     assert bridge.call("echo", value="after")["pid"] == pid
     bridge.close()
@@ -156,7 +156,7 @@ def test_every_live_bridge_is_owned_from_startup_and_its_first_use_attaches_to_i
     # the take-over renamed the state file to a name that says this instance holds it
     [path] = _state_files()
     owner = json.loads(path.read_text())["instance_pid"]
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     assert owner == os.getpid()
     assert bridge.call("echo", value="after")["pid"] == pid
@@ -171,7 +171,7 @@ def test_a_bridge_whose_record_is_gone_is_replaced(request: pytest.FixtureReques
 
     # the row of the held bridge's record goes, so its take-over finds no record to adopt
     SERVICE.forget(record)
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     request.addfinalizer(bridge.close)
 
     assert bridge.call("echo", value="after")["pid"] != pid
@@ -203,7 +203,7 @@ def test_the_consumed_prefix_of_a_bridges_stdout_is_freed_and_a_next_instance_re
     assert state["stdout_offset"] > 1 << 20
     assert status.st_blocks * 512 < status.st_size - (1 << 20)
 
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     answer = bridge.call("echo", value="mine")
     assert (answer["value"], answer["pid"]) == ("mine", pid)
     bridge.close()

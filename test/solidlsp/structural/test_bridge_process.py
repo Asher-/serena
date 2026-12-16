@@ -77,7 +77,7 @@ _INSTANCE = NOTING_STARTS + textwrap.dedent(
     import json, sys, threading, time
     from solidlsp.structural.bridge_process import StructuralBridge
 
-    bridges = [StructuralBridge(sys.argv[1:], "stand-in", "session-a") for _ in range(int(sys.stdin.readline()))]
+    bridges = [StructuralBridge(sys.argv[1:], "stand-in") for _ in range(int(sys.stdin.readline()))]
     for bridge in bridges:
         print(bridge.call("echo", value="first")["pid"], flush=True)
     for line in sys.stdin:
@@ -106,7 +106,7 @@ _FINALIZING_INSTANCE = textwrap.dedent(
             if sys.is_finalizing():
                 self.bridge.close()
 
-    bridge = StructuralBridge(sys.argv[1:], "stand-in", "session-a")
+    bridge = StructuralBridge(sys.argv[1:], "stand-in")
     print(bridge.call("echo", value="first")["pid"], flush=True)
     closer = ClosesAtFinalization(bridge)
     del bridge
@@ -182,7 +182,7 @@ def _await_end(pid: int) -> None:
 
 def test_close_ends_the_bridges_owner_thread_and_a_second_close_does_nothing(command: list[str]) -> None:
     # owner_end_events_and_registry_rulings: StructuralBridge.close retires its serial owner
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     owner = bridge._serial.run(threading.current_thread)  # the bridge's private owner, whose end is under test
 
     bridge.close()
@@ -193,7 +193,7 @@ def test_close_ends_the_bridges_owner_thread_and_a_second_close_does_nothing(com
 
 
 def test_a_released_bridge_keeps_running_and_a_second_release_and_a_close_stop_nothing(command: list[str], marker: Path) -> None:
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     pid = bridge.call("echo", value="one")["pid"]
 
     bridge.release()
@@ -219,7 +219,7 @@ def test_a_bridge_closed_during_the_interpreters_finalization_is_stopped(
 
 
 def test_a_call_is_answered_and_its_bridge_is_started_once(command: list[str]) -> None:
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     first = bridge.call("echo", value="one")
     second = bridge.call("echo", value="two")
@@ -234,7 +234,7 @@ def test_a_started_bridge_is_held_by_this_instance_through_its_spec_alone(comman
     # the spec names the holder as the bridge starts, so no hold of its row follows
     holds: list[tuple] = []
     monkeypatch.setattr(RecordService, "hold", lambda self, *asked: holds.append(asked))
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     try:
         bridge.call("echo", value="one")
         assert bridge._state is not None
@@ -248,7 +248,7 @@ def test_a_started_bridge_is_held_by_this_instance_through_its_spec_alone(comman
 
 def test_a_close_removes_the_bridge_s_state_before_its_row_is_forgotten(command: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     forgets = states_left_at_forget(monkeypatch, lambda: bool(BridgeStates(command).paths()))
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     bridge.call("echo", value="one")
 
     bridge.close()
@@ -257,7 +257,7 @@ def test_a_close_removes_the_bridge_s_state_before_its_row_is_forgotten(command:
 
 
 def test_close_stops_the_bridge_by_its_terminate_signal_and_leaves_nothing_behind(command: list[str], marker: Path, root: Path) -> None:
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     pid = bridge.call("echo", value="one")["pid"]
 
     bridge.close()
@@ -269,7 +269,7 @@ def test_close_stops_the_bridge_by_its_terminate_signal_and_leaves_nothing_behin
 
 
 def test_a_bridge_that_ended_is_replaced_at_the_next_call(command: list[str]) -> None:
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
     first = bridge.call("echo", value="one")["pid"]
 
     with pytest.raises(ParseError):
@@ -288,7 +288,7 @@ def test_a_bridge_outlives_a_kill_of_its_instance_and_the_next_instance_adopts_i
     instance.kill()
     assert _running(pid)
 
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     assert bridge.call("echo", value="after")["pid"] == pid
     bridge.close()
@@ -301,7 +301,7 @@ def test_the_answer_to_a_request_in_flight_at_the_kill_is_not_taken_for_the_next
     instance.tell(do="slow", seconds=0.6)
     instance.kill()
 
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     assert bridge.call("echo", value="mine")["value"] == "mine"
     bridge.close()
@@ -311,7 +311,7 @@ def test_each_of_several_bridges_of_one_command_is_adopted_once(request: pytest.
     instance = _Instance(request, command, bridges=2)
     instance.kill()
 
-    bridges = [StructuralBridge(command, "stand-in", "session-a") for _ in range(3)]
+    bridges = [StructuralBridge(command, "stand-in") for _ in range(3)]
     pids = [bridge.call("echo", value="after")["pid"] for bridge in bridges]
 
     assert set(pids[:2]) == set(instance.pids)
@@ -323,7 +323,7 @@ def test_each_of_several_bridges_of_one_command_is_adopted_once(request: pytest.
 def test_a_bridge_held_by_a_live_instance_is_not_adopted(request: pytest.FixtureRequest, command: list[str]) -> None:
     instance = _Instance(request, command)
 
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     assert bridge.call("echo", value="mine")["pid"] != instance.pids[0]
     assert _running(instance.pids[0])
@@ -340,7 +340,7 @@ def test_a_bridge_a_request_left_half_written_is_stopped_and_replaced(
     instance.kill()
     monkeypatch.setattr(bridge_process, "_ADOPTION_SECONDS", 0.5)
 
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     assert bridge.call("echo", value="mine")["pid"] != pid
     _await_end(pid)
@@ -356,7 +356,7 @@ def test_a_bridge_that_ended_while_no_instance_ran_leaves_nothing_to_adopt(
     os.kill(pid, signal.SIGKILL)
     _await_end(pid)
 
-    bridge = StructuralBridge(command, "stand-in", "session-a")
+    bridge = StructuralBridge(command, "stand-in")
 
     assert bridge.call("echo", value="mine")["pid"] != pid
     assert len(list((root / supervise.OWNER / "bridge").rglob("*.json"))) == 1

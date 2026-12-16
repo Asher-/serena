@@ -1095,7 +1095,7 @@ def test_a_bridge_starts_with_a_state_whose_record_no_row_has_present(tmp_path: 
     script.write_text(BRIDGE)
     command = [sys.executable, str(script)]
     rowless = _rowless_state(BridgeStates(command), tmp_path)
-    bridge = StructuralBridge(command, "rowless", "session-a")
+    bridge = StructuralBridge(command, "rowless")
 
     try:
         assert bridge.call("echo", value="one")["value"] == "one"
@@ -1216,15 +1216,15 @@ def test_a_bridge_whose_fifo_is_gone_is_replaced_and_one_deaf_to_its_terminate_s
     script = tmp_path / "deaf.py"
     script.write_text(BRIDGE)
     command = [sys.executable, str(script)]
-    never_started = StructuralBridge(command, "deaf", "session-a")
+    never_started = StructuralBridge(command, "deaf")
     never_started.close()
-    first = StructuralBridge(command, "deaf", "session-a")
+    first = StructuralBridge(command, "deaf")
     pid = first.call("echo", value="one")["pid"]
 
     # the first bridge left as an ended instance leaves it, its FIFO gone
     left = _left_as_an_ended_instance_leaves_it(first, command)
 
-    second = StructuralBridge(command, "deaf", "session-a")
+    second = StructuralBridge(command, "deaf")
     try:
         assert second.call("echo", value="two")["pid"] != pid
     finally:

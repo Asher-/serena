@@ -1026,23 +1026,28 @@ class CursorManager:
         # cursor_move operates on LSP graph edges; structural cursors have no such
         # edges, so we raise a targeted error pointing the agent at cursor_start.
         state = self.get_lsp_cursor(cursor_id)
-
-        # the neighbors of the name, which fall back to a search of the name when there is none
-        candidates = [n for n in self.resolve_neighbors(cursor_id) if target_name in n.name or n.name in target_name]
-        if target_relative_path:
-            candidates = [n for n in candidates if n.relative_path and target_relative_path in n.relative_path]
-        symbol = self._symbol_at_neighbor(candidates[0]) if len(candidates) == 1 else None
-        if symbol is None:
-            name, within_path = target_name, target_relative_path
-            if candidates:
-                candidate = self._only_neighbor_named(target_name, candidates)
-                name, within_path = candidate.name, candidate.relative_path
-            symbol = self._retriever.find_unique(name, within_relative_path=within_path)
-
+        symbol = self._target_of_move(cursor_id, target_name, target_relative_path)
         held = self._held_files.hold(symbol)
         state.record_move(held.symbol, symbol.location)
         state.file_symbols = held.file
         return state
+
+    def _target_of_move(self, cursor_id: str, target_name: str, target_relative_path: str | None) -> LanguageServerSymbol:
+        """
+        :param cursor_id: a cursor on a symbol
+        :param target_name: the name of the symbol to move it to
+        :param target_relative_path: part of the path of the symbol's file, or None
+        :return: the cursor's neighbor of that name; where it has none, the symbol a search of the name finds
+        :raises ValueError: if several symbols have the name, or none does
+        """
+        candidates = [n for n in self.resolve_neighbors(cursor_id) if target_name in n.name or n.name in target_name]
+        if target_relative_path:
+            candidates = [n for n in candidates if n.relative_path and target_relative_path in n.relative_path]
+        if not candidates:
+            return self._retriever.find_unique(target_name, within_relative_path=target_relative_path)
+        neighbor = self._only_neighbor_named(target_name, candidates)
+        found = self._symbol_at_neighbor(neighbor) if len(candidates) == 1 else None
+        return found or self._retriever.find_unique(neighbor.name, within_relative_path=neighbor.relative_path)
 
     def _symbol_at_neighbor(self, neighbor: NeighborSymbol) -> LanguageServerSymbol | None:
         """
@@ -2730,28 +2735,31 @@ class CursorManager:
             # nothing to re-anchor
             return state
         if isinstance(state, StructuralCursorState):
-            # structural re-anchor: invalidate the per-file cache so walk_nodes
-            # re-indexes against the freshly-written file, then look the path up.
-            resolved_name = name_path if name_path is not None else state.name_path
-            resolved_path = relative_path if relative_path is not None else state.relative_path
-            self._structural_nodes_cache.pop(resolved_path, None)
-            resolution = self.resolve_structural_name_path(resolved_path, resolved_name)
-            if resolution is None:
-                raise ValueError(
-                    f"Structural cursor '{cursor_id}' cannot re-anchor: path '{resolved_name}' no longer resolves in '{resolved_path}'",
-                )
-            state.relative_path = resolved_path
-            state.name_path = resolution.name_path
-            state.kind = resolution.kind
-            return state
+            return self._reanchor_structural_cursor(state, name_path or state.name_path, relative_path or state.relative_path)
 
         resolved_name = name_path if name_path is not None else state.current_symbol.get_name_path()
         within_path = relative_path if relative_path is not None else state.current_location.relative_path
-        retriever = self._retriever
-        symbol = retriever.find_unique(resolved_name, within_relative_path=within_path)
+        symbol = self._retriever.find_unique(resolved_name, within_relative_path=within_path)
         held = self._held_files.hold(symbol)
         state.current_symbol, state.file_symbols = held.symbol, held.file
         state.current_location = symbol.location
+        return state
+
+    def _reanchor_structural_cursor(self, state: StructuralCursorState, name_path: str, relative_path: str) -> StructuralCursorState:
+        """
+        :param state: the cursor
+        :param name_path: the name path of the node it is on from now on
+        :param relative_path: the file of that node, whose structure is read anew
+        :return: the cursor
+        :raises ValueError: if the file has no node of the name path
+        """
+        self._structural_nodes_cache.pop(relative_path, None)
+        resolution = self.resolve_structural_name_path(relative_path, name_path)
+        if resolution is None:
+            raise ValueError(
+                f"Structural cursor '{state.cursor_id}' cannot re-anchor: path '{name_path}' no longer resolves in '{relative_path}'",
+            )
+        state.relative_path, state.name_path, state.kind = relative_path, resolution.name_path, resolution.kind
         return state
 
     def format_trail(self, cursor_id: str) -> str:

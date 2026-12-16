@@ -307,50 +307,15 @@ def default_structural_backend_registry(session: str | None = None) -> Structura
 
     # Python: libcst-backed backend; the only one with a widened walk_nodes today.
     registry.register("python", [".py", ".pyi"], _python_backend_factory)
-
     # C++: libclang range-anchored backend; walk_nodes still defaults to walk_symbols.
-    registry.register(
-        "cpp",
-        [".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hxx"],
-        _cpp_backend_factory,
-    )
-
+    registry.register("cpp", [".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hxx"], _cpp_backend_factory)
     # Markdown: markdown-it-py range-anchored backend.
     registry.register("markdown", [".md", ".markdown"], _markdown_backend_factory)
-
-    # Swift: SwiftSyntax via subprocess bridge; kept lazy because it spawns a process on first use.
-    registry.register("swift", [".swift"], lambda: _swift_backend_factory(session))
-
-    # JSON: in-house round-trip CST backend; no LSP component, structural-only.
+    # JSON (in-house CST), YAML (ruamel.yaml) and TOML (tomlkit): round-trip backends; no LSP component, structural-only.
     registry.register("json", [".json"], _json_backend_factory)
-
-    # YAML: ruamel.yaml round-trip backend; no LSP component, structural-only.
     registry.register("yaml", [".yaml", ".yml"], _yaml_backend_factory)
-
-    # TOML: tomlkit round-trip backend; no LSP component, structural-only.
     registry.register("toml", [".toml"], _toml_backend_factory)
-
-    # TypeScript: TS compiler via Node.js subprocess bridge; lazy because it spawns a process on first use.
-    registry.register("typescript", [".ts", ".mts", ".cts"], lambda: _typescript_backend_factory(session))
-
-    # Go: go/ast via subprocess bridge; lazy because it spawns a process on first use.
-    registry.register("go", [".go"], lambda: _go_backend_factory(session))
-
-    # Rust: syn via subprocess bridge; lazy because it spawns a process on first use
-    # and cargo builds on demand on the first request.
-    registry.register("rust", [".rs"], lambda: _rust_backend_factory(session))
-
-    # Java: javaparser-core via subprocess bridge; lazy because it spawns a
-    # process on first use and mvn package builds on demand on the first request.
-    registry.register("java", [".java"], lambda: _java_backend_factory(session))
-
-    # Ruby: Prism via subprocess bridge; lazy because it spawns a process on
-    # first use. Prism is stdlib since Ruby 3.3, so no gem install is needed.
-    registry.register("ruby", [".rb"], lambda: _ruby_backend_factory(session))
-
-    # C#: Roslyn via subprocess bridge; lazy because it spawns a process on
-    # first use and `dotnet build` runs on demand on the first request.
-    registry.register("csharp", [".cs"], lambda: _csharp_backend_factory(session))
+    _register_bridge_backends(registry, session)
 
     # tree-sitter fallback rung (spec-v2 §5.8): the unknown-extension resolver,
     # below the explicit thirteen, so any unmapped-but-parseable file still reads
@@ -358,6 +323,29 @@ def default_structural_backend_registry(session: str | None = None) -> Structura
     registry.register_fallback(_tree_sitter_fallback)
 
     return registry
+
+
+def _register_bridge_backends(registry: StructuralBackendRegistry, session: str | None) -> None:
+    """
+    Registers the backends that run a subprocess bridge, each lazy because it spawns its process on first use.
+
+    :param registry: the registry
+    :param session: the key of the session whose bridges the backends run, or None outside any session.
+    """
+    # SwiftSyntax
+    registry.register("swift", [".swift"], lambda: _swift_backend_factory(session))
+    # the TS compiler via Node.js
+    registry.register("typescript", [".ts", ".mts", ".cts"], lambda: _typescript_backend_factory(session))
+    # go/ast
+    registry.register("go", [".go"], lambda: _go_backend_factory(session))
+    # syn; cargo builds on demand on the first request
+    registry.register("rust", [".rs"], lambda: _rust_backend_factory(session))
+    # javaparser-core; mvn package builds on demand on the first request
+    registry.register("java", [".java"], lambda: _java_backend_factory(session))
+    # Prism, stdlib since Ruby 3.3, so no gem install is needed
+    registry.register("ruby", [".rb"], lambda: _ruby_backend_factory(session))
+    # Roslyn; `dotnet build` runs on demand on the first request
+    registry.register("csharp", [".cs"], lambda: _csharp_backend_factory(session))
 
 
 def default_plaintext_floor() -> PlaintextFloor:

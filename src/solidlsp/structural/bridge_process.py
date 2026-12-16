@@ -89,18 +89,11 @@ class BridgeStates(KeptStates[BridgeState]):
         session.
         """
         while (state := HOLDINGS.take_or_take_over(self)) is not None:
-            try:
-                record = supervise.Record.load(Path(state.record))
-            except FileNotFoundError:
-                self.remove(state)
-                continue
             log.info("Stopping bridge %s, whose session has ended", state.record)
-            with record:
-                if not record.outcome().ended:
-                    record.stop()
-                # the state goes before the row, so a crash between leaves no state naming no row
-                self.remove(state)
-                record.discard()
+            with supervise.Record.load(Path(state.record)) as record:
+                record.stop()
+            # the outcome is now there to consume
+            self._gone(state)
 
 
 class BridgesLeftToSessions:
