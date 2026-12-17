@@ -1442,7 +1442,7 @@ class SerenaAgent:
         # atomic step under CPython's global interpreter lock (decision://serena/lock_removal/ended_session_index_keyed); an
         # id's set is removed only by the id's eviction
         self._session_keys_by_ended_id: dict[tuple[str, str], set[str]] = {}
-        # created before any end of a session can arrive, so that none meets bridges not yet indexed
+        # created before any end of a session can arrive, whose stop waits for the bridges to be indexed off this thread
         self._bridges_left_to_sessions = BridgesLeftToSessions(self._ended_ids)
 
     def __init__(

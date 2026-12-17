@@ -20,7 +20,7 @@ import psutil
 import pytest
 
 from solidlsp.structural import bridge_process
-from solidlsp.structural.bridge_process import BridgeState, BridgeStates, StructuralBridge
+from solidlsp.structural.bridge_process import BridgesLeftToSessions, BridgeState, BridgeStates, StructuralBridge
 from solidlsp.structural.errors import ParseError
 from solidlsp.util import supervise
 from solidlsp.util.supervise.service import SERVICE, RecordService
@@ -423,3 +423,14 @@ def test_a_bridge_left_unclosed_is_released_as_its_process_ends_and_a_closed_one
 def test_the_frame_format_is_a_little_endian_length_and_the_body() -> None:
     # the bridges in src/solidlsp/structural/backends read and write exactly this
     assert bridge_process.frame(b"abc") == struct.pack("<I", 3) + b"abc"
+
+
+def test_an_end_of_a_session_raises_what_reading_the_bridge_states_left_to_sessions_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable() -> list[BridgeStates]:
+        raise PermissionError("the restart root is unreadable")
+
+    monkeypatch.setattr(BridgeStates, "everywhere", staticmethod(unreadable))
+    left = BridgesLeftToSessions(lambda session: [session])
+
+    with pytest.raises(PermissionError, match="unreadable"):
+        left.stop_of("session-a")

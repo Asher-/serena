@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Hashable, Iterable, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_hex
@@ -106,23 +107,42 @@ class BridgesLeftToSessions:
 
     def __init__(self, ended_ids: Callable[[str], Iterable[Hashable]]) -> None:
         """
+        Starts reading the bridge states ended instances left on a thread of its own, so the caller, the agent's
+        constructor on the process's main thread, reads no file.
+
         :param ended_ids: gives, of a session key, the ids whose end ends the session.
         """
-        self._states_by_ended_id: dict[Hashable, list[BridgeStates]] = {}
-        """filled here, and changed since by the pop of an ended id alone"""
-        for states in BridgeStates.everywhere():
-            assert isinstance(states, BridgeStates)
-            session = states.session()
-            for ended_id in ended_ids(session) if session is not None else ():
-                self._states_by_ended_id.setdefault(ended_id, []).append(states)
+        self._states_by_ended_id: Future[dict[Hashable, list[BridgeStates]]] = Future()
+        """the index, filled on its own thread, and changed since by the pop of an ended id alone"""
+        threading.Thread(target=self._index, args=(ended_ids,), name="BridgesLeftToSessions", daemon=True).start()
+
+    def _index(self, ended_ids: Callable[[str], Iterable[Hashable]]) -> None:
+        """
+        Indexes the states of every bridge that names a session by the ids whose end ends it, and gives the index to
+        :meth:`stop_of`, or the error reading them raised.
+
+        :param ended_ids: gives, of a session key, the ids whose end ends the session.
+        """
+        try:
+            index: dict[Hashable, list[BridgeStates]] = {}
+            for states in BridgeStates.everywhere():
+                assert isinstance(states, BridgeStates)
+                session = states.session()
+                for ended_id in ended_ids(session) if session is not None else ():
+                    index.setdefault(ended_id, []).append(states)
+            self._states_by_ended_id.set_result(index)
+        except Exception as error:
+            self._states_by_ended_id.set_exception(error)
 
     def stop_of(self, ended_id: Hashable) -> None:
         """
-        Stops the bridges left to the sessions an end has ended, but for those the sessions have used since.
+        Stops the bridges left to the sessions an end has ended, but for those the sessions have used since, once the
+        bridge states are indexed.
 
         :param ended_id: the id that ended.
+        :raises Exception: what reading the bridge states raised
         """
-        for states in self._states_by_ended_id.pop(ended_id, ()):
+        for states in self._states_by_ended_id.result().pop(ended_id, ()):
             states.stop_every()
 
 

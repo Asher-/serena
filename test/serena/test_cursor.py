@@ -21,6 +21,7 @@ from serena.cursor import (
     _HeldSymbol,
 )
 from serena.symbol import LanguageServerSymbol, LanguageServerSymbolLocation, PositionInFile
+from solidlsp.ls import SymbolBody
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import PathUtils
@@ -1254,28 +1255,40 @@ class TestCursorOverviewFallthrough:
 def _symbol_tree(index_of_method: int | None) -> "UnifiedSymbolInformation":
     """
     :param index_of_method: the child_index the method carries, or None for a method that carries none
-    :return: the method of a class of a file, linked as a language server's answer links them
+    :return: the method of a class of a file, linked as a language server's answer links them, with its file's lines
     """
+    lines = ["class A:", "    def other(self): ...", "    def m(self): ..."]
     file: dict[str, Any] = {"name": "module", "kind": SymbolKind.File, "children": [], "parent": None, "child_index": 0}
     cls: dict[str, Any] = {"name": "A", "kind": SymbolKind.Class, "children": [], "parent": file, "child_index": 0}
     other: dict[str, Any] = {"name": "other", "kind": SymbolKind.Method, "children": [], "parent": cls, "child_index": 0}
-    method: dict[str, Any] = {"name": "m", "kind": SymbolKind.Method, "children": [], "parent": cls}
+    method: dict[str, Any] = {
+        "name": "m",
+        "kind": SymbolKind.Method,
+        "children": [],
+        "parent": cls,
+        "location": {"relativePath": "module.py"},
+        "body": SymbolBody(lines, 2, 4, 2, 23),
+    }
     if index_of_method is not None:
         method["child_index"] = index_of_method
     file["children"], cls["children"] = [cls], [other, method]
     return cast("UnifiedSymbolInformation", method)
 
 
-def test_a_held_symbol_notes_the_way_down_from_its_file_by_the_child_index_each_symbol_carries() -> None:
+def test_a_held_symbol_found_by_the_child_index_each_symbol_carries_names_its_files_symbols_for_sharing() -> None:
     held = _HeldSymbol(LanguageServerSymbol(_symbol_tree(1)))
 
     assert held.file.top["kind"] == SymbolKind.File
-    assert held._child_indices == [1, 0]
+    key = held.content_key()
+    assert key is not None
+    assert key.relative_path == "module.py"
 
 
 @pytest.mark.parametrize("index_of_method", [None, 0, 5], ids=["no index", "another child's index", "past the children"])
-def test_a_held_symbol_whose_index_does_not_find_it_among_its_parents_children_knows_no_way_down(index_of_method: int | None) -> None:
+def test_a_held_symbol_whose_index_does_not_find_it_among_its_parents_children_shares_its_files_symbols_with_none(
+    index_of_method: int | None,
+) -> None:
     held = _HeldSymbol(LanguageServerSymbol(_symbol_tree(index_of_method)))
 
     assert held.file.top["kind"] == SymbolKind.File
-    assert held._child_indices is None
+    assert held.content_key() is None
