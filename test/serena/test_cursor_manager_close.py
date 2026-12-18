@@ -412,7 +412,9 @@ def test_a_bind_and_a_store_queued_behind_a_sessions_end_leave_the_session_no_st
     assert "s" not in agent._active_projects_by_session
     assert "s" not in agent._cursor_managers_by_session
     assert "s" not in agent._session_owners
-    # the store's manager, which the call alone uses, holds the project until the call ends
+    # the store's manager, which the call alone uses, holds the project until the call ends; the hold, posted to the
+    # project's holders owner, has been taken there
+    project.holders_owner.run(lambda: None)
     assert project.holds.holds(project)
 
 

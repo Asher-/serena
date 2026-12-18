@@ -191,6 +191,7 @@ def _holding_instance(root: Path, kind: str, ending: str) -> tuple[subprocess.Po
 
 def _end(instance: subprocess.Popen, ending: str) -> float:
     """:return: the time.monotonic() at which the instance, waiting on its input, ended as the ending says"""
+    assert instance.stdin is not None
     if ending == "killed":
         instance.kill()
     else:
