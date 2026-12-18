@@ -288,6 +288,9 @@ def test_a_late_store_in_a_call_leaves_the_call_a_manager_it_alone_uses_which_cl
     assert not constructed[0].closed.is_set()
     assert "s" not in agent._session_owners
     assert "s" not in agent._cursor_managers_by_session
+    # the hold, posted to the project's holders owner, has been taken there
+    project.holders_owner.run(lambda: None)
+    assert project.holds.holds(project)
     agent._unpin_project_for_call(call)
     assert constructed[0].closed.wait(_BOUND)
     # the release, posted to the project's holders owner, has been taken there

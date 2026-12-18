@@ -172,12 +172,10 @@ def _gracing_program(directory: Path) -> Path:
     return program
 
 
-def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str, int, list[int], float]:
+def _holding_instance(root: Path, kind: str, ending: str) -> tuple[subprocess.Popen, Path]:
     """
-    :return: the record of the held process an instance started under the root, the child that process started, the
-        held process and its descendants as listed while the instance, their holder, lived, and the time.monotonic() at
-        which the instance ended as the ending says. The list is taken before the instance ends, so that the
-        supervisor's holder grace, which runs from that end, never bounds it.
+    :return: an instance, started under the root, holding a process of the kind and waiting on its input to end as the
+        ending says, and the FIFO on which a server names its child
     """
     environment = {**os.environ, supervise.PROGRAM_ENV: str(_gracing_program(root)), supervise.ROOT_ENV: str(root)}
     environment["PYTHONPATH"] = str(Path(solidlsp.__file__).parents[1])
@@ -188,20 +186,43 @@ def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str,
     instance = subprocess.Popen(
         [sys.executable, "-c", _HOLDING_INSTANCE, *arguments], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
-    assert instance.stdin is not None and instance.stdout is not None
-    record, *named = instance.stdout.readline().split()
-    # a server names its child on the FIFO, whose read waits for the server's write
-    child = int(named[0]) if named else int(child_fifo.read_text())
-    descendants = _descendants(SERVICE.show(record)["pid"])
+    return instance, child_fifo
+
+
+def _end(instance: subprocess.Popen, ending: str) -> float:
+    """:return: the time.monotonic() at which the instance, waiting on its input, ended as the ending says"""
     if ending == "killed":
         instance.kill()
     else:
         instance.stdin.write("\n")
         instance.stdin.flush()
     assert instance.wait(60) == {"returned": 0, "raised": 1, "killed": -signal.SIGKILL}[ending]
-    ended = time.monotonic()
-    instance.stdin.close()
+    return time.monotonic()
+
+
+def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str, int, list[int], float]:
+    """
+    :return: the record of the held process an instance started under the root, the child that process started, the
+        held process and its descendants as listed while the instance, their holder, lived, and the time.monotonic() at
+        which the instance ended as the ending says. The list is taken before the instance ends, so that the
+        supervisor's holder grace, which runs from that end, never bounds it.
+    """
+    instance, child_fifo = _holding_instance(root, kind, ending)
+    assert instance.stdin is not None and instance.stdout is not None
+    with instance.stdin:
+        record, *named = instance.stdout.readline().split()
+        # a server names its child on the FIFO, whose read waits for the server's write
+        child = int(named[0]) if named else int(child_fifo.read_text())
+        descendants = _descendants(SERVICE.show(record)["pid"])
+        ended = _end(instance, ending)
     return record, child, descendants, ended
+
+
+def _await_ended_at(record: str, deadline: float) -> str | None:
+    """:return: the end the supervisor wrote to the record, read again until it is written or the deadline passes"""
+    while (ended_at := SERVICE.show(record).get("ended_at")) is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return ended_at
 
 
 def _descendants(pid: int) -> list[int]:
@@ -250,7 +271,7 @@ def test_no_descendant_of_a_held_process_survives_5_seconds_after_its_holder_end
         # each descendant's exit is reported within 5 s of the holder's end; ps, asked after, lists none of them
         assert _await_exits(descendants, ended + _SURVIVAL_SECONDS) == []
         assert _alive(descendants) == []
-        assert SERVICE.show(record).get("ended_at")
+        assert _await_ended_at(record, ended + _SURVIVAL_SECONDS)
     finally:
         # what this test started, should the supervisor have left it
         SERVICE.stop(record, signal.SIGKILL)
