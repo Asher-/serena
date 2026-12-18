@@ -79,6 +79,8 @@ _HOLDING_INSTANCE = textwrap.dedent(
         options = {"call_id": "", "keep": True} if kind == "process" else {}
         process = supervise.Popen(["/bin/sh", "-c", "/bin/sleep 300 & echo $!; wait"], stdout=subprocess.PIPE, **options)
         print(process.record, process.stdout.readline().decode().strip(), flush=True)
+    # the test lists the held process's descendants while this instance, their holder, lives, then lets it end
+    sys.stdin.readline()
     if ending == "raised":
         raise RuntimeError("the instance fails")
     if ending == "killed":
@@ -88,7 +90,7 @@ _HOLDING_INSTANCE = textwrap.dedent(
 """
 An instance that starts a process, a shell leading a group with a child of its own (whose pid it names), kept or run
 inline for the call the instance serves, or a stand-in language server through serena's StdioLanguageServer, names its
-record, and then ends as the ending says: by
+record, waits for a line on its input, and then ends as the ending says: by
 returning, by an uncaught error, or by running on until the test kills it.
 """
 
@@ -170,10 +172,12 @@ def _gracing_program(directory: Path) -> Path:
     return program
 
 
-def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str, int, float]:
+def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str, int, list[int], float]:
     """
-    :return: the record of the held process an instance started under the root, the child that process started, and
-        the time.monotonic() at which the instance ended as the ending says.
+    :return: the record of the held process an instance started under the root, the child that process started, the
+        held process and its descendants as listed while the instance, their holder, lived, and the time.monotonic() at
+        which the instance ended as the ending says. The list is taken before the instance ends, so that the
+        supervisor's holder grace, which runs from that end, never bounds it.
     """
     environment = {**os.environ, supervise.PROGRAM_ENV: str(_gracing_program(root)), supervise.ROOT_ENV: str(root)}
     environment["PYTHONPATH"] = str(Path(solidlsp.__file__).parents[1])
@@ -181,16 +185,23 @@ def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str,
     server.write_text(_SERVER)
     os.mkfifo(child_fifo)
     arguments = [ending, kind, json.dumps([sys.executable, str(server), str(child_fifo)]), str(root)]
-    instance = subprocess.Popen([sys.executable, "-c", _HOLDING_INSTANCE, *arguments], env=environment, stdout=subprocess.PIPE, text=True)
-    assert instance.stdout is not None
+    instance = subprocess.Popen(
+        [sys.executable, "-c", _HOLDING_INSTANCE, *arguments], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert instance.stdin is not None and instance.stdout is not None
     record, *named = instance.stdout.readline().split()
-    if ending == "killed":
-        instance.kill()
-    assert instance.wait(60) == {"returned": 0, "raised": 1, "killed": -signal.SIGKILL}[ending]
-    ended = time.monotonic()
     # a server names its child on the FIFO, whose read waits for the server's write
     child = int(named[0]) if named else int(child_fifo.read_text())
-    return record, child, ended
+    descendants = _descendants(SERVICE.show(record)["pid"])
+    if ending == "killed":
+        instance.kill()
+    else:
+        instance.stdin.write("\n")
+        instance.stdin.flush()
+    assert instance.wait(60) == {"returned": 0, "raised": 1, "killed": -signal.SIGKILL}[ending]
+    ended = time.monotonic()
+    instance.stdin.close()
+    return record, child, descendants, ended
 
 
 def _descendants(pid: int) -> list[int]:
@@ -233,8 +244,7 @@ def _await_exits(pids: list[int], deadline: float) -> list[int]:
 @pytest.mark.parametrize("kind", ["process", "call", "server"])
 @pytest.mark.parametrize("ending", ["returned", "raised", "killed"])
 def test_no_descendant_of_a_held_process_survives_5_seconds_after_its_holder_ends(tmp_path: Path, kind: str, ending: str) -> None:
-    record, child, ended = _held_by_an_ended_instance(tmp_path, kind, ending)
-    descendants = _descendants(SERVICE.show(record)["pid"])
+    record, child, descendants, ended = _held_by_an_ended_instance(tmp_path, kind, ending)
     try:
         assert child in descendants, f"the held process's own child {child} is not among its descendants {descendants}"
         # each descendant's exit is reported within 5 s of the holder's end; ps, asked after, lists none of them

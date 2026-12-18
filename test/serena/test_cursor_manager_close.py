@@ -270,7 +270,7 @@ def test_a_late_bind_gets_ended_and_starts_no_owner(agent: SerenaAgent, project:
     agent._unpin_project_for_call(call)
 
 
-def test_a_late_store_gets_ended_closes_its_manager_and_starts_no_owner(
+def test_a_late_store_in_a_call_leaves_the_call_a_manager_it_alone_uses_which_closes_as_the_call_ends(
     agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     constructed: list[_FakeCursorManager] = []
@@ -283,15 +283,16 @@ def test_a_late_store_gets_ended_closes_its_manager_and_starts_no_owner(
     call = agent._pin_session_project_for_call("s")
     agent.evict_pipe_session("s")
 
-    with pytest.raises(SerialExecutor.Ended):
-        _in_call(call, lambda: _store_cursor_manager(agent, project))
+    _in_call(call, lambda: _store_cursor_manager(agent, project))
 
-    assert constructed[0].closed.wait(_BOUND)
+    assert not constructed[0].closed.is_set()
     assert "s" not in agent._session_owners
+    assert "s" not in agent._cursor_managers_by_session
+    agent._unpin_project_for_call(call)
+    assert constructed[0].closed.wait(_BOUND)
     # the release, posted to the project's holders owner, has been taken there
     project.holders_owner.run(lambda: None)
     assert not project.holds.holds(project)
-    agent._unpin_project_for_call(call)
 
 
 def _take_cursor_manager(agent: SerenaAgent, project: Any) -> Any:
@@ -393,11 +394,13 @@ def bind_and_store_behind_the_end(agent: SerenaAgent, project: Any, fake_cursor_
     agent._unpin_project_for_call(call)
 
 
-def test_a_bind_and_a_store_queued_behind_a_sessions_end_get_ended(bind_and_store_behind_the_end: list[Future[Any]]) -> None:
-    assert [type(late.exception(timeout=_BOUND)) for late in bind_and_store_behind_the_end] == [SerialExecutor.Ended] * 2
+def test_a_bind_queued_behind_a_sessions_end_gets_ended_and_a_store_goes_on(
+    bind_and_store_behind_the_end: list[Future[Any]],
+) -> None:
+    assert [type(late.exception(timeout=_BOUND)) for late in bind_and_store_behind_the_end] == [SerialExecutor.Ended, type(None)]
 
 
-def test_a_bind_and_a_store_queued_behind_a_sessions_end_change_nothing(
+def test_a_bind_and_a_store_queued_behind_a_sessions_end_leave_the_session_no_state(
     agent: SerenaAgent, project: Any, bind_and_store_behind_the_end: list[Future[Any]]
 ) -> None:
     for late in bind_and_store_behind_the_end:
@@ -406,8 +409,8 @@ def test_a_bind_and_a_store_queued_behind_a_sessions_end_change_nothing(
     assert "s" not in agent._active_projects_by_session
     assert "s" not in agent._cursor_managers_by_session
     assert "s" not in agent._session_owners
-    project.holders_owner.run(lambda: None)
-    assert not project.holds.holds(project)
+    # the store's manager, which the call alone uses, holds the project until the call ends
+    assert project.holds.holds(project)
 
 
 def _other_project() -> Any:
