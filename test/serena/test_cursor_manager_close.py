@@ -271,28 +271,20 @@ def test_a_late_bind_gets_ended_and_starts_no_owner(agent: SerenaAgent, project:
 
 
 def test_a_late_store_in_a_call_leaves_the_call_a_manager_it_alone_uses_which_closes_as_the_call_ends(
-    agent: SerenaAgent, project: Any, monkeypatch: pytest.MonkeyPatch
+    agent: SerenaAgent, project: Any, fake_cursor_managers: None
 ) -> None:
-    constructed: list[_FakeCursorManager] = []
-
-    def construct(of_project: Any, structural_registry: Any = None) -> _FakeCursorManager:
-        constructed.append(_FakeCursorManager(of_project))
-        return constructed[-1]
-
-    monkeypatch.setattr("serena.cursor.CursorManager", construct)
     call = agent._pin_session_project_for_call("s")
     agent.evict_pipe_session("s")
 
-    _in_call(call, lambda: _store_cursor_manager(agent, project))
+    manager = _in_call(call, lambda: _take_cursor_manager(agent, project))
 
-    assert not constructed[0].closed.is_set()
+    assert not manager.closed.is_set()
     assert "s" not in agent._session_owners
-    assert "s" not in agent._cursor_managers_by_session
     # the hold, posted to the project's holders owner, has been taken there
     project.holders_owner.run(lambda: None)
     assert project.holds.holds(project)
     agent._unpin_project_for_call(call)
-    assert constructed[0].closed.wait(_BOUND)
+    assert manager.closed.wait(_BOUND)
     # the release, posted to the project's holders owner, has been taken there
     project.holders_owner.run(lambda: None)
     assert not project.holds.holds(project)

@@ -220,10 +220,12 @@ def _held_by_an_ended_instance(root: Path, kind: str, ending: str) -> tuple[str,
 
 
 def _await_ended_at(record: str, deadline: float) -> str | None:
-    """:return: the end the supervisor wrote to the record, read again until it is written or the deadline passes"""
-    while (ended_at := SERVICE.show(record).get("ended_at")) is None and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return ended_at
+    """
+    :return: the end the record holds once its supervisor, which writes the end before it exits, has exited, its exit
+        awaited until the deadline
+    """
+    assert _await_exits([SERVICE.show(record)["supervisor_pid"]], deadline) == []
+    return SERVICE.show(record).get("ended_at")
 
 
 def _descendants(pid: int) -> list[int]:
